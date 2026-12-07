@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::drift_dsl::bindings::build_ctx_drift_value;
-use crate::drift_dsl::convert::{market_event_to_drift_value, order_intents_from_drift_value};
+use crate::drift_dsl::convert::{
+    demo_order_intents_from_drift_value, market_event_to_drift_value,
+    order_intents_from_drift_value,
+};
 use crate::drift_dsl::params::ParamStore;
 use crate::error::StrategyError;
 use crate::strategy::{OrderIntent, Strategy, StrategyContext};
@@ -61,6 +64,61 @@ enum GlobalMode {
     Optional,
 }
 
+/// Immutable policy of the dedicated one-symbol demo interpreter. This is
+/// admission for an intent, not exchange identity or dispatch authority.
+struct DemoReduceOnlyScope {
+    symbol: String,
+    leverage: Decimal,
+    margin_mode: apexes_core::MarginMode,
+}
+
+impl DemoReduceOnlyScope {
+    fn validate(
+        &self,
+        intents: &[OrderIntent],
+        event: &apexes_core::MarketEvent,
+        ctx: &StrategyContext<'_>,
+    ) -> Result<(), String> {
+        if !intents.iter().any(|intent| intent.reduce_only) {
+            return Ok(());
+        }
+        let refuse = || {
+            "demo reduce-only requires one matching settled position and no working order"
+                .to_string()
+        };
+        let [intent] = intents else {
+            return Err(refuse());
+        };
+        if event.symbol() != self.symbol
+            || event.venue() != apexes_core::Venue::Binance
+            || intent.symbol != self.symbol
+            || intent.leverage != Some(self.leverage)
+            || intent.margin_mode != Some(self.margin_mode)
+            || !ctx.open_orders.is_empty()
+            || !ctx.open_parent_orders.is_empty()
+        {
+            return Err(refuse());
+        }
+        let position = ctx.positions.get(&self.symbol).ok_or_else(refuse)?;
+        if ctx.positions.len() != 1
+            || position.symbol != self.symbol
+            || position.leverage != Some(self.leverage)
+            || position.margin_mode != Some(self.margin_mode)
+            || position.average_entry_price <= Decimal::ZERO
+            || position.allocated_margin <= Decimal::ZERO
+            || position.quantity.is_zero()
+            || intent.quantity > position.quantity.abs()
+            || !matches!(
+                (position.quantity.is_sign_positive(), intent.side),
+                (true, apexes_core::Side::Sell) | (false, apexes_core::Side::Buy)
+            )
+        {
+            return Err(refuse());
+        }
+        Ok(())
+    }
+}
+
 /// Runs a `.drift` script's top-level `on_market_event(event, ctx)`
 /// function as a [`Strategy`] implementation. The script is parsed and its
 /// top-level statements executed exactly once, at construction
@@ -86,6 +144,7 @@ pub struct DriftScriptStrategy {
     checkpoint_config_sha256: Option<String>,
     checkpoint_global_config: Option<ScopedGlobalConfig>,
     global_state_invalid: bool,
+    demo_reduce_only_scope: Option<DemoReduceOnlyScope>,
 }
 
 impl DriftScriptStrategy {
@@ -258,6 +317,41 @@ impl DriftScriptStrategy {
             Some(expected_source_sha256),
             GlobalMode::Disabled,
         )
+    }
+
+    /// Dedicated USD-M Futures demo source constructor. Unlike every generic,
+    /// promoted, checkpoint or file constructor, this admits the canonical
+    /// `reduce_only: true` intent after exact selected contract/position checks.
+    /// It neither authorizes exchange access nor enables live checkpoint resume.
+    pub fn from_verified_futures_demo_source_with_params(
+        source: &str,
+        overrides: HashMap<String, Decimal>,
+        expected_source_sha256: &str,
+        symbol: &str,
+        leverage: u8,
+        margin_mode: apexes_core::MarginMode,
+    ) -> Result<Self, StrategyError> {
+        if !(1..=5).contains(&leverage)
+            || !apexes_core::order::reduce_only_scope(
+                apexes_core::AssetClass::Perpetual,
+                apexes_core::Venue::Binance,
+                symbol,
+                apexes_core::OrderType::Market,
+                Decimal::ONE,
+                None,
+                None,
+            )
+        {
+            return Err(StrategyError::DemoOrderScope);
+        }
+        let mut strategy =
+            Self::from_verified_source_with_params(source, overrides, expected_source_sha256)?;
+        strategy.demo_reduce_only_scope = Some(DemoReduceOnlyScope {
+            symbol: symbol.into(),
+            leverage: Decimal::from(leverage),
+            margin_mode,
+        });
+        Ok(strategy)
     }
 
     /// Parse exact promoted source bytes with immutable parameters and the
@@ -466,6 +560,7 @@ impl DriftScriptStrategy {
             checkpoint_config_sha256,
             checkpoint_global_config,
             global_state_invalid: false,
+            demo_reduce_only_scope: None,
         };
         // Preserve the existing constructor contract for an unsupported
         // initial global image: it is inspectable but all callbacks/capture
@@ -806,13 +901,23 @@ impl Strategy for DriftScriptStrategy {
         ));
 
         let result = match call_result {
-            Ok(value) => match order_intents_from_drift_value(value) {
-                Ok(intents) => Some(intents),
-                Err(msg) => {
-                    tracing::error!("on_market_event returned an invalid value: {msg}");
-                    None
+            Ok(value) => {
+                let parsed = if let Some(scope) = &self.demo_reduce_only_scope {
+                    demo_order_intents_from_drift_value(value).and_then(|intents| {
+                        scope.validate(&intents, event, ctx)?;
+                        Ok(intents)
+                    })
+                } else {
+                    order_intents_from_drift_value(value)
+                };
+                match parsed {
+                    Ok(intents) => Some(intents),
+                    Err(msg) => {
+                        tracing::error!("on_market_event returned an invalid value: {msg}");
+                        None
+                    }
                 }
-            },
+            }
             Err(e) => {
                 tracing::error!("on_market_event script error: {e}");
                 None

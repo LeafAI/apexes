@@ -1,7 +1,8 @@
 use crate::error::StorageError;
 use crate::schema::{
-    BARS_TABLE_DDL, BarRow, DEPTH_UPDATES_TABLE_DDL, DepthRow, MARK_PRICES_TABLE_DDL, MarkPriceRow,
-    TICKS_TABLE_DDL, TRADES_TABLE_DDL, TickRow, TradeRow,
+    BARS_TABLE_DDL, BarRow, DEPTH_UPDATES_TABLE_DDL, DepthRow,
+    MARK_PRICE_FUNDING_COLUMNS_MIGRATION, MARK_PRICES_TABLE_DDL, MarkPriceRow, TICKS_TABLE_DDL,
+    TRADES_TABLE_DDL, TickRow, TradeRow,
 };
 use apexes_core::MarketEvent;
 use clickhouse::Client;
@@ -62,6 +63,15 @@ impl StorageWriter {
             .await
             .map_err(|error| StorageError::ConnectionFailed {
                 reason: format!("failed to create mark_prices table: {error}"),
+            })?;
+        // Additive nullable columns preserve all historical mark-price rows
+        // while retaining exact funding-rate stream observations on new rows.
+        client
+            .query(MARK_PRICE_FUNDING_COLUMNS_MIGRATION)
+            .execute()
+            .await
+            .map_err(|error| StorageError::ConnectionFailed {
+                reason: format!("failed to migrate mark-price funding evidence columns: {error}"),
             })?;
 
         Ok(StorageWriter { client })
@@ -223,6 +233,7 @@ mod tests {
             venue: Venue::Binance,
             mark_price: dec!(65012.34),
             timestamp: Utc::now(),
+            funding: None,
         })
     }
 

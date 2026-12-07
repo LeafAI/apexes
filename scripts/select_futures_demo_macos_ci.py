@@ -7,6 +7,11 @@ EXACT = {
     b"Cargo.lock", b"Cargo.toml", b"rust-toolchain", b"rust-toolchain.toml",
     b".cargo/config.toml", b".cargo/config",
     b"crates/apexes-engine/Cargo.toml",
+    b"crates/apexes-strategy/src/drift_dsl/convert.rs",
+    b"crates/apexes-strategy/src/drift_dsl/strategy.rs",
+    b"crates/apexes-strategy/src/error.rs",
+    b"crates/apexes-strategy/tests/futures_drift_intents.rs",
+    b"deploy/strategy.futures-demo.example.drift",
     b"crates/apexes-engine/src/bin/futures-demo-operator.rs",
 }
 PREFIX = (

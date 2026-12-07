@@ -599,6 +599,7 @@ mod tests {
             margin_tiers: None,
             funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
+            opening_ledger: None,
             fill_observation_prefixes: Some(vec![
                 FillObservationPrefix {
                     fill_id: fill.id,

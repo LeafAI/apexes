@@ -39,6 +39,8 @@ pub enum LedgerContinuityError {
     FeeMismatch,
     #[error("isolated ledger fill application failed or exact closing state differed")]
     ApplicationMismatch,
+    #[error("opening ledger snapshot is incomplete or cannot be restored exactly")]
+    RestoreMismatch,
     #[error(
         "retained equity sample differs from independently replayed local ledger inputs or is unqualified"
     )]
@@ -47,6 +49,128 @@ pub enum LedgerContinuityError {
     RiskFillMismatch,
     #[error("retained margin tick coverage or independently replayed status differs")]
     MarginTickMismatch,
+}
+
+/// Independently restore and replay one adjacent retained Spot-ledger handoff.
+/// The reconstructed state is returned as an isolated candidate; this does not
+/// grant startup, risk progression, or order-admission authority.
+/// Restore one retained capture's opening ledger, replay its exact market/fill
+/// prefix, and return the closing Spot ledger only after evidence equality.
+/// Unlike an adjacent-run handoff this does not claim predecessor continuity;
+/// the caller must bind the capture to its independently selected checkpoint.
+pub fn restore_captured_ledger_candidate(
+    capture: &apexes_backtest::observation_receipt::CapturedObservations,
+    instruments: &[Instrument],
+    fills: &[Fill],
+) -> Result<apexes_backtest::ledger::PortfolioLedger, LedgerContinuityError> {
+    crate::recovery_ledger_application::restore_capture(capture, instruments, fills)
+}
+
+/// Select only OMS fills applied after this capture's retained opening ledger.
+/// Coherent OMS snapshots can include older durable fill rows already folded
+/// into the opening fee journal; replaying those rows again would double-apply
+/// them. The observation-prefix IDs are the exact current-run applied set.
+pub(crate) fn select_capture_fills(
+    capture: &apexes_backtest::observation_receipt::CapturedObservations,
+    fills: &[Fill],
+) -> Result<Vec<Fill>, LedgerContinuityError> {
+    use LedgerContinuityError as E;
+    capture
+        .validate_for_recovery()
+        .map_err(|_| E::CapturedLedgerMismatch)?;
+    let opening = capture.opening_ledger.as_ref().ok_or(E::RestoreMismatch)?;
+    let opening_fees = opening
+        .ledger
+        .fee_valuation
+        .as_ref()
+        .ok_or(E::FeeMismatch)?;
+    let opening_decisions = opening_fees.decisions.as_deref().ok_or(E::FeeMismatch)?;
+    let closing_decisions = capture
+        .ledger
+        .as_ref()
+        .and_then(|ledger| ledger.fee_valuation.as_ref())
+        .and_then(|fees| fees.decisions.as_deref())
+        .ok_or(E::FeeMismatch)?;
+    if closing_decisions.get(..opening_decisions.len()) != Some(opening_decisions) {
+        return Err(E::FeeMismatch);
+    }
+    let baseline: HashMap<_, _> = opening_decisions
+        .iter()
+        .map(|decision| (decision.fill_id, decision))
+        .collect();
+    let prefixes = capture
+        .fill_observation_prefixes
+        .as_deref()
+        .unwrap_or_default();
+    let current = prefixes
+        .iter()
+        .map(|prefix| prefix.fill_id)
+        .collect::<std::collections::HashSet<_>>();
+    if baseline.len() != opening_decisions.len()
+        || current.len() != prefixes.len()
+        || current.iter().any(|id| baseline.contains_key(id))
+        || fills.len() != baseline.len() + current.len()
+    {
+        return Err(E::FeeMismatch);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut selected = Vec::with_capacity(current.len());
+    for fill in fills {
+        if !seen.insert(fill.id) {
+            return Err(E::FeeMismatch);
+        }
+        if let Some(decision) = baseline.get(&fill.id) {
+            let account = opening_fees
+                .accounts
+                .iter()
+                .find(|account| account.symbol == fill.symbol)
+                .ok_or(E::FeeMismatch)?;
+            let asset = fill
+                .fee_currency
+                .as_deref()
+                .unwrap_or(account.quote.as_str());
+            if decision.venue != fill.venue
+                || decision.symbol != fill.symbol
+                || decision.filled_at != fill.filled_at
+                || decision.price != fill.price
+                || decision.fee != fill.fee
+                || decision.asset != asset
+            {
+                return Err(E::FeeMismatch);
+            }
+        } else if current.contains(&fill.id) {
+            selected.push(fill.clone());
+        } else {
+            return Err(E::FeeMismatch);
+        }
+    }
+    if selected.len() != current.len() {
+        return Err(E::FeeMismatch);
+    }
+    Ok(selected)
+}
+
+pub fn restore_ledger_handoff_candidate(
+    predecessor: &apexes_backtest::observation_receipt::CapturedObservations,
+    successor: &apexes_backtest::observation_receipt::CapturedObservations,
+    instruments: &[Instrument],
+    fills: &[Fill],
+) -> Result<apexes_backtest::ledger::PortfolioLedger, LedgerContinuityError> {
+    crate::recovery_ledger_application::restore_handoff(predecessor, successor, instruments, fills)
+}
+
+pub fn compare_restored_ledger_handoff(
+    predecessor: &apexes_backtest::observation_receipt::CapturedObservations,
+    successor: &apexes_backtest::observation_receipt::CapturedObservations,
+    instruments: &[Instrument],
+    fills: &[Fill],
+) -> Result<(), LedgerContinuityError> {
+    crate::recovery_ledger_application::compare_restored_handoff(
+        predecessor,
+        successor,
+        instruments,
+        fills,
+    )
 }
 
 /// Independently retained closing position evidence. Only a read-only
@@ -430,11 +554,80 @@ pub(crate) fn compare_account_cash_flows(
 mod tests {
     use super::*;
     use crate::{EvidenceWindow, OpenOrderCoverage};
+    use apexes_backtest::observation_receipt::CapturedObservations;
     use apexes_core::{FillId, MarketType, OrderId};
-    use apexes_strategy::checkpoint::{StateCursor, StateIdentity};
+    use apexes_strategy::checkpoint::{CheckpointReceipt, StateCursor, StateIdentity};
+    use apexes_strategy::{OrderIntent, Strategy, StrategyContext};
     use chrono::{DateTime, Utc};
     use rust_decimal_macros::dec;
     use uuid::Uuid;
+
+    struct CheckpointProbe {
+        value: u64,
+        restore_enabled: bool,
+        fail_restore: bool,
+        source_sha256: Option<String>,
+    }
+
+    impl Strategy for CheckpointProbe {
+        fn on_market_event(
+            &mut self,
+            _: &apexes_core::MarketEvent,
+            _: &StrategyContext,
+        ) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+
+        fn checkpoint_schema_version(&self) -> Option<u32> {
+            Some(1)
+        }
+
+        fn checkpoint_source_sha256(&self) -> Option<&str> {
+            self.source_sha256.as_deref()
+        }
+
+        fn checkpoint_payload(
+            &self,
+        ) -> Result<String, apexes_strategy::checkpoint::CheckpointError> {
+            Ok(self.value.to_string())
+        }
+
+        fn restore_checkpoint(
+            &mut self,
+            state: &apexes_strategy::checkpoint::ValidatedState<'_>,
+        ) -> Result<(), apexes_strategy::checkpoint::CheckpointError> {
+            if self.fail_restore {
+                return Err(apexes_strategy::checkpoint::CheckpointError::Payload);
+            }
+            if self.restore_enabled {
+                self.value = state
+                    .payload()
+                    .parse()
+                    .map_err(|_| apexes_strategy::checkpoint::CheckpointError::Payload)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn atomic_input<'a>(
+        bytes: &'a [u8],
+        receipt: &'a CheckpointReceipt,
+        source_sha256: Option<&'a str>,
+        predecessor: &'a CapturedObservations,
+        successor: &'a CapturedObservations,
+        instruments: &'a [Instrument],
+        fills: &'a [Fill],
+    ) -> crate::AtomicStrategyLedgerInput<'a> {
+        crate::AtomicStrategyLedgerInput::new(
+            bytes,
+            receipt,
+            source_sha256,
+            predecessor,
+            successor,
+            instruments,
+            fills,
+        )
+    }
 
     fn at(s: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000 + s, 0).unwrap()
@@ -578,12 +771,1650 @@ mod tests {
     }
 
     #[test]
+    fn restored_opening_ledger_replays_successor_and_preserves_fee_history() {
+        use apexes_backtest::{
+            ledger::PortfolioLedger,
+            observation_receipt::{
+                CapturedObservations, CompletedObservation, FillObservationPrefix,
+                ObservationClock, ObservationReceipt, OpeningLedgerSnapshot,
+            },
+        };
+        use apexes_core::{MarketEvent, TradeEvent};
+
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            dec!(1),
+        )
+        .unwrap();
+        let instruments = vec![instrument.clone()];
+        let scope = vec![(Venue::Binance, "BTCUSDT".into())];
+        let by_symbol = HashMap::from([("BTCUSDT".into(), instrument)]);
+        let make_fill = |side, price, quantity, fee, time| Fill {
+            id: FillId(Uuid::new_v4()),
+            order_id: OrderId(Uuid::new_v4()),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            side,
+            price,
+            quantity,
+            fee,
+            fee_currency: Some("USDT".into()),
+            filled_at: time,
+            leverage: None,
+            margin_mode: None,
+        };
+        let mut opening_ledger = PortfolioLedger::new(
+            by_symbol.clone(),
+            HashMap::from([("USDT".into(), dec!(1000))]),
+        );
+        let buy = make_fill(Side::Buy, dec!(100), dec!(1), dec!(0.1), at(-2));
+        opening_ledger.observe_spot_price("BTCUSDT", at(-2), dec!(100));
+        opening_ledger.apply_fill(&buy).unwrap();
+        let sell = make_fill(Side::Sell, dec!(110), dec!(0.5), dec!(0.1), at(-1));
+        opening_ledger.observe_spot_price("BTCUSDT", at(-1), dec!(110));
+        opening_ledger.apply_fill(&sell).unwrap();
+        opening_ledger.observe_spot_price("BTCUSDT", at(2), dec!(115));
+        let opening_evidence = opening_ledger.inspect_evidence().unwrap();
+        assert_eq!(
+            opening_evidence.realized_pnl,
+            vec![("BTCUSDT".into(), dec!(5))]
+        );
+        assert_eq!(opening_evidence.positions[0].quantity, dec!(0.5));
+
+        let predecessor_record = CompletedObservation {
+            cursor: StateCursor {
+                ordinal: 11,
+                observed_at: at(2),
+            },
+            event: MarketEvent::Trade(TradeEvent {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                price: dec!(115),
+                quantity: dec!(1),
+                side: None,
+                trade_id: Some("prior".into()),
+                timestamp: at(2),
+            }),
+        };
+        let predecessor = CapturedObservations {
+            receipt: ObservationReceipt::build(
+                StateCursor {
+                    ordinal: 10,
+                    observed_at: at(0),
+                },
+                predecessor_record.cursor,
+                ObservationClock::SourceAvailability,
+                &scope,
+                std::slice::from_ref(&predecessor_record),
+            )
+            .unwrap(),
+            scope: scope.clone(),
+            records: vec![predecessor_record],
+            registered_risk: None,
+            market_monitor_unqualified: false,
+            margin_monitor_unqualified: false,
+            market_monitor: None,
+            margin_tiers: None,
+            funding_settlements: None,
+            ledger: Some(opening_evidence.clone()),
+            opening_ledger: None,
+            fill_observation_prefixes: None,
+            opening_risk: None,
+            closing_risk_captured_at: Some(at(3)),
+            equity_observations: None,
+            order_acceptances: None,
+            risk_fill_observations: None,
+            margin_ticks: None,
+        };
+
+        let next_fill = make_fill(Side::Buy, dec!(120), dec!(0.5), dec!(0.05), at(5));
+        let successor_record = CompletedObservation {
+            cursor: StateCursor {
+                ordinal: 12,
+                observed_at: at(5),
+            },
+            event: MarketEvent::Trade(TradeEvent {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                price: dec!(120),
+                quantity: dec!(0.5),
+                side: None,
+                trade_id: Some("successor".into()),
+                timestamp: at(5),
+            }),
+        };
+        let mut expected = PortfolioLedger::restore_from_snapshot(
+            by_symbol.clone(),
+            &apexes_backtest::ledger_restore::LedgerRestoreSnapshot::from_evidence(
+                &opening_evidence,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        expected.observe_spot_price("BTCUSDT", at(5), dec!(120));
+        expected.apply_fill(&next_fill).unwrap();
+        assert_eq!(expected.positions()["BTCUSDT"].quantity, dec!(1.0));
+        let successor = CapturedObservations {
+            receipt: ObservationReceipt::build(
+                predecessor.receipt.through,
+                successor_record.cursor,
+                ObservationClock::SourceAvailability,
+                &scope,
+                std::slice::from_ref(&successor_record),
+            )
+            .unwrap(),
+            scope: scope.clone(),
+            records: vec![successor_record],
+            registered_risk: None,
+            market_monitor_unqualified: false,
+            margin_monitor_unqualified: false,
+            market_monitor: None,
+            margin_tiers: None,
+            funding_settlements: None,
+            ledger: Some(expected.inspect_evidence().unwrap()),
+            opening_ledger: Some(OpeningLedgerSnapshot {
+                captured_at: at(4),
+                ledger: opening_evidence.clone(),
+            }),
+            fill_observation_prefixes: Some(vec![FillObservationPrefix {
+                fill_id: next_fill.id,
+                observations: 1,
+            }]),
+            opening_risk: None,
+            closing_risk_captured_at: Some(at(6)),
+            equity_observations: None,
+            order_acceptances: None,
+            risk_fill_observations: None,
+            margin_ticks: None,
+        };
+
+        // A coherent OMS snapshot may retain the historical buy/sell fills
+        // already represented in the opening ledger's fee decision journal.
+        // Only the successor prefix is replayed; baseline rows are not applied twice.
+        assert_eq!(
+            select_capture_fills(&successor, &[buy.clone(), sell.clone(), next_fill.clone()],)
+                .unwrap(),
+            vec![next_fill.clone()]
+        );
+        assert_eq!(
+            select_capture_fills(&successor, &[buy.clone(), sell.clone()]),
+            Err(LedgerContinuityError::FeeMismatch)
+        );
+        let mut no_new_fills = successor.clone();
+        no_new_fills.ledger = Some(opening_evidence.clone());
+        no_new_fills.fill_observation_prefixes = None;
+        assert!(
+            select_capture_fills(&no_new_fills, &[buy.clone(), sell.clone()])
+                .unwrap()
+                .is_empty(),
+            "a later boundary with no new fills must accept the cumulative baseline rows",
+        );
+        assert_eq!(
+            select_capture_fills(
+                &successor,
+                &[
+                    buy.clone(),
+                    sell.clone(),
+                    next_fill.clone(),
+                    next_fill.clone()
+                ],
+            ),
+            Err(LedgerContinuityError::FeeMismatch)
+        );
+        let mut unrelated = next_fill.clone();
+        unrelated.id = FillId(Uuid::new_v4());
+        assert_eq!(
+            select_capture_fills(&successor, &[buy.clone(), sell.clone(), unrelated]),
+            Err(LedgerContinuityError::FeeMismatch)
+        );
+
+        // The coherent OMS snapshot is cumulative. The opening ledger has
+        // already accounted for the predecessor's buy/sell fills, so only
+        // the successor's prefixed fill is replayed from its opening snapshot.
+        let successor_fills =
+            select_capture_fills(&successor, &[buy.clone(), sell.clone(), next_fill.clone()])
+                .unwrap();
+        compare_restored_ledger_handoff(&predecessor, &successor, &instruments, &successor_fills)
+            .unwrap();
+        let restored_capture = restore_captured_ledger_candidate(
+            &successor,
+            &instruments,
+            std::slice::from_ref(&next_fill),
+        )
+        .unwrap();
+        assert_eq!(
+            restored_capture.inspect_evidence().unwrap(),
+            *successor.ledger.as_ref().unwrap(),
+        );
+
+        let mut missing_opening = successor.clone();
+        missing_opening.opening_ledger = None;
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &missing_opening,
+                &instruments,
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::CapturedLedgerMismatch)
+        ));
+
+        let mut invalid_receipt = successor.clone();
+        invalid_receipt.receipt.through.ordinal += 1;
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &invalid_receipt,
+                &instruments,
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::CapturedLedgerMismatch)
+        ));
+
+        let mut missing_fill_prefix = successor.clone();
+        missing_fill_prefix.fill_observation_prefixes = None;
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &missing_fill_prefix,
+                &instruments,
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::FeeMismatch)
+        ));
+
+        let mut changed_closing = successor.clone();
+        changed_closing.ledger.as_mut().unwrap().balances[0].1 += dec!(1);
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &changed_closing,
+                &instruments,
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::ApplicationMismatch)
+        ));
+
+        let wrong_instrument = Instrument {
+            symbol: "ETHUSDT".into(),
+            ..instruments[0].clone()
+        };
+        assert!(matches!(
+            restore_captured_ledger_candidate(
+                &successor,
+                &[wrong_instrument],
+                std::slice::from_ref(&next_fill)
+            ),
+            Err(LedgerContinuityError::Execution)
+        ));
+
+        let mut changed = successor.clone();
+        changed.ledger.as_mut().unwrap().balances[0].1 += dec!(1);
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &changed,
+                &instruments,
+                std::slice::from_ref(&next_fill),
+            ),
+            Err(LedgerContinuityError::ApplicationMismatch),
+        );
+
+        let mut missing_prefix = successor.clone();
+        missing_prefix.fill_observation_prefixes = None;
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &missing_prefix,
+                &instruments,
+                &[buy.clone(), sell.clone(), next_fill.clone()],
+            ),
+            Err(LedgerContinuityError::FeeMismatch),
+        );
+
+        let mut early_opening = successor.clone();
+        early_opening.opening_ledger.as_mut().unwrap().captured_at = at(2);
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &early_opening,
+                &instruments,
+                std::slice::from_ref(&next_fill),
+            ),
+            Err(LedgerContinuityError::CapturedLedgerMismatch),
+        );
+
+        let mut incomplete_opening = predecessor.clone();
+        let mut incomplete_evidence = incomplete_opening.ledger.clone().unwrap();
+        incomplete_evidence.fee_valuation = None;
+        incomplete_opening.ledger = Some(incomplete_evidence.clone());
+        let mut incomplete_successor = successor.clone();
+        incomplete_successor.opening_ledger.as_mut().unwrap().ledger = incomplete_evidence;
+        incomplete_successor.fill_observation_prefixes = None;
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &incomplete_opening,
+                &incomplete_successor,
+                &instruments,
+                &[],
+            ),
+            Err(LedgerContinuityError::RestoreMismatch),
+        );
+
+        let mut mismatched_opening = successor.clone();
+        mismatched_opening
+            .opening_ledger
+            .as_mut()
+            .unwrap()
+            .ledger
+            .balances[0]
+            .1 += dec!(1);
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &mismatched_opening,
+                &instruments,
+                std::slice::from_ref(&next_fill),
+            ),
+            Err(LedgerContinuityError::CapturedLedgerMismatch),
+        );
+
+        let mut wrong_fill = next_fill.clone();
+        wrong_fill.price += dec!(1);
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &successor,
+                &instruments,
+                std::slice::from_ref(&wrong_fill),
+            ),
+            Err(LedgerContinuityError::ApplicationMismatch),
+        );
+
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &successor,
+                &instruments,
+                &[next_fill.clone(), next_fill.clone()],
+            ),
+            Err(LedgerContinuityError::FeeMismatch),
+        );
+
+        let mut wrong_scope = instruments.clone();
+        wrong_scope[0].venue = Venue::Coinbase;
+        assert_eq!(
+            compare_restored_ledger_handoff(
+                &predecessor,
+                &successor,
+                &wrong_scope,
+                std::slice::from_ref(&next_fill),
+            ),
+            Err(LedgerContinuityError::Execution),
+        );
+
+        let successor_two_record = CompletedObservation {
+            cursor: StateCursor {
+                ordinal: 13,
+                observed_at: at(7),
+            },
+            event: MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                mark_price: dec!(120),
+                timestamp: at(7),
+                funding: None,
+            }),
+        };
+        let successor_two_ledger = successor.ledger.clone().unwrap();
+        let mut successor_two = successor.clone();
+        successor_two.receipt = ObservationReceipt::build(
+            successor.receipt.through,
+            successor_two_record.cursor,
+            ObservationClock::SourceAvailability,
+            &scope,
+            std::slice::from_ref(&successor_two_record),
+        )
+        .unwrap();
+        successor_two.records = vec![successor_two_record];
+        successor_two.ledger = Some(successor_two_ledger.clone());
+        successor_two.opening_ledger = Some(OpeningLedgerSnapshot {
+            captured_at: at(6),
+            ledger: successor_two_ledger,
+        });
+        successor_two.fill_observation_prefixes = Some(Vec::new());
+        successor_two.closing_risk_captured_at = Some(at(8));
+
+        let identity = StateIdentity {
+            strategy: "checkpoint-probe".into(),
+            revision: "v1".into(),
+            config_sha256: "a".repeat(64),
+            scope: "spot:account-a:BTCUSDT".into(),
+            payload_version: 1,
+        };
+        let cursor = predecessor.receipt.through;
+        let checkpoint_bytes = apexes_strategy::checkpoint::capture(
+            &CheckpointProbe {
+                value: 42,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            identity.clone(),
+            cursor,
+        )
+        .unwrap();
+        let receipt =
+            apexes_strategy::checkpoint::verify_checkpoint(&checkpoint_bytes, &identity, cursor)
+                .unwrap();
+        let fill_slice = std::slice::from_ref(&next_fill);
+        crate::inspect_atomic_strategy_ledger_handoff(
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            atomic_input(
+                &checkpoint_bytes,
+                &receipt,
+                None,
+                &predecessor,
+                &successor,
+                &instruments,
+                fill_slice,
+            ),
+        )
+        .unwrap();
+
+        let prepared = crate::prepare_atomic_strategy_ledger_handoff(
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            atomic_input(
+                &checkpoint_bytes,
+                &receipt,
+                None,
+                &predecessor,
+                &successor,
+                &instruments,
+                fill_slice,
+            ),
+        )
+        .unwrap();
+        assert_eq!(prepared.strategy().value, 42);
+        assert_eq!(prepared.receipt(), &receipt);
+        assert_eq!(
+            prepared.ledger().inspect_evidence().unwrap(),
+            *successor.ledger.as_ref().unwrap(),
+        );
+        let (prepared_strategy, prepared_ledger, prepared_receipt) = prepared.into_parts();
+        assert_eq!(prepared_strategy.value, 42);
+        assert_eq!(prepared_receipt, receipt);
+        assert_eq!(
+            prepared_ledger.inspect_evidence().unwrap(),
+            *successor.ledger.as_ref().unwrap(),
+        );
+
+        let chain_input = crate::AtomicStrategyLedgerInput::from_segments(
+            &checkpoint_bytes,
+            &receipt,
+            None,
+            vec![
+                crate::AtomicStrategyLedgerSegment::new(
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice,
+                ),
+                crate::AtomicStrategyLedgerSegment::new(
+                    &successor,
+                    &successor_two,
+                    &instruments,
+                    &[],
+                ),
+            ],
+        );
+        let chain_candidate = crate::prepare_atomic_strategy_ledger_handoff(
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            chain_input,
+        )
+        .unwrap();
+        assert_eq!(chain_candidate.strategy().value, 42);
+        assert_eq!(
+            chain_candidate.ledger().inspect_evidence().unwrap(),
+            *successor_two.ledger.as_ref().unwrap(),
+        );
+
+        // Three independently selected checkpoints and two exact ledger
+        // segments prove repeated offline restoration across two restarts.
+        let checkpoint_one_bytes = apexes_strategy::checkpoint::capture(
+            &CheckpointProbe {
+                value: 42,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            identity.clone(),
+            predecessor.receipt.through,
+        )
+        .unwrap();
+        let checkpoint_two_bytes = apexes_strategy::checkpoint::capture(
+            &CheckpointProbe {
+                value: 43,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            identity.clone(),
+            successor.receipt.through,
+        )
+        .unwrap();
+        let checkpoint_three_bytes = apexes_strategy::checkpoint::capture(
+            &CheckpointProbe {
+                value: 44,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: None,
+            },
+            identity.clone(),
+            successor_two.receipt.through,
+        )
+        .unwrap();
+        let checkpoint_one_receipt = apexes_strategy::checkpoint::verify_checkpoint(
+            &checkpoint_one_bytes,
+            &identity,
+            predecessor.receipt.through,
+        )
+        .unwrap();
+        let checkpoint_two_receipt = apexes_strategy::checkpoint::verify_checkpoint(
+            &checkpoint_two_bytes,
+            &identity,
+            successor.receipt.through,
+        )
+        .unwrap();
+        let checkpoint_three_receipt = apexes_strategy::checkpoint::verify_checkpoint(
+            &checkpoint_three_bytes,
+            &identity,
+            successor_two.receipt.through,
+        )
+        .unwrap();
+        let repeatable_input = crate::RepeatableAtomicStrategyLedgerInput::new(
+            vec![
+                crate::AtomicStrategyCheckpoint::new(
+                    CheckpointProbe {
+                        value: 0,
+                        restore_enabled: true,
+                        fail_restore: false,
+                        source_sha256: None,
+                    },
+                    CheckpointProbe {
+                        value: 0,
+                        restore_enabled: true,
+                        fail_restore: false,
+                        source_sha256: None,
+                    },
+                    &checkpoint_one_bytes,
+                    &checkpoint_one_receipt,
+                    None,
+                ),
+                crate::AtomicStrategyCheckpoint::new(
+                    CheckpointProbe {
+                        value: 0,
+                        restore_enabled: true,
+                        fail_restore: false,
+                        source_sha256: None,
+                    },
+                    CheckpointProbe {
+                        value: 0,
+                        restore_enabled: true,
+                        fail_restore: false,
+                        source_sha256: None,
+                    },
+                    &checkpoint_two_bytes,
+                    &checkpoint_two_receipt,
+                    None,
+                ),
+                crate::AtomicStrategyCheckpoint::new(
+                    CheckpointProbe {
+                        value: 0,
+                        restore_enabled: true,
+                        fail_restore: false,
+                        source_sha256: None,
+                    },
+                    CheckpointProbe {
+                        value: 0,
+                        restore_enabled: true,
+                        fail_restore: false,
+                        source_sha256: None,
+                    },
+                    &checkpoint_three_bytes,
+                    &checkpoint_three_receipt,
+                    None,
+                ),
+            ],
+            vec![
+                crate::AtomicStrategyLedgerSegment::new(
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice,
+                ),
+                crate::AtomicStrategyLedgerSegment::new(
+                    &successor,
+                    &successor_two,
+                    &instruments,
+                    &[],
+                ),
+            ],
+        );
+        let repeatable =
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(repeatable_input).unwrap();
+        assert_eq!(repeatable.strategy().value, 44);
+        assert_eq!(repeatable.receipts().len(), 3);
+        assert_eq!(repeatable.receipts()[0], checkpoint_one_receipt);
+        assert_eq!(repeatable.receipts()[1], checkpoint_two_receipt);
+        assert_eq!(repeatable.receipts()[2], checkpoint_three_receipt);
+        assert_eq!(
+            repeatable.ledger().inspect_evidence().unwrap(),
+            *successor_two.ledger.as_ref().unwrap(),
+        );
+        let (repeatable_strategy, repeatable_ledger, repeatable_receipts) = repeatable.into_parts();
+        assert_eq!(repeatable_strategy.value, 44);
+        assert_eq!(repeatable_receipts.len(), 3);
+        assert_eq!(
+            repeatable_ledger.inspect_evidence().unwrap(),
+            *successor_two.ledger.as_ref().unwrap(),
+        );
+
+        let mut wrong_intermediate_cursor = checkpoint_two_receipt.clone();
+        wrong_intermediate_cursor.cursor.ordinal += 1;
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_one_bytes,
+                            &checkpoint_one_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_two_bytes,
+                            &wrong_intermediate_cursor,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_three_bytes,
+                            &checkpoint_three_receipt,
+                            None,
+                        ),
+                    ],
+                    vec![
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &predecessor,
+                            &successor,
+                            &instruments,
+                            fill_slice
+                        ),
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &successor,
+                            &successor_two,
+                            &instruments,
+                            &[]
+                        ),
+                    ],
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::RestartChain)
+        ));
+
+        let mut corrupt_intermediate = checkpoint_two_bytes.clone();
+        let corrupt_last = corrupt_intermediate.len() - 1;
+        corrupt_intermediate[corrupt_last] = if corrupt_intermediate[corrupt_last] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_one_bytes,
+                            &checkpoint_one_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &corrupt_intermediate,
+                            &checkpoint_two_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_three_bytes,
+                            &checkpoint_three_receipt,
+                            None,
+                        ),
+                    ],
+                    vec![
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &predecessor,
+                            &successor,
+                            &instruments,
+                            fill_slice
+                        ),
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &successor,
+                            &successor_two,
+                            &instruments,
+                            &[]
+                        ),
+                    ],
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Strategy(_))
+        ));
+
+        let source_pin = "c".repeat(64);
+        let other_source = "d".repeat(64);
+        let probe = |source_sha256: String, fail_restore: bool| CheckpointProbe {
+            value: 0,
+            restore_enabled: true,
+            fail_restore,
+            source_sha256: Some(source_sha256),
+        };
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![
+                        crate::AtomicStrategyCheckpoint::new(
+                            probe(source_pin.clone(), false),
+                            probe(source_pin.clone(), false),
+                            &checkpoint_one_bytes,
+                            &checkpoint_one_receipt,
+                            Some(&source_pin),
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            probe(other_source.clone(), false),
+                            probe(other_source.clone(), false),
+                            &checkpoint_two_bytes,
+                            &checkpoint_two_receipt,
+                            Some(&source_pin),
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            probe(source_pin.clone(), false),
+                            probe(source_pin.clone(), false),
+                            &checkpoint_three_bytes,
+                            &checkpoint_three_receipt,
+                            Some(&source_pin),
+                        ),
+                    ],
+                    vec![
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &predecessor,
+                            &successor,
+                            &instruments,
+                            fill_slice
+                        ),
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &successor,
+                            &successor_two,
+                            &instruments,
+                            &[]
+                        ),
+                    ],
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::SourceMismatch)
+        ));
+
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_one_bytes,
+                            &checkpoint_one_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: true,
+                                source_sha256: None
+                            },
+                            &checkpoint_two_bytes,
+                            &checkpoint_two_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_three_bytes,
+                            &checkpoint_three_receipt,
+                            None,
+                        ),
+                    ],
+                    vec![
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &predecessor,
+                            &successor,
+                            &instruments,
+                            fill_slice
+                        ),
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &successor,
+                            &successor_two,
+                            &instruments,
+                            &[]
+                        ),
+                    ],
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Strategy(_))
+        ));
+
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![crate::AtomicStrategyCheckpoint::new(
+                        CheckpointProbe {
+                            value: 0,
+                            restore_enabled: true,
+                            fail_restore: false,
+                            source_sha256: None
+                        },
+                        CheckpointProbe {
+                            value: 0,
+                            restore_enabled: true,
+                            fail_restore: false,
+                            source_sha256: None
+                        },
+                        &checkpoint_one_bytes,
+                        &checkpoint_one_receipt,
+                        None,
+                    )],
+                    Vec::new(),
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::RestartChain)
+        ));
+
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_one_bytes,
+                            &checkpoint_one_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_two_bytes,
+                            &checkpoint_two_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_three_bytes,
+                            &checkpoint_three_receipt,
+                            None,
+                        ),
+                    ],
+                    vec![
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &predecessor,
+                            &successor,
+                            &instruments,
+                            fill_slice
+                        ),
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &changed,
+                            &successor_two,
+                            &instruments,
+                            &[]
+                        ),
+                    ],
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::SegmentChain)
+        ));
+
+        assert!(matches!(
+            crate::prepare_repeatable_atomic_strategy_ledger_recovery(
+                crate::RepeatableAtomicStrategyLedgerInput::new(
+                    vec![
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_one_bytes,
+                            &checkpoint_one_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: false,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_two_bytes,
+                            &checkpoint_two_receipt,
+                            None,
+                        ),
+                        crate::AtomicStrategyCheckpoint::new(
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            CheckpointProbe {
+                                value: 0,
+                                restore_enabled: true,
+                                fail_restore: false,
+                                source_sha256: None
+                            },
+                            &checkpoint_three_bytes,
+                            &checkpoint_three_receipt,
+                            None,
+                        ),
+                    ],
+                    vec![
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &predecessor,
+                            &successor,
+                            &instruments,
+                            fill_slice
+                        ),
+                        crate::AtomicStrategyLedgerSegment::new(
+                            &successor,
+                            &successor_two,
+                            &instruments,
+                            &[]
+                        ),
+                    ],
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::StrategyRoundTrip)
+        ));
+
+        let empty_chain = crate::AtomicStrategyLedgerInput::from_segments(
+            &checkpoint_bytes,
+            &receipt,
+            None,
+            Vec::new(),
+        );
+        assert!(matches!(
+            crate::prepare_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                empty_chain,
+            ),
+            Err(crate::AtomicStrategyLedgerError::SegmentChain)
+        ));
+
+        let broken_chain = crate::AtomicStrategyLedgerInput::from_segments(
+            &checkpoint_bytes,
+            &receipt,
+            None,
+            vec![
+                crate::AtomicStrategyLedgerSegment::new(
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice,
+                ),
+                crate::AtomicStrategyLedgerSegment::new(
+                    &changed,
+                    &successor_two,
+                    &instruments,
+                    &[],
+                ),
+            ],
+        );
+        assert!(matches!(
+            crate::prepare_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                broken_chain,
+            ),
+            Err(crate::AtomicStrategyLedgerError::SegmentChain)
+        ));
+
+        let reordered_chain = crate::AtomicStrategyLedgerInput::from_segments(
+            &checkpoint_bytes,
+            &receipt,
+            None,
+            vec![
+                crate::AtomicStrategyLedgerSegment::new(
+                    &successor,
+                    &successor_two,
+                    &instruments,
+                    &[],
+                ),
+                crate::AtomicStrategyLedgerSegment::new(
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice,
+                ),
+            ],
+        );
+        assert!(matches!(
+            crate::prepare_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                reordered_chain,
+            ),
+            Err(crate::AtomicStrategyLedgerError::Receipt
+                | crate::AtomicStrategyLedgerError::SegmentChain)
+        ));
+
+        let mut oversized_segments = Vec::new();
+        for _ in 0..65 {
+            oversized_segments.push(crate::AtomicStrategyLedgerSegment::new(
+                &predecessor,
+                &successor,
+                &instruments,
+                fill_slice,
+            ));
+        }
+        assert!(matches!(
+            crate::prepare_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                crate::AtomicStrategyLedgerInput::from_segments(
+                    &checkpoint_bytes,
+                    &receipt,
+                    None,
+                    oversized_segments,
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::SegmentChain)
+        ));
+
+        let mut changed_receipt = receipt.clone();
+        changed_receipt.envelope_sha256 = "c".repeat(64);
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &checkpoint_bytes,
+                    &changed_receipt,
+                    None,
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice,
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Receipt)
+        ));
+
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: false,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &checkpoint_bytes,
+                    &receipt,
+                    None,
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::StrategyRoundTrip)
+        ));
+
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: true,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &checkpoint_bytes,
+                    &receipt,
+                    None,
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Strategy(
+                apexes_strategy::checkpoint::CheckpointError::Payload
+            ))
+        ));
+
+        let mut wrong_cursor = receipt.clone();
+        wrong_cursor.cursor.ordinal += 1;
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &checkpoint_bytes,
+                    &wrong_cursor,
+                    None,
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice,
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Receipt)
+        ));
+
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &checkpoint_bytes,
+                    &receipt,
+                    Some(&"b".repeat(64)),
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice,
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::SourceMismatch)
+        ));
+
+        let mut corrupt_checkpoint = checkpoint_bytes.clone();
+        let last = corrupt_checkpoint.len() - 1;
+        corrupt_checkpoint[last] = if corrupt_checkpoint[last] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &corrupt_checkpoint,
+                    &receipt,
+                    None,
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Strategy(_))
+        ));
+
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &checkpoint_bytes,
+                    &receipt,
+                    None,
+                    &predecessor,
+                    &changed,
+                    &instruments,
+                    fill_slice
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Ledger(
+                LedgerContinuityError::ApplicationMismatch
+            ))
+        ));
+        assert!(matches!(
+            crate::prepare_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: None
+                },
+                atomic_input(
+                    &checkpoint_bytes,
+                    &receipt,
+                    None,
+                    &predecessor,
+                    &changed,
+                    &instruments,
+                    fill_slice
+                ),
+            ),
+            Err(crate::AtomicStrategyLedgerError::Ledger(
+                LedgerContinuityError::ApplicationMismatch
+            ))
+        ));
+
+        let source_sha256 = "d".repeat(64);
+        let source_strategy = CheckpointProbe {
+            value: 42,
+            restore_enabled: true,
+            fail_restore: false,
+            source_sha256: Some(source_sha256.clone()),
+        };
+        let source_bytes =
+            apexes_strategy::checkpoint::capture(&source_strategy, identity.clone(), cursor)
+                .unwrap();
+        let source_receipt =
+            apexes_strategy::checkpoint::verify_checkpoint(&source_bytes, &identity, cursor)
+                .unwrap();
+        let selection = crate::RecoverySelection::new_source_pinned(
+            "a".repeat(64),
+            source_receipt,
+            HashMap::new(),
+            source_sha256.clone(),
+        )
+        .unwrap();
+        let selected_input = crate::AtomicStrategyLedgerInput::from_selection(
+            &source_bytes,
+            &selection,
+            &predecessor,
+            &successor,
+            &instruments,
+            fill_slice,
+        )
+        .unwrap();
+        let prepared_source = crate::prepare_atomic_strategy_ledger_handoff(
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: Some(source_sha256.clone()),
+            },
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: Some(source_sha256.clone()),
+            },
+            selected_input,
+        )
+        .unwrap();
+        assert_eq!(prepared_source.strategy().value, 42);
+        assert_eq!(prepared_source.receipt(), selection.receipt());
+        assert_eq!(
+            prepared_source.ledger().inspect_evidence().unwrap(),
+            *successor.ledger.as_ref().unwrap(),
+        );
+
+        let source_chain_input = crate::AtomicStrategyLedgerInput::from_selection_segments(
+            &source_bytes,
+            &selection,
+            vec![
+                crate::AtomicStrategyLedgerSegment::new(
+                    &predecessor,
+                    &successor,
+                    &instruments,
+                    fill_slice,
+                ),
+                crate::AtomicStrategyLedgerSegment::new(
+                    &successor,
+                    &successor_two,
+                    &instruments,
+                    &[],
+                ),
+            ],
+        )
+        .unwrap();
+        let prepared_source_chain = crate::prepare_atomic_strategy_ledger_handoff(
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: Some(source_sha256.clone()),
+            },
+            CheckpointProbe {
+                value: 0,
+                restore_enabled: true,
+                fail_restore: false,
+                source_sha256: Some(source_sha256.clone()),
+            },
+            source_chain_input,
+        )
+        .unwrap();
+        assert_eq!(prepared_source_chain.strategy().value, 42);
+        assert_eq!(
+            prepared_source_chain.ledger().inspect_evidence().unwrap(),
+            *successor_two.ledger.as_ref().unwrap(),
+        );
+
+        let mismatched_source_input = crate::AtomicStrategyLedgerInput::from_selection(
+            &source_bytes,
+            &selection,
+            &predecessor,
+            &successor,
+            &instruments,
+            fill_slice,
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::inspect_atomic_strategy_ledger_handoff(
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: Some(source_sha256.clone())
+                },
+                CheckpointProbe {
+                    value: 0,
+                    restore_enabled: true,
+                    fail_restore: false,
+                    source_sha256: Some("e".repeat(64))
+                },
+                mismatched_source_input,
+            ),
+            Err(crate::AtomicStrategyLedgerError::SourceMismatch)
+        ));
+    }
+
+    #[test]
     fn isolated_application_reproduces_full_ledger_and_refuses_changed_application_order() {
         use apexes_backtest::{
             ledger::PortfolioLedger,
             observation_receipt::{
                 CapturedObservations, CompletedObservation, FillObservationPrefix,
-                ObservationClock, ObservationReceipt, RiskFillObservation,
+                ObservationClock, ObservationReceipt, OpeningLedgerSnapshot, RiskFillObservation,
             },
         };
         use apexes_core::{MarketEvent, TradeEvent};
@@ -602,8 +2433,27 @@ mod tests {
                 .iter()
                 .map(|i| (i.symbol.clone(), i.clone()))
                 .collect(),
-            allocation.balances.iter().cloned().collect(),
+            HashMap::from([("USDT".into(), dec!(1360))]),
         );
+        let opening_fill = Fill {
+            id: FillId(Uuid::new_v4()),
+            order_id: OrderId(Uuid::new_v4()),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            side: Side::Buy,
+            price: dec!(90),
+            quantity: dec!(4),
+            fee: Decimal::ZERO,
+            fee_currency: Some("USDT".into()),
+            filled_at: at(0),
+            leverage: None,
+            margin_mode: None,
+        };
+        ledger.observe_spot_price("BTCUSDT", at(0), dec!(90));
+        ledger.apply_fill(&opening_fill).unwrap();
+        let opening_ledger = ledger.inspect_evidence().unwrap();
+        assert_eq!(opening_ledger.balances, allocation.balances);
+        assert_eq!(opening_ledger.positions[0].quantity, dec!(4));
         let mut prefixes = Vec::new();
         let mut callbacks = Vec::new();
         for (i, fill) in fills.iter().enumerate() {
@@ -669,9 +2519,13 @@ mod tests {
             margin_tiers: None,
             funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
+            opening_ledger: Some(OpeningLedgerSnapshot {
+                captured_at: at(1),
+                ledger: opening_ledger.clone(),
+            }),
             fill_observation_prefixes: Some(prefixes),
             opening_risk: None,
-            closing_risk_captured_at: None,
+            closing_risk_captured_at: Some(at(5)),
             order_acceptances: None,
             risk_fill_observations: None,
             margin_ticks: None,
@@ -776,6 +2630,30 @@ mod tests {
             replay(&changed),
             Err(LedgerContinuityError::RiskFillMismatch)
         );
+        let mut altered_opening = capture.clone();
+        altered_opening
+            .opening_ledger
+            .as_mut()
+            .unwrap()
+            .ledger
+            .balances[0]
+            .1 += dec!(1);
+        assert_eq!(
+            compare(&altered_opening),
+            Err(LedgerContinuityError::Balance)
+        );
+        let mut incomplete_opening = capture.clone();
+        incomplete_opening
+            .opening_ledger
+            .as_mut()
+            .unwrap()
+            .ledger
+            .fee_valuation = None;
+        assert_eq!(
+            compare(&incomplete_opening),
+            Err(LedgerContinuityError::RestoreMismatch),
+        );
+
         let mut altered = capture.clone();
         altered.ledger.as_mut().unwrap().balances[0].1 += dec!(1);
         assert_eq!(
@@ -827,6 +2705,7 @@ mod tests {
                         venue: Venue::Binance,
                         mark_price: price,
                         timestamp,
+                        funding: None,
                     }),
                 }
             })
@@ -883,6 +2762,7 @@ mod tests {
             margin_tiers: None,
             funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
+            opening_ledger: None,
             fill_observation_prefixes: Some(vec![FillObservationPrefix {
                 fill_id: fills[0].id,
                 observations: 1,
@@ -1009,6 +2889,7 @@ mod tests {
                 venue: Venue::Binance,
                 mark_price,
                 timestamp,
+                funding: None,
             })
         };
         for (event, available, price, expected) in [
@@ -1161,6 +3042,7 @@ mod tests {
                 venue: Venue::Binance,
                 mark_price: price,
                 timestamp: at(time),
+                funding: None,
             }),
         };
         let history = |records: &[CompletedObservation]| {
@@ -1240,6 +3122,7 @@ mod tests {
             margin_tiers: None,
             funding_settlements: None,
             ledger: Some(ledger.inspect_evidence().unwrap()),
+            opening_ledger: None,
             fill_observation_prefixes: Some(vec![]),
             opening_risk: None,
             closing_risk_captured_at: None,

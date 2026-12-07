@@ -411,6 +411,7 @@ mod tests {
             venue: Venue::Binance,
             mark_price: dec!(1000),
             timestamp: Utc::now(),
+            funding: None,
         }
     }
     fn intent() -> OrderIntent {

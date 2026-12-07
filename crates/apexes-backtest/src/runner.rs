@@ -108,6 +108,18 @@ pub async fn run_backtest(
     let observed_funding = registry
         .try_one::<crate::observed_funding::ObservedFundingPolicy>()
         .map_err(|error| crate::observed_funding::invalid(error.to_string()))?;
+    let observed_funding_source_receipt = registry
+        .try_one::<crate::observed_funding::ObservedFundingSourceReceipt>()
+        .map_err(|error| crate::observed_funding::invalid(error.to_string()))?;
+    match (&observed_funding, &observed_funding_source_receipt) {
+        (Some(policy), Some(receipt)) => receipt.validate_for_policy(policy)?,
+        (None, Some(_)) => {
+            return Err(crate::observed_funding::invalid(
+                "raw source receipt requires an observed funding policy",
+            ));
+        }
+        _ => {}
+    }
     let simulated_fees = config.cost_model.freeze_fees(&config.instruments)?;
     let events = market_data.events().await?;
     let manifest = registry
@@ -361,6 +373,8 @@ pub async fn run_backtest(
         instruments: config.instruments,
         initial_balances: config.initial_balances,
         initial_positions: HashMap::new(),
+        initial_ledger: None,
+        initial_market_condition_monitor: None,
         funding_rate_bps,
         risk_free_return: config.risk_free_return,
         risk_checker,
@@ -411,6 +425,7 @@ pub async fn run_backtest(
         latency,
         Some(crate::funding_attribution::FundingReport {
             observed_policy: observed_funding,
+            observed_source_receipt: observed_funding_source_receipt,
             ..crate::funding_attribution::FundingReport::new(funding_rate_bps)
         }),
         Some(&mut fill_origins),

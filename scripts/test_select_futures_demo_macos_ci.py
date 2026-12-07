@@ -15,6 +15,14 @@ class NativeSelectionTests(unittest.TestCase):
                      b"scripts/check_monitoring.sh\0", b"crates/apexes-ui/src/lib.rs\0"):
             self.assertFalse(required(data))
 
+    def test_demo_example_and_conversion_changes_require_native(self):
+        for path in (b"deploy/strategy.futures-demo.example.drift",
+                     b"crates/apexes-strategy/src/drift_dsl/convert.rs",
+                     b"crates/apexes-strategy/src/drift_dsl/strategy.rs",
+                     b"crates/apexes-strategy/tests/futures_drift_intents.rs"):
+            self.assertTrue(required(path + b"\0"))
+        self.assertFalse(required(b"deploy/strategy.example.drift\0"))
+
     def test_git_null_paths_preserve_whitespace(self):
         self.assertTrue(required(b"docs/strange\npath.md\0Cargo.lock\0"))
         self.assertFalse(required(b"docs/Cargo.lock\0scripts/nested/stage_futures_demo_native.py\0"))
