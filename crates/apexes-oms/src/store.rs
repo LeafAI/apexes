@@ -37,7 +37,8 @@ pub use execution_report::{
     MAX_EXECUTION_REPORT_RISK_REFUSALS, MAX_EXECUTION_REPORT_TEXT_BYTES, PostTradeExecutionReport,
     PostTradeExecutionWindowReport, PreTradeRiskRefusalEvidence, PreTradeRiskViolationEvidence,
     ReservationBreachEvidence, WindowExecutionAmounts, WindowExecutionQuantity,
-    WindowInstrumentSide, export_execution_report,
+    WindowInstrumentSide, WindowTradeEvidence, WindowTradeEvidenceExport, export_execution_report,
+    export_window_trade_evidence,
 };
 #[path = "fill_reconciliation.rs"]
 mod fill_reconciliation;
