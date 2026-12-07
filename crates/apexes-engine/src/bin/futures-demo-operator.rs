@@ -25,6 +25,9 @@ mod audit;
 #[path = "futures_demo_operator/reconcile.rs"]
 mod reconcile;
 
+#[path = "futures_demo_operator/archive.rs"]
+mod archive;
+
 const PRODUCT: &str = "binance-usdm-demo";
 const RUNTIME_URL: &str = "APEXES_FUTURES_DEMO_DATABASE_URL";
 const MIGRATION_URL: &str = "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL";
@@ -66,6 +69,12 @@ enum Action {
     AuditRecoveryFlat(audit::AuditArgs),
     /// Write only the independently confirmed original pending terminal journal suffix.
     ReconcileTerminal(reconcile::ReconcileArgs),
+    /// Inspect the exact original flat journal archive candidate (migration principal).
+    InspectLocalArchive(archive::ArchiveArgs),
+    /// Preserve the independently confirmed original local archive only.
+    PreserveLocalArchive(archive::PreserveArgs),
+    /// Read-only fresh paired flat history with the preserved archive pinned.
+    AuditArchivedFlat(archive::ArchivedAuditArgs),
     /// Validate exact plan and execution selection offline, without credentials or ownership.
     PrepareExecute(execute::ExecuteArgs),
     /// Inspect the selected runtime claim prerequisites without a durable claim or venue access.
@@ -314,6 +323,9 @@ async fn run(action: Action) -> Result<u8, String> {
         Action::AuditRecoveryHistory(args) => return audit::run(args, audit::Scope::History).await,
         Action::AuditRecoveryFlat(args) => return audit::run(args, audit::Scope::Flat).await,
         Action::ReconcileTerminal(args) => return reconcile::run(args).await,
+        Action::InspectLocalArchive(args) => return archive::inspect(args).await,
+        Action::PreserveLocalArchive(args) => return archive::preserve(args).await,
+        Action::AuditArchivedFlat(args) => return archive::audit(args).await,
         Action::PrepareExecute(args) => return execute::prepare(args).await,
         Action::CheckRuntime(args) => return execute::check_runtime(args).await,
         Action::Execute(args) => return execute::run(args).await,

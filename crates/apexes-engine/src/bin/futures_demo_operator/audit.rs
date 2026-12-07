@@ -212,7 +212,7 @@ pub(super) fn history_report(
     }))
 }
 
-fn flat_report(local: Value, remote: &FlatRecoveryReport) -> Result<Value, String> {
+pub(super) fn flat_report(local: Value, remote: &FlatRecoveryReport) -> Result<Value, String> {
     let first = history_report(local.clone(), &remote.first)?;
     let repeat = history_report(local.clone(), &remote.repeat)?;
     let mut stable_first = first.clone();

@@ -223,6 +223,7 @@ pub struct RecoveryAuditLock {
     expected: ConnectedDatabaseIdentity,
     evidence: RecoveryEvidence,
     poisoned: bool,
+    archived: Option<archive::ArchiveCandidate>,
 }
 
 async fn verify_context(
@@ -258,6 +259,7 @@ impl RecoveryAuditLock {
                 expected: expected.clone(),
                 evidence: second,
                 poisoned: false,
+                archived: None,
             };
             guard.verify_unchanged().await?;
             Ok(guard)
@@ -282,12 +284,26 @@ impl RecoveryAuditLock {
         }
         self.poisoned = true;
         let result = tokio::time::timeout(Duration::from_secs(30), async {
-            verify_context(&mut self.conn, &self.expected, &self.owner).await?;
-            let after = sample(&mut self.conn, &self.owner).await?;
+            let after = if let Some(selected) = &self.archived {
+                archive::verified_snapshot(&mut self.conn, &self.expected, &self.owner, selected)
+                    .await?
+            } else {
+                verify_context(&mut self.conn, &self.expected, &self.owner).await?;
+                sample(&mut self.conn, &self.owner).await?
+            };
             if after != self.evidence {
                 return Err(Error::Recovery);
             }
-            verify_context(&mut self.conn, &self.expected, &self.owner).await?;
+            if let Some(selected) = &self.archived {
+                if archive::verified_snapshot(&mut self.conn, &self.expected, &self.owner, selected)
+                    .await?
+                    != after
+                {
+                    return Err(Error::Recovery);
+                }
+            } else {
+                verify_context(&mut self.conn, &self.expected, &self.owner).await?;
+            }
             let row = owner_row(&mut self.conn, &self.owner).await?;
             if phase(&row)? != after.phase
                 || row.epoch != after.epoch
@@ -548,7 +564,8 @@ impl TerminalRecoveryLock {
         batch: &FuturesDemoExecution,
         expected: &TerminalRecoveryProjection,
     ) -> Result<TerminalRecoveryReceipt, TerminalRecoveryError> {
-        if self.audit.evidence() != &self.original
+        if self.audit.archived.is_some()
+            || self.audit.evidence() != &self.original
             || self.audit.owner != self.selected_owner
             || self.audit.expected != self.selected_database
         {

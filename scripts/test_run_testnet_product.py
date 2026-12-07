@@ -51,6 +51,9 @@ ROLE_CASES = [
     (("audit-recovery-income", "config.json"), {select.RUNTIME, select.KEY, select.SECRET}),
     (("audit-recovery-history", "config.json"), {select.RUNTIME, select.KEY, select.SECRET}),
     (("audit-recovery-flat", "config.json"), {select.RUNTIME, select.KEY, select.SECRET}),
+    (("inspect-local-archive", "config.json"), {select.MIGRATION}),
+    (("preserve-local-archive", "config.json"), {select.MIGRATION}),
+    (("audit-archived-flat", "config.json"), {select.MIGRATION, select.KEY, select.SECRET}),
     (("reconcile-terminal", "config.json"), {select.RUNTIME, select.KEY, select.SECRET}),
 ]
 
@@ -260,6 +263,30 @@ class ProductLauncherTests(unittest.TestCase):
                             *flags, "--confirm-migration-db-sha256", PIN)
         self.assert_refused(*PREFIX, "reconcile-terminal", self.config.name,
                             *flags, "--resume", "true")
+
+    def test_archive_routes_require_distinct_migration_and_write_confirmations(self):
+        common = self.confirm + ["--confirm-migration-db-sha256", PIN,
+                                 "--confirm-epoch", "1", "--confirm-session-id", "session"]
+        for action, extra, allowed in (
+            ("inspect-local-archive", [], {select.MIGRATION}),
+            ("preserve-local-archive", ["--confirm-archive-sha256", PIN,
+                "--confirm-archive-write", "preserve-local-only"], {select.MIGRATION}),
+            ("audit-archived-flat", ["--confirm-archive-sha256", PIN,
+                "--confirm-inspection-sha256", PIN], {select.MIGRATION, select.KEY, select.SECRET}),
+        ):
+            flags = common + extra
+            result, record = self.run_launcher(*PREFIX, action, self.config.name, *flags)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(record["argv"][7:], [action, str(self.config), *flags])
+            self.assert_environment(record, allowed)
+            for i in range(0, len(flags), 2):
+                self.assert_refused(*PREFIX, action, self.config.name, *flags[:i], *flags[i+2:])
+                self.assert_refused(*PREFIX, action, self.config.name, *flags, *flags[i:i+2])
+            self.assert_refused(*PREFIX, action, self.config.name, *flags, "--resume", "true")
+        self.assert_refused(*PREFIX, "audit-archived-flat", self.config.name, *common,
+            "--confirm-archive-sha256", PIN, "--confirm-inspection-sha256", PIN,
+            "--confirm-archive-write", "preserve-local-only")
+        self.assert_refused(*PREFIX, "audit-recovery-flat", self.config.name, *common)
 
     def test_native_actual_staged_loader_keeps_exact_argv_and_no_build_fallback(self):
         self.stage()

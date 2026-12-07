@@ -26,6 +26,7 @@ SUPPORT = (
     "rehearse_futures_demo_recovery.py",
     "review_futures_demo_flat_readiness.py",
     "review_futures_demo_paired_audit.py",
+    "review_futures_demo_archived_audit.py",
     "review_futures_demo_terminal.py",
     "bundle_futures_demo_terminal.py",
     "prepare_futures_demo_workspace.py",

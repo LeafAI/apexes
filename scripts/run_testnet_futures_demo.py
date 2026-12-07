@@ -29,6 +29,9 @@ ACTION_ENV = {
     "audit-recovery-income": frozenset({RUNTIME, KEY, SECRET}),
     "audit-recovery-history": frozenset({RUNTIME, KEY, SECRET}),
     "audit-recovery-flat": frozenset({RUNTIME, KEY, SECRET}),
+    "inspect-local-archive": frozenset({MIGRATION}),
+    "preserve-local-archive": frozenset({MIGRATION}),
+    "audit-archived-flat": frozenset({MIGRATION, KEY, SECRET}),
     "reconcile-terminal": frozenset({RUNTIME, KEY, SECRET}),
     "execute": frozenset({RUNTIME, KEY, SECRET}),
 }

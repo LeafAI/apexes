@@ -1122,6 +1122,83 @@ fn terminal_reconciliation_requires_all_exact_independent_confirmations_before_e
 }
 
 #[test]
+fn local_archive_actions_require_separate_migration_identity_and_exact_confirmations() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    for (action, extra) in [
+        ("inspect-local-archive", vec![]),
+        (
+            "preserve-local-archive",
+            vec![
+                "--confirm-archive-sha256",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "--confirm-archive-write",
+                "preserve-local-only",
+            ],
+        ),
+        (
+            "audit-archived-flat",
+            vec![
+                "--confirm-archive-sha256",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "--confirm-inspection-sha256",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ],
+        ),
+    ] {
+        let mut args = f.confirmed(action, &plan);
+        f.parser_refuses(&args);
+        args.extend([
+            "--confirm-migration-db-sha256".into(),
+            plan["migration_database_sha256"].as_str().unwrap().into(),
+            "--confirm-epoch".into(),
+            "1".into(),
+            "--confirm-session-id".into(),
+            "1c5e0000-0000-4000-8000-000000000001".into(),
+        ]);
+        args.extend(extra.iter().map(|v| v.to_string()));
+        for flag in args.iter().filter(|v| v.starts_with("--confirm-")) {
+            let mut missing = args.clone();
+            remove(&mut missing, flag);
+            f.parser_refuses(&missing);
+            let mut duplicate = args.clone();
+            let i = args.iter().position(|v| v == flag).unwrap();
+            duplicate.extend([flag.clone(), args[i + 1].clone()]);
+            f.parser_refuses(&duplicate);
+        }
+        let mut wrong = args.clone();
+        change(&mut wrong, "--confirm-migration-db-sha256", &"f".repeat(64));
+        f.refuse(&wrong, &[], "migration database confirmation differs");
+        let mut wrong = args.clone();
+        change(&mut wrong, "--confirm-epoch", "0");
+        f.refuse(&wrong, &[], "explicit positive original epoch");
+        let url = f.database();
+        f.refuse(
+            &args,
+            &[(RUNTIME, &url), (KEY, FAKE_KEY), (SECRET, FAKE_SECRET)],
+            "missing APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL",
+        );
+        let mut resume = args.clone();
+        resume.extend(["--resume".into(), "true".into()]);
+        f.parser_refuses(&resume);
+        if action == "preserve-local-archive" {
+            let mut wrong = args.clone();
+            change(&mut wrong, "--confirm-archive-write", "release");
+            f.refuse(&wrong, &[], "preserve-local-only confirmation required");
+        }
+        if action == "audit-archived-flat" {
+            let mut wrong = args.clone();
+            change(&mut wrong, "--confirm-inspection-sha256", "invalid");
+            f.refuse(
+                &wrong,
+                &[],
+                "explicit archive and original inspection digests required",
+            );
+        }
+    }
+}
+
+#[test]
 fn ownership_claim_refusal_emits_bound_unknown_state_without_network_or_trading() {
     let f = Fixture::new();
     let mut selected = f.raw.clone();

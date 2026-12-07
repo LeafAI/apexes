@@ -410,3 +410,77 @@ pub async fn preserve_local_archive(
         result.map_err(|_| ArchiveError::OutcomeUncertain)
     }).await.map_err(|_| ArchiveError::OutcomeUncertain)?
 }
+
+/// Validate the retained exact archive and current journal in one
+/// read-only repeatable-read snapshot, then revalidate the lock/identity.
+/// Every authenticated audit checkpoint calls this for archive-backed guards.
+pub(super) async fn verified_snapshot(
+    conn: &mut PgConnection,
+    database: &ConnectedDatabaseIdentity,
+    owner: &FuturesDemoOwner,
+    selected: &ArchiveCandidate,
+) -> Result<RecoveryEvidence, Error> {
+    verify_migration(conn, database, owner).await?;
+    let mut tx = conn.begin().await.map_err(|_| Error::Storage)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| Error::Storage)?;
+    configure_snapshot(&mut tx).await?;
+    let (candidate, text) = snapshot(
+        &mut tx,
+        database,
+        owner,
+        selected.epoch,
+        selected.session_id,
+    )
+    .await?;
+    let row = stored(&mut tx, selected.epoch, selected.session_id)
+        .await?
+        .ok_or(Error::Recovery)?;
+    if &candidate != selected || !matches_stored(&row, &candidate, &text) {
+        return Err(Error::Recovery);
+    }
+    let evidence = sample_in(&mut tx, owner).await?;
+    tx.commit().await.map_err(|_| Error::Storage)?;
+    verify_migration(conn, database, owner).await?;
+    Ok(evidence)
+}
+
+/// Acquire an original-owner read-only audit guard bound to an already
+/// preserved, independently selected archive. This never upgrades the
+/// runtime writer, changes permissions, or exposes a migration connection.
+/// The archive and complete original journal are rechecked at every
+/// verify_unchanged checkpoint. No write or release method accepts it.
+pub async fn acquire_archived_audit(
+    url: &str,
+    database: &ConnectedDatabaseIdentity,
+    owner: &FuturesDemoOwner,
+    selected: &ArchiveCandidate,
+) -> Result<RecoveryAuditLock, Error> {
+    if !sha256(&selected.snapshot_sha256)
+        || selected.owner_sha256 != owner.digest()
+        || selected.migration_database_sha256 != database.sha256()
+        || selected.epoch <= 0
+        || selected.session_id.is_nil()
+    {
+        return Err(Error::Identity);
+    }
+    tokio::time::timeout(DEADLINE, async {
+        let mut conn = connected(url, database, owner).await?;
+        try_lock(&mut conn, false).await?;
+        let evidence = verified_snapshot(&mut conn, database, owner, selected).await?;
+        let mut guard = RecoveryAuditLock {
+            conn,
+            owner: owner.clone(),
+            expected: database.clone(),
+            evidence,
+            poisoned: false,
+            archived: Some(selected.clone()),
+        };
+        guard.verify_unchanged().await?;
+        Ok(guard)
+    })
+    .await
+    .map_err(|_| Error::Storage)?
+}
