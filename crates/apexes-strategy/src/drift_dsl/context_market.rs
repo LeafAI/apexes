@@ -306,6 +306,83 @@ fn crossing_value(crossing: crate::ModeledCrossingContext) -> DriftValue {
     ])
 }
 
+fn live_depth_cost_value(context: crate::LiveDepthCostContext) -> DriftValue {
+    let snapshot = context.clone();
+    let estimate: drift_script::NativeFn = Arc::new(move |args| {
+        let snapshot = snapshot.clone();
+        Box::pin(async move {
+            let [DriftValue::String(side), DriftValue::Number(quantity)] = args.as_slice() else {
+                return DriftValue::Undefined;
+            };
+            let side = match side.as_str() {
+                "buy" => apexes_core::Side::Buy,
+                "sell" => apexes_core::Side::Sell,
+                _ => return DriftValue::Undefined,
+            };
+            Decimal::try_from(*quantity)
+                .ok()
+                .and_then(|q| snapshot.estimate(side, q))
+                .map_or(DriftValue::Null, |result| {
+                    object([
+                        ("quantity", number(result.quantity)),
+                        ("vwap", number(result.vwap)),
+                        ("midpoint", number(result.midpoint)),
+                        ("quote_notional", number(result.quote_notional)),
+                        (
+                            "midpoint_crossing_cost",
+                            number(result.midpoint_crossing_cost),
+                        ),
+                        ("slippage_bps", number(result.slippage_bps)),
+                        (
+                            "taker_fee_quote_equivalent",
+                            number(result.taker_fee_quote_equivalent),
+                        ),
+                        (
+                            "combined_quote_equivalent",
+                            number(result.combined_quote_equivalent),
+                        ),
+                    ])
+                })
+        })
+    });
+    let book = context.book();
+    object([
+        (
+            "source",
+            string("live_depth_and_undiscounted_account_commission"),
+        ),
+        ("symbol", string(&book.symbol)),
+        ("venue", string(super::convert::venue_to_str(book.venue))),
+        ("quote_currency", string(context.quote_currency())),
+        ("depth_observed_at", string(&book.observed_at.to_rfc3339())),
+        ("decision_at", string(&book.decision_at.to_rfc3339())),
+        (
+            "fee_observed_at",
+            string(&context.fee_observed_at().to_rfc3339()),
+        ),
+        ("sequence", string(&book.sequence.to_string())),
+        (
+            "depth_source",
+            string(match book.source {
+                crate::DepthBookSource::BinanceBarterSynchronizedL2 => {
+                    "binance_barter_synchronized_l2"
+                }
+                crate::DepthBookSource::BinanceNativeRangeL2 => "binance_native_range_l2",
+            }),
+        ),
+        (
+            "depth_integrity",
+            string(match book.integrity {
+                crate::DepthBookIntegrity::SnapshotOnly => "snapshot_only",
+                crate::DepthBookIntegrity::Contiguous => "contiguous",
+                crate::DepthBookIntegrity::VerifiedRanges => "verified_ranges",
+            }),
+        ),
+        ("taker_fee_bps", number(context.taker_fee_bps())),
+        ("estimate", DriftValue::NativeFunction(estimate)),
+    ])
+}
+
 fn depth_book_value(book: &crate::DepthBookObservation) -> DriftValue {
     let snapshot = book.clone();
     let estimate_slippage: drift_script::NativeFn = Arc::new(move |args| {
@@ -661,6 +738,11 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
                 .map_or(DriftValue::Null, crossing_value),
         );
         fields.insert(
+            "live_depth_cost".into(),
+            crate::LiveDepthCostContext::for_event(event, context)
+                .map_or(DriftValue::Null, live_depth_cost_value),
+        );
+        fields.insert(
             "capital".into(),
             context
                 .capital
@@ -794,6 +876,16 @@ mod tests {
                 quantity: dec!(2),
             }],
         };
+        let schedule = apexes_core::SpotFeeSchedule {
+            symbol: "BTCUSDT".into(),
+            maker_rate: dec!(0.001),
+            taker_rate: dec!(0.002),
+            discounted_maker_rate: dec!(0.0005),
+            discounted_taker_rate: dec!(0.001),
+            observed_at: at,
+            discount_asset: Some("BNB".into()),
+        };
+        let costs = crate::CostObservation::from_live_spot_fee_schedule(&instrument, &schedule);
         let context = StrategyContext {
             positions: &positions,
             balances: &balances,
@@ -804,7 +896,7 @@ mod tests {
             market: Some(market),
             book: None,
             depth_book: Some(depth_book),
-            costs: None,
+            costs,
             capital: None,
             health: None,
         };
@@ -816,6 +908,37 @@ mod tests {
         assert!(matches!(
             fields.get("depth_book"),
             Some(DriftValue::Object(_))
+        ));
+
+        let Some(DriftValue::Object(cost_fields)) = fields.get("live_depth_cost") else {
+            panic!("live depth cost context");
+        };
+        assert!(matches!(
+            cost_fields.get("depth_integrity"),
+            Some(DriftValue::String(value)) if value.as_str() == "verified_ranges"
+        ));
+        assert!(matches!(
+            cost_fields.get("fee_observed_at"),
+            Some(DriftValue::String(value)) if value.as_str() == at.to_rfc3339()
+        ));
+        let Some(DriftValue::NativeFunction(estimate)) = cost_fields.get("estimate") else {
+            panic!("estimate function");
+        };
+        let result = futures::executor::block_on(estimate(vec![string("buy"), number(dec!(2))]));
+        let DriftValue::Object(result) = result else {
+            panic!("expected estimate");
+        };
+        assert!(matches!(result.get("quote_notional"), Some(DriftValue::Number(v)) if *v == 202.0));
+        assert!(
+            matches!(result.get("taker_fee_quote_equivalent"), Some(DriftValue::Number(v)) if (*v - 0.404).abs() < 1e-12)
+        );
+        assert!(matches!(
+            futures::executor::block_on(estimate(vec![string("buy"), number(dec!(3))])),
+            DriftValue::Null
+        ));
+        assert!(matches!(
+            futures::executor::block_on(estimate(vec![string("short"), number(dec!(1))])),
+            DriftValue::Undefined
         ));
 
         let stale_context = StrategyContext {
@@ -832,6 +955,10 @@ mod tests {
         };
         assert!(matches!(
             stale_fields.get("depth_book"),
+            Some(DriftValue::Null)
+        ));
+        assert!(matches!(
+            stale_fields.get("live_depth_cost"),
             Some(DriftValue::Null)
         ));
     }

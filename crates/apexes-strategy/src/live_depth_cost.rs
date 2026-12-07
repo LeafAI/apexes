@@ -1,0 +1,492 @@
+//! Read-only hypothetical Spot execution costs from a validated live depth book
+//! and independently fresh authenticated commission evidence. No trading authority.
+use crate::{CostObservation, CostSource, DepthBookObservation, FeeRole, StrategyContext};
+use apexes_core::{AssetClass, MarketEvent, Side, Venue};
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+
+/// A detached callback snapshot, never a reservation or executable quote.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveDepthCostContext {
+    book: DepthBookObservation,
+    costs: CostObservation,
+    fee_observed_at: DateTime<Utc>,
+}
+
+/// Quote-denominated hypothetical amounts, not actual commission asset amounts.
+/// The fee assumes the undiscounted worst-case taker rate across buy/sell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveDepthCostEstimate {
+    pub quantity: Decimal,
+    pub vwap: Decimal,
+    pub midpoint: Decimal,
+    pub quote_notional: Decimal,
+    pub midpoint_crossing_cost: Decimal,
+    pub slippage_bps: Decimal,
+    pub taker_fee_quote_equivalent: Decimal,
+    pub combined_quote_equivalent: Decimal,
+}
+
+impl LiveDepthCostContext {
+    pub fn for_event(event: &MarketEvent, ctx: &StrategyContext<'_>) -> Option<Self> {
+        let market = ctx.market.filter(|market| market.matches(event))?;
+        let instrument = market.instrument();
+        if instrument.asset_class != AssetClass::Spot
+            || instrument.venue != Venue::Binance
+            || instrument.multiplier != Decimal::ONE
+        {
+            return None;
+        }
+        let book = ctx.depth_book.as_ref()?;
+        let costs = ctx.costs.as_ref()?;
+        if costs.source() != CostSource::LiveBinanceAccountCommission
+            || !costs.matches_at(event, instrument, ctx.now)
+            || !book.matches_at(event, ctx.now)
+        {
+            return None;
+        }
+        Some(Self {
+            book: book.clone(),
+            costs: costs.clone(),
+            fee_observed_at: costs.observed_at()?,
+        })
+    }
+
+    pub fn book(&self) -> &DepthBookObservation {
+        &self.book
+    }
+
+    pub fn quote_currency(&self) -> &str {
+        self.costs.quote_currency()
+    }
+
+    pub fn fee_observed_at(&self) -> DateTime<Utc> {
+        self.fee_observed_at
+    }
+
+    pub fn taker_fee_bps(&self) -> Decimal {
+        self.costs.taker_fee_bps()
+    }
+
+    /// Walk only retained liquidity. Refuse insufficient depth, invalid input,
+    /// arithmetic overflow, and a positive component rounded entirely away.
+    /// This ignores future market movements, fee rounding per actual fill,
+    /// fee-asset conversion, other orders, network latency and market impact.
+    pub fn estimate(&self, side: Side, quantity: Decimal) -> Option<LiveDepthCostEstimate> {
+        let (quote_notional, vwap, midpoint) = self.book.walk_inputs(side, quantity)?;
+        let midpoint_notional = midpoint.checked_mul(quantity)?;
+        if midpoint_notional <= Decimal::ZERO {
+            return None;
+        }
+        let midpoint_crossing_cost = match side {
+            Side::Buy => quote_notional.checked_sub(midpoint_notional)?,
+            Side::Sell => midpoint_notional.checked_sub(quote_notional)?,
+        };
+        if midpoint_crossing_cost <= Decimal::ZERO {
+            return None;
+        }
+        let slippage_bps = midpoint_crossing_cost
+            .checked_div(midpoint_notional)?
+            .checked_mul(Decimal::from(10_000))?;
+        if slippage_bps <= Decimal::ZERO {
+            return None;
+        }
+        let taker_fee_quote_equivalent = self.costs.estimate_fee(quote_notional, FeeRole::Taker)?;
+        let combined_quote_equivalent =
+            midpoint_crossing_cost.checked_add(taker_fee_quote_equivalent)?;
+        if combined_quote_equivalent <= taker_fee_quote_equivalent
+            || combined_quote_equivalent < midpoint_crossing_cost
+            || (taker_fee_quote_equivalent > Decimal::ZERO
+                && combined_quote_equivalent == midpoint_crossing_cost)
+        {
+            return None;
+        }
+        Some(LiveDepthCostEstimate {
+            quantity,
+            vwap,
+            midpoint,
+            quote_notional,
+            midpoint_crossing_cost,
+            slippage_bps,
+            taker_fee_quote_equivalent,
+            combined_quote_equivalent,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DepthBookIntegrity, DepthBookSource, InstrumentContext};
+    use apexes_core::{Instrument, MarketType, PriceLevel, SpotFeeSchedule, Tick};
+    use chrono::TimeDelta;
+    use rust_decimal_macros::dec;
+    use std::collections::HashMap;
+
+    fn at() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    }
+
+    fn instrument() -> Instrument {
+        Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap()
+    }
+
+    fn event() -> MarketEvent {
+        MarketEvent::Tick(Tick {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            timestamp: at(),
+            bid_price: dec!(99),
+            bid_size: dec!(2),
+            ask_price: dec!(101),
+            ask_size: dec!(2),
+        })
+    }
+
+    fn book() -> DepthBookObservation {
+        DepthBookObservation {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            observed_at: at() - TimeDelta::milliseconds(25),
+            decision_at: at(),
+            max_age_ms: crate::depth_book_context::LIVE_DEPTH_MAX_AGE_MS,
+            sequence: 17,
+            integrity: DepthBookIntegrity::VerifiedRanges,
+            source: DepthBookSource::BinanceNativeRangeL2,
+            bids: vec![
+                PriceLevel {
+                    price: dec!(99),
+                    quantity: dec!(2),
+                },
+                PriceLevel {
+                    price: dec!(97),
+                    quantity: dec!(3),
+                },
+            ],
+            asks: vec![
+                PriceLevel {
+                    price: dec!(101),
+                    quantity: dec!(2),
+                },
+                PriceLevel {
+                    price: dec!(103),
+                    quantity: dec!(3),
+                },
+            ],
+        }
+    }
+
+    fn schedule(observed_at: DateTime<Utc>, rate: Decimal) -> SpotFeeSchedule {
+        SpotFeeSchedule {
+            symbol: "BTCUSDT".into(),
+            maker_rate: rate,
+            taker_rate: rate,
+            discounted_maker_rate: rate / dec!(2),
+            discounted_taker_rate: rate / dec!(2),
+            observed_at,
+            discount_asset: Some("BNB".into()),
+        }
+    }
+
+    fn costs(observed_at: DateTime<Utc>, rate: Decimal) -> CostObservation {
+        CostObservation::from_live_spot_fee_schedule(&instrument(), &schedule(observed_at, rate))
+            .unwrap()
+    }
+
+    fn snapshot(
+        event: &MarketEvent,
+        instruments: &[Instrument],
+        book: Option<DepthBookObservation>,
+        costs: Option<CostObservation>,
+        now: DateTime<Utc>,
+    ) -> Option<LiveDepthCostContext> {
+        let rules = HashMap::new();
+        LiveDepthCostContext::for_event(
+            event,
+            &StrategyContext {
+                positions: &HashMap::new(),
+                balances: &HashMap::new(),
+                open_orders: &HashMap::new(),
+                open_parent_orders: &HashMap::new(),
+                margin_status: &HashMap::new(),
+                now,
+                market: InstrumentContext::for_event(event, instruments, &rules),
+                book: None,
+                depth_book: book,
+                costs,
+                capital: None,
+                health: None,
+            },
+        )
+    }
+
+    fn context(book: DepthBookObservation, rate: Decimal) -> LiveDepthCostContext {
+        snapshot(
+            &event(),
+            &[instrument()],
+            Some(book),
+            Some(costs(at(), rate)),
+            at(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn walks_both_sides_and_uses_undiscounted_fees() {
+        let ctx = context(book(), dec!(0.001));
+        let buy = ctx.estimate(Side::Buy, dec!(4)).unwrap();
+        let sell = ctx.estimate(Side::Sell, dec!(4)).unwrap();
+        assert_eq!(
+            buy,
+            LiveDepthCostEstimate {
+                quantity: dec!(4),
+                vwap: dec!(102),
+                midpoint: dec!(100),
+                quote_notional: dec!(408),
+                midpoint_crossing_cost: dec!(8),
+                slippage_bps: dec!(200),
+                taker_fee_quote_equivalent: dec!(0.408),
+                combined_quote_equivalent: dec!(8.408),
+            }
+        );
+        assert_eq!(
+            sell,
+            LiveDepthCostEstimate {
+                quantity: dec!(4),
+                vwap: dec!(98),
+                midpoint: dec!(100),
+                quote_notional: dec!(392),
+                midpoint_crossing_cost: dec!(8),
+                slippage_bps: dec!(200),
+                taker_fee_quote_equivalent: dec!(0.392),
+                combined_quote_equivalent: dec!(8.392),
+            }
+        );
+        assert_eq!(ctx.quote_currency(), "USDT");
+        assert_eq!(ctx.book().sequence, 17);
+        assert_eq!(ctx.fee_observed_at(), at());
+        assert_eq!(ctx.taker_fee_bps(), dec!(10));
+    }
+
+    #[test]
+    fn side_capacity_and_fractional_quantities() {
+        let mut depth = book();
+        depth.bids.pop();
+        let ctx = context(depth, dec!(0.001));
+        for q in [Decimal::ZERO, dec!(-1), dec!(5.001), Decimal::MAX] {
+            assert!(ctx.estimate(Side::Buy, q).is_none());
+        }
+        assert!(ctx.estimate(Side::Sell, dec!(2.001)).is_none());
+        assert!(ctx.estimate(Side::Sell, dec!(2)).is_some());
+        assert!(ctx.estimate(Side::Buy, dec!(5)).is_some());
+        let fractional = ctx.estimate(Side::Buy, dec!(0.125)).unwrap();
+        assert_eq!(fractional.quote_notional, dec!(12.625));
+        assert_eq!(fractional.midpoint_crossing_cost, dec!(0.125));
+        assert_eq!(fractional.taker_fee_quote_equivalent, dec!(0.012625));
+    }
+
+    #[test]
+    fn exact_zero_fee_is_distinct_from_missing_fee() {
+        let ctx = context(book(), Decimal::ZERO);
+        let estimate = ctx.estimate(Side::Buy, Decimal::ONE).unwrap();
+        assert_eq!(estimate.taker_fee_quote_equivalent, Decimal::ZERO);
+        assert_eq!(estimate.combined_quote_equivalent, dec!(1));
+        assert!(snapshot(&event(), &[instrument()], Some(book()), None, at()).is_none());
+    }
+
+    #[test]
+    fn both_evidence_sources_are_required_and_frozen_rates_are_refused() {
+        let frozen = CostObservation::from_frozen_rates(&instrument(), dec!(5), dec!(10));
+        assert!(snapshot(&event(), &[instrument()], Some(book()), frozen, at()).is_none());
+        assert!(
+            snapshot(
+                &event(),
+                &[instrument()],
+                None,
+                Some(costs(at(), dec!(0.001))),
+                at()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn both_freshness_boundaries_are_inclusive_and_future_data_refuses() {
+        for (offset, valid) in [(-300_000, true), (-300_001, false), (0, true), (1, false)] {
+            assert_eq!(
+                snapshot(
+                    &event(),
+                    &[instrument()],
+                    Some(book()),
+                    Some(costs(at() + TimeDelta::milliseconds(offset), dec!(0.001))),
+                    at()
+                )
+                .is_some(),
+                valid
+            );
+        }
+        for (offset, valid) in [(-1000, true), (-1001, false), (0, true), (1, false)] {
+            let mut depth = book();
+            depth.observed_at = at() + TimeDelta::milliseconds(offset);
+            assert_eq!(
+                snapshot(
+                    &event(),
+                    &[instrument()],
+                    Some(depth),
+                    Some(costs(at(), dec!(0.001))),
+                    at()
+                )
+                .is_some(),
+                valid
+            );
+        }
+        let mut depth = book();
+        depth.decision_at -= TimeDelta::milliseconds(1);
+        assert!(
+            snapshot(
+                &event(),
+                &[instrument()],
+                Some(depth),
+                Some(costs(at(), dec!(0.001))),
+                at()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn symbol_venue_product_and_currency_mismatch_refuses() {
+        let mut wrong = instrument();
+        wrong.asset_class = AssetClass::Perpetual;
+        assert!(
+            snapshot(
+                &event(),
+                &[wrong],
+                Some(book()),
+                Some(costs(at(), dec!(0.001))),
+                at()
+            )
+            .is_none()
+        );
+        let mut wrong = instrument();
+        wrong.quote_currency = Some("USDC".into());
+        assert!(
+            snapshot(
+                &event(),
+                &[wrong],
+                Some(book()),
+                Some(costs(at(), dec!(0.001))),
+                at()
+            )
+            .is_none()
+        );
+        let mut depth = book();
+        depth.symbol = "ETHUSDT".into();
+        assert!(
+            snapshot(
+                &event(),
+                &[instrument()],
+                Some(depth),
+                Some(costs(at(), dec!(0.001))),
+                at()
+            )
+            .is_none()
+        );
+        assert!(
+            snapshot(
+                &event(),
+                &[instrument(), instrument()],
+                Some(book()),
+                Some(costs(at(), dec!(0.001))),
+                at()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn preserves_weaker_synchronized_source_without_claiming_native_ranges() {
+        let mut depth = book();
+        depth.integrity = DepthBookIntegrity::Contiguous;
+        depth.source = DepthBookSource::BinanceBarterSynchronizedL2;
+        let ctx = context(depth, dec!(0.001));
+        assert_eq!(ctx.book().integrity, DepthBookIntegrity::Contiguous);
+        assert_eq!(
+            ctx.book().source,
+            DepthBookSource::BinanceBarterSynchronizedL2
+        );
+        assert!(ctx.estimate(Side::Buy, Decimal::ONE).is_some());
+    }
+
+    #[test]
+    fn malformed_and_crossed_books_are_refused() {
+        for depth in [
+            DepthBookObservation {
+                sequence: 0,
+                ..book()
+            },
+            DepthBookObservation {
+                asks: vec![],
+                ..book()
+            },
+            DepthBookObservation {
+                asks: vec![PriceLevel {
+                    price: dec!(98),
+                    quantity: dec!(1),
+                }],
+                ..book()
+            },
+            DepthBookObservation {
+                integrity: DepthBookIntegrity::Contiguous,
+                ..book()
+            },
+        ] {
+            assert!(
+                snapshot(
+                    &event(),
+                    &[instrument()],
+                    Some(depth),
+                    Some(costs(at(), dec!(0.001))),
+                    at()
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn extreme_inputs_refuse_instead_of_returning_partial_cost() {
+        let mut depth = book();
+        depth.asks = vec![PriceLevel {
+            price: Decimal::MAX,
+            quantity: dec!(3),
+        }];
+        let ctx = context(depth, dec!(0.001));
+        assert!(ctx.estimate(Side::Buy, dec!(2)).is_none());
+        let mut depth = book();
+        depth.bids = vec![PriceLevel {
+            price: dec!(0.0000000000000000000000000001),
+            quantity: dec!(1),
+        }];
+        depth.asks = vec![PriceLevel {
+            price: dec!(0.0000000000000000000000000003),
+            quantity: dec!(1),
+        }];
+        let ctx = context(depth, dec!(0.001));
+        assert!(
+            ctx.estimate(Side::Buy, dec!(0.0000000000000000000000000001))
+                .is_none()
+        );
+    }
+}
