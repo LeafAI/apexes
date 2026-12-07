@@ -2,6 +2,7 @@
 //! The database URL comes from the environment; never print its value.
 use apexes_oms::{
     ConnectedDatabaseIdentity, ExecutionReportExport, ExecutionWindow, export_execution_report,
+    export_window_trade_evidence,
 };
 use serde::Deserialize;
 use sqlx::{Connection, PgConnection};
@@ -94,8 +95,19 @@ fn selection_file(path: &Path) -> Result<Selection, &'static str> {
     Selection::decode(file)
 }
 
-async fn run(path: &Path) -> Result<bool, &'static str> {
+async fn run(path: &Path, trade_evidence: bool) -> Result<bool, &'static str> {
     let selection = selection_file(path)?;
+    let trade_selection = if trade_evidence {
+        Some((
+            selection.window.ok_or("trade evidence requires a window")?,
+            selection
+                .expected_journal_sha256
+                .as_deref()
+                .ok_or("trade evidence requires an expected journal digest")?,
+        ))
+    } else {
+        None
+    };
     let url = std::env::var(URL_ENV).map_err(|_| "report database URL missing")?;
     let mut connection = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -105,14 +117,25 @@ async fn run(path: &Path) -> Result<bool, &'static str> {
     .map_err(|_| "report connection timed out")?
     .map_err(|_| "report connection refused")?;
     drop(url);
-    let report = export_execution_report(&mut connection, &selection.identity()?, selection.window)
-        .await
-        .map_err(|_| "report snapshot or read-only admission refused")?;
-    selection.validate_report(&report)?;
-    let reconciled = report.reconciled();
+    let identity = selection.identity()?;
     let mut stdout = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut stdout, &report)
-        .map_err(|_| "report serialization failed")?;
+    let reconciled = if let Some((window, digest)) = trade_selection {
+        let evidence = export_window_trade_evidence(&mut connection, &identity, window, digest)
+            .await
+            .map_err(|_| "trade evidence snapshot or admission refused")?;
+        selection.validate_report(&evidence.report)?;
+        serde_json::to_writer_pretty(&mut stdout, &evidence)
+            .map_err(|_| "trade evidence serialization failed")?;
+        evidence.report.reconciled()
+    } else {
+        let report = export_execution_report(&mut connection, &identity, selection.window)
+            .await
+            .map_err(|_| "report snapshot or read-only admission refused")?;
+        selection.validate_report(&report)?;
+        serde_json::to_writer_pretty(&mut stdout, &report)
+            .map_err(|_| "report serialization failed")?;
+        report.reconciled()
+    };
     writeln!(stdout).map_err(|_| "report output failed")?;
     stdout.flush().map_err(|_| "report output failed")?;
     Ok(reconciled)
@@ -121,11 +144,15 @@ async fn run(path: &Path) -> Result<bool, &'static str> {
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() != 1 {
-        eprintln!("usage: export-execution-report <selection.json>");
-        std::process::exit(1);
-    }
-    match run(Path::new(&args[0])).await {
+    let (path, trade_evidence) = match args.as_slice() {
+        [path] if path != "--trade-evidence" => (path, false),
+        [flag, path] if flag == "--trade-evidence" => (path, true),
+        _ => {
+            eprintln!("usage: export-execution-report [--trade-evidence] <selection.json>");
+            std::process::exit(1);
+        }
+    };
+    match run(Path::new(path), trade_evidence).await {
         Ok(true) => {}
         Ok(false) => std::process::exit(2),
         Err(error) => {

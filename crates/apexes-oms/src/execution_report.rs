@@ -843,20 +843,7 @@ pub async fn export_execution_report(
     if let Some(window) = window {
         window.validate()?;
     }
-    let mut tx = connection.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("SET LOCAL statement_timeout = '30s'")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("SET LOCAL lock_timeout = '5s'")
-        .execute(&mut *tx)
-        .await?;
-    expected.verify_connection(&mut tx).await?;
-    require_report_relations(&mut tx).await?;
-    let snapshot = read_snapshot(&mut tx).await?;
-    tx.commit().await?;
+    let snapshot = read_restricted_snapshot(connection, expected).await?;
     let full = snapshot.report()?;
     let report = match window {
         Some(window) => ExecutionReportBody::Window(build_window_report(
@@ -872,6 +859,264 @@ pub async fn export_execution_report(
         database_identity_sha256: expected.sha256().to_owned(),
         report,
     })
+}
+
+async fn read_restricted_snapshot(
+    connection: &mut PgConnection,
+    expected: &ConnectedDatabaseIdentity,
+) -> Result<ExecutionSnapshot, OmsError> {
+    let mut tx = connection.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout = '30s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    expected.verify_connection(&mut tx).await?;
+    require_report_relations(&mut tx).await?;
+    let snapshot = read_snapshot(&mut tx).await?;
+    tx.commit().await?;
+    Ok(snapshot)
+}
+
+/// A retained fill and its joined order identity, not independently
+/// authenticated venue evidence. Native fee asset is optional only for zero fee.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowTradeEvidence {
+    pub fill_id: Uuid,
+    pub order_id: Uuid,
+    pub exchange_trade_id: String,
+    pub exchange_order_id: String,
+    pub instrument: WindowInstrumentSide,
+    pub price: Decimal,
+    pub quantity: Decimal,
+    pub fee: Decimal,
+    pub fee_currency: Option<String>,
+    pub filled_at: DateTime<Utc>,
+}
+
+/// Versioned exact window report plus its selected individual fill evidence.
+/// No account ID exists in the underlying journal schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowTradeEvidenceExport {
+    pub schema_version: u32,
+    pub scope: String,
+    pub report: ExecutionReportExport,
+    pub trades: Vec<WindowTradeEvidence>,
+}
+
+/// Read report and trade identities from the same restricted repeatable-read
+/// snapshot. Requires an independently selected full-journal digest.
+pub async fn export_window_trade_evidence(
+    connection: &mut PgConnection,
+    expected: &ConnectedDatabaseIdentity,
+    window: ExecutionWindow,
+    expected_journal_sha256: &str,
+) -> Result<WindowTradeEvidenceExport, OmsError> {
+    window.validate()?;
+    // Reuse the existing strict digest admission.
+    ConnectedDatabaseIdentity::from_sha256(expected_journal_sha256.to_owned())?;
+    let snapshot = read_restricted_snapshot(connection, expected).await?;
+    build_window_trade_evidence(&snapshot, expected, window, expected_journal_sha256)
+}
+
+fn build_window_trade_evidence(
+    snapshot: &ExecutionSnapshot,
+    expected: &ConnectedDatabaseIdentity,
+    window: ExecutionWindow,
+    expected_journal_sha256: &str,
+) -> Result<WindowTradeEvidenceExport, OmsError> {
+    let full = snapshot.report()?;
+    if full.journal_sha256 != expected_journal_sha256 {
+        return Err(invalid(
+            "trade evidence journal digest differs from selection",
+        ));
+    }
+    let report = build_window_report(window, full, &snapshot.orders, &snapshot.fills)?;
+    // Structural/accounting defects anywhere in the underlying journal
+    // suppress quantities; never emit a seemingly authoritative fill subset.
+    if report.amounts.is_none() {
+        return Err(invalid("trade evidence requires available window amounts"));
+    }
+    let orders: BTreeMap<_, _> = snapshot
+        .orders
+        .iter()
+        .map(|order| (order.id, order))
+        .collect();
+    let mut trades = Vec::new();
+    for fill in snapshot.fills.iter().filter(|fill| {
+        window.start_inclusive <= fill.filled_at && fill.filled_at < window.end_exclusive
+    }) {
+        let order = orders
+            .get(&fill.order_id)
+            .ok_or_else(|| invalid("trade evidence order missing"))?;
+        let exchange_order_id = order
+            .exchange_order_id
+            .as_ref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| invalid("trade evidence requires exchange order identity"))?;
+        if fill.exchange_trade_id.trim().is_empty()
+            || fill.price <= Decimal::ZERO
+            || fill.quantity <= Decimal::ZERO
+            || fill.fee < Decimal::ZERO
+            || (fill.fee > Decimal::ZERO
+                && fill
+                    .fee_currency
+                    .as_ref()
+                    .is_none_or(|asset| asset.trim().is_empty()))
+        {
+            return Err(invalid(
+                "trade evidence has invalid native amounts or identity",
+            ));
+        }
+        trades.push(WindowTradeEvidence {
+            fill_id: fill.id,
+            order_id: fill.order_id,
+            exchange_trade_id: fill.exchange_trade_id.clone(),
+            exchange_order_id: exchange_order_id.clone(),
+            instrument: WindowInstrumentSide {
+                venue: fill.venue.clone(),
+                asset_class: order.asset_class.clone(),
+                symbol: fill.symbol.clone(),
+                side: fill.side.clone(),
+            },
+            price: fill.price,
+            quantity: fill.quantity,
+            fee: fill.fee,
+            fee_currency: fill.fee_currency.clone(),
+            filled_at: fill.filled_at,
+        });
+    }
+    trades.sort_unstable_by_key(|trade| trade.fill_id);
+    if !trades
+        .iter()
+        .map(|trade| trade.fill_id)
+        .eq(report.fill_ids.iter().copied())
+    {
+        return Err(invalid(
+            "trade evidence differs from selected fill identities",
+        ));
+    }
+    let evidence = WindowTradeEvidenceExport {
+        schema_version: 1,
+        scope: "recorded_oms_trade_evidence_in_connected_schema_window".into(),
+        report: ExecutionReportExport {
+            schema_version: 1,
+            database_identity_sha256: expected.sha256().to_owned(),
+            report: ExecutionReportBody::Window(report),
+        },
+        trades,
+    };
+    evidence.validate()?;
+    Ok(evidence)
+}
+
+impl WindowTradeEvidenceExport {
+    /// Recompute the retained projection totals and identity sets. This
+    /// verifies internal consistency, not source authenticity or replay of
+    /// the full journal. Independently pin the export bytes before review.
+    pub fn validate(&self) -> Result<(), OmsError> {
+        if self.schema_version != 1
+            || self.scope != "recorded_oms_trade_evidence_in_connected_schema_window"
+            || self.report.schema_version != 1
+            || self.trades.len() > MAX_EXECUTION_REPORT_FILLS as usize
+        {
+            return Err(invalid("unsupported trade evidence envelope"));
+        }
+        ConnectedDatabaseIdentity::from_sha256(self.report.database_identity_sha256.clone())?;
+        let ExecutionReportBody::Window(report) = &self.report.report else {
+            return Err(invalid("trade evidence requires a window report"));
+        };
+        report.window.validate()?;
+        if report.schema_version != 1
+            || report.scope != "recorded_oms_activity_in_connected_schema_window"
+            || report.snapshot_reconciled != report.snapshot_exceptions.is_empty()
+        {
+            return Err(invalid("invalid retained window report scope or status"));
+        }
+        ConnectedDatabaseIdentity::from_sha256(report.snapshot_journal_sha256.clone())?;
+        let amounts = report
+            .amounts
+            .as_ref()
+            .ok_or_else(|| invalid("missing window amounts"))?;
+        if self.trades.len() > report.snapshot_fill_count as usize
+            || !self
+                .trades
+                .iter()
+                .map(|row| row.fill_id)
+                .eq(report.fill_ids.iter().copied())
+            || self
+                .trades
+                .windows(2)
+                .any(|pair| pair[0].fill_id >= pair[1].fill_id)
+        {
+            return Err(invalid("invalid retained fill identity sequence"));
+        }
+        let mut trade_ids = std::collections::BTreeSet::new();
+        let mut order_ids = std::collections::BTreeSet::new();
+        let mut totals = BTreeMap::<WindowInstrumentSide, (u64, Decimal)>::new();
+        let mut fees = BTreeMap::<String, Decimal>::new();
+        for row in &self.trades {
+            let instrument = &row.instrument;
+            if row.filled_at < report.window.start_inclusive
+                || row.filled_at >= report.window.end_exclusive
+                || row.exchange_order_id.trim().is_empty()
+                || row.exchange_trade_id.trim().is_empty()
+                || instrument.venue.trim().is_empty()
+                || instrument.asset_class.trim().is_empty()
+                || instrument.symbol.trim().is_empty()
+                || !matches!(instrument.side.as_str(), "Buy" | "Sell")
+                || row.price <= Decimal::ZERO
+                || row.quantity <= Decimal::ZERO
+                || row.fee < Decimal::ZERO
+                || !trade_ids.insert((
+                    &instrument.venue,
+                    &instrument.symbol,
+                    &row.exchange_trade_id,
+                ))
+            {
+                return Err(invalid("invalid retained trade row"));
+            }
+            order_ids.insert(row.order_id);
+            let (count, quantity) = totals.entry(instrument.clone()).or_default();
+            *count += 1;
+            checked_add(quantity, row.quantity)?;
+            if row.fee > Decimal::ZERO {
+                let asset = row
+                    .fee_currency
+                    .as_ref()
+                    .filter(|asset| !asset.trim().is_empty())
+                    .ok_or_else(|| invalid("retained trade fee asset missing"))?;
+                checked_add(fees.entry(asset.clone()).or_default(), row.fee)?;
+            }
+        }
+        let quantities: Vec<_> = totals
+            .into_iter()
+            .map(
+                |(instrument, (fill_count, quantity))| WindowExecutionQuantity {
+                    instrument,
+                    fill_count,
+                    quantity,
+                },
+            )
+            .collect();
+        if quantities != amounts.quantities
+            || fees != amounts.fees_by_asset
+            || !order_ids
+                .into_iter()
+                .eq(report.filled_order_ids.iter().copied())
+        {
+            return Err(invalid(
+                "trade evidence does not reconcile to retained window projection",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1096,6 +1341,130 @@ mod tests {
         row.side = order.side.clone();
         row.filled_at = at;
         row
+    }
+
+    fn trade_evidence_fixture() -> (
+        ExecutionSnapshot,
+        ConnectedDatabaseIdentity,
+        ExecutionWindow,
+    ) {
+        let window = selected_window();
+        let order = window_order(window.start_inclusive - chrono::Duration::seconds(1), 3);
+        let mut fills = vec![
+            window_fill(&order, "1", window.start_inclusive),
+            window_fill(
+                &order,
+                "2",
+                window.start_inclusive + chrono::Duration::seconds(1),
+            ),
+            window_fill(&order, "3", window.end_exclusive),
+        ];
+        fills.sort_by(|a, b| a.exchange_trade_id.cmp(&b.exchange_trade_id));
+        let snapshot = ExecutionSnapshot {
+            database: "oms".into(),
+            schema: "public".into(),
+            orders: vec![order],
+            fills,
+            risk_refusals: vec![],
+        };
+        let identity = ConnectedDatabaseIdentity::from_sha256("a".repeat(64)).unwrap();
+        (snapshot, identity, window)
+    }
+
+    #[test]
+    fn trade_evidence_matches_exact_window_and_roundtrips() {
+        let (snapshot, identity, window) = trade_evidence_fixture();
+        let full = snapshot.report().unwrap();
+        let evidence =
+            build_window_trade_evidence(&snapshot, &identity, window, &full.journal_sha256)
+                .unwrap();
+        assert_eq!(evidence.trades.len(), 2);
+        assert_eq!(evidence.report.journal_sha256(), full.journal_sha256);
+        assert!(evidence.report.reconciled());
+        let ids: std::collections::BTreeSet<_> = evidence
+            .trades
+            .iter()
+            .map(|row| row.exchange_trade_id.as_str())
+            .collect();
+        assert_eq!(ids, std::collections::BTreeSet::from(["1", "2"]));
+        assert!(evidence.trades.iter().all(|row| row.exchange_order_id
+            == snapshot.orders[0].exchange_order_id.as_deref().unwrap()
+            && row.instrument.asset_class == "Spot"
+            && row.fee_currency.as_deref() == Some("USDT")));
+        let raw = serde_json::to_vec(&evidence).unwrap();
+        let decoded: WindowTradeEvidenceExport = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded, evidence);
+        decoded.validate().unwrap();
+    }
+
+    #[test]
+    fn trade_evidence_refuses_changed_digest_and_unavailable_amounts() {
+        let (mut snapshot, identity, window) = trade_evidence_fixture();
+        assert!(
+            build_window_trade_evidence(&snapshot, &identity, window, &"0".repeat(64)).is_err()
+        );
+        snapshot.fills[0].quantity = Decimal::ZERO;
+        let digest = snapshot.report().unwrap().journal_sha256;
+        assert!(build_window_trade_evidence(&snapshot, &identity, window, &digest).is_err());
+    }
+
+    #[test]
+    fn trade_evidence_requires_exchange_order_and_preserves_warning() {
+        let (mut snapshot, identity, window) = trade_evidence_fixture();
+        snapshot.orders[0].reservation_breached = true;
+        let digest = snapshot.report().unwrap().journal_sha256;
+        let evidence = build_window_trade_evidence(&snapshot, &identity, window, &digest).unwrap();
+        assert!(!evidence.report.reconciled());
+        assert_eq!(evidence.trades.len(), 2);
+        snapshot.orders[0].exchange_order_id = None;
+        let digest = snapshot.report().unwrap().journal_sha256;
+        assert!(build_window_trade_evidence(&snapshot, &identity, window, &digest).is_err());
+    }
+
+    #[test]
+    fn trade_evidence_validation_rejects_tampered_projection() {
+        let (snapshot, identity, window) = trade_evidence_fixture();
+        let digest = snapshot.report().unwrap().journal_sha256;
+        let evidence = build_window_trade_evidence(&snapshot, &identity, window, &digest).unwrap();
+        for mutated in [
+            {
+                let mut e = evidence.clone();
+                e.trades[0].quantity += Decimal::ONE;
+                e
+            },
+            {
+                let mut e = evidence.clone();
+                e.trades[0].fee = Decimal::ZERO;
+                e
+            },
+            {
+                let mut e = evidence.clone();
+                e.trades[0].filled_at = window.end_exclusive;
+                e
+            },
+            {
+                let mut e = evidence.clone();
+                e.trades[0].exchange_trade_id = e.trades[1].exchange_trade_id.clone();
+                e
+            },
+            {
+                let mut e = evidence.clone();
+                e.trades[0].order_id = Uuid::new_v4();
+                e
+            },
+            {
+                let mut e = evidence.clone();
+                e.trades.reverse();
+                e
+            },
+            {
+                let mut e = evidence.clone();
+                e.trades.pop();
+                e
+            },
+        ] {
+            assert!(mutated.validate().is_err());
+        }
     }
 
     fn window_refusal(at: DateTime<Utc>) -> RiskRefusalJournalRow {

@@ -748,6 +748,60 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
             .output()
             .unwrap()
     };
+    let run_trades = |value: &serde_json::Value| {
+        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_export-execution-report"))
+            .arg("--trade-evidence")
+            .arg(&path)
+            .env("APEXES_EXECUTION_REPORT_POSTGRES_URL", &reader_url)
+            .output()
+            .unwrap()
+    };
+    let output = run_trades(&selection);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let evidence: apexes_oms::WindowTradeEvidenceExport =
+        serde_json::from_slice(&output.stdout).unwrap();
+    evidence.validate().unwrap();
+    assert_eq!(evidence.trades.len(), 1);
+    assert_eq!(evidence.trades[0].order_id, id);
+    assert_eq!(evidence.trades[0].exchange_trade_id, "export-trade");
+    assert_eq!(evidence.trades[0].quantity, dec!(2));
+    assert_eq!(
+        evidence.report,
+        export_execution_report(&mut reader, &identity, Some(window))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        evidence,
+        apexes_oms::export_window_trade_evidence(
+            &mut reader,
+            &identity,
+            window,
+            &full.journal_sha256
+        )
+        .await
+        .unwrap()
+    );
+    let mut unpinned = selection.clone();
+    unpinned
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_journal_sha256");
+    let output = run_trades(&unpinned);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let mut unwindowed = selection.clone();
+    unwindowed.as_object_mut().unwrap().remove("window");
+    let output = run_trades(&unwindowed);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+
     let output = run(&selection);
     assert_eq!(
         output.status.code(),
@@ -770,6 +824,10 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     assert_eq!(output.status.code(), Some(0));
     check_export_attestation(&path, &output.stdout, 0);
     selection["expected_journal_sha256"] = serde_json::json!("f".repeat(64));
+    let output = run_trades(&selection);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+
     let output = run(&selection);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
@@ -793,6 +851,15 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
         serde_json::from_slice(&output.stdout).unwrap();
     assert!(!decoded.reconciled());
     check_export_attestation(&path, &output.stdout, 2);
+    selection["expected_journal_sha256"] = serde_json::json!(decoded.journal_sha256());
+    let output = run_trades(&selection);
+    assert_eq!(output.status.code(), Some(2));
+    let evidence: apexes_oms::WindowTradeEvidenceExport =
+        serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!evidence.report.reconciled());
+    assert_eq!(evidence.report, decoded);
+    evidence.validate().unwrap();
+    assert_eq!(evidence.trades.len(), 1);
 }
 
 /// Real producer-to-attestation contract, exercised only in the dedicated
