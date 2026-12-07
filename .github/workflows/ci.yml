@@ -205,6 +205,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_attest_execution_export.py -v
       - name: Test retained Binance Spot trade aggregate review
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_spot_trade_aggregates.py -v
+      - name: Test retained Binance Spot trade identity review
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_spot_trade_identities.py -v
       - name: Verify fixed-cadence equity evaluation
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_evaluate_periodic_equity.py -v
       - name: Verify fixed-cadence empirical tail risk

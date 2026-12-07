@@ -469,3 +469,68 @@ unverified. The receipt explicitly reports them as false. The command
 requires real separately acquired responses for operational use; local
 tests exercise controlled wire-format fixtures and do not qualify a
 real venue account.
+
+### Exact retained Spot trade comparison
+
+Once the restricted trade-evidence exporter is installed, retain the
+original window report and the opt-in trade-evidence envelope produced
+from the same independently selected journal digest:
+
+```sh
+umask 077
+export-execution-report selection.json > report.json
+export-execution-report --trade-evidence selection.json > trade-evidence.json
+```
+
+Use only successful complete outputs (exit 0 or the documented warning
+exit 2); discard incomplete outputs. The selection must include the
+exact full-journal SHA-256. Independently retain and pin both files, the
+selection, the capture manifest, and each separately acquired response.
+The existing aggregate capture-manifest format and query constraints
+apply unchanged.
+
+```sh
+python3 scripts/review_spot_trade_identities.py \
+  --selection selection.json --selection-sha256 "$SELECTION_SHA256" \
+  --report report.json --report-sha256 "$REPORT_SHA256" \
+  --trade-evidence trade-evidence.json --trade-evidence-sha256 "$TRADE_EVIDENCE_SHA256" \
+  --manifest captures.json --manifest-sha256 "$MANIFEST_SHA256" \
+  --capture-dir /trusted/spot-trades --output identity-review.json
+```
+
+The embedded report must equal the independently pinned original JSON,
+with no type coercion. The tool admits only the version-1 trade-evidence
+envelope, recomputes the exact local per-symbol/side quantity and count,
+native fee totals and sorted fill and filled-order identity sets, and
+refuses ambiguous local/exchange order mappings. It requires canonical
+nonnegative decimal exchange IDs and exact millisecond-aligned fill
+timestamps; it does not round timestamps or infer identities. The
+entire local and venue evidence must be within the selected Spot scope.
+All admission checks of the aggregate comparison (including response
+digest, duplicate trade ID and saturated page refusal) still apply.
+
+Trade keys are the symbol and exchange trade ID. Each matched key must
+have identical exchange order ID, side, native price, quantity, fee,
+fee asset and fill timestamp. Decimal values are compared as exact
+fixed-point amounts; the asset of an exactly zero fee is ignored, as it
+has no economic amount. The receipt lists missing local and venue
+identities separately, and individual field differences for changed
+trades. This detects offsetting discrepancies which could pass aggregate
+review. Ordering is deterministic by symbol and numeric trade ID.
+The local evidence file is bounded to 64 MiB and 50,000 trades.
+
+Exit 0 means all selected retained trades match and the local report
+indicates reconciliation; exit 2 records discrepancies or the original
+local warning; exit 1 refuses admission or output. Output is private
+and exclusive. No live APIs, orders, database writes or credentials are
+involved. An empty selected window can match but establishes no source
+coverage. Neither the report nor this comparison establishes that the
+database belongs to the declared exchange account, that responses were
+authentically collected, or that every trade was captured. Those
+properties, actual venue qualification, and regulatory acceptance remain
+explicitly false in the receipt.
+
+The comparator tests use controlled wire-shaped fixtures. The producer's
+private PostgreSQL test independently checks its real export path; a
+combined producer-to-comparator and actual authenticated account
+qualification remain required before operational sign-off.
