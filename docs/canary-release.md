@@ -680,3 +680,90 @@ trusted pin, keys and signatures alongside the receipt. Host clock, key
 custody, trusted ancestors and trusted coordinator remain prerequisites.
 Mandatory transaction-bound approval consumption, revocation enforcement
 at the deployment boundary and live qualification are future work.
+
+## Process-attributed local candidate health evidence
+
+The existing health collector describes a selected observation window but
+does not independently attribute the responding socket to a selected
+candidate process. The optional read-only
+`scripts/collect_bound_canary_health.py` joins a pinned running shadow cohort
+receipt to its exact candidate workload, current policy generation,
+supervisor fence, Linux process start identity and selected artifact/config.
+It samples a single selected candidate, not the entire cohort.
+
+Independently select and pin the cohort receipt bytes, boot ID, candidate
+workload ID and its directly bound IPv4 loopback health port. Example
+selection (replace placeholders with selected actual values):
+
+```json
+{
+  "schema_version": 1,
+  "cohort_id": "qualification-2026-12-07",
+  "cohort_sha256": "<SHA-256 of retained cohort.json bytes>",
+  "workload_id": "session-17",
+  "boot_id": "<Linux kernel boot UUID>",
+  "port": 8765
+}
+```
+
+Use a protected token file for the selected candidate's read-only health
+credential, not an order-capable token. Pin the exact selection bytes:
+
+```sh
+umask 077
+python3 scripts/collect_bound_canary_health.py \
+  --selection selected-workload.json --selection-sha256 "$SELECTION_PIN" \
+  --state-root /var/lib/apexes-canary/cohorts \
+  --artifact-root /var/lib/apexes-canary/artifacts \
+  --database /var/lib/apexes-canary/policy.db \
+  --genesis-release /etc/apexes-canary/genesis.json \
+  --token-file /private/candidate-viewer-token \
+  --duration 30 --interval-ms 150 > workload-health.json
+```
+
+This path is intentionally Linux-only, same user, same network namespace,
+native executable, literal 127.0.0.1, direct HTTP/1.1, no proxies,
+redirects, or TLS termination. It refuses interpreter artifacts,
+unselected/changed policy, wrong boot, non-running/stable workloads,
+changed files, missing process identity or wrong executable inode. It
+uses existing artifact admission to hash both selected files at the
+window boundaries. Process, fence and file identities are checked around
+each connection. Before transmitting the bearer, the collector matches the
+exact connected server/client tuple in the kernel TCP table to a socket
+descriptor owned by the selected candidate. It repeats the check after
+the bounded complete response. An unselected process on the selected port
+receives no bearer or HTTP request. The health endpoint must keep the
+connection open until attribution is complete and provide a single bounded
+Content-Length response. Chunked, closing, redirected, malformed or
+inconsistent projections refuse. Request reads use a monotonic two-second
+budget and bounded kernel tables, descriptor scans and HTTP bodies.
+The collector sends unauthenticated and independently generated incorrect
+bearer challenges before and after the window and requires 401 or 403
+responses to both. This checks the observed authentication behavior, not
+credential provisioning or role-policy completeness.
+
+At least 100 attributed samples over a 30–600 second window are required.
+Each retained sample carries local receipt time, latency, HTTP status,
+readiness and exact response digest. A valid 503 not-ready observation is
+retained as such; a transport, attribution or malformed-response failure
+refuses the whole collection, not a healthy partial result. Exit 0 means
+all retained samples report ready, exit 2 includes not-ready samples, and
+exit 1 means refusal with no complete receipt. The output includes selection
+and policy digests, process/fence, sample counts, and nearest-rank p99.
+It does not contain bearer values, raw health bodies or credential paths.
+
+This is local process attribution under a trusted same-user supervisor
+and kernel, not remote attestation. Descriptor ownership does not prove
+exclusive ownership or protect against a malicious same-UID process,
+descriptor sharing, kernel compromise, or a dishonest health endpoint.
+Verifying the selected configuration file does not prove the process
+actually consumed it. Readiness and feed/reconciliation flags remain the
+endpoint's self-report. Clock and filesystem observations are not an
+atomic snapshot. The output is intentionally not accepted as a policy
+promotion health receipt: whole-cohort coverage, independent config
+consumption, deployment authorization and execution authorization are
+explicitly false. No process is started, stopped, routed or modified by
+the collector. The integration suite launches only disposable native
+fixtures via the existing shadow cohort executor; actual engine shadow
+workload support, multi-host health acquisition, independent approvals
+and live deployment/recovery qualification remain outstanding.
