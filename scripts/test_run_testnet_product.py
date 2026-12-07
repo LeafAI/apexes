@@ -51,6 +51,7 @@ ROLE_CASES = [
     (("audit-recovery-income", "config.json"), {select.RUNTIME, select.KEY, select.SECRET}),
     (("audit-recovery-history", "config.json"), {select.RUNTIME, select.KEY, select.SECRET}),
     (("audit-recovery-flat", "config.json"), {select.RUNTIME, select.KEY, select.SECRET}),
+    (("reconcile-terminal", "config.json"), {select.RUNTIME, select.KEY, select.SECRET}),
 ]
 
 
@@ -238,6 +239,27 @@ class ProductLauncherTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(record["argv"][7:], ["inspect-db", role])
             self.assert_environment(record, allowed)
+
+    def test_source_reconciliation_requires_all_distinct_confirmations(self):
+        extra = ["--confirm-epoch", "1", "--confirm-session-id", "session",
+                 "--confirm-pending-order", "pending", "--confirm-inspection-sha256", PIN,
+                 "--confirm-history-selection-sha256", PIN, "--confirm-history-not-before-ms", "8000",
+                 "--confirm-journal-write", "reconcile-terminal-only"]
+        flags = self.confirm + extra
+        result, record = self.run_launcher(*PREFIX, "reconcile-terminal", self.config.name, *flags)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(record["argv"][7:], ["reconcile-terminal", str(self.config), *flags])
+        self.assert_environment(record, {select.RUNTIME, select.KEY, select.SECRET})
+        for i in range(0, len(flags), 2):
+            self.assert_refused(*PREFIX, "reconcile-terminal", self.config.name,
+                                *flags[:i], *flags[i+2:])
+            self.assert_refused(*PREFIX, "reconcile-terminal", self.config.name,
+                                *flags, *flags[i:i+2])
+        self.assert_refused(*PREFIX, "audit-recovery-history", self.config.name, *flags)
+        self.assert_refused(*PREFIX, "reconcile-terminal", self.config.name,
+                            *flags, "--confirm-migration-db-sha256", PIN)
+        self.assert_refused(*PREFIX, "reconcile-terminal", self.config.name,
+                            *flags, "--resume", "true")
 
     def test_native_actual_staged_loader_keeps_exact_argv_and_no_build_fallback(self):
         self.stage()

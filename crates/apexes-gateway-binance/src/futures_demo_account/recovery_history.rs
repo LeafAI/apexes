@@ -162,6 +162,8 @@ pub enum TerminalHistoryRecoveryError {
     History(#[from] RecoveryHistoryError),
     #[error("fresh history does not match the original pending journal")]
     Projection,
+    #[error("fresh authenticated terminal selection differs from independently confirmed evidence")]
+    Selection,
     #[error("{0}")]
     Commit(#[from] TerminalRecoveryError),
 }
@@ -238,20 +240,29 @@ fn terminal_batch(
 }
 
 impl BinanceFuturesDemoAccount {
-    /// Explicit library-only journal reconciliation under a single
-    /// original-owner lock. No CLI or automatic recovery invokes this.
+    /// Explicit confirmed journal reconciliation under a single
+    /// original-owner lock. Never invoked automatically.
     /// The supplied lock must have been acquired for the independently
     /// selected original epoch/session. Offline receipts are not inputs.
-    pub async fn reconcile_unresolved_terminal(
+    pub async fn reconcile_unresolved_terminal<F>(
         &self,
         policy: &DemoStartupPolicy,
         configuration_sha256: &str,
         mut lock: TerminalRecoveryLock,
-    ) -> Result<TerminalHistoryRecoveryReceipt, TerminalHistoryRecoveryError> {
+        confirm: F,
+    ) -> Result<TerminalHistoryRecoveryReceipt, TerminalHistoryRecoveryError>
+    where
+        F: FnOnce(&RecoveryEvidence, &RecoveryHistoryReport) -> bool,
+    {
         let history = self
             .audit_unresolved_history(policy, configuration_sha256, lock.audit_guard())
             .await?;
         let (batch, projection) = terminal_batch(lock.audit_guard().evidence(), &history)?;
+        // The operator must compare the independently selected evidence
+        // with this *fresh* audit before any durable write.
+        if !confirm(lock.audit_guard().evidence(), &history) {
+            return Err(TerminalHistoryRecoveryError::Selection);
+        }
         let journal = lock.commit_terminal(&batch, &projection).await?;
         Ok(TerminalHistoryRecoveryReceipt {
             authenticated_history: history,

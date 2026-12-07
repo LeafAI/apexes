@@ -1045,6 +1045,83 @@ fn paired_flat_audit_requires_exact_plan_and_marker_before_environment() {
     f.parser_refuses(&extra);
 }
 
+
+#[test]
+fn terminal_reconciliation_requires_all_exact_independent_confirmations_before_environment() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let mut args = f.confirmed("reconcile-terminal", &plan);
+    f.parser_refuses(&args);
+    args.extend([
+        "--confirm-epoch".into(),
+        "1".into(),
+        "--confirm-session-id".into(),
+        "1c5e0000-0000-4000-8000-000000000001".into(),
+        "--confirm-pending-order".into(),
+        "1c5e0000-0000-4000-8000-000000000002".into(),
+        "--confirm-inspection-sha256".into(),
+        "a".repeat(64),
+        "--confirm-history-selection-sha256".into(),
+        "b".repeat(64),
+        "--confirm-history-not-before-ms".into(),
+        "8000".into(),
+        "--confirm-journal-write".into(),
+        "reconcile-terminal-only".into(),
+    ]);
+    for flag in [
+        "--confirm-product",
+        "--confirm-owner-sha256",
+        "--confirm-plan-sha256",
+        "--confirm-runtime-db-sha256",
+        "--confirm-epoch",
+        "--confirm-session-id",
+        "--confirm-pending-order",
+        "--confirm-inspection-sha256",
+        "--confirm-history-selection-sha256",
+        "--confirm-history-not-before-ms",
+        "--confirm-journal-write",
+    ] {
+        let mut missing = args.clone();
+        remove(&mut missing, flag);
+        f.parser_refuses(&missing);
+        let mut duplicate = args.clone();
+        let index = args.iter().position(|value| value == flag).unwrap();
+        duplicate.extend([flag.into(), args[index + 1].clone()]);
+        f.parser_refuses(&duplicate);
+    }
+    for (flag, value) in [
+        ("--confirm-epoch", "0"),
+        (
+            "--confirm-session-id",
+            "00000000-0000-0000-0000-000000000000",
+        ),
+        (
+            "--confirm-pending-order",
+            "00000000-0000-0000-0000-000000000000",
+        ),
+        ("--confirm-inspection-sha256", "invalid"),
+        ("--confirm-history-selection-sha256", "invalid"),
+        ("--confirm-history-not-before-ms", "0"),
+        ("--confirm-journal-write", "resume"),
+    ] {
+        let mut wrong = args.clone();
+        change(&mut wrong, flag, value);
+        f.refuse(&wrong, &[], "explicit original marker");
+    }
+    let mut wrong = args.clone();
+    change(&mut wrong, "--confirm-plan-sha256", &"f".repeat(64));
+    f.refuse(&wrong, &[], "execution confirmation differs");
+    let url = f.database();
+    f.refuse(
+        &args,
+        &[(MIGRATION, &url), (KEY, FAKE_KEY), (SECRET, FAKE_SECRET)],
+        "missing APEXES_FUTURES_DEMO_DATABASE_URL",
+    );
+    let mut resume = args.clone();
+    resume.extend(["--resume".into(), "true".into()]);
+    f.parser_refuses(&resume);
+}
+
 #[test]
 fn ownership_claim_refusal_emits_bound_unknown_state_without_network_or_trading() {
     let f = Fixture::new();

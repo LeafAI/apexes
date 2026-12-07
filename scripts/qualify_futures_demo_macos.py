@@ -73,6 +73,7 @@ def run(binary, architecture, output, commit, run_id, attempt):
         q.require(not out and b"missing APEXES_FUTURES_DEMO_DATABASE_URL" in err,
                   "history audit must require dedicated runtime")
 
+        terminal_ok = native.qualify_terminal_admission(install, pin, root, selected)
 
     result = {**receipt, **verified, "commit": commit, "run_id": run_id,
               "run_attempt": attempt, "macos_version": platform.mac_ver()[0],
@@ -84,6 +85,7 @@ def run(binary, architecture, output, commit, run_id, attempt):
               "reinstalled_audit_requires_selected_marker_and_runtime": True,
               "reinstalled_income_audit_requires_marker_and_runtime": True,
               "reinstalled_history_audit_requires_marker_and_runtime": True,
+              "reinstalled_terminal_reconciliation_requires_independent_confirmation": terminal_ok,
               "signed_release_claimed": False}
     stage.write_manifest(output / "receipt.json", result)
     return result

@@ -158,7 +158,10 @@ fn income_report(local: Value, remote: &AuthenticatedIncomeReport) -> Result<Val
     }))
 }
 
-fn history_report(local: Value, remote: &RecoveryHistoryReport) -> Result<Value, String> {
+pub(super) fn history_report(
+    local: Value,
+    remote: &RecoveryHistoryReport,
+) -> Result<Value, String> {
     let income = income_report(local, &remote.income)?;
     if remote.start_ms != remote.income.income.start_ms
         || remote.first_end_ms < remote.income.income.second_end_ms
