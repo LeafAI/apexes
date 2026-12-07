@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Starts everything needed for a Binance Spot TESTNET session and opens the
-# Apexes operator app (launcher + console). Safe to run repeatedly.
+# Product selector. Default: Binance Spot TESTNET launcher + console.
+# Futures demo requires an explicit product and operator action; no fallback.
 #
 #   scripts/run-testnet.sh                          # check, build the latest code, open the app
 #   scripts/run-testnet.sh --check                  # check existing DB and build; provision nothing
-#   scripts/run-testnet.sh --strategy FILE.drift    # pre-fill the launcher with this strategy
+#   scripts/run-testnet.sh --strategy FILE.drift    # pre-fill the Spot launcher
+#   scripts/run-testnet.sh --product binance-spot-testnet --check
+#   scripts/run-testnet.sh --product binance-usdm-demo --help
+#   scripts/run-testnet.sh --product binance-usdm-demo plan CONFIG.json
+#   scripts/run-testnet.sh --product binance-usdm-demo --native-install DIR --binary-sha256 SHA256 plan CONFIG.json
 #
 # Every run rebuilds the release binaries from the current source first
 # (`cargo build --release`: a no-op of a second or two when nothing changed, a
@@ -40,6 +44,32 @@ STRATEGY=""
 fail() { echo "ERROR: $*" >&2; exit 1; }
 ok()   { echo "  ok  $*"; }
 usage() { sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' | sed '$d'; }
+
+# The product must be the first option, never inferred from a config,
+# credential, environment setting, strategy extension, or failure.
+PRODUCT=binance-spot-testnet
+case "${1:-}" in
+  --product)
+    [ $# -ge 2 ] && [ -n "$2" ] || fail "--product needs an explicit product"
+    PRODUCT="$2"; shift 2 ;;
+  --product=*)
+    PRODUCT="${1#--product=}"; shift ;;
+esac
+case "$PRODUCT" in
+  binance-usdm-demo)
+    command -v python3 >/dev/null || fail "python3 is required for the Futures demo selector"
+    exec python3 -I -B "$ROOT/scripts/run_testnet_futures_demo.py" "$@" ;;
+  binance-spot-testnet) ;;
+  *) fail "unsupported product; select binance-spot-testnet or binance-usdm-demo" ;;
+esac
+
+# Spot never receives the separate demo account or database variables.
+# The legacy Spot preflight below still performs its own pinned key read.
+while IFS= read -r variable; do
+  case "$variable" in
+    APEXES_FUTURES_DEMO_*) unset "$variable" ;;
+  esac
+done < <(compgen -e)
 
 # Arguments are checked before anything is started or any credential is read,
 # so a typo costs nothing.

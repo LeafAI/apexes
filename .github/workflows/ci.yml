@@ -118,6 +118,7 @@ jobs:
           bash -n scripts/run-testnet.sh
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_spot_testnet_preflight.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_run_testnet.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_run_testnet_product.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_testnet.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_operator.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_setup.py -v
