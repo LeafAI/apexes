@@ -981,6 +981,26 @@ async fn run_live_trading_inner<S: Strategy>(
             }
         }));
     }
+    if !config.instruments.is_empty()
+        && config.instruments.len() <= 32
+        && config
+            .instruments
+            .iter()
+            .all(|instrument| apexes_core::spot_wallet::wallet_pair(instrument).is_some())
+    {
+        let wallet_executor = Arc::clone(&live_executor);
+        let wallet_instruments = config.instruments.clone();
+        halt_tasks.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(10));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                wallet_executor
+                    .refresh_spot_wallet(&wallet_instruments)
+                    .await;
+            }
+        }));
+    }
     let executor: Arc<dyn OrderExecutor> = live_executor;
     let liquidation_policy = Arc::new(LiveLiquidationPolicy::new(config.auto_derisk_live));
     let mut supplemental_fills = LiveSupplementalFillSource::new(

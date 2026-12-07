@@ -36,6 +36,7 @@ pub struct MockExecutionGateway {
     spot_discounted_rate: Mutex<Option<rust_decimal::Decimal>>,
     spot_discount_balance: Mutex<Option<crate::SpotDiscountBalance>>,
     spot_fee_schedule: Mutex<Option<crate::SpotFeeSchedule>>,
+    spot_wallet: Mutex<Option<apexes_core::SpotWalletSnapshot>>,
 }
 
 impl Default for MockExecutionGateway {
@@ -58,6 +59,7 @@ impl MockExecutionGateway {
             spot_discounted_rate: Mutex::new(None),
             spot_discount_balance: Mutex::new(None),
             spot_fee_schedule: Mutex::new(None),
+            spot_wallet: Mutex::new(None),
         }
     }
 
@@ -77,6 +79,10 @@ impl MockExecutionGateway {
 
     pub fn set_spot_discounted_rate(&self, rate: rust_decimal::Decimal) {
         *self.spot_discounted_rate.lock().unwrap() = Some(rate);
+    }
+
+    pub fn set_spot_wallet(&self, snapshot: Option<apexes_core::SpotWalletSnapshot>) {
+        *self.spot_wallet.lock().unwrap() = snapshot;
     }
 
     pub fn set_spot_fee_schedule(&self, schedule: crate::SpotFeeSchedule) {
@@ -156,6 +162,14 @@ impl MockExecutionGateway {
 impl ExecutionGateway for MockExecutionGateway {
     fn supports_reduce_only(&self) -> bool {
         true
+    }
+
+    async fn spot_wallet_snapshot(&self) -> Result<apexes_core::SpotWalletSnapshot, String> {
+        self.spot_wallet
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "mock wallet unavailable".into())
     }
 
     async fn spot_fee_schedule(

@@ -1,0 +1,266 @@
+//! Authenticated Spot account wallet observations, not strategy allocation.
+use crate::{AssetClass, Instrument, Venue};
+use chrono::{DateTime, TimeDelta, Utc};
+use rust_decimal::Decimal;
+use std::collections::HashMap;
+
+const MAX_ASSETS: usize = 4096;
+pub const SPOT_WALLET_MAX_AGE: TimeDelta = TimeDelta::seconds(30);
+const MAX_REQUEST_AGE: TimeDelta = TimeDelta::seconds(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpotWalletBalance {
+    pub free: Decimal,
+    pub locked: Decimal,
+}
+
+impl SpotWalletBalance {
+    fn valid(self) -> bool {
+        self.free >= Decimal::ZERO
+            && self.locked >= Decimal::ZERO
+            && self.free.checked_add(self.locked).is_some()
+    }
+}
+
+/// A complete bounded adapter observation of the Spot wallet. Absence of
+/// an asset is not proof of zero holdings. No Futures balance is included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotWalletSnapshot {
+    requested_at: DateTime<Utc>,
+    received_at: DateTime<Utc>,
+    balances: HashMap<String, SpotWalletBalance>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpotWalletObservation {
+    pub requested_at: DateTime<Utc>,
+    pub received_at: DateTime<Utc>,
+    pub base: SpotWalletBalance,
+    pub quote: SpotWalletBalance,
+    symbol: [u8; 32],
+    symbol_len: usize,
+    base_len: usize,
+}
+
+impl SpotWalletObservation {
+    /// The compact private identity prevents reattaching a balance observation
+    /// to a different pair (including ambiguous concatenated asset names).
+    pub fn matches_at(self, instrument: &Instrument, now: DateTime<Utc>) -> bool {
+        wallet_pair(instrument).is_some_and(|(base, _)| {
+            self.symbol_len == instrument.symbol.len()
+                && self.base_len == base.len()
+                && self.symbol[..self.symbol_len] == *instrument.symbol.as_bytes()
+                && self.valid_at(now)
+        })
+    }
+
+    pub fn valid_at(self, now: DateTime<Utc>) -> bool {
+        self.requested_at <= self.received_at
+            && self.received_at <= now
+            && self.received_at - self.requested_at <= MAX_REQUEST_AGE
+            && now - self.requested_at <= SPOT_WALLET_MAX_AGE
+            && self.base.valid()
+            && self.quote.valid()
+    }
+}
+
+fn asset(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 24
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+pub fn wallet_pair(instrument: &Instrument) -> Option<(&str, &str)> {
+    let base = instrument.base_currency.as_deref()?;
+    let quote = instrument.quote_currency.as_deref()?;
+    (instrument.venue == Venue::Binance
+        && instrument.market_type == crate::MarketType::Crypto
+        && instrument.asset_class == AssetClass::Spot
+        && instrument.multiplier == Decimal::ONE
+        && asset(base)
+        && asset(quote)
+        && base != quote
+        && instrument.symbol.len() <= 32
+        && instrument.symbol.strip_prefix(base) == Some(quote))
+    .then_some((base, quote))
+}
+
+impl SpotWalletSnapshot {
+    pub fn new(
+        requested_at: DateTime<Utc>,
+        received_at: DateTime<Utc>,
+        balances: impl IntoIterator<Item = (String, SpotWalletBalance)>,
+    ) -> Option<Self> {
+        if received_at < requested_at || received_at - requested_at > MAX_REQUEST_AGE {
+            return None;
+        }
+        let mut selected = HashMap::new();
+        for (name, balance) in balances {
+            if !asset(&name)
+                || !balance.valid()
+                || selected.len() == MAX_ASSETS
+                || selected.insert(name, balance).is_some()
+            {
+                return None;
+            }
+        }
+        if selected.is_empty() {
+            return None;
+        }
+        Some(Self {
+            requested_at,
+            received_at,
+            balances: selected,
+        })
+    }
+
+    pub fn observation(
+        &self,
+        instrument: &Instrument,
+        now: DateTime<Utc>,
+    ) -> Option<SpotWalletObservation> {
+        // Bound from request start, not just receipt; never reveal data to a
+        // replayed callback before the response was actually received.
+        if now < self.received_at || now - self.requested_at > SPOT_WALLET_MAX_AGE {
+            return None;
+        }
+        let (base, quote) = wallet_pair(instrument)?;
+        let mut symbol = [0; 32];
+        symbol[..instrument.symbol.len()].copy_from_slice(instrument.symbol.as_bytes());
+        Some(SpotWalletObservation {
+            requested_at: self.requested_at,
+            received_at: self.received_at,
+            base: *self.balances.get(base)?,
+            quote: *self.balances.get(quote)?,
+            symbol,
+            symbol_len: instrument.symbol.len(),
+            base_len: base.len(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    fn instrument() -> Instrument {
+        Instrument::new(
+            "BTCUSDT",
+            crate::MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn precise_causal_age_and_missing_asset() {
+        let start = DateTime::from_timestamp(100, 0).unwrap();
+        let receipt = start + TimeDelta::seconds(1);
+        let snapshot = SpotWalletSnapshot::new(
+            start,
+            receipt,
+            [
+                (
+                    "BTC".into(),
+                    SpotWalletBalance {
+                        free: dec!(0),
+                        locked: dec!(2),
+                    },
+                ),
+                (
+                    "USDT".into(),
+                    SpotWalletBalance {
+                        free: dec!(10),
+                        locked: dec!(1),
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        let mut pair = instrument();
+        assert!(
+            snapshot
+                .observation(&pair, receipt - TimeDelta::nanoseconds(1))
+                .is_none()
+        );
+        let view = snapshot.observation(&pair, receipt).unwrap();
+        assert_eq!(view.base.free, Decimal::ZERO);
+        assert_eq!(view.quote.free, dec!(10));
+        assert!(view.matches_at(&pair, receipt));
+        let mut ambiguous = pair.clone();
+        ambiguous.base_currency = Some("BT".into());
+        ambiguous.quote_currency = Some("CUSDT".into());
+        assert!(!view.matches_at(&ambiguous, receipt));
+        assert!(
+            snapshot
+                .observation(&pair, start + SPOT_WALLET_MAX_AGE)
+                .is_some()
+        );
+        assert!(
+            snapshot
+                .observation(
+                    &pair,
+                    start + SPOT_WALLET_MAX_AGE + TimeDelta::nanoseconds(1)
+                )
+                .is_none()
+        );
+        pair.symbol = "ETHUSDT".into();
+        pair.base_currency = Some("ETH".into());
+        assert!(snapshot.observation(&pair, receipt).is_none());
+        pair.base_currency = Some("BTC".into());
+        assert!(wallet_pair(&pair).is_none());
+        pair.symbol = "BTCUSDT".into();
+        pair.asset_class = AssetClass::Perpetual;
+        assert!(wallet_pair(&pair).is_none());
+    }
+
+    #[test]
+    fn invalid_snapshot_refused_without_partial_amounts() {
+        let now = Utc::now();
+        let good = SpotWalletBalance {
+            free: dec!(1),
+            locked: dec!(0),
+        };
+        for entries in [
+            vec![],
+            vec![("BTC".into(), good), ("BTC".into(), good)],
+            vec![("btc".into(), good)],
+            vec![(
+                "BTC".into(),
+                SpotWalletBalance {
+                    free: dec!(-1),
+                    locked: dec!(0),
+                },
+            )],
+            vec![(
+                "BTC".into(),
+                SpotWalletBalance {
+                    free: Decimal::MAX,
+                    locked: dec!(1),
+                },
+            )],
+        ] {
+            assert!(SpotWalletSnapshot::new(now, now, entries).is_none());
+        }
+        assert!(
+            SpotWalletSnapshot::new(now, now - TimeDelta::nanoseconds(1), [("BTC".into(), good)])
+                .is_none()
+        );
+        assert!(
+            SpotWalletSnapshot::new(
+                now,
+                now + MAX_REQUEST_AGE + TimeDelta::nanoseconds(1),
+                [("BTC".into(), good)]
+            )
+            .is_none()
+        );
+    }
+}

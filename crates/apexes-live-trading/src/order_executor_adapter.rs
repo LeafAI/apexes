@@ -55,6 +55,30 @@ pub(crate) struct StopCheckpoint {
         std::sync::Mutex<Option<(crate::RecoverySelection, crate::OpeningRiskHandoff)>>,
 }
 
+struct WalletCache {
+    instruments: Vec<Instrument>,
+    snapshot: apexes_core::SpotWalletSnapshot,
+}
+
+impl WalletCache {
+    fn observation(
+        &self,
+        instrument: &Instrument,
+        decision: DateTime<Utc>,
+        wall_clock: DateTime<Utc>,
+    ) -> Option<apexes_core::SpotWalletObservation> {
+        if !self
+            .instruments
+            .iter()
+            .any(|selected| selected == instrument)
+        {
+            return None;
+        }
+        self.snapshot.observation(instrument, wall_clock)?;
+        self.snapshot.observation(instrument, decision)
+    }
+}
+
 /// Adapts `OrderManager` (live trading's real, asynchronous order
 /// submission/tracking backend) to `OrderExecutor`. Wraps the SAME
 /// `Arc<tokio::sync::Mutex<OrderManager>>` `run_live_trading` already
@@ -70,6 +94,8 @@ pub struct OrderManagerExecutor {
     /// Served when the lock is busy, so the trading loop never stalls behind a
     /// slow exchange query (see [`OrderManagerExecutor::open_orders`]).
     last_open_orders: std::sync::Mutex<HashMap<OrderId, Order>>,
+    spot_wallet: std::sync::RwLock<Option<WalletCache>>,
+    wallet_refresh: tokio::sync::Mutex<()>,
     live_costs: Arc<std::sync::RwLock<HashMap<String, CostObservation>>>,
     live_depth_books: std::sync::Mutex<HashMap<(Venue, String), LiveDepthBook>>,
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
@@ -145,11 +171,53 @@ impl OrderManagerExecutor {
             submission_gate,
             intent_scope: uuid::Uuid::new_v4(),
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
+            spot_wallet: std::sync::RwLock::new(None),
+            wallet_refresh: tokio::sync::Mutex::new(()),
             live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
             live_depth_books: std::sync::Mutex::new(HashMap::new()),
             stop_checkpoint: None,
             recovered_parent_callbacks: Vec::new(),
             recovered_last_intent: 0,
+        }
+    }
+
+    /// Refresh one bounded Spot-only account snapshot, independently of fee
+    /// refresh. Any failed refresh removes the old observation. No callback
+    /// waits for the network or obtains a manager lock to read the cache.
+    pub async fn refresh_spot_wallet(&self, instruments: &[Instrument]) -> bool {
+        let Ok(_refresh) = self.wallet_refresh.try_lock() else {
+            return false;
+        };
+        let request = tokio::time::timeout(Duration::from_secs(2), async {
+            self.order_manager
+                .lock()
+                .await
+                .spot_wallet_request(instruments)
+        })
+        .await
+        .ok()
+        .flatten();
+        let result = match request {
+            Some(request) => tokio::time::timeout(Duration::from_secs(5), request)
+                .await
+                .ok()
+                .and_then(Result::ok),
+            None => None,
+        };
+        if let Ok(mut cache) = self.spot_wallet.write() {
+            *cache = result
+                .filter(|snapshot| {
+                    instruments
+                        .iter()
+                        .any(|instrument| snapshot.observation(instrument, Utc::now()).is_some())
+                })
+                .map(|snapshot| WalletCache {
+                    instruments: instruments.to_vec(),
+                    snapshot,
+                });
+            cache.is_some()
+        } else {
+            false
         }
     }
 
@@ -264,6 +332,8 @@ impl OrderManagerExecutor {
             submission_gate,
             intent_scope: uuid::Uuid::new_v4(),
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
+            spot_wallet: std::sync::RwLock::new(None),
+            wallet_refresh: tokio::sync::Mutex::new(()),
             live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
             live_depth_books: std::sync::Mutex::new(HashMap::new()),
             stop_checkpoint: None,
@@ -493,6 +563,18 @@ impl OrderExecutor for OrderManagerExecutor {
     fn recovered_last_intent(&self) -> u64 {
         self.recovered_last_intent
     }
+    fn spot_wallet_observation(
+        &self,
+        instrument: &Instrument,
+        now: DateTime<Utc>,
+    ) -> Option<apexes_core::SpotWalletObservation> {
+        self.spot_wallet
+            .try_read()
+            .ok()?
+            .as_ref()?
+            .observation(instrument, now, Utc::now())
+    }
+
     fn cost_observation(&self, instrument: &Instrument) -> Option<CostObservation> {
         if instrument.venue != Venue::Binance || instrument.asset_class != AssetClass::Spot {
             return None;
@@ -1017,6 +1099,77 @@ mod tests {
             ask_size: dec!(3),
             timestamp,
         })
+    }
+
+    #[test]
+    fn wallet_cache_refuses_unselected_and_noncausal_observations() {
+        use apexes_core::{SpotWalletBalance, SpotWalletSnapshot};
+        let pair = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let at = Utc::now();
+        let snapshot = SpotWalletSnapshot::new(
+            at,
+            at,
+            [
+                (
+                    "BTC".into(),
+                    SpotWalletBalance {
+                        free: dec!(0),
+                        locked: dec!(2),
+                    },
+                ),
+                (
+                    "USDT".into(),
+                    SpotWalletBalance {
+                        free: dec!(100),
+                        locked: dec!(3),
+                    },
+                ),
+                (
+                    "ETH".into(),
+                    SpotWalletBalance {
+                        free: dec!(5),
+                        locked: dec!(0),
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        let cache = WalletCache {
+            instruments: vec![pair.clone()],
+            snapshot,
+        };
+        let view = cache.observation(&pair, at, at).unwrap();
+        assert_eq!(view.base.free, Decimal::ZERO);
+        assert_eq!(view.base.locked, dec!(2));
+        assert_eq!(view.quote.free, dec!(100));
+        assert!(
+            cache
+                .observation(&pair, at - chrono::TimeDelta::nanoseconds(1), at)
+                .is_none()
+        );
+        assert!(
+            cache
+                .observation(&pair, at, at + chrono::TimeDelta::seconds(31))
+                .is_none()
+        );
+        let mut other = pair.clone();
+        other.symbol = "ETHUSDT".into();
+        other.base_currency = Some("ETH".into());
+        assert!(cache.observation(&other, at, at).is_none());
+        other = pair.clone();
+        other.tick_size = dec!(0.02);
+        assert!(cache.observation(&other, at, at).is_none());
     }
 
     #[test]

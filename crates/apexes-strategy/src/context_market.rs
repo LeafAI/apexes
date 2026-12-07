@@ -48,6 +48,7 @@ pub struct InstrumentContext<'a> {
     historical_rules: Option<&'a HistoricalRuleContext>,
     margin_input_coverage: Option<crate::MarginInputCoverage>,
     observed_funding: Option<&'a crate::ObservedFundingContext>,
+    spot_wallet: Option<apexes_core::SpotWalletObservation>,
 }
 
 impl<'a> InstrumentContext<'a> {
@@ -69,6 +70,7 @@ impl<'a> InstrumentContext<'a> {
             historical_rules: None,
             margin_input_coverage: None,
             observed_funding: None,
+            spot_wallet: None,
             rules: rules.get(&instrument.symbol),
             rules_source: rules
                 .get(&instrument.symbol)
@@ -157,6 +159,21 @@ impl<'a> InstrumentContext<'a> {
 
     pub fn observed_funding(self) -> Option<&'a crate::ObservedFundingContext> {
         self.observed_funding
+    }
+
+    /// Attach an observation selected by the live executor for this exact
+    /// configured instrument. The snapshot itself must be causal and fresh.
+    pub fn with_spot_wallet(
+        mut self,
+        wallet: Option<apexes_core::SpotWalletObservation>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        self.spot_wallet = wallet.filter(|w| w.matches_at(self.instrument, now));
+        self
+    }
+
+    pub fn spot_wallet(self) -> Option<apexes_core::SpotWalletObservation> {
+        self.spot_wallet
     }
 
     pub fn matches(self, event: &MarketEvent) -> bool {
@@ -250,6 +267,7 @@ mod tests {
             historical_rules: None,
             margin_input_coverage: None,
             observed_funding: None,
+            spot_wallet: None,
         };
         let selected = base.with_historical_ioc_evidence(&evidence, start);
         assert_eq!(selected.historical_rules(), Some(&evidence));
