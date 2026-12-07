@@ -212,6 +212,12 @@ struct OrderJournalRow {
     parent_allocation_id: Option<Uuid>,
     ems_parent_id: Option<Uuid>,
     ems_dispatch_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    submission_refusal_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    submission_refusal_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    submission_refused_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -494,6 +500,14 @@ fn build_report(
             exception(
                 &mut report.exceptions,
                 "invalid_order_price",
+                Some(order.id),
+                None,
+            );
+        }
+        if !valid_submission_refusal(order) {
+            exception(
+                &mut report.exceptions,
+                "invalid_submission_refusal_evidence",
                 Some(order.id),
                 None,
             );
@@ -925,6 +939,125 @@ async fn read_restricted_snapshot(
     Ok(snapshot)
 }
 
+fn valid_submission_refusal(order: &OrderJournalRow) -> bool {
+    match (
+        order.submission_refusal_kind.as_deref(),
+        order.submission_refusal_sha256.as_deref(),
+        order.submission_refused_at,
+    ) {
+        (None, None, None) => true,
+        (Some(kind), digest, Some(at)) => {
+            order.status == "Rejected"
+                && order.submission_state == "Rejected"
+                && order.exchange_order_id.is_none()
+                && order.filled_quantity == Decimal::ZERO
+                && order.created_at <= at
+                && at <= order.updated_at
+                && match (kind, digest) {
+                    ("local_health_gate", None) => true,
+                    ("gateway_definite_rejection", Some(hash)) => {
+                        ConnectedDatabaseIdentity::from_sha256(hash.to_owned()).is_ok()
+                    }
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+/// Provenance for an order currently recorded as rejected. Legacy rows are
+/// explicitly unknown; the reason hash commits to gateway-returned text,
+/// not authenticated exchange bytes or an independently verified rejection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmissionRefusalEvidence {
+    pub order_id: Uuid,
+    pub instrument: WindowInstrumentSide,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub refusal_kind: Option<String>,
+    pub refused_at: Option<DateTime<Utc>>,
+    pub gateway_reason_sha256: Option<String>,
+}
+
+/// Complete schema-wide projection, never a history of every attempted
+/// submission or a statement that rejected orders reached the exchange.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmissionRefusalExport {
+    pub schema_version: u32,
+    pub scope: String,
+    pub report: ExecutionReportExport,
+    pub rejected_orders: Vec<SubmissionRefusalEvidence>,
+}
+
+pub async fn export_submission_refusals(
+    connection: &mut PgConnection,
+    expected: &ConnectedDatabaseIdentity,
+    expected_journal_sha256: &str,
+) -> Result<SubmissionRefusalExport, OmsError> {
+    ConnectedDatabaseIdentity::from_sha256(expected_journal_sha256.to_owned())?;
+    let snapshot = read_restricted_snapshot(connection, expected).await?;
+    build_submission_refusal_export(&snapshot, expected, expected_journal_sha256)
+}
+
+fn build_submission_refusal_export(
+    snapshot: &ExecutionSnapshot,
+    expected: &ConnectedDatabaseIdentity,
+    expected_journal_sha256: &str,
+) -> Result<SubmissionRefusalExport, OmsError> {
+    let full = snapshot.report()?;
+    if full.journal_sha256 != expected_journal_sha256 {
+        return Err(invalid("submission refusal journal differs from selection"));
+    }
+    if snapshot
+        .orders
+        .iter()
+        .any(|order| !valid_submission_refusal(order))
+    {
+        return Err(invalid("invalid retained submission refusal evidence"));
+    }
+    let mut rejected_orders: Vec<_> = snapshot
+        .orders
+        .iter()
+        .filter(|order| order.status == "Rejected")
+        .map(|order| SubmissionRefusalEvidence {
+            order_id: order.id,
+            instrument: WindowInstrumentSide {
+                venue: order.venue.clone(),
+                asset_class: order.asset_class.clone(),
+                symbol: order.symbol.clone(),
+                side: order.side.clone(),
+            },
+            created_at: order.created_at,
+            updated_at: order.updated_at,
+            refusal_kind: order.submission_refusal_kind.clone(),
+            refused_at: order.submission_refused_at,
+            gateway_reason_sha256: order.submission_refusal_sha256.clone(),
+        })
+        .collect();
+    rejected_orders.sort_unstable_by_key(|row| row.order_id);
+    if rejected_orders.len() as u64
+        != full
+            .order_status_counts
+            .get("Rejected")
+            .copied()
+            .unwrap_or(0)
+    {
+        return Err(invalid("submission refusal projection count mismatch"));
+    }
+    Ok(SubmissionRefusalExport {
+        schema_version: 1,
+        scope: "recorded_oms_rejected_orders_in_connected_schema".into(),
+        report: ExecutionReportExport {
+            schema_version: 1,
+            database_identity_sha256: expected.sha256().to_owned(),
+            report: ExecutionReportBody::Complete(full),
+        },
+        rejected_orders,
+    })
+}
+
 /// A retained fill and its joined order identity, not independently
 /// authenticated venue evidence. Native fee asset is optional only for zero fee.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1251,7 +1384,7 @@ async fn read_snapshot(tx: &mut Transaction<'_, Postgres>) -> Result<ExecutionSn
     }
     let text_bytes: i64 = sqlx::query_scalar(
             "SELECT
-                COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(asset_class)+octet_length(side)+octet_length(order_type)+COALESCE(octet_length(exchange_order_id),0)+octet_length(status)+octet_length(submission_state)+COALESCE(octet_length(margin_mode),0)+COALESCE(octet_length(reserved_spend_asset),0)+COALESCE(octet_length(reserved_receipt_asset),0)+COALESCE(octet_length(reserved_discount_asset),0)) FROM orders),0)
+                COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(asset_class)+octet_length(side)+octet_length(order_type)+COALESCE(octet_length(exchange_order_id),0)+octet_length(status)+octet_length(submission_state)+COALESCE(octet_length(margin_mode),0)+COALESCE(octet_length(reserved_spend_asset),0)+COALESCE(octet_length(reserved_receipt_asset),0)+COALESCE(octet_length(reserved_discount_asset),0)+COALESCE(octet_length(submission_refusal_kind),0)+COALESCE(octet_length(submission_refusal_sha256),0)) FROM orders),0)
               + COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(side)+octet_length(exchange_trade_id)+COALESCE(octet_length(fee_currency),0)) FROM fills),0)
               + COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(asset_class)+octet_length(side)+octet_length(order_type)+COALESCE(octet_length(margin_mode),0)+octet_length(violations::text)) FROM oms_pre_trade_risk_refusals),0)",
         )
@@ -1266,7 +1399,8 @@ async fn read_snapshot(tx: &mut Transaction<'_, Postgres>) -> Result<ExecutionSn
                     reserved_owned_quantity, reserved_reference_price, reserved_market_buy_cap,
                     reserved_commission_rate, reserved_commission_at,
                     reserved_discount_asset, reserved_discount_amount, reserved_discount_price,
-                    reserved_discount_at, parent_allocation_id, ems_parent_id, ems_dispatch_id
+                    reserved_discount_at, parent_allocation_id, ems_parent_id, ems_dispatch_id,
+                    submission_refusal_kind, submission_refusal_sha256, submission_refused_at
              FROM orders ORDER BY id",
     )
     .fetch_all(&mut **tx)
@@ -1341,6 +1475,9 @@ mod tests {
             parent_allocation_id: None,
             ems_parent_id: None,
             ems_dispatch_id: None,
+            submission_refusal_kind: None,
+            submission_refusal_sha256: None,
+            submission_refused_at: None,
         }
     }
 
@@ -1412,6 +1549,141 @@ mod tests {
         };
         let identity = ConnectedDatabaseIdentity::from_sha256("a".repeat(64)).unwrap();
         (snapshot, identity, window)
+    }
+
+    #[test]
+    fn submission_refusal_projection_keeps_legacy_unknown_and_binds_provenance() {
+        let (mut snapshot, identity, _) = trade_evidence_fixture();
+        snapshot.fills.clear();
+        snapshot.orders.clear();
+        for id in [Uuid::from_u128(3), Uuid::from_u128(1), Uuid::from_u128(2)] {
+            let mut row = order(id);
+            row.status = "Rejected".into();
+            row.submission_state = "Rejected".into();
+            row.exchange_order_id = None;
+            row.filled_quantity = Decimal::ZERO;
+            snapshot.orders.push(row);
+        }
+        snapshot.orders.sort_by_key(|row| row.id);
+        let original = snapshot.report().unwrap();
+        assert!(original.reconciled);
+        let legacy =
+            build_submission_refusal_export(&snapshot, &identity, &original.journal_sha256)
+                .unwrap();
+        assert_eq!(legacy.rejected_orders.len(), 3);
+        assert!(
+            legacy
+                .rejected_orders
+                .iter()
+                .all(|row| row.refusal_kind.is_none()
+                    && row.refused_at.is_none()
+                    && row.gateway_reason_sha256.is_none())
+        );
+        snapshot.orders[1].submission_refusal_kind = Some("local_health_gate".into());
+        snapshot.orders[1].submission_refused_at = Some(snapshot.orders[1].updated_at);
+        snapshot.orders[2].submission_refusal_kind = Some("gateway_definite_rejection".into());
+        snapshot.orders[2].submission_refused_at = Some(snapshot.orders[2].updated_at);
+        snapshot.orders[2].submission_refusal_sha256 = Some("a".repeat(64));
+        let current = snapshot.report().unwrap();
+        assert!(current.reconciled);
+        assert_ne!(original.journal_sha256, current.journal_sha256);
+        assert!(
+            build_submission_refusal_export(&snapshot, &identity, &original.journal_sha256)
+                .is_err()
+        );
+        let selected =
+            build_submission_refusal_export(&snapshot, &identity, &current.journal_sha256).unwrap();
+        assert_eq!(selected.rejected_orders[0].order_id, Uuid::from_u128(1));
+        assert_eq!(
+            selected.rejected_orders[1].refusal_kind.as_deref(),
+            Some("local_health_gate")
+        );
+        assert!(selected.rejected_orders[1].gateway_reason_sha256.is_none());
+        assert_eq!(
+            selected.rejected_orders[2].gateway_reason_sha256,
+            Some("a".repeat(64))
+        );
+        let roundtrip: SubmissionRefusalExport =
+            serde_json::from_slice(&serde_json::to_vec(&selected).unwrap()).unwrap();
+        assert_eq!(roundtrip, selected);
+    }
+
+    #[test]
+    fn submission_refusal_corruption_is_not_admitted() {
+        let (mut snapshot, identity, _) = trade_evidence_fixture();
+        snapshot.fills.clear();
+        let row = &mut snapshot.orders[0];
+        row.status = "Rejected".into();
+        row.submission_state = "Rejected".into();
+        row.filled_quantity = Decimal::ZERO;
+        row.exchange_order_id = None;
+        row.submission_refusal_kind = Some("gateway_definite_rejection".into());
+        row.submission_refused_at = Some(row.updated_at);
+        row.submission_refusal_sha256 = Some("a".repeat(64));
+        let baseline = row.clone();
+        assert!(valid_submission_refusal(&baseline));
+        for bad in [
+            {
+                let mut r = baseline.clone();
+                r.submission_refusal_sha256 = None;
+                r
+            },
+            {
+                let mut r = baseline.clone();
+                r.submission_refusal_sha256 = Some("BAD".into());
+                r
+            },
+            {
+                let mut r = baseline.clone();
+                r.submission_refusal_kind = None;
+                r
+            },
+            {
+                let mut r = baseline.clone();
+                r.submission_refusal_kind = Some("local_health_gate".into());
+                r
+            },
+            {
+                let mut r = baseline.clone();
+                r.submission_refused_at = None;
+                r
+            },
+            {
+                let mut r = baseline.clone();
+                r.submission_refused_at = Some(r.updated_at + chrono::Duration::seconds(1));
+                r
+            },
+            {
+                let mut r = baseline.clone();
+                r.exchange_order_id = Some("unknown".into());
+                r
+            },
+            {
+                let mut r = baseline.clone();
+                r.filled_quantity = Decimal::ONE;
+                r
+            },
+            {
+                let mut r = baseline.clone();
+                r.submission_state = "Submitting".into();
+                r
+            },
+        ] {
+            assert!(!valid_submission_refusal(&bad));
+            snapshot.orders[0] = bad;
+            let report = snapshot.report().unwrap();
+            assert!(!report.reconciled);
+            assert!(
+                report
+                    .exceptions
+                    .iter()
+                    .any(|e| e.code == "invalid_submission_refusal_evidence")
+            );
+            assert!(
+                build_submission_refusal_export(&snapshot, &identity, &report.journal_sha256)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

@@ -91,6 +91,12 @@ const FUTURES_REALIZED_PNL_STATEMENTS: &[&str] = &[
     "ALTER TABLE fills ADD CONSTRAINT fills_futures_realized_pnl_scope_check CHECK (futures_realized_pnl_usdt IS NULL OR (venue='Binance' AND fee_currency IS NOT DISTINCT FROM 'USDT'))",
 ];
 
+// Nullable provenance deliberately does not infer causes for legacy rows.
+const SUBMISSION_REFUSAL_STATEMENTS: &[&str] = &[
+    "ALTER TABLE orders ADD COLUMN submission_refusal_kind TEXT, ADD COLUMN submission_refusal_sha256 TEXT, ADD COLUMN submission_refused_at TIMESTAMPTZ",
+    "ALTER TABLE orders ADD CONSTRAINT orders_submission_refusal_evidence_check CHECK ((submission_refusal_kind IS NULL AND submission_refusal_sha256 IS NULL AND submission_refused_at IS NULL) OR (submission_refusal_kind IS NOT NULL AND submission_refused_at IS NOT NULL AND status='Rejected' AND submission_state='Rejected' AND exchange_order_id IS NULL AND filled_quantity=0 AND submission_refused_at >= created_at AND submission_refused_at <= updated_at AND ((submission_refusal_kind='local_health_gate' AND submission_refusal_sha256 IS NULL) OR (submission_refusal_kind='gateway_definite_rejection' AND submission_refusal_sha256 IS NOT NULL AND submission_refusal_sha256 ~ '^[0-9a-f]{64}$'))))",
+];
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -121,6 +127,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 6,
         name: "oms-futures-realized-pnl-evidence",
         statements: FUTURES_REALIZED_PNL_STATEMENTS,
+    },
+    Migration {
+        version: 7,
+        name: "oms-submission-refusal-provenance",
+        statements: SUBMISSION_REFUSAL_STATEMENTS,
     },
 ];
 
@@ -161,6 +172,7 @@ pub(crate) const REQUIRED_SEQUENCES: &[&str] =
 const REQUIRED_CONSTRAINTS: &[&str] = &[
     "fills_futures_realized_pnl_scope_check",
     "orders_reduce_only_scope_check",
+    "orders_submission_refusal_evidence_check",
     "orders_reserved_discount_fields_check",
     "spot_parent_allocations_discount_budget_check",
     "spot_parent_allocations_discount_evidence_check",
@@ -187,6 +199,9 @@ const REQUIRED_COLUMN_TYPES: &[(&str, &str, &str)] = &[
     ("orders", "id", "uuid"),
     ("orders", "quantity", "numeric"),
     ("orders", "reduce_only", "bool"),
+    ("orders", "submission_refusal_kind", "text"),
+    ("orders", "submission_refusal_sha256", "text"),
+    ("orders", "submission_refused_at", "timestamptz"),
     ("oms_pre_trade_risk_refusals", "reduce_only", "bool"),
     ("orders", "filled_quantity", "numeric"),
     ("orders", "submission_state", "text"),
@@ -227,6 +242,9 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("orders", "leverage"),
     ("orders", "margin_mode"),
     ("orders", "reduce_only"),
+    ("orders", "submission_refusal_kind"),
+    ("orders", "submission_refusal_sha256"),
+    ("orders", "submission_refused_at"),
     ("oms_pre_trade_risk_refusals", "reduce_only"),
     ("orders", "filled_quantity"),
     ("orders", "status"),
@@ -833,7 +851,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count, 6);
+        assert_eq!(count, 7);
         let order_type_check: String = sqlx::query_scalar(
             "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='oms_pre_trade_risk_refusals_order_type_check'",
         )
@@ -974,6 +992,53 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL"]
+    async fn version_six_upgrade_preserves_unknown_legacy_rejection() {
+        let (admin, pool, schema) = isolated_pools().await;
+        sqlx::query(OMS_SCHEMA_MIGRATIONS_TABLE_DDL)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for migration in &MIGRATIONS[..6] {
+            for statement in migration.statements {
+                sqlx::query(*statement).execute(&pool).await.unwrap();
+            }
+            sqlx::query(
+                "INSERT INTO oms_schema_migrations(version,name,checksum) VALUES($1,$2,$3)",
+            )
+            .bind(migration.version)
+            .bind(migration.name)
+            .bind(migration_checksum(migration).as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO orders(id,symbol,venue,asset_class,side,order_type,quantity,filled_quantity,status,created_at,updated_at,submission_state) VALUES($1,'BTCUSDT','Binance','Spot','Buy','Market',1,0,'Rejected',NOW(),NOW(),'Rejected')")
+            .bind(id).execute(&pool).await.unwrap();
+        assert!(verify_existing_schema(&pool).await.is_err());
+        apply_schema_migrations(&pool).await.unwrap();
+        verify_existing_schema(&pool).await.unwrap();
+        let row: (Option<String>, Option<String>, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as("SELECT submission_refusal_kind,submission_refusal_sha256,submission_refused_at FROM orders WHERE id=$1")
+                .bind(id).fetch_one(&pool).await.unwrap();
+        assert_eq!(row, (None, None, None));
+        for kind in ["local_health_gate", "gateway_definite_rejection", "unknown"] {
+            assert!(
+                sqlx::query("UPDATE orders SET submission_refusal_kind=$2 WHERE id=$1")
+                    .bind(id)
+                    .bind(kind)
+                    .execute(&pool)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(sqlx::query("UPDATE orders SET submission_refusal_kind='gateway_definite_rejection',submission_refused_at=updated_at,submission_refusal_sha256='invalid' WHERE id=$1")
+            .bind(id).execute(&pool).await.is_err());
+        drop_schema(&admin, pool, &schema).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
     async fn version_one_schema_upgrades_with_bounded_risk_refusal_evidence() {
         let (admin, pool, schema) = isolated_pools().await;
         sqlx::query(OMS_SCHEMA_MIGRATIONS_TABLE_DDL)
@@ -995,7 +1060,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7]);
         verify_schema_in_pool(&pool).await.unwrap();
         drop_schema(&admin, pool, &schema).await;
     }
@@ -1027,11 +1092,10 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        // The reduce-only constraint deliberately depends on quantity.
-        // Change another required numeric column to exercise the type
-        // verifier without first defeating that protective constraint.
+        // Quantity and filled_quantity are protected by admission constraints.
+        // Drift a required delivery sequence type without removing a constraint.
         sqlx::query(
-            "ALTER TABLE orders ALTER COLUMN filled_quantity TYPE TEXT USING filled_quantity::text",
+            "ALTER TABLE orders ALTER COLUMN terminal_delivery_seq TYPE NUMERIC USING terminal_delivery_seq::numeric",
         )
         .execute(&pool)
         .await
@@ -1049,7 +1113,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO oms_schema_migrations(version,name,checksum) VALUES(7,'future',decode(repeat('00',32),'hex'))",
+            "INSERT INTO oms_schema_migrations(version,name,checksum) VALUES(8,'future',decode(repeat('00',32),'hex'))",
         )
         .execute(&pool)
         .await

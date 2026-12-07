@@ -1969,7 +1969,14 @@ impl OrderManager {
             // No gateway call occurred: persist a definite local refusal.
             order.status = OrderStatus::Rejected;
             order.updated_at = Utc::now();
-            self.store.upsert_order(&order).await?;
+            if let Err(error) = self
+                .store
+                .record_definite_submission_refusal(&order, None)
+                .await
+            {
+                self.report_health_fault("definite local submission refusal persistence failed");
+                return Err(error);
+            }
             self.store.settle_parent_capital(order_id.0).await?;
             self.open_orders.remove(&order_id);
             self.spot_reservations.remove(&order_id);
@@ -2014,7 +2021,16 @@ impl OrderManager {
             GatewayOutcome::Rejected { reason } => {
                 order.status = OrderStatus::Rejected;
                 order.updated_at = Utc::now();
-                self.store.upsert_order(&order).await?;
+                if let Err(error) = self
+                    .store
+                    .record_definite_submission_refusal(&order, Some(&reason))
+                    .await
+                {
+                    self.report_health_fault(
+                        "definite gateway submission refusal persistence failed",
+                    );
+                    return Err(error);
+                }
                 self.store.settle_parent_capital(order_id.0).await?;
                 self.open_orders.remove(&order_id);
                 self.spot_reservations.remove(&order_id);

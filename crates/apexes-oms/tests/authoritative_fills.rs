@@ -1630,6 +1630,41 @@ async fn immediate_submission_refusal_is_not_reconciled_terminal_evidence() {
             .is_none()
     );
     assert!(manager.ready_terminal_batch().await.is_empty());
+    let (kind, digest, refused_at): (String, String, chrono::DateTime<Utc>) =
+        sqlx::query_as("SELECT submission_refusal_kind, submission_refusal_sha256, submission_refused_at FROM orders WHERE id=$1")
+            .bind(id).fetch_one(&pool).await.unwrap();
+    assert_eq!(kind, "gateway_definite_rejection");
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        digest,
+        format!(
+            "{:x}",
+            Sha256::digest(
+                b"apexes-gateway-submission-refusal-v1\0mock definite submission refusal"
+            )
+        )
+    );
+    let updated: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT updated_at FROM orders WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(refused_at, updated);
+    assert!(
+        sqlx::query("UPDATE orders SET status='New' WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    let reader = OrderStore::new(&fixture.url).await.unwrap();
+    let report = reader.post_trade_execution_report().await.unwrap();
+    assert!(report.reconciled);
+    assert_eq!(report.order_status_counts["Rejected"], 1);
+    assert!(manager.open_orders().is_empty());
+    drop(reader);
+
     drop(manager);
     pool.close().await;
     fixture.cleanup().await;
@@ -1784,5 +1819,48 @@ async fn managed_refusal_audit_write_failure_latches_health_without_submission()
     assert_eq!(report.pre_trade_risk_refusal_count, 0);
     drop(reader);
     drop(manager);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn definite_submission_refusal_write_failure_preserves_unresolved_guard() {
+    let fixture = Fixture::new().await;
+    let mut manager = fixture.manager().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {}.orders ADD CONSTRAINT test_refusal_write_failure CHECK (submission_refusal_kind IS NULL) NOT VALID", fixture.schema
+    ))).execute(&fixture.admin).await.unwrap();
+    fixture
+        .gateway
+        .program_next_submit_outcome(apexes_oms::GatewayOutcome::Rejected {
+            reason: "mock definite gateway refusal".into(),
+        });
+    assert!(matches!(
+        manager
+            .submit_order(intent(), &HashMap::new(), &HashMap::new())
+            .await,
+        Err(OmsError::QueryFailed { .. })
+    ));
+    assert!(fixture.health.blocks_submissions());
+    assert_eq!(manager.open_orders().len(), 1);
+    let pool = PgPool::connect(&fixture.url).await.unwrap();
+    let (state, status, kind): (String, String, Option<String>) =
+        sqlx::query_as("SELECT submission_state,status,submission_refusal_kind FROM orders")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "Submitting");
+    assert_eq!(status, "New");
+    assert!(kind.is_none());
+    assert!(
+        fixture
+            .gateway
+            .query_all_open_orders(AssetClass::Spot)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(manager);
+    pool.close().await;
     fixture.cleanup().await;
 }
