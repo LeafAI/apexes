@@ -1122,6 +1122,97 @@ fn terminal_reconciliation_requires_all_exact_independent_confirmations_before_e
 }
 
 #[test]
+fn finalization_actions_require_every_original_selection_and_separate_write_confirmation() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    for action in ["finalize-archived-flat", "inspect-finalized-archive"] {
+        let mut args = f.confirmed(action, &plan);
+        args.extend([
+            "--confirm-migration-db-sha256".into(),
+            plan["migration_database_sha256"].as_str().unwrap().into(),
+            "--confirm-epoch".into(),
+            "1".into(),
+            "--confirm-session-id".into(),
+            "1c5e0000-0000-4000-8000-000000000001".into(),
+            "--confirm-archive-sha256".into(),
+            "a".repeat(64),
+            "--confirm-archive-bytes".into(),
+            "4096".into(),
+            "--confirm-order-count".into(),
+            "2".into(),
+            "--confirm-fill-count".into(),
+            "2".into(),
+        ]);
+        if action == "finalize-archived-flat" {
+            args.extend([
+                "--confirm-inspection-sha256".into(),
+                "b".repeat(64),
+                "--confirm-history-selection-sha256".into(),
+                "c".repeat(64),
+                "--confirm-history-not-before-ms".into(),
+                "9000".into(),
+                "--confirm-dedicated-account".into(),
+                "exclusive-demo-account".into(),
+                "--confirm-finalization-write".into(),
+                "finalize-original-flat-only".into(),
+            ]);
+        }
+        for flag in args.iter().filter(|v| v.starts_with("--confirm-")) {
+            let mut missing = args.clone();
+            remove(&mut missing, flag);
+            f.parser_refuses(&missing);
+            let mut duplicate = args.clone();
+            let i = args.iter().position(|v| v == flag).unwrap();
+            duplicate.extend([flag.clone(), args[i + 1].clone()]);
+            f.parser_refuses(&duplicate);
+        }
+        for (flag, value) in [
+            ("--confirm-archive-bytes", "0"),
+            ("--confirm-order-count", "21"),
+            ("--confirm-fill-count", "1000"),
+        ] {
+            let mut wrong = args.clone();
+            change(&mut wrong, flag, value);
+            f.refuse(&wrong, &[], "explicit bounded archive digest");
+        }
+        let mut wrong = args.clone();
+        change(&mut wrong, "--confirm-migration-db-sha256", &"f".repeat(64));
+        f.refuse(&wrong, &[], "migration database confirmation differs");
+        let url = f.database();
+        f.refuse(
+            &args,
+            &[(RUNTIME, &url), (KEY, FAKE_KEY), (SECRET, FAKE_SECRET)],
+            "missing APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL",
+        );
+        let mut resume = args.clone();
+        resume.extend(["--resume".into(), "true".into()]);
+        f.parser_refuses(&resume);
+        if action == "finalize-archived-flat" {
+            for (flag, value) in [
+                ("--confirm-dedicated-account", "shared"),
+                ("--confirm-finalization-write", "release"),
+                ("--confirm-history-not-before-ms", "0"),
+            ] {
+                let mut wrong = args.clone();
+                change(&mut wrong, flag, value);
+                f.refuse(
+                    &wrong,
+                    &[],
+                    "exclusive-demo-account and finalize-original-flat-only",
+                );
+            }
+        } else {
+            let mut wrong = args.clone();
+            wrong.extend([
+                "--confirm-finalization-write".into(),
+                "finalize-original-flat-only".into(),
+            ]);
+            f.parser_refuses(&wrong);
+        }
+    }
+}
+
+#[test]
 fn local_archive_actions_require_separate_migration_identity_and_exact_confirmations() {
     let f = Fixture::new();
     let plan = f.plan();
