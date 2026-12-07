@@ -255,3 +255,41 @@ pub trait ExecutionGateway: Send + Sync {
     /// `exchange_trade_id`), not this method's.
     async fn query_fills_for_order(&self, order: &Order) -> Result<Vec<ExchangeFill>, String>;
 }
+
+#[cfg(test)]
+mod spot_discount_balance_tests {
+    use super::SpotDiscountBalance;
+    use chrono::Utc;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn discount_balance_requires_nonnegative_free_amount_and_positive_conversion() {
+        let valid = SpotDiscountBalance {
+            free: dec!(0),
+            quote_price: dec!(300),
+            observed_at: Utc::now(),
+        };
+        assert!(
+            valid.valid(),
+            "zero free balance is evidence, not a reservation guarantee"
+        );
+
+        let negative_free = SpotDiscountBalance {
+            free: dec!(-0.0001),
+            ..valid
+        };
+        assert!(!negative_free.valid());
+
+        let zero_price = SpotDiscountBalance {
+            quote_price: dec!(0),
+            ..valid
+        };
+        assert!(!zero_price.valid());
+
+        let negative_price = SpotDiscountBalance {
+            quote_price: dec!(-1),
+            ..valid
+        };
+        assert!(!negative_price.valid());
+    }
+}

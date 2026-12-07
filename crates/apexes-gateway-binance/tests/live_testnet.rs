@@ -543,3 +543,198 @@ async fn spot_fee_preflight_matches_testnet_order_test_without_creating_an_order
         "the test-only validation must not create, fill, or cancel an order"
     );
 }
+
+fn account_commission_component(
+    body: &serde_json::Value,
+    category: &str,
+    component: &str,
+) -> Decimal {
+    body[category][component]
+        .as_str()
+        .expect("account commission component")
+        .parse()
+        .expect("decimal account commission component")
+}
+
+fn expected_sell_discounted_rate(body: &serde_json::Value) -> Decimal {
+    let discount = body["discount"]["discount"]
+        .as_str()
+        .expect("enabled discount multiplier")
+        .parse::<Decimal>()
+        .expect("decimal discount multiplier");
+    ["maker", "taker"]
+        .into_iter()
+        .map(|role| {
+            let standard = account_commission_component(body, "standardCommission", role)
+                + account_commission_component(body, "standardCommission", "seller");
+            let special = account_commission_component(body, "specialCommission", role)
+                + account_commission_component(body, "specialCommission", "seller");
+            let tax = account_commission_component(body, "taxCommission", role)
+                + account_commission_component(body, "taxCommission", "seller");
+            standard * discount + special + tax
+        })
+        .max()
+        .expect("maker and taker commission roles")
+}
+
+#[tokio::test]
+#[ignore]
+async fn spot_limit_maker_sell_preflight_matches_testnet_order_test_without_creating_an_order() {
+    use apexes_core::binance_network::BinanceNetwork;
+
+    let config = testnet_config();
+    let gateway = BinanceExecutionGateway::for_network(
+        BinanceNetwork::Testnet,
+        config.api_key.clone(),
+        config.api_secret.clone(),
+    );
+    let rest = BinanceRestClient::new(config);
+    let quantity = dec!(0.001);
+    let price =
+        safe_maker_sell_price(BinanceNetwork::Testnet.endpoints().spot_rest, quantity).await;
+    let intent = OrderIntent {
+        reduce_only: false,
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        asset_class: AssetClass::Spot,
+        side: Side::Sell,
+        order_type: OrderType::LimitMaker,
+        quantity,
+        price: Some(price),
+        stop_price: None,
+        execution_algo: None,
+        routing: OrderRouting::Fixed,
+        leverage: None,
+        margin_mode: None,
+    };
+
+    // Warm the shared Testnet HTTP client before signed requests. This is a
+    // read-only qualification: the only POST below is /order/test, which
+    // validates the request but never submits it to the matching engine.
+    let warmup = gateway.last_prices(&["BTCUSDT".to_string()]).await;
+    assert!(warmup.contains_key("BTCUSDT"));
+    let open_before = gateway
+        .account_open_order_count()
+        .await
+        .expect("read open orders before maker sell qualification");
+    let preflight = gateway.spot_preflight(&intent).await;
+    let (commission_status, commission_body) = rest
+        .signed_request(
+            "GET",
+            ApiFamily::Spot,
+            "/api/v3/account/commission",
+            "symbol=BTCUSDT",
+        )
+        .await
+        .expect("read authenticated Testnet Spot commission schedule");
+    assert!(
+        commission_status.is_success(),
+        "commission query returned {commission_status}"
+    );
+    let account_commission: serde_json::Value =
+        serde_json::from_str(&commission_body).expect("valid account commission JSON");
+
+    let evidence = match preflight {
+        Ok(evidence) => evidence,
+        Err(reason)
+            if reason.contains("invalid discount asset for enabled discount")
+                && reason.contains("account=true, symbol=true") =>
+        {
+            // Some Testnet accounts expose discount eligibility without a
+            // usable asset. Refusal is the expected safe result; do not infer
+            // an asset or fall back to an unverified third-token reservation.
+            let open_after = gateway
+                .account_open_order_count()
+                .await
+                .expect("read open orders after refused maker sell preflight");
+            assert_eq!(open_before, open_after);
+            return;
+        }
+        Err(reason) => panic!("unexpected managed LIMIT_MAKER sell refusal: {reason}"),
+    };
+
+    assert_eq!(evidence.base, "BTC");
+    assert_eq!(evidence.quote, "USDT");
+    assert_eq!(evidence.quantity, quantity);
+    assert_eq!(evidence.price, Some(price));
+    assert_eq!(evidence.reference_price, price);
+    assert_eq!(evidence.market_buy_cap, None);
+
+    let discount = &account_commission["discount"];
+    let discount_enabled =
+        discount["enabledForAccount"] == true && discount["enabledForSymbol"] == true;
+    if discount_enabled {
+        let asset = discount["discountAsset"]
+            .as_str()
+            .expect("enabled discount asset");
+        assert_eq!(evidence.commission.discount_asset.as_deref(), Some(asset));
+        assert_eq!(
+            evidence.commission.discounted_rate,
+            expected_sell_discounted_rate(&account_commission),
+            "the discount multiplier applies to standard commission only"
+        );
+        if asset != evidence.base && asset != evidence.quote {
+            let balance = evidence
+                .discount_balance
+                .expect("third-asset fee evidence includes free balance and quote conversion");
+            assert!(balance.valid());
+            let age = Utc::now() - balance.observed_at;
+            assert!(
+                age >= chrono::TimeDelta::zero() && age <= chrono::TimeDelta::seconds(5),
+                "third-asset quote conversion must be fresh, got age {age}"
+            );
+        } else {
+            assert!(evidence.discount_balance.is_none());
+        }
+    } else {
+        assert!(evidence.commission.discount_asset.is_none());
+        assert!(evidence.discount_balance.is_none());
+        assert_eq!(
+            evidence.commission.discounted_rate,
+            evidence.commission.rate
+        );
+    }
+
+    let params = format!(
+        "symbol=BTCUSDT&side=SELL&type=LIMIT_MAKER&quantity={}&price={}&newClientOrderId={}&computeCommissionRates=true",
+        quantity.normalize(),
+        price.normalize(),
+        Uuid::new_v4(),
+    );
+    let (status, order_test_body) = rest
+        .signed_request("POST", ApiFamily::Spot, "/api/v3/order/test", &params)
+        .await
+        .expect("validate exact post-only sell through Testnet order-test");
+    assert!(
+        status.is_success(),
+        "LIMIT_MAKER order-test returned {status}: {order_test_body}"
+    );
+    let order_test: serde_json::Value =
+        serde_json::from_str(&order_test_body).expect("valid order-test commission JSON");
+    for (account_key, order_key) in [
+        ("standardCommission", "standardCommissionForOrder"),
+        ("specialCommission", "specialCommissionForOrder"),
+        ("taxCommission", "taxCommissionForOrder"),
+    ] {
+        for role in ["maker", "taker"] {
+            let account_rate = account_commission_component(&account_commission, account_key, role)
+                + account_commission_component(&account_commission, account_key, "seller");
+            let order_rate = order_test[order_key][role]
+                .as_str()
+                .expect("order-test commission role")
+                .parse::<Decimal>()
+                .expect("decimal order-test commission");
+            assert_eq!(account_rate, order_rate, "{account_key}.{role}");
+        }
+    }
+    assert_eq!(account_commission["discount"], order_test["discount"]);
+
+    let open_after = gateway
+        .account_open_order_count()
+        .await
+        .expect("read open orders after maker sell qualification");
+    assert_eq!(
+        open_before, open_after,
+        "order-test must not create, fill, or cancel an exchange order"
+    );
+}
