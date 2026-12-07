@@ -56,6 +56,8 @@ docker run --rm --network none --entrypoint /bin/promtool \
 docker run --rm --network none --entrypoint /bin/promtool \
     -v "$root:/repo:ro" "$image" test rules /repo/deploy/monitoring/prometheus/alerts.test.yml
 docker run --rm --network none --entrypoint /bin/promtool \
+    -v "$root:/repo:ro" "$image" test rules /repo/deploy/monitoring/prometheus/session-ledger.test.yml
+docker run --rm --network none --entrypoint /bin/promtool \
     -v "$root:/repo:ro" "$image" test rules /repo/deploy/monitoring/wall/rules.test.yml
 
 # Run the exact image's Prometheus executable on the CI host against an

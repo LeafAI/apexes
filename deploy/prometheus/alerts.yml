@@ -200,3 +200,95 @@ groups:
         labels: { severity: page }
         annotations:
           summary: "Apexes gateway scrape succeeds but feed health telemetry is missing or stale"
+
+  # Session lifecycle counters are a single exporter snapshot. Compare only
+  # known labels from the same successful scrape; never turn missing series
+  # into a healthy zero or compare partial inventories across scrape times.
+  - name: apexes-gateway-session-ledger
+    rules:
+      - record: apexes_gateway:session_ledger_ready
+        expr: |
+          (count by(job,instance,mode) (
+            apexes_gateway_sessions_started_total{job="apexes-gateway",mode=~"live|replay_requested"}
+            and (timestamp(apexes_gateway_sessions_started_total{job="apexes-gateway",mode=~"live|replay_requested"})
+              == on(job,instance) group_left timestamp(up{job="apexes-gateway"}))
+          ) == 1)
+          and on(job,instance,mode)
+          (count by(job,instance,mode) (
+            apexes_gateway_sessions_active{job="apexes-gateway",mode=~"live|replay_requested"}
+            and (timestamp(apexes_gateway_sessions_active{job="apexes-gateway",mode=~"live|replay_requested"})
+              == on(job,instance) group_left timestamp(up{job="apexes-gateway"}))
+          ) == 1)
+          and on(job,instance,mode)
+          (count by(job,instance,mode) (
+            count by(job,instance,mode,reason) (
+              apexes_gateway_sessions_ended_total{job="apexes-gateway",mode=~"live|replay_requested",reason=~"peer_close|peer_eof|receive_failed|send_failed|serialization_failed|replay_unavailable|replay_failed|lagged|source_closed|handler_dropped"}
+              and (timestamp(apexes_gateway_sessions_ended_total{job="apexes-gateway",mode=~"live|replay_requested",reason=~"peer_close|peer_eof|receive_failed|send_failed|serialization_failed|replay_unavailable|replay_failed|lagged|source_closed|handler_dropped"})
+                == on(job,instance) group_left timestamp(up{job="apexes-gateway"}))
+            ) == 1
+          ) == 10)
+          and on(job,instance,mode)
+          (count by(job,instance,mode) (
+            apexes_gateway_session_duration_seconds_count{job="apexes-gateway",mode=~"live|replay_requested"}
+            and (timestamp(apexes_gateway_session_duration_seconds_count{job="apexes-gateway",mode=~"live|replay_requested"})
+              == on(job,instance) group_left timestamp(up{job="apexes-gateway"}))
+          ) == 1)
+          and on(job,instance,mode)
+          (count by(job,instance,mode) (
+            apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",mode=~"live|replay_requested",le="+Inf"}
+            and (timestamp(apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",mode=~"live|replay_requested",le="+Inf"})
+              == on(job,instance) group_left timestamp(up{job="apexes-gateway"}))
+          ) == 1)
+          and on(job,instance) (up{job="apexes-gateway"} == 1)
+          and on(job,instance) (time() - timestamp(up{job="apexes-gateway"}) <= 45)
+
+      - alert: ApexesGatewaySessionLedgerMissing
+        expr: |
+          ((up{job="apexes-gateway"} == 1)
+            and (time() - timestamp(up{job="apexes-gateway"}) <= 45))
+          unless on(job,instance)
+          (count by(job,instance) (
+            apexes_gateway:session_ledger_ready
+            and (time() - timestamp(apexes_gateway:session_ledger_ready) == 0)
+          ) == 2)
+        for: 1m
+        labels: { severity: warn }
+        annotations:
+          summary: "Apexes gateway session accounting telemetry is incomplete"
+          description: "A successful scrape lacks the expected current accounting series for both request modes; check exporter version and metric filtering."
+
+      - alert: ApexesGatewaySessionLedgerInconsistent
+        expr: |
+          (
+            (sum by(job,instance,mode) (apexes_gateway_sessions_started_total{job="apexes-gateway",mode=~"live|replay_requested"})
+              !=
+              (sum by(job,instance,mode) (apexes_gateway_sessions_active{job="apexes-gateway",mode=~"live|replay_requested"})
+                + sum by(job,instance,mode) (apexes_gateway_sessions_ended_total{job="apexes-gateway",mode=~"live|replay_requested",reason=~"peer_close|peer_eof|receive_failed|send_failed|serialization_failed|replay_unavailable|replay_failed|lagged|source_closed|handler_dropped"})))
+            or
+            (sum by(job,instance,mode) (apexes_gateway_session_duration_seconds_count{job="apexes-gateway",mode=~"live|replay_requested"})
+              != sum by(job,instance,mode) (apexes_gateway_sessions_ended_total{job="apexes-gateway",mode=~"live|replay_requested",reason=~"peer_close|peer_eof|receive_failed|send_failed|serialization_failed|replay_unavailable|replay_failed|lagged|source_closed|handler_dropped"}))
+            or
+            (sum by(job,instance,mode) (apexes_gateway_session_duration_seconds_bucket{job="apexes-gateway",mode=~"live|replay_requested",le="+Inf"})
+              != sum by(job,instance,mode) (apexes_gateway_session_duration_seconds_count{job="apexes-gateway",mode=~"live|replay_requested"}))
+          )
+          and on(job,instance,mode)
+          (apexes_gateway:session_ledger_ready
+            and (time() - timestamp(apexes_gateway:session_ledger_ready) == 0))
+        for: 1m
+        labels: { severity: warn }
+        annotations:
+          summary: "Apexes gateway session accounting does not reconcile"
+          description: "Current same-mode counts disagree; investigate metrics integrity before drawing session lifecycle conclusions."
+
+      - alert: ApexesGatewaySessionAbnormalTermination
+        expr: |
+          (increase(apexes_gateway_sessions_ended_total{job="apexes-gateway",mode=~"live|replay_requested",reason=~"serialization_failed|replay_failed|source_closed|handler_dropped"}[5m]) > 0)
+          and (timestamp(apexes_gateway_sessions_ended_total{job="apexes-gateway",mode=~"live|replay_requested",reason=~"serialization_failed|replay_failed|source_closed|handler_dropped"})
+            == on(job,instance) group_left timestamp(up{job="apexes-gateway"}))
+          and on(job,instance) (up{job="apexes-gateway"} == 1)
+          and on(job,instance) (time() - timestamp(up{job="apexes-gateway"}) <= 45)
+        for: 0m
+        labels: { severity: warn }
+        annotations:
+          summary: "Apexes gateway recorded an abnormal session termination"
+          description: "Inspect the selected request mode and reason; a termination count is not proof of an exchange outage or audit failure."
