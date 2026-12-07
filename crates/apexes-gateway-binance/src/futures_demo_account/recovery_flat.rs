@@ -222,6 +222,146 @@ impl BinanceFuturesDemoAccount {
     }
 }
 
+use apexes_oms::futures_demo_ownership::recovery::archive::{
+    ArchiveCandidate,
+    finalize::{FinalizationError, FinalizationLock, FinalizationReceipt, FreshFlatFinalization},
+};
+
+/// Independent native caller selection. The bounded history audit cannot
+/// establish exclusive account use; this must be separately confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatFinalizationSelection {
+    pub archive_sha256: String,
+    pub previous_history_end_ms: i64,
+    pub dedicated_account_confirmed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FlatFinalizationError {
+    #[error("independent archive, chronology or dedicated-account selection differs")]
+    Selection,
+    #[error("fresh bounded flat recovery audit refused: {0}")]
+    Audit(#[from] FlatRecoveryError),
+    #[error("fresh final settled account or durable marker changed")]
+    Changed,
+    #[error("local archive finalization refused or uncertain: {0}")]
+    Commit(#[from] FinalizationError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatFinalizationReceipt {
+    pub fresh_audit: FlatRecoveryReport,
+    pub finalization: FinalizationReceipt,
+}
+
+fn admit_finalization_selection(
+    archive: &ArchiveCandidate,
+    selection: &FlatFinalizationSelection,
+) -> Result<(), FlatFinalizationError> {
+    if !selection.dedicated_account_confirmed
+        || selection.archive_sha256 != archive.snapshot_sha256
+        || selection.previous_history_end_ms <= 0
+    {
+        return Err(FlatFinalizationError::Selection);
+    }
+    Ok(())
+}
+
+fn fresh_finalization_projection(
+    local: &RecoveryEvidence,
+    archive: &ArchiveCandidate,
+    selection: &FlatFinalizationSelection,
+    report: &FlatRecoveryReport,
+    final_account: &DemoSettledAccount,
+    observed_at_ms: i64,
+) -> Result<FreshFlatFinalization, FlatFinalizationError> {
+    admit_finalization_selection(archive, selection)?;
+    admit_pair(local, &report.first, &report.repeat)?;
+    if report.first.income.income.first_end_ms <= selection.previous_history_end_ms {
+        return Err(FlatFinalizationError::Selection);
+    }
+    let projection = &report.repeat.income.known.projection;
+    if !flat_wallet(final_account, report.final_account.wallet_usdt)
+        || final_account != &report.final_account
+        || final_account != &report.repeat.income.known.observed_account
+        || archive.epoch != local.epoch
+        || Some(archive.session_id) != local.session_id
+        || archive.order_count != local.orders.len()
+        || archive.fill_count != local.orders.iter().map(|o| o.fills.len()).sum::<usize>()
+    {
+        return Err(FlatFinalizationError::Changed);
+    }
+    Ok(FreshFlatFinalization {
+        epoch: archive.epoch,
+        session_id: archive.session_id,
+        archive_sha256: archive.snapshot_sha256.clone(),
+        order_count: archive.order_count,
+        fill_count: archive.fill_count,
+        realized_pnl_usdt: projection.realized_pnl_usdt,
+        fees_usdt: projection.fees_usdt,
+        wallet_usdt: final_account.wallet_usdt,
+        available_usdt: final_account.available_usdt,
+        position_quantity: final_account.position_quantity,
+        isolated_wallet: final_account.isolated_wallet,
+        first_history_end_ms: report.first.second_end_ms,
+        repeat_income_first_end_ms: report.repeat.income.income.first_end_ms,
+        repeat_history_end_ms: report.repeat.second_end_ms,
+        final_account_observed_at_ms: observed_at_ms,
+        dedicated_account_confirmed: selection.dedicated_account_confirmed,
+    })
+}
+
+impl BinanceFuturesDemoAccount {
+    /// Explicit native finalization, not wired to an operator action. The
+    /// trusted caller must independently compare the fresh stable history
+    /// with its selected prior receipt through verify_fresh. This is not a
+    /// claim of account-wide historical conditional-order completeness.
+    /// Never use a previously captured receipt as the authenticated proof.
+    pub async fn finalize_archived_flat(
+        &self,
+        policy: &DemoStartupPolicy,
+        configuration_sha256: &str,
+        mut lock: FinalizationLock,
+        selection: &FlatFinalizationSelection,
+        verify_fresh: impl FnOnce(&FlatRecoveryReport) -> bool,
+    ) -> Result<FlatFinalizationReceipt, FlatFinalizationError> {
+        let archive = lock.selected_archive().clone();
+        admit_finalization_selection(&archive, selection)?;
+        let fresh = self
+            .audit_unresolved_flat(policy, configuration_sha256, lock.audit_guard())
+            .await?;
+        if fresh.first.income.income.first_end_ms <= selection.previous_history_end_ms
+            || !verify_fresh(&fresh)
+        {
+            return Err(FlatFinalizationError::Selection);
+        }
+        // Bound the final account age from the start of this extra sample,
+        // not the end of a possibly slow network request.
+        let observed_at_ms = chrono::Utc::now().timestamp_millis();
+        let (account, _, _) = self
+            .recovery_sample(policy, Decimal::ZERO)
+            .await
+            .map_err(|e| FlatFinalizationError::Audit(FlatRecoveryError::Settled(e)))?;
+        let proof = fresh_finalization_projection(
+            lock.audit_guard().evidence(),
+            &archive,
+            selection,
+            &fresh,
+            &account,
+            observed_at_ms,
+        )?;
+        lock.audit_guard()
+            .verify_unchanged()
+            .await
+            .map_err(|_| FlatFinalizationError::Changed)?;
+        let finalization = lock.commit_after_authenticated_flat_audit(&proof).await?;
+        Ok(FlatFinalizationReceipt {
+            fresh_audit: fresh,
+            finalization,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -458,6 +598,63 @@ mod tests {
         assert_eq!(
             admit_pair(&local, &first, &repeat),
             Err(FlatRecoveryError::Changed)
+        );
+    }
+
+    #[test]
+    fn finalization_projection_requires_original_archive_and_new_history() {
+        let (local, first, repeat) = fixture();
+        let account = repeat.income.known.observed_account.clone();
+        let archive = ArchiveCandidate {
+            owner_sha256: "a".repeat(64),
+            migration_database_sha256: "b".repeat(64),
+            epoch: local.epoch,
+            session_id: local.session_id.unwrap(),
+            snapshot_sha256: "c".repeat(64),
+            snapshot_bytes: 2048,
+            order_count: 0,
+            fill_count: 0,
+        };
+        let mut selection = FlatFinalizationSelection {
+            archive_sha256: archive.snapshot_sha256.clone(),
+            previous_history_end_ms: 1500,
+            dedicated_account_confirmed: true,
+        };
+        let report = FlatRecoveryReport {
+            first,
+            repeat,
+            final_account: account.clone(),
+        };
+        let proof =
+            fresh_finalization_projection(&local, &archive, &selection, &report, &account, 10000)
+                .unwrap();
+        assert_eq!(proof.archive_sha256, archive.snapshot_sha256);
+        assert_eq!(proof.wallet_usdt, Decimal::from(250));
+        assert_eq!(proof.first_history_end_ms, 5000);
+        assert_eq!(proof.repeat_history_end_ms, 9000);
+        selection.previous_history_end_ms = 2000;
+        assert_eq!(
+            fresh_finalization_projection(&local, &archive, &selection, &report, &account, 10000),
+            Err(FlatFinalizationError::Selection)
+        );
+        selection.previous_history_end_ms = 1500;
+        selection.dedicated_account_confirmed = false;
+        assert_eq!(
+            admit_finalization_selection(&archive, &selection),
+            Err(FlatFinalizationError::Selection)
+        );
+        selection.dedicated_account_confirmed = true;
+        selection.archive_sha256 = "f".repeat(64);
+        assert_eq!(
+            admit_finalization_selection(&archive, &selection),
+            Err(FlatFinalizationError::Selection)
+        );
+        selection.archive_sha256 = archive.snapshot_sha256.clone();
+        let mut changed = account;
+        changed.available_usdt -= Decimal::ONE;
+        assert_eq!(
+            fresh_finalization_projection(&local, &archive, &selection, &report, &changed, 10000),
+            Err(FlatFinalizationError::Changed)
         );
     }
 }

@@ -4,6 +4,8 @@
 //! live journal or marker, nor establishes authenticated exchange flatness.
 use super::*;
 
+pub mod finalize;
+
 pub(in crate::futures_demo_ownership) const TABLE: &str = "futures_demo_recovery_archive";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(30);

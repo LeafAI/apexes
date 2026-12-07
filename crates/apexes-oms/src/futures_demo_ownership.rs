@@ -3145,4 +3145,341 @@ mod tests {
         assert_eq!(f.row().await.phase, "execution_unresolved");
         f.cleanup().await;
     }
+
+    fn finalization_projection(
+        local: &recovery::RecoveryEvidence,
+        candidate: &recovery::archive::ArchiveCandidate,
+    ) -> recovery::archive::finalize::FreshFlatFinalization {
+        let now = chrono::Utc::now().timestamp_millis();
+        let wallet = local.startup_baseline.as_ref().unwrap().wallet_usdt + local.realized_pnl_usdt
+            - local.fees_usdt;
+        recovery::archive::finalize::FreshFlatFinalization {
+            epoch: candidate.epoch,
+            session_id: candidate.session_id,
+            archive_sha256: candidate.snapshot_sha256.clone(),
+            order_count: candidate.order_count,
+            fill_count: candidate.fill_count,
+            realized_pnl_usdt: local.realized_pnl_usdt,
+            fees_usdt: local.fees_usdt,
+            wallet_usdt: wallet,
+            available_usdt: wallet,
+            position_quantity: Decimal::ZERO,
+            isolated_wallet: Decimal::ZERO,
+            first_history_end_ms: now,
+            repeat_income_first_end_ms: now + 1,
+            repeat_history_end_ms: now + 2,
+            final_account_observed_at_ms: now + 2,
+            dedicated_account_confirmed: true,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn finalization_preserves_archive_and_sequences_and_allows_next_explicit_claim() {
+        use apexes_core::{OrderStatus, Side};
+        use recovery::archive::{
+            finalize::{FinalizationLock, inspect_finalized_archive},
+            preserve_local_archive,
+        };
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(250),
+                Decimal::from(250),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        let open = pending_order(Side::Buy, false, 2);
+        lease.prepare_oms_order(&open).await.unwrap();
+        let evidence = lease
+            .read_oms_order_evidence(open.id)
+            .await
+            .unwrap()
+            .unwrap();
+        lease
+            .commit_oms_execution(
+                &evidence,
+                &execution_batch(&open, 41, OrderStatus::Filled, 2, &[(1, 2, 0)]),
+            )
+            .await
+            .unwrap();
+        let mut close = pending_order(Side::Sell, true, 2);
+        close.created_at += chrono::Duration::seconds(2);
+        close.updated_at = close.created_at;
+        lease.prepare_oms_order(&close).await.unwrap();
+        let evidence = lease
+            .read_oms_order_evidence(close.id)
+            .await
+            .unwrap()
+            .unwrap();
+        lease
+            .commit_oms_execution(
+                &evidence,
+                &execution_batch(&close, 42, OrderStatus::Filled, 2, &[(2, 2, 3)]),
+            )
+            .await
+            .unwrap();
+        drop(lease);
+        let candidate = archive_candidate(&f, epoch, session)
+            .await
+            .unwrap()
+            .candidate;
+        preserve_local_archive(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            &candidate,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            inspect_finalized_archive(
+                &f.migration_url,
+                &f.migration_identity,
+                &f.owner,
+                &candidate
+            )
+            .await,
+            Err(Error::Recovery)
+        );
+        let mut lock = FinalizationLock::acquire(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            &candidate,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(f.claim_writer().await, Err(Error::Busy)));
+        let proof = finalization_projection(lock.audit_guard().evidence(), &candidate);
+        let receipt = lock
+            .commit_after_authenticated_flat_audit(&proof)
+            .await
+            .unwrap();
+        assert_eq!(receipt.removed_orders, 2);
+        assert_eq!(receipt.removed_fills, 2);
+        assert!(receipt.delivery_sequences_unchanged);
+        assert!(!receipt.evidence.resume_authorized);
+        assert_eq!(receipt.evidence.idle_epoch, epoch);
+        assert_eq!(
+            receipt.evidence,
+            inspect_finalized_archive(
+                &f.migration_url,
+                &f.migration_identity,
+                &f.owner,
+                &candidate
+            )
+            .await
+            .unwrap()
+        );
+        let marker = f.row().await;
+        assert_eq!(marker.phase, "idle");
+        assert_eq!(marker.epoch, epoch);
+        assert_eq!(marker.session_id, None);
+        assert_eq!(
+            preflight_futures_demo_runtime(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await
+                .unwrap()
+                .observed_idle_epoch,
+            epoch
+        );
+        assert!(matches!(
+            FinalizationLock::acquire(
+                &f.migration_url,
+                &f.migration_identity,
+                &f.owner,
+                &candidate
+            )
+            .await,
+            Err(Error::Recovery)
+        ));
+        // A new lease is a separate explicit operation. Old archive cannot
+        // masquerade as readback for a replacement epoch.
+        let next = f.claim_writer().await.unwrap();
+        assert_eq!(next.epoch(), epoch + 1);
+        assert!(matches!(
+            inspect_finalized_archive(
+                &f.migration_url,
+                &f.migration_identity,
+                &f.owner,
+                &candidate
+            )
+            .await,
+            Err(Error::Busy)
+        ));
+        drop(next);
+        assert_eq!(
+            inspect_finalized_archive(
+                &f.migration_url,
+                &f.migration_identity,
+                &f.owner,
+                &candidate
+            )
+            .await,
+            Err(Error::Recovery)
+        );
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn finalization_refuses_stale_projection_and_preserves_original_owner() {
+        use recovery::archive::{
+            finalize::{FinalizationError, FinalizationLock},
+            preserve_local_archive,
+        };
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(250),
+                Decimal::from(250),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        drop(lease);
+        let original = f.row().await;
+        let candidate = archive_candidate(&f, epoch, session)
+            .await
+            .unwrap()
+            .candidate;
+        preserve_local_archive(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            &candidate,
+        )
+        .await
+        .unwrap();
+        for change in 0..13 {
+            let mut lock = FinalizationLock::acquire(
+                &f.migration_url,
+                &f.migration_identity,
+                &f.owner,
+                &candidate,
+            )
+            .await
+            .unwrap();
+            let mut proof = finalization_projection(lock.audit_guard().evidence(), &candidate);
+            match change {
+                0 => proof.dedicated_account_confirmed = false,
+                1 => proof.epoch += 1,
+                2 => proof.session_id = Uuid::new_v4(),
+                3 => proof.archive_sha256 = "f".repeat(64),
+                4 => proof.wallet_usdt += Decimal::ONE,
+                5 => proof.available_usdt -= Decimal::ONE,
+                6 => proof.position_quantity = Decimal::ONE,
+                7 => proof.isolated_wallet = Decimal::ONE,
+                8 => proof.repeat_income_first_end_ms = proof.first_history_end_ms,
+                9 => proof.final_account_observed_at_ms -= 60_000,
+                10 => proof.final_account_observed_at_ms += 60_000,
+                11 => proof.fill_count += 1,
+                12 => proof.fees_usdt = Decimal::ONE,
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                lock.commit_after_authenticated_flat_audit(&proof).await,
+                Err(FinalizationError::Refused(Error::Recovery))
+            );
+            assert_eq!(f.row().await, original);
+            assert!(
+                archive_candidate(&f, epoch, session)
+                    .await
+                    .unwrap()
+                    .local_archive_readback_verified
+            );
+        }
+        assert!(matches!(f.claim_writer().await, Err(Error::Recovery)));
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn finalization_refuses_cross_schema_delete_cascade_and_archive_drift() {
+        use recovery::archive::{
+            finalize::{FinalizationError, FinalizationLock},
+            preserve_local_archive,
+        };
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(250),
+                Decimal::from(250),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        drop(lease);
+        let candidate = archive_candidate(&f, epoch, session)
+            .await
+            .unwrap()
+            .candidate;
+        preserve_local_archive(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            &candidate,
+        )
+        .await
+        .unwrap();
+        let before = f.row().await;
+        let foreign = format!("external_{}", Uuid::new_v4().simple());
+        f.exec(format!("CREATE SCHEMA {foreign}")).await;
+        f.exec(format!(
+            "CREATE TABLE {foreign}.dependency(id uuid REFERENCES {}.orders(id) ON DELETE CASCADE)",
+            f.schema
+        ))
+        .await;
+        let mut lock = FinalizationLock::acquire(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            &candidate,
+        )
+        .await
+        .unwrap();
+        let proof = finalization_projection(lock.audit_guard().evidence(), &candidate);
+        assert_eq!(
+            lock.commit_after_authenticated_flat_audit(&proof).await,
+            Err(FinalizationError::Refused(Error::Schema))
+        );
+        assert_eq!(f.row().await, before);
+        f.exec(format!("DROP SCHEMA {foreign} CASCADE")).await;
+        let mut lock = FinalizationLock::acquire(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            &candidate,
+        )
+        .await
+        .unwrap();
+        let proof = finalization_projection(lock.audit_guard().evidence(), &candidate);
+        f.exec(format!(
+            "UPDATE {}.futures_demo_recovery_archive SET snapshot_text='corrupted'",
+            f.schema
+        ))
+        .await;
+        assert_eq!(
+            lock.commit_after_authenticated_flat_audit(&proof).await,
+            Err(FinalizationError::Refused(Error::Recovery))
+        );
+        assert_eq!(f.row().await, before);
+        f.cleanup().await;
+    }
 }
