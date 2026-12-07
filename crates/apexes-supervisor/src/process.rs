@@ -208,6 +208,7 @@ mod tests {
                 ("APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED", "1"),
                 ("APEXES_CRED_BINANCE_MAIN_MAINNET_API_KEY", "REAL-KEY"),
                 ("APEXES_CONTROL_TOKENS", "x:operator:y"),
+                ("APEXES_CONTROL_TOKEN_ROTATIONS", "x:replacement"),
                 ("AWS_SECRET_ACCESS_KEY", "nope"),
                 ("HOME", "/should/be/overridden"),
             ]),
@@ -231,6 +232,10 @@ mod tests {
         );
         assert!(!names.contains(&"AWS_SECRET_ACCESS_KEY"), "{names:?}");
         assert!(!names.contains(&"APEXES_CONTROL_TOKENS"), "{names:?}");
+        assert!(
+            !names.contains(&"APEXES_CONTROL_TOKEN_ROTATIONS"),
+            "{names:?}"
+        );
         let homes: Vec<&str> = env
             .iter()
             .filter(|(k, _)| k == "HOME")

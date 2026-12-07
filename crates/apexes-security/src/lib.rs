@@ -290,6 +290,98 @@ impl TokenSet {
         Ok(set)
     }
 
+    /// Adds one explicitly selected overlapping replacement per existing named
+    /// actor. Roles are inherited, never independently selected. The legacy
+    /// shared actor is not eligible. The original set is not modified.
+    pub fn with_rotation_spec(mut self, spec: &str) -> Result<Self, String> {
+        // The input and combined credentials have the same bounds as the
+        // primary configuration. Reject an empty explicit rotation setting.
+        const MAX_SPEC_LEN: usize = MAX_TOKEN_ENTRIES * (MAX_ACTOR_NAME_LEN + MAX_TOKEN_LEN + 1);
+        if spec.is_empty() || spec.len() > MAX_SPEC_LEN {
+            return Err("invalid control token rotation specification size".into());
+        }
+        let original_count = self.entries.len();
+        let mut additions = Vec::new();
+        let mut selected_names = std::collections::HashSet::new();
+        for (index, raw) in spec.split(',').enumerate() {
+            let entry = index + 1;
+            if original_count + additions.len() >= MAX_TOKEN_ENTRIES {
+                return Err("too many configured control token entries including rotations".into());
+            }
+            let (name, token) = raw
+                .split_once(':')
+                .ok_or_else(|| format!("invalid rotation entry {entry}: expected name:token"))?;
+            // Only match existing canonical named identities. No whitespace
+            // normalization or implicit identity/role creation.
+            if name == SHARED_IDENTITY {
+                return Err("shared control identity cannot overlap rotations".into());
+            }
+            let mut actors = self.entries[..original_count]
+                .iter()
+                .filter(|(identity, _)| identity.name == name);
+            let (identity, _) = actors
+                .next()
+                .ok_or_else(|| format!("unknown named actor in rotation entry {entry}"))?;
+            if actors.next().is_some() || !selected_names.insert(name) {
+                return Err(format!("multiple overlapping rotations in entry {entry}"));
+            }
+            validate_config_token(token)?;
+            let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+            if self.entries.iter().any(|(_, previous)| previous == &digest)
+                || additions.iter().any(|(_, previous)| previous == &digest)
+            {
+                return Err(format!("duplicate credential in rotation entry {entry}"));
+            }
+            additions.push((identity.clone(), digest));
+        }
+        self.entries.extend(additions);
+        Ok(self)
+    }
+
+    /// Pure startup admission. An explicitly present rotation spec requires
+    /// an existing named primary identity and cannot enable anonymous access.
+    pub fn from_values_with_rotation(
+        single: Option<&str>,
+        multi: Option<&str>,
+        rotation: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let primary = Self::from_values(single, multi)?;
+        match rotation {
+            None => Ok(primary),
+            Some(spec) => {
+                let set = primary.ok_or("rotation requires primary named control tokens")?;
+                set.with_rotation_spec(spec).map(Some)
+            }
+        }
+    }
+
+    /// Startup-only overlap configuration. Existing from_env callers and the
+    /// shared-token configuration contract remain unchanged. An explicit
+    /// empty/non-Unicode rotation is an error, not an absent setting.
+    pub fn from_env_with_rotation(
+        single_var: &str,
+        multi_var: &str,
+        rotation_var: &str,
+    ) -> Result<Option<Self>, String> {
+        let get = |var: &str| {
+            configured_env_value(std::env::var(var))
+                .map_err(|error| format!("{error} (from {var})"))
+        };
+        let single = get(single_var)?;
+        let multi = get(multi_var)?;
+        let rotation = match std::env::var(rotation_var) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(format!(
+                    "invalid rotation environment (from {rotation_var})"
+                ));
+            }
+        };
+        Self::from_values_with_rotation(single.as_deref(), multi.as_deref(), rotation.as_deref())
+            .map_err(|error| format!("{error} (from {single_var}/{multi_var}/{rotation_var})"))
+    }
+
     /// Looks up a presented raw token. Compares against EVERY entry (no early
     /// exit) so timing does not reveal which entry, if any, matched.
     pub fn identify(&self, presented: &str) -> Option<&Identity> {
@@ -314,6 +406,7 @@ impl TokenSet {
         presented_token(headers).and_then(|presented| self.identify(presented))
     }
 
+    /// Number of admitted credentials (overlap counts twice for one actor).
     pub fn len(&self) -> usize {
         self.entries.len()
     }

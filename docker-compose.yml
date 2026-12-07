@@ -64,6 +64,8 @@ services:
       # ("name:role:token,...") and/or the legacy APEXES_CONTROL_TOKEN.
       APEXES_CONTROL_TOKENS: ${APEXES_CONTROL_TOKENS:-}
       APEXES_CONTROL_TOKEN: ${APEXES_CONTROL_TOKEN:-}
+      # Unset must remain absent; an explicitly empty rotation fails admission.
+      APEXES_CONTROL_TOKEN_ROTATIONS:
       APEXES_AUDIT_LOG: /var/lib/apexes/audit.jsonl
       APEXES_BINANCE_RECV_WINDOW_MS: ${APEXES_BINANCE_RECV_WINDOW_MS:-5000}
       APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED: ${APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED:-0}

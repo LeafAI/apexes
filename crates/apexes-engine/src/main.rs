@@ -1004,9 +1004,12 @@ fn build_server_security(launch_config: &LaunchConfig) -> Result<ServerSecurity,
     let audit_path = std::env::var_os("APEXES_AUDIT_LOG")
         .map(PathBuf::from)
         .or(default_path);
-    let tokens =
-        apexes_security::TokenSet::from_env("APEXES_CONTROL_TOKEN", "APEXES_CONTROL_TOKENS")
-            .map_err(EngineError::ControlTokens)?;
+    let tokens = apexes_security::TokenSet::from_env_with_rotation(
+        "APEXES_CONTROL_TOKEN",
+        "APEXES_CONTROL_TOKENS",
+        "APEXES_CONTROL_TOKEN_ROTATIONS",
+    )
+    .map_err(EngineError::ControlTokens)?;
     security_from_parts(
         matches!(launch_config.mode, SessionMode::Live { .. }),
         tokens,
