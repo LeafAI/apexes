@@ -538,11 +538,11 @@ qualification remain required before operational sign-off.
 ### Read-only acquisition of selected Spot responses
 
 The optional `scripts/capture_spot_trade_history.py` command acquires the
-raw response arrays for the existing offline aggregate reviewer. It only
-supports HMAC credentials, not Ed25519/SSH-agent or RSA signing. Use a
+raw response arrays for the existing offline aggregate reviewer. It supports
+HMAC and explicitly pinned Ed25519 SSH-agent signing, but not RSA. Use a
 separate read-only Binance API key, with trading and withdrawal permissions
-disabled, and provision its API key and HMAC secret through the protected
-process environment as `APEXES_SPOT_CAPTURE_API_KEY` and
+disabled. For configuration version 1, provision its API key and HMAC
+secret through the protected process environment as `APEXES_SPOT_CAPTURE_API_KEY` and
 `APEXES_SPOT_CAPTURE_HMAC_SECRET`. The command cannot verify permission
 restrictions remotely. It never sends an order, uses only GET
 `/api/v3/time` and GET `/api/v3/myTrades`, and does not retry failed
@@ -604,3 +604,55 @@ coverage. Independently retain and pin the results before review.
 Tests use controlled response fixtures and validate actual HMAC query
 construction, refusal boundaries, and interoperability with the aggregate
 reviewer. No authenticated real account was queried during development.
+
+
+#### Version 2: pinned Ed25519 SSH-agent signing
+
+For a separately provisioned Ed25519 read-only API key, use the same
+configuration fields with `schema_version: 2`, adding exactly
+`"signing": "ed25519_agent"` and `"agent_key_sha256": "<SPKI digest>"`.
+The API-key fingerprint remains network-bound and has the same format
+as version 1. The agent key fingerprint is the lowercase SHA-256 digest
+of the DER SubjectPublicKeyInfo encoding of the Ed25519 public key.
+It is not the OpenSSH displayed fingerprint of the SSH public-key blob.
+
+Select the public key through trusted credential provisioning. For example,
+given its independently selected public PEM file:
+
+```sh
+openssl pkey -pubin -in capture-public.pem -outform DER | openssl dgst -sha256
+```
+
+Set `APEXES_SPOT_CAPTURE_API_KEY` and
+`APEXES_SPOT_CAPTURE_AGENT_SOCKET` through the protected process
+environment. Do not set the HMAC secret in this mode. The socket must
+be an absolute path to a caller-owned Unix-domain socket with private
+permissions inside a private caller-owned directory. Keep its ancestors
+trusted. A symlink at the socket or its immediate parent is refused.
+The capture command never defaults to `SSH_AUTH_SOCK` and never
+searches by key comment. It requires exactly one agent identity matching
+the selected Ed25519 public-key digest; the socket inode identity is
+checked again when connecting. It does not add, remove, unlock, restart
+or otherwise manage the configured agent.
+
+For each symbol, the command uses the exact admitted read-only GET
+query, requests an Ed25519 signature with flags zero, checks the
+bounded agent response, verifies the raw 64-byte signature locally
+using OpenSSL, and transmits its percent-encoded Base64 representation.
+No private-key bytes are requested from the agent. The clock query
+and signature have bounded elapsed-time budgets; a slow or interactive
+agent approval may exceed the signing budget and refuse capture.
+There is no fallback to HMAC or a different agent key and no automatic
+retry. The existing raw response manifest is unchanged and remains
+readable by both offline comparison commands. The separate version-2
+capture receipt adds the signing method and selected agent public-key
+fingerprint, never the socket path, credential or signature.
+
+Tests run a disposable real OpenSSH agent with ephemeral Ed25519 keys,
+verify signed query bytes and URL encoding, and exercise the full
+capture-to-aggregate-review path with controlled exchange responses.
+Malformed frames, ambiguous identities, invalid signatures, key removal,
+incorrect configuration and socket permissions refuse. The HMAC
+configuration remains supported. This does not qualify a real exchange
+account, its permissions or independent custody, and no actual configured
+agent or account is accessed during tests.

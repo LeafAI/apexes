@@ -209,6 +209,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_spot_trade_aggregates.py -v
       - name: Test read-only Binance Spot trade history capture
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_capture_spot_trade_history.py -v
+      - name: Test pinned Ed25519 agent Spot capture
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_spot_capture_agent.py -v
       - name: Test retained Binance Spot trade identity review
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_spot_trade_identities.py -v
       - name: Test replay-bound Spot trade review signatures
