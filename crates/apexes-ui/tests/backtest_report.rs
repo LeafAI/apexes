@@ -246,6 +246,40 @@ fn producer_schema_versions_fail_closed_and_legacy_reports_remain_readable() {
         ));
     }
 
+    let id = fixture.result(&experiment, &output());
+    assert_eq!(
+        ReportModel::load(&fixture.store, &id)
+            .unwrap()
+            .producer_schema(),
+        "legacy unversioned (compatibility)"
+    );
+    let id = fixture.result(&experiment, &explicit);
+    assert_eq!(
+        ReportModel::load(&fixture.store, &id)
+            .unwrap()
+            .producer_schema(),
+        "apexes-backtest v1"
+    );
+    for metadata in [
+        json!({"producer":"legacy-unversioned","schema_version":0}),
+        json!({"producer":"legacy-unversioned"}),
+        json!({"schema_version":0}),
+        json!({"producer":"apexes-backtest"}),
+        json!({"producer":null}),
+        json!({"schema_version":null}),
+    ] {
+        let mut report = output();
+        report
+            .as_object_mut()
+            .unwrap()
+            .extend(metadata.as_object().unwrap().clone());
+        let id = fixture.result(&experiment, &report);
+        assert!(matches!(
+            ReportModel::load(&fixture.store, &id),
+            Err(ReportError::UnsupportedOutput)
+        ));
+    }
+
     let mut partial = output();
     partial["schema_version"] = json!(1);
     let id = fixture.result(&experiment, &partial);
