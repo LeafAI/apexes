@@ -164,6 +164,38 @@ class MacArtifactTests(unittest.TestCase):
         self.assertFalse(selected["resume_authorized"])
         self.assertEqual(selected["confirmed_pending_order"], local["pending_order"])
 
+    def test_installed_terminal_custody_round_trip_with_missing_receipt(self):
+        from test_bundle_futures_demo_terminal import CustodyTests
+
+        self.pack()
+        self.install()
+        case = CustodyTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.receipt = None
+        case.args.receipt_exit_code = None
+        case.args.receipt_exit_unknown = True
+        case.prepare()
+        selection = ["--receipt-missing", "--receipt-exit-unknown",
+                     "--post-inspection-sha256", case.args.post_inspection_sha256,
+                     "--post-inspection-exit-code", "0"]
+        paths = ["--post-inspection", str(case.args.post_inspection)]
+        for name in ("plan", "inspection", "audit"):
+            selection += ["--" + name + "-sha256", getattr(case.args, name + "_sha256")]
+            paths += ["--" + name, str(getattr(case.args, name))]
+        for key in ("product", "owner_sha256", "runtime_database_sha256", "epoch", "session_id",
+                    "inspection_exit_code", "audit_exit_code"):
+            selection += ["--" + key.replace("_", "-"), str(getattr(case.args, key))]
+        cmd = [sys.executable, "-B", str(self.output / "bundle_futures_demo_terminal.py")]
+        captured = subprocess.check_output(cmd + ["capture", *paths, *selection,
+                                                   "--output", str(case.args.output)])
+        result = json.loads(captured)
+        self.assertEqual(result["local_evidence_status"], "selected_projection_observed_receipt_unverified")
+        self.assertFalse(result["automatic_retry_allowed"])
+        self.assertEqual(captured, subprocess.check_output(cmd + [
+            "verify", *selection, "--bundle", str(case.args.output),
+            "--manifest-sha256", result["manifest_sha256"]]))
+
     def test_deterministic_archive_bytes(self):
         first = self.pack()
         output = self.root / "second.tar"

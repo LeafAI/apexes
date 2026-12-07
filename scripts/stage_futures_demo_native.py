@@ -25,6 +25,7 @@ SUPPORT = (
     "bundle_futures_demo_recovery.py",
     "rehearse_futures_demo_recovery.py",
     "review_futures_demo_terminal.py",
+    "bundle_futures_demo_terminal.py",
     "prepare_futures_demo_workspace.py",
 )
 MAX_BINARY_BYTES = 512 * 1024 * 1024
