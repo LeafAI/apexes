@@ -24,6 +24,7 @@ import queue_censored_transition_support as censored
 import queue_attrition_window_support as attrition
 import queue_threshold_progression_support as progression
 import queue_joint_threshold_error_support as joint_errors
+import queue_triad_error_support as triad_errors
 from review_queue_fit_diagnostics import rational
 
 require = numeric.require
@@ -75,6 +76,7 @@ class Landmark:
         self.error_support = {threshold: errors.Support(horizon) for threshold in crossing.THRESHOLDS}
         self.progression = progression.Support(horizon)
         self.joint_errors = joint_errors.Support(horizon)
+        self.triad_errors = triad_errors.Support(horizon)
 
     def add(self, observed, predicted, duration):
         if duration < self.horizon:
@@ -83,6 +85,7 @@ class Landmark:
         self.eligible += 1
         self.progression.add(observed,predicted)
         self.joint_errors.add(observed,predicted)
+        self.triad_errors.add(observed,predicted)
         for threshold, counts in self.counts.items():
             a, b = observed[threshold], predicted[threshold]
             self.error_support[threshold].add(a,b)
@@ -111,13 +114,15 @@ class Landmark:
                 "timing_error_support": self.error_support[name].report(counts),
             }
         progress = self.progression.report(self.eligible,thresholds)
+        joint = self.joint_errors.report(self.eligible,thresholds,progress)
         return {
             "horizon_ns": self.horizon,
             "eligible_samples": self.eligible,
             "excluded_short_windows": self.short,
             "thresholds": thresholds,
             "threshold_progression_support": progress,
-            "joint_threshold_error_support": self.joint_errors.report(self.eligible,thresholds,progress),
+            "joint_threshold_error_support": joint,
+            "triad_error_support": self.triad_errors.report(joint),
         }
 
 
@@ -310,6 +315,7 @@ def reconcile(total, groups):
                     "landmark side denominator mismatch")
         joint_errors.reconcile(row["joint_threshold_error_support"],
                                [p["joint_threshold_error_support"] for p in parts])
+        triad_errors.reconcile(row["triad_error_support"], [p["triad_error_support"] for p in parts])
         progression.reconcile(row["threshold_progression_support"],
                               [p["threshold_progression_support"] for p in parts])
         for name in crossing.THRESHOLDS:
