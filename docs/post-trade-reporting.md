@@ -220,3 +220,48 @@ exact order intent and all stable violation codes/details before returning;
 audit persistence failure blocks submission. The repeatable-read report
 includes and hashes these rows separately from submitted orders/fills. The
 additive OMS migration preserves the immutable version-1 baseline.
+
+## Recorded UTC activity windows
+
+`OrderStore::post_trade_execution_window(ExecutionWindow::new(start, end)?)`
+returns a separate schema-version-1 JSON-compatible report of persisted
+OMS activity in a half-open UTC interval `[start, end)`. Invalid or
+reversed intervals refuse. The full existing bounded repeatable-read
+snapshot is acquired once and reconciled before projection; its existing
+schema-version-2 journal digest, row counts and reconciliation status are
+retained unchanged. There is no partial database scan or second read that
+could mix snapshots.
+
+Order creation, fill occurrence and risk refusal use their respective
+recorded timestamps. A fill of an order created before the interval is
+included, while an order's later state is never interpreted as historical
+state at the end of the interval. Selected identifiers permit tracing the
+activity to its original journal. Quantities are grouped by exact venue,
+asset class, symbol and side; fees are grouped by native asset. No quote
+currency, multiplier, exchange statement, FX rate or account is inferred.
+The array encoding preserves composite identities without lossy JSON keys.
+Refusal counts count distinct refused intents per code, not repeated
+violations inside one intent.
+
+Current snapshot exceptions and reservation breach evidence are retained
+even if they refer to orders outside the selected interval. These do not
+assert a breach timestamp. A structural or accounting inconsistency anywhere
+in the snapshot suppresses all monetary/quantity aggregates rather than
+silently excluding corrupt rows; the selected identifiers and current
+exceptions remain available. Reservation breach, unresolved submission and
+working-order missing exchange identity warnings alone do not suppress
+observed fill totals. Their presence still makes snapshot reconciliation
+false. Empty selected activity is not a missing or failed snapshot.
+
+Reports are descriptive local evidence, not legal compliance findings,
+account attribution, historical balances or proof of venue completeness.
+An old interval can change when later reconciliation modifies the current
+journal. The source digest binds the entire current snapshot, not a signed
+historical statement. Retain sensitive reports privately. No execution,
+repair, migration or exchange request occurs through this method.
+
+Run `cargo test --locked -p apexes-oms --lib execution_window` for boundary,
+cross-window fills, product partition, native assets, JSON roundtrip,
+refusal counting, corruption, duplicate trade and digest tests. The existing
+ignored PostgreSQL post-trade integration fixture also exercises the new
+API and snapshot equality.

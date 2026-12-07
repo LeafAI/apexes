@@ -458,6 +458,57 @@ async fn oms_execution_report_reconciles_authoritative_orders_fills_and_breaches
         .unwrap();
 
     let report = store.post_trade_execution_report().await.unwrap();
+    let window = apexes_oms::ExecutionWindow::new(
+        filled.created_at - chrono::Duration::seconds(1),
+        chrono::Utc::now() + chrono::Duration::seconds(1),
+    )
+    .unwrap();
+    let activity = store.post_trade_execution_window(window).await.unwrap();
+    assert_eq!(activity.snapshot_journal_sha256, report.journal_sha256);
+    assert_eq!(activity.snapshot_reconciled, report.reconciled);
+    assert!(activity.created_order_ids.contains(&filled_id));
+    assert!(activity.created_order_ids.contains(&pending_id));
+    assert!(activity.filled_order_ids.contains(&filled_id));
+    assert!(
+        activity
+            .risk_refusals
+            .iter()
+            .any(|row| row.id == refusal_id)
+    );
+    assert!(
+        activity
+            .snapshot_reservation_breaches
+            .iter()
+            .any(|row| row.order_id == filled_id)
+    );
+    if let Some(amounts) = &activity.amounts {
+        let row = amounts
+            .quantities
+            .iter()
+            .find(|row| row.instrument.symbol == symbol)
+            .unwrap();
+        assert_eq!(row.quantity, dec!(2));
+        assert_eq!(row.fill_count, 2);
+    }
+    assert_eq!(
+        serde_json::from_slice::<apexes_oms::PostTradeExecutionWindowReport>(
+            &serde_json::to_vec(&activity).unwrap()
+        )
+        .unwrap(),
+        activity
+    );
+    assert_eq!(
+        store.post_trade_execution_window(window).await.unwrap(),
+        activity
+    );
+    let empty = apexes_oms::ExecutionWindow::new(
+        window.end_exclusive + chrono::Duration::days(1),
+        window.end_exclusive + chrono::Duration::days(2),
+    )
+    .unwrap();
+    let empty = store.post_trade_execution_window(empty).await.unwrap();
+    assert!(empty.fill_ids.is_empty());
+    assert_eq!(empty.snapshot_journal_sha256, report.journal_sha256);
     assert_eq!(report.schema_version, 2);
     assert_eq!(
         report.pre_trade_risk_refusal_count,

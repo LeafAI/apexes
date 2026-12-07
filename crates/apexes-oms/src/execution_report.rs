@@ -18,6 +18,14 @@ use uuid::Uuid;
 
 use crate::{OmsError, store::OrderStore};
 
+#[path = "execution_window.rs"]
+mod window;
+use window::build_window_report;
+pub use window::{
+    ExecutionWindow, PostTradeExecutionWindowReport, WindowExecutionAmounts,
+    WindowExecutionQuantity, WindowInstrumentSide,
+};
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -543,9 +551,7 @@ fn build_report(
             fill.symbol.clone(),
             fill.exchange_trade_id.clone(),
         );
-        if let Some(previous_order) = exchange_trade_ids.insert(trade_key, order.id)
-            && previous_order != order.id
-        {
+        if exchange_trade_ids.insert(trade_key, order.id).is_some() {
             exception(
                 &mut report.exceptions,
                 "duplicate_exchange_trade_identity",
@@ -668,6 +674,26 @@ fn risk_violation_code(violation: &RiskViolation) -> &'static str {
     }
 }
 
+struct ExecutionSnapshot {
+    database: String,
+    schema: String,
+    orders: Vec<OrderJournalRow>,
+    fills: Vec<FillJournalRow>,
+    risk_refusals: Vec<RiskRefusalJournalRow>,
+}
+
+impl ExecutionSnapshot {
+    fn report(&self) -> Result<PostTradeExecutionReport, OmsError> {
+        build_report(
+            self.database.clone(),
+            self.schema.clone(),
+            &self.orders,
+            &self.fills,
+            &self.risk_refusals,
+        )
+    }
+}
+
 impl OrderStore {
     /// Persist the exact order intent and all local pre-trade risk violations
     /// before returning a refusal to the caller. Failure to retain this audit
@@ -732,6 +758,21 @@ impl OrderStore {
     /// account key on these tables, so the result is never account-scoped.
     /// Oversized journals refuse rather than returning a misleading prefix.
     pub async fn post_trade_execution_report(&self) -> Result<PostTradeExecutionReport, OmsError> {
+        self.read_execution_snapshot().await?.report()
+    }
+
+    /// Select recorded activity, never historical order status or account balances.
+    pub async fn post_trade_execution_window(
+        &self,
+        window: ExecutionWindow,
+    ) -> Result<PostTradeExecutionWindowReport, OmsError> {
+        window.validate()?;
+        let snapshot = self.read_execution_snapshot().await?;
+        let full = snapshot.report()?;
+        build_window_report(window, full, &snapshot.orders, &snapshot.fills)
+    }
+
+    async fn read_execution_snapshot(&self) -> Result<ExecutionSnapshot, OmsError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
@@ -794,9 +835,20 @@ impl OrderStore {
         )
         .fetch_all(&mut *tx)
         .await?;
-        let report = build_report(database, schema, &orders, &fills, &risk_refusals)?;
+        if orders.len() as i64 != order_count
+            || fills.len() as i64 != fill_count
+            || risk_refusals.len() as i64 != risk_refusal_count
+        {
+            return Err(invalid("OMS snapshot row counts changed"));
+        }
         tx.commit().await?;
-        Ok(report)
+        Ok(ExecutionSnapshot {
+            database,
+            schema,
+            orders,
+            fills,
+            risk_refusals,
+        })
     }
 }
 
@@ -858,6 +910,263 @@ mod tests {
             fee_currency: Some("USDT".into()),
             filled_at: Utc::now(),
         }
+    }
+
+    fn window_at() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    }
+
+    fn selected_window() -> ExecutionWindow {
+        ExecutionWindow::new(window_at(), window_at() + chrono::Duration::seconds(10)).unwrap()
+    }
+
+    fn window_order(at: DateTime<Utc>, qty: i64) -> OrderJournalRow {
+        let mut row = order(Uuid::new_v4());
+        row.created_at = at;
+        row.updated_at = window_at() + chrono::Duration::seconds(30);
+        row.quantity = Decimal::from(qty);
+        row.filled_quantity = row.quantity;
+        row
+    }
+
+    fn window_fill(order: &OrderJournalRow, trade: &str, at: DateTime<Utc>) -> FillJournalRow {
+        let mut row = fill(order.id, Uuid::new_v4(), trade, Decimal::ONE);
+        row.symbol = order.symbol.clone();
+        row.venue = order.venue.clone();
+        row.side = order.side.clone();
+        row.filled_at = at;
+        row
+    }
+
+    fn window_refusal(at: DateTime<Utc>) -> RiskRefusalJournalRow {
+        RiskRefusalJournalRow {
+            id: Uuid::new_v4(),
+            occurred_at: at,
+            symbol: "BTCUSDT".into(),
+            venue: "Binance".into(),
+            asset_class: "Spot".into(),
+            side: "Buy".into(),
+            order_type: "Market".into(),
+            quantity: Decimal::ONE,
+            price: None,
+            stop_price: None,
+            leverage: None,
+            margin_mode: None,
+            reduce_only: false,
+            violations: Json(vec![PreTradeRiskViolationEvidence {
+                code: "symbol_blacklisted".into(),
+                detail: "local policy".into(),
+            }]),
+        }
+    }
+
+    fn project_window(
+        orders: &[OrderJournalRow],
+        fills: &[FillJournalRow],
+        refusals: &[RiskRefusalJournalRow],
+    ) -> PostTradeExecutionWindowReport {
+        let full = build_report("oms".into(), "public".into(), orders, fills, refusals).unwrap();
+        build_window_report(selected_window(), full, orders, fills).unwrap()
+    }
+
+    #[test]
+    fn execution_window_uses_half_open_timestamps_and_complete_order_history() {
+        let at = window_at();
+        let end = selected_window().end_exclusive;
+        let old = window_order(at - chrono::Duration::seconds(10), 3);
+        let new = window_order(at, 1);
+        let outside = window_order(end, 1);
+        let orders = vec![old.clone(), new.clone(), outside.clone()];
+        let fills = vec![
+            window_fill(&old, "before", at - chrono::Duration::nanoseconds(1)),
+            window_fill(&old, "start", at),
+            window_fill(&old, "end", end),
+            window_fill(&new, "inside", end - chrono::Duration::nanoseconds(1)),
+            window_fill(&outside, "outside", end),
+        ];
+        let report = project_window(&orders, &fills, &[]);
+        assert!(report.snapshot_reconciled);
+        assert_eq!(report.snapshot_order_count, 3);
+        assert_eq!(report.snapshot_fill_count, 5);
+        assert_eq!(report.created_order_ids, vec![new.id]);
+        assert_eq!(report.fill_ids.len(), 2);
+        assert!(report.fill_ids.contains(&fills[1].id));
+        assert!(report.fill_ids.contains(&fills[3].id));
+        assert_eq!(report.filled_order_ids.len(), 2);
+        assert!(report.filled_order_ids.contains(&old.id));
+        let amounts = report.amounts.as_ref().unwrap();
+        assert_eq!(amounts.quantities.len(), 1);
+        assert_eq!(amounts.quantities[0].quantity, Decimal::from(2));
+        assert_eq!(amounts.quantities[0].fill_count, 2);
+        assert_eq!(amounts.fees_by_asset["USDT"], Decimal::new(2, 1));
+        let encoded = serde_json::to_vec(&report).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PostTradeExecutionWindowReport>(&encoded).unwrap(),
+            report
+        );
+        assert_eq!(project_window(&orders, &fills, &[]), report);
+    }
+
+    #[test]
+    fn execution_window_partitions_venue_product_side_and_native_fee_asset() {
+        let at = window_at();
+        let spot = window_order(at, 1);
+        let mut future = window_order(at, 1);
+        future.asset_class = "Perpetual".into();
+        let mut other = window_order(at, 1);
+        other.venue = "Okx".into();
+        let mut sell = window_order(at, 1);
+        sell.side = "Sell".into();
+        let orders = vec![spot, future, other, sell];
+        let mut fills: Vec<_> = orders
+            .iter()
+            .enumerate()
+            .map(|(i, order)| window_fill(order, &format!("trade-{i}"), at))
+            .collect();
+        fills[1].fee_currency = Some("BNB".into());
+        fills[2].fee = Decimal::ZERO;
+        fills[2].fee_currency = None;
+        let report = project_window(&orders, &fills, &[]);
+        assert!(report.snapshot_reconciled);
+        let amounts = report.amounts.unwrap();
+        assert_eq!(amounts.quantities.len(), 4);
+        assert!(
+            amounts
+                .quantities
+                .windows(2)
+                .all(|pair| pair[0].instrument < pair[1].instrument)
+        );
+        assert!(
+            amounts
+                .quantities
+                .iter()
+                .all(|row| row.fill_count == 1 && row.quantity == Decimal::ONE)
+        );
+        assert_eq!(amounts.fees_by_asset.len(), 2);
+        assert_eq!(amounts.fees_by_asset["USDT"], Decimal::new(2, 1));
+        assert_eq!(amounts.fees_by_asset["BNB"], Decimal::new(1, 1));
+    }
+
+    #[test]
+    fn execution_window_counts_distinct_refused_intents_per_code() {
+        let at = window_at();
+        let mut inside = window_refusal(at);
+        let repeated = inside.violations[0].clone();
+        inside.violations.push(repeated);
+        let refusals = vec![
+            window_refusal(at - chrono::Duration::nanoseconds(1)),
+            inside.clone(),
+            window_refusal(selected_window().end_exclusive),
+        ];
+        let report = project_window(&[], &[], &refusals);
+        assert!(report.snapshot_reconciled);
+        assert_eq!(report.snapshot_refusal_count, 3);
+        assert_eq!(report.risk_refusals.len(), 1);
+        assert_eq!(report.risk_refusals[0].id, inside.id);
+        assert_eq!(report.risk_refusals[0].violations.len(), 2);
+        assert_eq!(report.risk_refusal_counts_by_code["symbol_blacklisted"], 1);
+        assert!(report.amounts.unwrap().quantities.is_empty());
+    }
+
+    #[test]
+    fn execution_window_preserves_current_breach_without_timing_it() {
+        let at = window_at();
+        let mut old = window_order(at - chrono::Duration::seconds(30), 1);
+        old.reservation_breached = true;
+        let fills = vec![window_fill(&old, "inside", at)];
+        let report = project_window(&[old.clone()], &fills, &[]);
+        assert!(!report.snapshot_reconciled);
+        assert_eq!(report.snapshot_reservation_breaches[0].order_id, old.id);
+        assert!(report.created_order_ids.is_empty());
+        assert_eq!(report.amounts.unwrap().quantities[0].quantity, Decimal::ONE);
+    }
+
+    #[test]
+    fn execution_window_does_not_hide_outside_window_accounting_corruption() {
+        let at = window_at();
+        let old = window_order(at - chrono::Duration::seconds(30), 2);
+        let fills = vec![window_fill(&old, "inside", at)];
+        let report = project_window(&[old], &fills, &[]);
+        assert!(!report.snapshot_reconciled);
+        assert_eq!(report.fill_ids.len(), 1);
+        assert!(report.amounts.is_none());
+        assert!(
+            report
+                .snapshot_exceptions
+                .iter()
+                .any(|e| e.code == "order_fill_quantity_mismatch")
+        );
+    }
+
+    #[test]
+    fn execution_window_does_not_infer_missing_fee_asset_or_ignore_orphan() {
+        let at = window_at();
+        let order = window_order(at, 1);
+        let mut broken = window_fill(&order, "inside", at);
+        broken.fee_currency = None;
+        let report = project_window(std::slice::from_ref(&order), &[broken.clone()], &[]);
+        assert!(report.amounts.is_none());
+        assert_eq!(report.fill_ids, vec![broken.id]);
+        broken.order_id = Uuid::new_v4();
+        let report = project_window(&[], &[broken.clone()], &[]);
+        assert!(report.amounts.is_none());
+        assert_eq!(report.fill_ids, vec![broken.id]);
+    }
+
+    #[test]
+    fn execution_window_empty_and_invalid_interval_are_distinct() {
+        let at = window_at();
+        assert!(ExecutionWindow::new(at, at).is_err());
+        assert!(ExecutionWindow::new(at, at - chrono::Duration::seconds(1)).is_err());
+        let report = project_window(&[], &[], &[]);
+        assert!(report.snapshot_reconciled);
+        assert!(report.amounts.unwrap().quantities.is_empty());
+        assert!(report.created_order_ids.is_empty());
+        let full = build_report("oms".into(), "public".into(), &[], &[], &[]).unwrap();
+        assert!(
+            build_window_report(
+                ExecutionWindow {
+                    start_inclusive: at,
+                    end_exclusive: at
+                },
+                full,
+                &[],
+                &[]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn execution_window_snapshot_digest_changes_for_outside_window_rows() {
+        let at = window_at();
+        let old = window_order(at - chrono::Duration::seconds(30), 1);
+        let fill = window_fill(&old, "before", at - chrono::Duration::seconds(1));
+        let before = project_window(&[], &[], &[]);
+        let after = project_window(&[old], &[fill], &[]);
+        assert_eq!(before.amounts, after.amounts);
+        assert_ne!(
+            before.snapshot_journal_sha256,
+            after.snapshot_journal_sha256
+        );
+    }
+
+    #[test]
+    fn execution_window_duplicate_trade_in_same_order_is_not_booked_twice() {
+        let at = window_at();
+        let order = window_order(at, 2);
+        let fills = vec![
+            window_fill(&order, "duplicate", at),
+            window_fill(&order, "duplicate", at),
+        ];
+        let report = project_window(&[order], &fills, &[]);
+        assert!(report.amounts.is_none());
+        assert!(
+            report
+                .snapshot_exceptions
+                .iter()
+                .any(|e| e.code == "duplicate_exchange_trade_identity")
+        );
     }
 
     #[test]

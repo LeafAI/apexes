@@ -41,11 +41,12 @@ pub use store::{
     CoherentRecoverySnapshot, ConnectedDatabaseIdentity, EmsCheckpointReceipt,
     EmsChildExecutionSnapshot, EmsChildFillSnapshot, EmsChildLifecycleLink, EmsLifecycleSnapshot,
     EmsParentCallbackReceipt, EmsParentLifecycle, EmsRecoverySnapshot, ExecutionJournalException,
-    ExecutionQuantityKey, MAX_EXECUTION_REPORT_FILLS, MAX_EXECUTION_REPORT_ORDERS,
+    ExecutionQuantityKey, ExecutionWindow, MAX_EXECUTION_REPORT_FILLS, MAX_EXECUTION_REPORT_ORDERS,
     MAX_EXECUTION_REPORT_RISK_REFUSALS, MAX_EXECUTION_REPORT_TEXT_BYTES, OrderStore,
-    PostTradeExecutionReport, PreTradeRiskRefusalEvidence, PreTradeRiskViolationEvidence,
-    RecoveryTurnoverReceipt, ReservationBreachEvidence, RollbackBatchMember, SubmissionState,
-    TerminalEvidence,
+    PostTradeExecutionReport, PostTradeExecutionWindowReport, PreTradeRiskRefusalEvidence,
+    PreTradeRiskViolationEvidence, RecoveryTurnoverReceipt, ReservationBreachEvidence,
+    RollbackBatchMember, SubmissionState, TerminalEvidence, WindowExecutionAmounts,
+    WindowExecutionQuantity, WindowInstrumentSide,
 };
 pub use store::{parse_runtime_role_setting, postgres_runtime_role_required};
 
