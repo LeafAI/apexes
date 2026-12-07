@@ -265,3 +265,64 @@ cross-window fills, product partition, native assets, JSON roundtrip,
 refusal counting, corruption, duplicate trade and digest tests. The existing
 ignored PostgreSQL post-trade integration fixture also exercises the new
 API and snapshot equality.
+
+### Restricted standalone export
+
+The `export-execution-report` executable produces the complete or windowed
+execution report without constructing a writable OrderStore or running
+migrations. Provision a separate database login with effective SELECT
+privileges on the three journal tables and USAGE on the intended schema.
+It must have no table or column mutation privileges, table-owner membership,
+schema CREATE privilege, superuser, role/database creation, replication or
+BYPASSRLS privilege. The reader refuses inherited/partitioned, RLS-enabled,
+missing or differently resolved relations. Provision these grants through
+the existing trusted database administration process.
+
+Select the connected database identity independently, for the exact report
+login and intended server/schema/search path, using
+`OrderStore::inspect_connected_database`. Do not automatically derive a new
+expected identity from the export destination on each run. This identity
+is a route/catalog check, not a cryptographic attestation of a physical
+database. The reader verifies it in the same repeatable-read read-only
+transaction as the report query. Query and lock timeouts are 30 and 5
+seconds respectively.
+
+Provide a regular JSON selection file (maximum 4096 bytes), for example:
+
+```json
+{
+  "schema_version": 1,
+  "database_identity_sha256": "<independently selected lowercase SHA-256>",
+  "window": {
+    "start_inclusive": "2026-12-07T00:00:00Z",
+    "end_exclusive": "2026-12-08T00:00:00Z"
+  }
+}
+```
+
+Omit the window for a complete report. Optionally specify
+`expected_journal_sha256` to refuse any change from an independently
+retained complete-snapshot digest. Unknown fields and unsupported schema
+versions refuse. Supply the report login URL securely through
+`APEXES_EXECUTION_REPORT_POSTGRES_URL`; the executable does not print it.
+For example, with the environment already provisioned:
+
+```sh
+umask 077
+export-execution-report selection.json > report.json
+```
+
+The version-1 export envelope retains the selected database identity and
+tagged complete/window report. Exit 0 means the selected snapshot
+reconciled; exit 2 emits the selected report with exceptions; exit 1
+means admission, query, selection or output failed. Do not consume
+partial stdout on exit 1. Preserve sensitive reports privately. This is
+local journal evidence rather than account attribution, exchange
+reconciliation or regulatory certification. Independent report signing
+and external reconciliation remain separate.
+
+The restricted-reader integration creates a dedicated login and tests grant
+revocation and RLS. Run it in a disposable private socket-only cluster via
+`python3 -B scripts/qualify_execution_report_export.py --pg-bindir "$(pg_config --bindir)"`
+as an unprivileged user. CI runs this test in that isolated step rather than
+against the shared service used by the ordinary OMS test suite.
