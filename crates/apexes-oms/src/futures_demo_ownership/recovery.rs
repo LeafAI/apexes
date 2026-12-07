@@ -5,6 +5,8 @@ use crate::{SubmissionState, store::futures_demo_order_evidence::read_order_evid
 use apexes_core::{OrderStatus, Side};
 use std::collections::HashSet;
 
+pub mod archive;
+
 const MAX_ORDERS: usize = 1000;
 const MAX_FILLS: usize = 10_000;
 

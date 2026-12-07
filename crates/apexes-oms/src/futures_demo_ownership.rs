@@ -303,6 +303,14 @@ async fn verify_relations(conn: &mut PgConnection, mode: SchemaMode) -> Result<(
         expected.sort_unstable();
         baseline::verify_schema(conn).await?;
     }
+    if mode != SchemaMode::OwnerOnly && actual.iter().any(|name| name == recovery::archive::TABLE) {
+        if !actual.iter().any(|name| name == baseline::BASELINE_TABLE) {
+            return Err(Error::Schema);
+        }
+        expected.push(recovery::archive::TABLE.to_owned());
+        expected.sort_unstable();
+        recovery::archive::verify_schema(conn).await?;
+    }
     if actual != expected {
         return Err(Error::Schema);
     }
@@ -326,6 +334,9 @@ async fn verify_schema_mode(conn: &mut PgConnection, mode: SchemaMode) -> Result
 async fn verify_oms_role(conn: &mut PgConnection, mode: SchemaMode) -> Result<(), Error> {
     if baseline::present(conn).await? {
         baseline::verify_role(conn, mode == SchemaMode::OwnedOmsWriter).await?;
+    }
+    if recovery::archive::present(conn).await? {
+        recovery::archive::verify_runtime(conn).await?;
     }
     if mode == SchemaMode::OwnedOmsWriter {
         return execution::verify_writer_role(conn).await;
@@ -2565,6 +2576,417 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 0);
+        f.cleanup().await;
+    }
+
+    async fn archive_candidate(
+        f: &Fixture,
+        epoch: i64,
+        session: Uuid,
+    ) -> Result<recovery::archive::ArchiveReceipt, Error> {
+        recovery::archive::inspect_local_archive(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            epoch,
+            session,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn local_archive_preserves_complete_flat_journal_without_release() {
+        use apexes_core::{OrderStatus, Side};
+        use recovery::archive::{ArchiveError, preserve_local_archive};
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(250),
+                Decimal::from(250),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        assert_eq!(
+            archive_candidate(&f, epoch, session).await,
+            Err(Error::Busy)
+        );
+        let open = pending_order(Side::Buy, false, 2);
+        lease.prepare_oms_order(&open).await.unwrap();
+        let first = lease
+            .read_oms_order_evidence(open.id)
+            .await
+            .unwrap()
+            .unwrap();
+        lease
+            .commit_oms_execution(
+                &first,
+                &execution_batch(&open, 41, OrderStatus::Filled, 2, &[(1, 2, 0)]),
+            )
+            .await
+            .unwrap();
+        let mut close = pending_order(Side::Sell, true, 2);
+        close.created_at += chrono::Duration::seconds(2);
+        close.updated_at = close.created_at;
+        lease.prepare_oms_order(&close).await.unwrap();
+        let second = lease
+            .read_oms_order_evidence(close.id)
+            .await
+            .unwrap()
+            .unwrap();
+        lease
+            .commit_oms_execution(
+                &second,
+                &execution_batch(&close, 42, OrderStatus::Filled, 2, &[(2, 2, 3)]),
+            )
+            .await
+            .unwrap();
+        drop(lease);
+        let before =
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await
+                .unwrap();
+        let marker = f.row().await;
+        let first = archive_candidate(&f, epoch, session).await.unwrap();
+        assert!(!first.local_archive_readback_verified);
+        assert_eq!(first.candidate.order_count, 2);
+        assert_eq!(first.candidate.fill_count, 2);
+        assert_eq!(first.candidate.owner_sha256, f.owner.digest());
+        assert_eq!(first, archive_candidate(&f, epoch, session).await.unwrap());
+        let mut forged = first.candidate.clone();
+        forged.snapshot_sha256 = "f".repeat(64);
+        assert_eq!(
+            preserve_local_archive(&f.migration_url, &f.migration_identity, &f.owner, &forged)
+                .await,
+            Err(ArchiveError::Refused(Error::Recovery))
+        );
+        let receipt = preserve_local_archive(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            &first.candidate,
+        )
+        .await
+        .unwrap();
+        assert!(receipt.local_archive_readback_verified);
+        assert_eq!(receipt.candidate, first.candidate);
+        assert_eq!(
+            receipt,
+            archive_candidate(&f, epoch, session).await.unwrap()
+        );
+        assert_eq!(marker, f.row().await);
+        assert_eq!(
+            before,
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(f.claim_writer().await, Err(Error::Recovery)));
+        let snapshot: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT snapshot_text FROM {}.futures_demo_recovery_archive",
+            f.schema
+        )))
+        .fetch_one(&mut f.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(snapshot.as_bytes())),
+            receipt.candidate.snapshot_sha256
+        );
+        let value: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(value["owner"]["phase"], "execution_unresolved");
+        assert_eq!(value["baseline"]["session_id"], session.to_string());
+        assert_eq!(value["orders"][0]["id"], open.id.0.to_string());
+        assert_eq!(value["orders"][1]["id"], close.id.0.to_string());
+        assert!(
+            value["orders"][0]["terminal_delivery_seq"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+        let archived_fills = value["fills"].as_array().unwrap();
+        for order in &before.orders {
+            for fill in &order.fills {
+                assert!(archived_fills.iter().any(|row| {
+                    row["id"] == fill.fill.id.0.to_string()
+                        && row["exchange_trade_id"]
+                            .as_str()
+                            .and_then(|id| id.parse::<i64>().ok())
+                            == Some(fill.exchange_trade_id)
+                        && row["delivery_seq"].as_i64().is_some_and(|n| n > 0)
+                }));
+            }
+        }
+        assert_eq!(
+            preserve_local_archive(
+                &f.migration_url,
+                &f.migration_identity,
+                &f.owner,
+                &first.candidate
+            )
+            .await,
+            Err(ArchiveError::Refused(Error::Recovery))
+        );
+        assert_eq!(
+            receipt,
+            archive_candidate(&f, epoch, session).await.unwrap()
+        );
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn local_archive_refuses_pending_wrong_marker_or_runtime_principal() {
+        use apexes_core::{OrderStatus, Side};
+        use recovery::archive::{ArchiveError, inspect_local_archive, preserve_local_archive};
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(250),
+                Decimal::from(250),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        let order = pending_order(Side::Buy, false, 1);
+        lease.prepare_oms_order(&order).await.unwrap();
+        drop(lease);
+        assert_eq!(
+            archive_candidate(&f, epoch, session).await,
+            Err(Error::Recovery)
+        );
+        let lock = recovery::TerminalRecoveryLock::acquire(
+            &f.runtime_url,
+            &f.runtime_identity,
+            &f.owner,
+            epoch,
+            session,
+        )
+        .await
+        .unwrap();
+        lock.commit_terminal(
+            &execution_batch(&order, 41, OrderStatus::Cancelled, 0, &[]),
+            &recovery::TerminalRecoveryProjection {
+                signed_quantity: Decimal::ZERO,
+                realized_pnl_usdt: Decimal::ZERO,
+                fees_usdt: Decimal::ZERO,
+                missing_fill_count: 0,
+                observed_wallet_usdt: Decimal::from(250),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            archive_candidate(&f, epoch + 1, session).await,
+            Err(Error::Recovery)
+        );
+        assert_eq!(
+            archive_candidate(&f, epoch, Uuid::new_v4()).await,
+            Err(Error::Recovery)
+        );
+        assert_eq!(
+            inspect_local_archive(
+                &f.runtime_url,
+                &f.runtime_identity,
+                &f.owner,
+                epoch,
+                session
+            )
+            .await,
+            Err(Error::Role)
+        );
+        let candidate = archive_candidate(&f, epoch, session)
+            .await
+            .unwrap()
+            .candidate;
+        assert_eq!(
+            preserve_local_archive(&f.runtime_url, &f.runtime_identity, &f.owner, &candidate).await,
+            Err(ArchiveError::Refused(Error::Identity))
+        );
+        f.exec(format!(
+            "UPDATE {}.orders SET updated_at=updated_at+interval '1 millisecond'",
+            f.schema
+        ))
+        .await;
+        assert_eq!(
+            preserve_local_archive(
+                &f.migration_url,
+                &f.migration_identity,
+                &f.owner,
+                &candidate
+            )
+            .await,
+            Err(ArchiveError::Refused(Error::Recovery))
+        );
+        assert!(
+            !archive_candidate(&f, epoch, session)
+                .await
+                .unwrap()
+                .local_archive_readback_verified
+        );
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn local_archive_refuses_tamper_and_excess_runtime_privilege() {
+        use recovery::archive::preserve_local_archive;
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(250),
+                Decimal::from(250),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        drop(lease);
+        let candidate = archive_candidate(&f, epoch, session)
+            .await
+            .unwrap()
+            .candidate;
+        let receipt = preserve_local_archive(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            &candidate,
+        )
+        .await
+        .unwrap();
+        assert!(receipt.local_archive_readback_verified);
+        let mut runtime = PgConnection::connect(&f.runtime_url).await.unwrap();
+        assert!(
+            sqlx::query("SELECT snapshot_text FROM futures_demo_recovery_archive")
+                .fetch_all(&mut runtime)
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query("DELETE FROM futures_demo_recovery_archive")
+                .execute(&mut runtime)
+                .await
+                .is_err()
+        );
+        drop(runtime);
+        f.exec(format!(
+            "GRANT SELECT ON {}.futures_demo_recovery_archive TO {}",
+            f.schema, f.role
+        ))
+        .await;
+        assert_eq!(
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await,
+            Err(Error::Role)
+        );
+        assert_eq!(
+            archive_candidate(&f, epoch, session).await,
+            Err(Error::Role)
+        );
+        f.exec(format!(
+            "REVOKE SELECT ON {}.futures_demo_recovery_archive FROM {}",
+            f.schema, f.role
+        ))
+        .await;
+        assert!(
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await
+                .is_ok()
+        );
+        f.exec(format!(
+            "UPDATE {}.futures_demo_recovery_archive SET snapshot_text='corrupted'",
+            f.schema
+        ))
+        .await;
+        assert_eq!(
+            archive_candidate(&f, epoch, session).await,
+            Err(Error::Recovery)
+        );
+        assert_eq!(f.row().await.phase, "execution_unresolved");
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn local_archive_default_grants_refuse_atomically() {
+        use recovery::archive::{ArchiveError, preserve_local_archive};
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(250),
+                Decimal::from(250),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        drop(lease);
+        let candidate = archive_candidate(&f, epoch, session)
+            .await
+            .unwrap()
+            .candidate;
+        f.exec(format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA {} GRANT SELECT ON TABLES TO {}",
+            f.schema, f.role
+        ))
+        .await;
+        assert_eq!(
+            preserve_local_archive(
+                &f.migration_url,
+                &f.migration_identity,
+                &f.owner,
+                &candidate
+            )
+            .await,
+            Err(ArchiveError::Refused(Error::Role))
+        );
+        assert!(
+            !archive_candidate(&f, epoch, session)
+                .await
+                .unwrap()
+                .local_archive_readback_verified
+        );
+        let exists: bool = sqlx::query_scalar("SELECT pg_catalog.to_regclass($1) IS NOT NULL")
+            .bind(format!("{}.futures_demo_recovery_archive", f.schema))
+            .fetch_one(&mut f.admin)
+            .await
+            .unwrap();
+        assert!(!exists);
+        f.exec(format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA {} REVOKE SELECT ON TABLES FROM {}",
+            f.schema, f.role
+        ))
+        .await;
+        assert!(
+            preserve_local_archive(
+                &f.migration_url,
+                &f.migration_identity,
+                &f.owner,
+                &candidate
+            )
+            .await
+            .unwrap()
+            .local_archive_readback_verified
+        );
         f.cleanup().await;
     }
 }
