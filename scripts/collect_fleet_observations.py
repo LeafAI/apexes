@@ -242,7 +242,7 @@ def rollup(selected, observations, now):
             "trading_authorization": False}
 
 
-def run(args, environment=os.environ, loader=fetch):
+def collect(args, environment=os.environ, loader=fetch):
     with audit.pinned_regular(args.config, MAX_CONFIG, args.config_sha256) as (raw, _):
         selected = config(raw)
     tokens = [relay.token(environment, row["token_env"]) for row in selected]
@@ -261,7 +261,8 @@ def run(args, environment=os.environ, loader=fetch):
         pending = [pool.submit(query, row, token, ctx)
                    for row, token, ctx in zip(selected, tokens, contexts)]
         observations = [task.result() for task in pending]
-    receipt = rollup(selected, observations, time.time_ns())
+    completed_ns = time.time_ns()
+    receipt = rollup(selected, observations, completed_ns)
     receipt["config_sha256"] = attestation.sha(raw)
     if any("tls" in row for row in selected):
         receipt["schema_version"] = 2
@@ -273,6 +274,11 @@ def run(args, environment=os.environ, loader=fetch):
             if tls is not None:
                 item["server_ca_sha256"] = tls["server_ca"]["sha256"]
                 item["client_cert_sha256"] = tls["client_cert"]["sha256"]
+    return receipt, completed_ns
+
+
+def run(args, environment=os.environ, loader=fetch):
+    receipt, _ = collect(args, environment, loader)
     sys.stdout.buffer.write(audit.canonical(receipt))
     counts = receipt["counts"]
     return 0 if counts["fresh_priced"] == counts["configured"] else 2
