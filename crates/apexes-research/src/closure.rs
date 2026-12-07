@@ -1,7 +1,6 @@
 //! Portable, bounded result closure. Verification never invokes an executor.
 use crate::{
-    Artifact, ArtifactKind, Experiment, ExperimentReceipt, ResearchError, ResearchStore, invalid,
-    validate_id,
+    Artifact, ArtifactKind, Experiment, ResearchError, ResearchStore, invalid, validate_id,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -133,10 +132,7 @@ impl ResearchClosure {
             return Err(invalid("unsupported research closure schema"));
         }
         verify_artifact(&self.result, ArtifactKind::Result, expected_result_id)?;
-        let receipt: ExperimentReceipt = serde_json::from_slice(self.result.content())?;
-        if receipt.output().is_empty() {
-            return Err(invalid("experiment output must not be empty"));
-        }
+        let receipt = crate::result_wire::decode(&self.result)?;
         let experiment = receipt.experiment();
         experiment.validate()?;
         for (artifact, kind, id) in [

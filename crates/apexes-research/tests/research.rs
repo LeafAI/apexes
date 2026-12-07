@@ -982,3 +982,120 @@ fn copy_result_transfers_pinned_runtime_and_replays_after_source_removal() {
     destination.verify_pinned(&result, &executor).unwrap();
     std::fs::remove_dir_all(destination_root).unwrap();
 }
+
+// Generate a real compact result without relying on an implementation-only
+// constructor or bypassing the public store/replay path.
+#[test]
+#[ignore = "large retained artifact; run explicitly on a host with storage capacity"]
+fn compact_result_preserves_pinned_replay_and_portable_closure() {
+    use apexes_research::ResearchClosure;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let (source, source_root) = store();
+    let source_cleanup = Cleanup(source_root);
+    let (destination, destination_root) = store();
+    let _destination_cleanup = Cleanup(destination_root);
+    let manifest = runtime_manifest(b"executor-compact", b"Cargo.lock-compact");
+    let experiment = pinned_experiment(&source, &manifest);
+    // All bytes have three decimal digits. Legacy nested serialization
+    // exceeds 64 MiB, but the compact envelope fits the same limit.
+    let mut output = vec![255; 6 * 1024 * 1024];
+    output[0] = 0;
+    output[1] = 1;
+    let executor = PinnedExecutor {
+        manifest: manifest.clone(),
+        output: output.clone(),
+        calls: AtomicUsize::new(0),
+    };
+    let result = source.run_pinned(&experiment, &executor).unwrap();
+    let artifact = source.get(&result).unwrap();
+    assert_eq!(artifact.revision(), "2");
+    assert_eq!(artifact.name(), "experiment-result");
+    assert_eq!(artifact.id().unwrap(), result);
+    assert!(
+        std::fs::metadata(source_cleanup.0.join(format!("{result}.json")))
+            .unwrap()
+            .len()
+            < 64 * 1024 * 1024
+    );
+    let receipt = source.inspect_result(&result).unwrap();
+    assert_eq!(receipt.experiment(), &experiment);
+    assert_eq!(receipt.output(), &output);
+    let wrong = PinnedExecutor {
+        manifest: runtime_manifest(b"other-build", b"Cargo.lock-compact"),
+        output: output.clone(),
+        calls: AtomicUsize::new(0),
+    };
+    assert!(matches!(
+        source.verify_pinned(&result, &wrong),
+        Err(ResearchError::RuntimeIdentityMismatch)
+    ));
+    assert_eq!(wrong.calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        source.verify(&result, |_| panic!("legacy replay forbidden")),
+        Err(ResearchError::RuntimeIdentityRequired)
+    ));
+    let closure = ResearchClosure::export(&source, &result).unwrap();
+    let wire = closure.encode(&result).unwrap();
+    let decoded = ResearchClosure::decode(wire.as_slice(), &result).unwrap();
+    let inspection = decoded.import(&destination, &result).unwrap();
+    assert_eq!(inspection.output_bytes, output.len());
+    assert_eq!(
+        inspection.output_sha256,
+        format!("{:x}", Sha256::digest(&output))
+    );
+    assert_eq!(inspection.result_id, result);
+    assert_eq!(inspection.schema_version, 2);
+    assert_eq!(destination.get(&result).unwrap(), artifact);
+    // Transfer retains the exact identity even after removal of the source.
+    drop(source);
+    drop(source_cleanup);
+    destination.verify_pinned(&result, &executor).unwrap();
+    *output.last_mut().unwrap() = 0;
+    let changed = PinnedExecutor {
+        manifest,
+        output,
+        calls: AtomicUsize::new(0),
+    };
+    assert!(matches!(
+        destination.verify_pinned(&result, &changed),
+        Err(ResearchError::ReplayMismatch)
+    ));
+}
+
+#[test]
+fn unsupported_result_revision_never_invokes_executor() {
+    let (store, root) = store();
+    let experiment = inputs(&store);
+    let valid = store
+        .run(&experiment, |_| Ok(b"small result".to_vec()))
+        .unwrap();
+    let original = store.get(&valid).unwrap();
+    assert_eq!(original.revision(), "1");
+    for revision in ["2", "3", "unknown"] {
+        let bad = Artifact::new(
+            ArtifactKind::Result,
+            "experiment-result",
+            revision,
+            BTreeMap::new(),
+            original.content().to_vec(),
+        )
+        .unwrap();
+        let id = store.put(&bad).unwrap();
+        assert!(store.inspect_result(&id).is_err());
+        assert!(
+            store
+                .verify(&id, |_| panic!("invalid receipt must not execute"))
+                .is_err()
+        );
+        assert!(apexes_research::ResearchClosure::export(&store, &id).is_err());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

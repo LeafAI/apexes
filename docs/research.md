@@ -209,3 +209,80 @@ synthetic data, not external historical-source or trading-profitability evidence
 The F05.01 implementation and qualification scope is complete; the documented
 synthetic-data, provider-authenticity and caller-declared executor limitations
 remain explicit and are not promoted to stronger claims.
+
+## Compact result receipt revision 2
+
+The original result artifact ("experiment-result", revision "1") wraps
+the experiment manifest and output bytes in a JSON object, then stores
+that JSON as a numeric byte array in the artifact. Large output bytes can
+therefore expand twice. This can exceed the existing 64 MiB encoded
+artifact limit even when a retained backtest report fits the viewer's
+16 MiB output limit.
+
+The writer now computes the exact encoded size of the legacy envelope
+without constructing its nested byte arrays. If it fits the original
+limit, publication uses the identical revision-1 representation and
+produces the same content ID as previous releases. Otherwise it attempts
+the compact result revision "2". The outer Artifact schema, identity
+algorithm, 64 MiB encoded-artifact cap and 128 MiB closure cap are
+unchanged. The new revision is specific to experiment results, not a
+change to any input artifact or to Experiment schema 1/2.
+
+The compact content bytes consist of the following fixed framing:
+
+| Offset | Content |
+|---:|---|
+| 0 | Eight ASCII bytes `APXRSLT2` |
+| 8 | Unsigned 32-bit big-endian manifest byte length |
+| 12 | Unsigned 64-bit big-endian result byte length |
+| 20 | Exact canonical JSON encoding of the Experiment |
+| 20 + manifest length | Exact original output bytes |
+
+The manifest must be nonempty and at most 32 KiB; the output must be
+nonempty. Both lengths must account for the entire envelope without
+trailing bytes. The manifest must pass the existing experiment
+validation and re-encode to the exact retained JSON bytes. The compact
+artifact has the exact result name and empty metadata. Unknown result
+revisions, wrong magic, truncated/overflowing lengths, noncanonical
+manifest and malformed input identities are refused. Legacy revision-1
+decoding is retained. Older applications cannot decode new revision-2
+result receipts; upgrade all result readers/importers before relying on
+the new large-result publication path.
+
+Publication, inspection, pinned runtime replay, portable closure
+export/import and copying use the same result decoder. The portable
+closure schema still describes the presence or absence of a pinned
+runtime member independently of the result revision. Replaying a compact
+result compares the original output bytes, not the compact wrapper.
+Receipt inspection and closure integrity verification do not invoke an executor.
+The store computes the artifact ID from the same bounded encoded bytes
+that it publishes, avoiding a second serialization. It checks exact
+encoded length before allocation and also bounds the serialization
+writer; arbitrary oversized results remain refused without weakening
+the existing limits. No existing result is rewritten or migrated.
+
+Run the explicit capacity qualifications on a host with enough disk
+space in its private temporary directory:
+
+```sh
+cargo test --locked -p apexes-research --test research \
+  compact_result_preserves_pinned_replay_and_portable_closure -- --ignored --exact
+cargo test --locked -p apexes-ui --test compact_report -- --ignored --nocapture
+```
+
+These use disposable retained results: an arbitrary binary output that
+requires the compact encoding, with pinned runtime and independent
+portable transfer/replay, and a synthetic report containing 100,000
+actual fill rows through the unchanged viewer admission and projection
+paths. They are capacity/integrity qualification, not historical
+source authenticity, physical display or production trading evidence.
+
+
+Observed on runner-racknerd on 2026-12-08, unoptimized test build:
+the 100,000-fill synthetic report retained 12,050,311 output bytes in
+a 40,502,460-byte encoded artifact, with 4,979 ms publication,
+7,158 ms viewer admission and 243 ms initial headless rendering.
+The separate pinned binary replay/portable closure qualification passed.
+The earlier nested representation was rejected by the same 64 MiB cap;
+this result does not increase either cap or assert that every report
+with 100,000 fills fits all applicable byte limits.

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -95,10 +96,87 @@ impl Artifact {
     }
 
     pub(crate) fn encoded(&self) -> Result<Vec<u8>, ResearchError> {
-        let bytes = serde_json::to_vec(self)?;
-        if bytes.len() > MAX_BYTES {
+        // Check the encoded size before allocating the serialization. In
+        // JSON a byte is represented by one to three decimal digits, plus
+        // separators, so raw content length alone is not an adequate bound.
+        let bytes = self.encoded_len()?;
+        if bytes > MAX_BYTES {
             return Err(invalid("encoded artifact exceeds 64 MiB"));
         }
-        Ok(bytes)
+        let mut writer = BoundedArtifact {
+            bytes: Vec::with_capacity(bytes),
+            exceeded: false,
+        };
+        match serde_json::to_writer(&mut writer, self) {
+            Ok(()) => Ok(writer.bytes),
+            Err(_) if writer.exceeded => Err(invalid("encoded artifact exceeds 64 MiB")),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn encoded_len(&self) -> Result<usize, ResearchError> {
+        // Keep the skeleton field order and representation identical to the
+        // derived wire encoding, without cloning the large byte content.
+        #[derive(Serialize)]
+        struct Header<'a> {
+            schema_version: u32,
+            kind: ArtifactKind,
+            name: &'a str,
+            revision: &'a str,
+            metadata: &'a BTreeMap<String, String>,
+            content: &'a [u8],
+        }
+        let header = serde_json::to_vec(&Header {
+            schema_version: self.schema_version,
+            kind: self.kind,
+            name: &self.name,
+            revision: &self.revision,
+            metadata: &self.metadata,
+            content: &[],
+        })?;
+        header
+            .len()
+            .checked_add(byte_array_interior_len(&self.content)?)
+            .ok_or_else(|| invalid("encoded artifact size overflow"))
+    }
+}
+
+// JSON numeric byte array, excluding the two brackets. Checked arithmetic
+// makes the estimate usable for both the artifact and legacy result envelope.
+pub(crate) fn byte_array_interior_len(bytes: &[u8]) -> Result<usize, ResearchError> {
+    let digits = bytes
+        .iter()
+        .try_fold(0usize, |sum, byte| {
+            sum.checked_add(if *byte < 10 {
+                1
+            } else if *byte < 100 {
+                2
+            } else {
+                3
+            })
+        })
+        .ok_or_else(|| invalid("byte array size overflow"))?;
+    digits
+        .checked_add(bytes.len().saturating_sub(1))
+        .ok_or_else(|| invalid("byte array size overflow"))
+}
+
+struct BoundedArtifact {
+    bytes: Vec<u8>,
+    exceeded: bool,
+}
+
+impl Write for BoundedArtifact {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_BYTES.saturating_sub(self.bytes.len()) {
+            self.exceeded = true;
+            return Err(io::Error::other("encoded artifact exceeds capacity"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }

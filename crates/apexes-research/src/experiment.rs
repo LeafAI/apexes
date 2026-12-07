@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -141,8 +139,8 @@ pub trait ResearchExecutor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExperimentReceipt {
-    experiment: Experiment,
-    output: Vec<u8>,
+    pub(crate) experiment: Experiment,
+    pub(crate) output: Vec<u8>,
 }
 
 impl ExperimentReceipt {
@@ -245,17 +243,7 @@ impl ResearchStore {
         if output.is_empty() {
             return Err(invalid("experiment output must not be empty"));
         }
-        let receipt = ExperimentReceipt {
-            experiment: experiment.clone(),
-            output,
-        };
-        self.put(&Artifact::new(
-            ArtifactKind::Result,
-            "experiment-result",
-            "1",
-            BTreeMap::new(),
-            serde_json::to_vec(&receipt)?,
-        )?)
+        self.put(&crate::result_wire::encode(experiment, output)?)
     }
 
     /// Inspect a receipt only after validating its exact result identity and
@@ -295,10 +283,7 @@ impl ResearchStore {
         result_id: &str,
     ) -> Result<(Artifact, ExperimentReceipt, ResolvedExperiment), ResearchError> {
         let artifact = self.get_kind(result_id, ArtifactKind::Result)?;
-        let receipt: ExperimentReceipt = serde_json::from_slice(artifact.content())?;
-        if receipt.output.is_empty() {
-            return Err(invalid("experiment output must not be empty"));
-        }
+        let receipt = crate::result_wire::decode(&artifact)?;
         let resolved = self.resolve(&receipt.experiment)?;
         Ok((artifact, receipt, resolved))
     }
