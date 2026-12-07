@@ -534,3 +534,73 @@ The comparator tests use controlled wire-shaped fixtures. The producer's
 private PostgreSQL test independently checks its real export path; a
 combined producer-to-comparator and actual authenticated account
 qualification remain required before operational sign-off.
+
+### Read-only acquisition of selected Spot responses
+
+The optional `scripts/capture_spot_trade_history.py` command acquires the
+raw response arrays for the existing offline aggregate reviewer. It only
+supports HMAC credentials, not Ed25519/SSH-agent or RSA signing. Use a
+separate read-only Binance API key, with trading and withdrawal permissions
+disabled, and provision its API key and HMAC secret through the protected
+process environment as `APEXES_SPOT_CAPTURE_API_KEY` and
+`APEXES_SPOT_CAPTURE_HMAC_SECRET`. The command cannot verify permission
+restrictions remotely. It never sends an order, uses only GET
+`/api/v3/time` and GET `/api/v3/myTrades`, and does not retry failed
+requests. TLS verification uses the system trust store; redirects and
+environment proxies are disabled. The explicitly selected network is
+`mainnet` (api.binance.com) or `testnet` (testnet.binance.vision).
+
+Prepare a private configuration with these exact fields:
+
+```json
+{
+  "schema_version": 1,
+  "network": "testnet",
+  "account_scope_sha256": "<independently selected account scope digest>",
+  "api_key_sha256": "<network-bound API key fingerprint>",
+  "symbols": ["BTCUSDT", "ETHUSDT"],
+  "window": {
+    "start_inclusive": "2026-12-07T00:00:00Z",
+    "end_exclusive": "2026-12-07T00:00:01Z"
+  }
+}
+```
+
+The key fingerprint is SHA-256 of the bytes
+`apexes-spot-capture-api-key-v1\0` followed by the network's ASCII
+name, another NUL, and the API key's ASCII bytes. Compute and pin it
+through trusted credential provisioning; do not place secrets in
+configuration files or shell arguments. The fingerprint identifies the
+selected credential, not a verified venue account. Symbols must be
+sorted, unique and cover the intended account scope. The separately
+pinned report and selection must identify the same closed millisecond
+window and exact full journal digest; the selected symbols must cover
+the report's Spot fills. Use no more than 64 symbols.
+
+```sh
+umask 077
+python3 scripts/capture_spot_trade_history.py \
+  --selection selection.json --selection-sha256 "$SELECTION_SHA256" \
+  --report report.json --report-sha256 "$REPORT_SHA256" \
+  --config capture-config.json --config-sha256 "$CONFIG_SHA256" \
+  --output-dir /trusted/private/new-capture
+```
+
+The output parent must be private and owned by the caller. The output
+directory must not exist. Every query uses the venue clock (refusing slow
+clock responses and unclosed intervals), a 5000 ms receive window, the
+exact selected symbol and inclusive start/end milliseconds, and limit
+1000. A saturated, malformed or inconsistent response refuses the whole
+capture. Original response bytes are retained without normalization.
+The private exclusive output contains per-symbol JSON responses and
+`capture-receipt.json`; `manifest.json` is written last. An interrupted
+directory without the final manifest is not a successful capture.
+Exit 0 denotes capture completion; exit 1 refuses capture or publication.
+Do not use incomplete output. The receipt binds the capture configuration,
+credential fingerprint, selected network and manifest digest, but does
+not establish account mapping, independent source authenticity or venue
+coverage. Independently retain and pin the results before review.
+
+Tests use controlled response fixtures and validate actual HMAC query
+construction, refusal boundaries, and interoperability with the aggregate
+reviewer. No authenticated real account was queried during development.
