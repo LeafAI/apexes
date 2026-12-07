@@ -1014,6 +1014,26 @@ fn walk_forward_freezes_final_selection_before_holdout_and_replays_all_cases() {
         .unwrap();
     let (receipt, restored) = ValidationReceipt::load(&fixture.store, &result).unwrap();
     assert_eq!(validation, restored);
+    let (training_search, _) =
+        SearchReceipt::load(&fixture.store, &receipt.folds[0].selection.training_result).unwrap();
+    let evaluated_trial = training_search
+        .trials
+        .iter()
+        .find(|trial| trial.metrics.is_some())
+        .expect("accepted search has an evaluated trial");
+    let trial_output = fixture
+        .store
+        .inspect_result(&evaluated_trial.result_id)
+        .unwrap();
+    let trial_value: serde_json::Value = serde_json::from_slice(trial_output.output()).unwrap();
+    assert_eq!(
+        trial_value["report"]["producer"],
+        apexes_backtest::report::REPORT_PRODUCER
+    );
+    assert_eq!(
+        trial_value["report"]["schema_version"],
+        apexes_backtest::report::REPORT_SCHEMA_VERSION
+    );
     assert_eq!(receipt.verdict, Verdict::Accepted);
     assert_eq!(calls.len(), 17);
     assert_eq!(calls[4].0, validation.folds[0].forward.window);

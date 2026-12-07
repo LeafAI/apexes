@@ -15,6 +15,7 @@ apexes-market-data = { path = "../apexes-market-data" }
 apexes-chart = { path = "../apexes-chart" }
 apexes-backtest = { path = "../apexes-backtest" }
 apexes-research = { path = "../apexes-research" }
+apexes-optimize = { path = "../apexes-optimize" }
 apexes-engine = { path = "../apexes-engine" }
 apexes-security = { path = "../apexes-security" }
 apexes-risk = { path = "../apexes-risk" }
@@ -46,3 +47,7 @@ egui_kittest = { workspace = true, features = ["wgpu"] }
 rust_decimal_macros = "1.40"
 chrono = { workspace = true }
 sha2 = { workspace = true }
+
+[[bin]]
+name = "apexes-walk-forward-report"
+path = "src/bin/apexes-walk-forward-report.rs"

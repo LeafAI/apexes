@@ -460,7 +460,7 @@ impl SearchPlan {
                 .trades
                 .iter()
                 .all(|fill| self.window.contains(fill.filled_at.timestamp_millis()));
-        let mut value = serde_json::to_value(&report)?;
+        let mut value = report.versioned_output_value()?;
         value.sort_all_objects();
         Ok(if valid {
             TrialOutcome::Evaluated {
