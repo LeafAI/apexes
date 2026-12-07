@@ -66,6 +66,8 @@ the generic engine deployment. Build and stage the exact native binary
 for the local host, then run the explicit plan/prepare/observe/execute
 workflow with independently reviewed account, database and risk pins.
 See [native deployment](superpowers/specs/2026-12-06-apexes-futures-demo-native.md).
+For a portable private configuration and offline native preparation before
+any authorized setup, see the [rehearsal workspace](superpowers/specs/2026-12-07-apexes-futures-demo-rehearsal-workspace.md).
 The deployment path does not qualify authenticated trading or enable
 mainnet Futures.
 
