@@ -28,14 +28,28 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let admin = PgPool::connect(URL).await.unwrap();
+        let base_url = match std::env::var("APEXES_POST_TRADE_TEST_POSTGRES_URL") {
+            Ok(url) => url,
+            Err(std::env::VarError::NotPresent) => URL.into(),
+            Err(error) => panic!("invalid private test database selection: {error}"),
+        };
+        let admin = PgPool::connect(&base_url).await.unwrap();
+        if base_url != URL {
+            let private: bool = sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'")
+                .fetch_one(&admin).await.unwrap();
+            assert!(
+                private,
+                "test override requires private socket-only qualification cluster"
+            );
+        }
         // Generated exclusively from a fixed prefix and UUID hex.
         let schema = format!("fill_test_{}", Uuid::new_v4().simple());
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
             .unwrap();
-        let url = format!("{URL}?options[search_path]={schema}");
+        let separator = if base_url.contains('?') { "&" } else { "?" };
+        let url = format!("{base_url}{separator}options[search_path]={schema}");
         let registry = Registry::new();
         let gateway = Arc::new(MockExecutionGateway::new());
         registry
@@ -1623,3 +1637,152 @@ async fn immediate_submission_refusal_is_not_reconciled_terminal_evidence() {
 
 #[path = "lifecycle_recovery/mod.rs"]
 mod lifecycle_recovery;
+
+#[tokio::test]
+#[ignore]
+async fn managed_refusals_are_journaled_without_order_or_fill_side_effects() {
+    use apexes_oms::ExecutionWindow;
+    let fixture = Fixture::new().await;
+    let mut manager = fixture.manager().await;
+    let start = Utc::now() - chrono::Duration::seconds(1);
+    let positions = HashMap::new();
+    let balances = HashMap::new();
+
+    // The caller's wallet does not establish strategy-owned inventory.
+    fixture.gateway.set_spot_sell_inventory("BTC", dec!(10));
+    let mut sell = intent();
+    sell.side = Side::Sell;
+    assert!(matches!(
+        manager.submit_order(sell, &positions, &balances).await,
+        Err(OmsError::OrderRejected { .. })
+    ));
+    fixture.gateway.set_spot_free_quote(dec!(1));
+    assert!(matches!(
+        manager.submit_order(intent(), &positions, &balances).await,
+        Err(OmsError::OrderRejected { .. })
+    ));
+    fixture.gateway.set_spot_free_quote(dec!(100000));
+
+    let mut unsupported = intent();
+    unsupported.symbol = "BTCOTHER".into();
+    assert!(
+        matches!(manager.submit_order(unsupported, &positions, &balances).await,
+        Err(OmsError::OrderRejected { reason }) if reason == "unknown mock pair")
+    );
+    fixture.gateway.set_spot_commission(dec!(-1), None);
+    assert!(matches!(
+        manager.submit_order(intent(), &positions, &balances).await,
+        Err(OmsError::OrderRejected { .. })
+    ));
+    fixture.gateway.set_spot_commission(dec!(0.01), None);
+
+    let mut malformed = intent();
+    malformed.quantity = Decimal::ZERO;
+    assert!(
+        manager
+            .submit_order(malformed, &positions, &balances)
+            .await
+            .is_err()
+    );
+    fixture.health.engage("private operator detail");
+    assert!(matches!(
+        manager.submit_order(intent(), &positions, &balances).await,
+        Err(OmsError::TradingHalted { .. })
+    ));
+    assert!(matches!(
+        manager.reserve_ems_parent(Uuid::new_v4(), intent()).await,
+        Err(OmsError::TradingHalted { .. })
+    ));
+
+    assert!(manager.open_orders().is_empty());
+    assert!(
+        fixture
+            .gateway
+            .query_all_open_orders(AssetClass::Spot)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let reader = OrderStore::new(&fixture.url).await.unwrap();
+    let report = reader.post_trade_execution_report().await.unwrap();
+    assert_eq!(report.order_count, 0);
+    assert_eq!(report.fill_count, 0);
+    assert_eq!(report.pre_trade_risk_refusal_count, 6);
+    assert!(report.reconciled);
+    let codes: std::collections::BTreeSet<_> = report
+        .pre_trade_risk_refusals
+        .iter()
+        .map(|r| {
+            assert_eq!(r.violations.len(), 1);
+            assert_eq!(r.quantity, dec!(3));
+            assert!(!r.violations[0].detail.contains("private operator detail"));
+            assert!(!r.violations[0].detail.contains("unknown mock pair"));
+            r.violations[0].code.as_str()
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        std::collections::BTreeSet::from([
+            "managed_spot_health_blocked",
+            "managed_spot_parent_health_blocked",
+            "managed_spot_owned_inventory_insufficient",
+            "managed_spot_free_balance_insufficient",
+            "managed_spot_preflight_unavailable",
+            "managed_spot_commission_evidence",
+        ])
+    );
+    let window = ExecutionWindow::new(start, Utc::now() + chrono::Duration::seconds(1)).unwrap();
+    let selected = reader.post_trade_execution_window(window).await.unwrap();
+    assert_eq!(selected.snapshot_journal_sha256, report.journal_sha256);
+    assert_eq!(selected.risk_refusals.len(), 6);
+    assert!(
+        selected
+            .risk_refusal_counts_by_code
+            .values()
+            .all(|count| *count == 1)
+    );
+    assert!(selected.fill_ids.is_empty());
+    assert!(selected.created_order_ids.is_empty());
+    drop(reader);
+    drop(manager);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn managed_refusal_audit_write_failure_latches_health_without_submission() {
+    let fixture = Fixture::new().await;
+    let mut manager = fixture.manager().await;
+    fixture.gateway.set_spot_free_quote(dec!(1));
+    // The generated fixture schema is isolated. Force only new audit
+    // inserts to fail; no production tables or services are touched.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {}.oms_pre_trade_risk_refusals ADD CONSTRAINT refuse_test_insert CHECK (false) NOT VALID",
+        fixture.schema
+    ))).execute(&fixture.admin).await.unwrap();
+    assert!(matches!(
+        manager
+            .submit_order(intent(), &HashMap::new(), &HashMap::new())
+            .await,
+        Err(OmsError::QueryFailed { .. })
+    ));
+    assert!(fixture.health.blocks_submissions());
+    assert!(manager.open_orders().is_empty());
+    assert!(
+        fixture
+            .gateway
+            .query_all_open_orders(AssetClass::Spot)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let reader = OrderStore::new(&fixture.url).await.unwrap();
+    let report = reader.post_trade_execution_report().await.unwrap();
+    assert_eq!(report.order_count, 0);
+    assert_eq!(report.fill_count, 0);
+    assert_eq!(report.pre_trade_risk_refusal_count, 0);
+    drop(reader);
+    drop(manager);
+    fixture.cleanup().await;
+}

@@ -108,7 +108,8 @@ pub struct PreTradeRiskViolationEvidence {
 }
 
 /// Immutable snapshot of an intent refused by the configured pre-trade risk
-/// checker. This is not an order and never implies exchange submission.
+/// checker or a classified managed Spot admission gate. Not an order and
+/// never implies exchange submission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreTradeRiskRefusalEvidence {
     pub id: Uuid,
@@ -339,6 +340,8 @@ fn build_report(
             || refusal.violations.0.len() > MAX_RISK_REFUSAL_VIOLATIONS
             || refusal.violations.0.iter().any(|item| {
                 !is_known_risk_violation_code(&item.code)
+                    || crate::managed_refusal::ManagedRefusal::from_code(&item.code)
+                        .is_some_and(|code| item.detail != code.detail())
                     || item.detail.is_empty()
                     || item.detail.len() > MAX_RISK_REFUSAL_DETAIL_BYTES
             })
@@ -682,24 +685,25 @@ fn build_report(
 }
 
 fn is_known_risk_violation_code(code: &str) -> bool {
-    matches!(
-        code,
-        "order_quantity_exceeded"
-            | "order_notional_exceeded"
-            | "position_limit_exceeded"
-            | "equity_floor_breached"
-            | "daily_trade_count_exceeded"
-            | "daily_volume_exceeded"
-            | "symbol_blacklisted"
-            | "symbol_not_whitelisted"
-            | "venue_blacklisted"
-            | "venue_not_whitelisted"
-            | "self_trade_risk"
-            | "circuit_breaker_open"
-            | "margin_ratio_breached"
-            | "market_condition_breached"
-            | "account_wide_market_condition_breached"
-    )
+    crate::managed_refusal::ManagedRefusal::from_code(code).is_some()
+        || matches!(
+            code,
+            "order_quantity_exceeded"
+                | "order_notional_exceeded"
+                | "position_limit_exceeded"
+                | "equity_floor_breached"
+                | "daily_trade_count_exceeded"
+                | "daily_volume_exceeded"
+                | "symbol_blacklisted"
+                | "symbol_not_whitelisted"
+                | "venue_blacklisted"
+                | "venue_not_whitelisted"
+                | "self_trade_risk"
+                | "circuit_breaker_open"
+                | "margin_ratio_breached"
+                | "market_condition_breached"
+                | "account_wide_market_condition_breached"
+        )
 }
 
 fn risk_violation_code(violation: &RiskViolation) -> &'static str {
@@ -764,9 +768,48 @@ impl OrderStore {
                 detail: violation.to_string(),
             })
             .collect();
-        if evidence
-            .iter()
-            .any(|item| item.detail.is_empty() || item.detail.len() > MAX_RISK_REFUSAL_DETAIL_BYTES)
+        self.record_refusal_evidence(intent, evidence, occurred_at)
+            .await
+    }
+
+    pub(crate) async fn record_managed_refusal(
+        &self,
+        intent: &OrderIntent,
+        code: crate::managed_refusal::ManagedRefusal,
+        occurred_at: DateTime<Utc>,
+    ) -> Result<(), OmsError> {
+        // The journal requires positive quantity and nonempty symbol.
+        // Malformed requests remain rejected without poisoning reports.
+        if intent.symbol.trim().is_empty()
+            || intent.symbol.len() > 256
+            || intent.quantity <= Decimal::ZERO
+        {
+            return Ok(());
+        }
+        self.record_refusal_evidence(
+            intent,
+            vec![PreTradeRiskViolationEvidence {
+                code: code.code().into(),
+                detail: code.detail().into(),
+            }],
+            occurred_at,
+        )
+        .await
+    }
+
+    async fn record_refusal_evidence(
+        &self,
+        intent: &OrderIntent,
+        evidence: Vec<PreTradeRiskViolationEvidence>,
+        occurred_at: DateTime<Utc>,
+    ) -> Result<(), OmsError> {
+        if evidence.is_empty()
+            || evidence.len() > MAX_RISK_REFUSAL_VIOLATIONS
+            || evidence.iter().any(|item| {
+                !is_known_risk_violation_code(&item.code)
+                    || item.detail.is_empty()
+                    || item.detail.len() > MAX_RISK_REFUSAL_DETAIL_BYTES
+            })
         {
             return Err(invalid(
                 "pre-trade risk refusal detail exceeds report bounds",

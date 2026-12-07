@@ -20,6 +20,7 @@ pub mod futures_demo_ownership;
 pub mod gateway;
 pub use fee_journal::{FeeConversion, FeeJournal};
 pub mod kill_switch;
+mod managed_refusal;
 pub mod manager;
 pub mod mock_gateway;
 pub mod schema;

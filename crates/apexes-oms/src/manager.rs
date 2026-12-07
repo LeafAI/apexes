@@ -48,6 +48,7 @@ use uuid::Uuid;
 use crate::error::OmsError;
 use crate::gateway::{ExecutionGateway, GatewayOutcome};
 use crate::kill_switch::KillSwitch;
+use crate::managed_refusal::{ManagedAdmissionFailure, ManagedRefusal};
 use crate::store::OrderStore;
 
 /// Outcome of [`OrderManager::cancel_all_open`].
@@ -1247,27 +1248,50 @@ impl OrderManager {
                 .is_none_or(|d| d.dirty || d.failed)
             || self.reservation_breached
         {
-            return Err(OmsError::TradingHalted {
-                reason: "managed parent admission requires reconciled healthy inventory".into(),
-            });
+            return Err(self
+                .retain_managed_refusal(
+                    &intent,
+                    ManagedRefusal::ParentHealthBlocked,
+                    OmsError::TradingHalted {
+                        reason: "managed parent admission requires reconciled healthy inventory"
+                            .into(),
+                    },
+                )
+                .await);
         }
-        self.store.verify_inventory_lease().await?;
+        if let Err(error) = self.store.verify_inventory_lease().await {
+            return Err(self
+                .retain_managed_refusal(&intent, ManagedRefusal::LeaseUnavailable, error)
+                .await);
+        }
         if intent.routing != apexes_strategy::OrderRouting::Fixed {
-            return Err(OmsError::OrderRejected {
-                reason: "managed EMS requires fixed routing".into(),
-            });
+            return Err(self
+                .retain_managed_refusal(
+                    &intent,
+                    ManagedRefusal::ParentRouting,
+                    OmsError::OrderRejected {
+                        reason: "managed EMS requires fixed routing".into(),
+                    },
+                )
+                .await);
         }
-        let requested = intent.quantity;
+        let requested = intent.clone();
         let reservation = self
             .validate_managed_spot_order(&mut intent)
             .await?
             .ok_or_else(|| OmsError::InvalidRow {
                 reason: "missing parent reservation".into(),
             })?;
-        if requested != intent.quantity {
-            return Err(OmsError::OrderRejected {
-                reason: "parent quantity must conform to current trading rules".into(),
-            });
+        if requested.quantity != intent.quantity {
+            return Err(self
+                .retain_managed_refusal(
+                    &requested,
+                    ManagedRefusal::ParentConformance,
+                    OmsError::OrderRejected {
+                        reason: "parent quantity must conform to current trading rules".into(),
+                    },
+                )
+                .await);
         }
         // A parent also locks its receipt asset, even against an existing
         // direct order spending it. Recheck every potentially affected asset.
@@ -1291,16 +1315,35 @@ impl OrderManager {
             .flatten()
             .any(|a| assets.contains(&Some(a)))
         }) {
-            return Err(OmsError::OrderRejected {
-                reason: "working order conflicts with EMS parent assets".into(),
-            });
+            return Err(self
+                .retain_managed_refusal(
+                    &intent,
+                    ManagedRefusal::ParentAssetsConflict,
+                    OmsError::OrderRejected {
+                        reason: "working order conflicts with EMS parent assets".into(),
+                    },
+                )
+                .await);
         }
-        self.store
+        if let Err(error) = self
+            .store
             .check_parent_capital(None, &intent, &reservation)
-            .await?;
-        self.store
+            .await
+        {
+            return Err(self
+                .retain_managed_refusal(&intent, ManagedRefusal::ParentCapitalRefused, error)
+                .await);
+        }
+        match self
+            .store
             .reserve_parent_capital(id, &intent, &reservation)
             .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self
+                .retain_managed_refusal(&intent, ManagedRefusal::ParentCapitalRefused, error)
+                .await),
+        }
     }
 
     pub async fn verify_ems_parent(
@@ -1402,12 +1445,18 @@ impl OrderManager {
                     .orders_submitted
                     .with_label_values(&[apexes_telemetry::order_result::HALTED])
                     .inc();
-                return Err(OmsError::TradingHalted {
-                    reason: kill_switch
-                        .reason()
-                        .or_else(|| kill_switch.health_reason())
-                        .unwrap_or_default(),
-                });
+                return Err(self
+                    .retain_managed_refusal(
+                        &intent,
+                        ManagedRefusal::HealthBlocked,
+                        OmsError::TradingHalted {
+                            reason: kill_switch
+                                .reason()
+                                .or_else(|| kill_switch.health_reason())
+                                .unwrap_or_default(),
+                        },
+                    )
+                    .await);
             }
             if intent.reduce_only
                 && (!self.gateway.supports_reduce_only()
@@ -1440,20 +1489,32 @@ impl OrderManager {
                     None
                 };
                 if let Some(reason) = reason {
-                    return Err(OmsError::TradingHalted {
-                        reason: reason.into(),
-                    });
+                    return Err(self
+                        .retain_managed_refusal(
+                            &intent,
+                            ManagedRefusal::FillDeliveryBlocked,
+                            OmsError::TradingHalted {
+                                reason: reason.into(),
+                            },
+                        )
+                        .await);
                 }
             }
             if self.reservation_breached {
                 self.report_health_fault(
                     "managed spot reservation exceeded; audited reconciliation required",
                 );
-                return Err(OmsError::TradingHalted {
-                    reason: "persisted reservation breach requires reconciliation".into(),
-                });
+                return Err(self
+                    .retain_managed_refusal(
+                        &intent,
+                        ManagedRefusal::ReservationBreached,
+                        OmsError::TradingHalted {
+                            reason: "persisted reservation breach requires reconciliation".into(),
+                        },
+                    )
+                    .await);
             }
-            let requested_quantity = intent.quantity;
+            let requested = intent.clone();
             let reservation = match self.validate_managed_spot_order(&mut intent).await {
                 Ok(reservation) => reservation,
                 Err(error) => {
@@ -1463,14 +1524,29 @@ impl OrderManager {
                     return Err(error);
                 }
             };
-            if exact_quantity && requested_quantity != intent.quantity {
-                return Err(OmsError::OrderRejected {
-                    reason: "EMS child quantity must already conform to current exchange rules"
-                        .into(),
-                });
+            if exact_quantity && requested.quantity != intent.quantity {
+                return Err(self
+                    .retain_managed_refusal(
+                        &requested,
+                        ManagedRefusal::ChildConformance,
+                        OmsError::OrderRejected {
+                            reason:
+                                "EMS child quantity must already conform to current exchange rules"
+                                    .into(),
+                        },
+                    )
+                    .await);
             }
             if let Some(r) = &reservation {
-                self.store.check_parent_capital(parent, &intent, r).await?;
+                if let Err(error) = self.store.check_parent_capital(parent, &intent, r).await {
+                    return Err(self
+                        .retain_managed_refusal(
+                            &intent,
+                            ManagedRefusal::ParentCapitalRefused,
+                            error,
+                        )
+                        .await);
+                }
             }
             let mut risk_intent = intent.clone();
             let mut risk_positions = positions.clone();
@@ -1552,30 +1628,60 @@ impl OrderManager {
     /// asset exclusively while a working order could still consume it.
     /// Do not credit pending receipts, or infer safety from exchange
     /// free balance alone when an earlier request may still be in flight.
+    /// Record the original requested intent before exchange-rule
+    /// conformance; the journal cannot grant execution authority.
     async fn validate_managed_spot_order(
         &mut self,
         intent: &mut OrderIntent,
     ) -> Result<Option<SpotReservation>, OmsError> {
+        let requested = intent.clone();
+        match self.validate_managed_spot_order_inner(intent).await {
+            Ok(value) => Ok(value),
+            Err(failure) => Err(self
+                .retain_managed_refusal(&requested, failure.code, failure.error)
+                .await),
+        }
+    }
+
+    async fn retain_managed_refusal(
+        &self,
+        intent: &OrderIntent,
+        code: ManagedRefusal,
+        original: OmsError,
+    ) -> OmsError {
+        if self.store.inventory_bound()
+            && let Err(error) = self
+                .store
+                .record_managed_refusal(intent, code, Utc::now())
+                .await
+        {
+            self.report_health_fault("managed admission refusal evidence unavailable");
+            return error;
+        }
+        original
+    }
+
+    async fn validate_managed_spot_order_inner(
+        &mut self,
+        intent: &mut OrderIntent,
+    ) -> Result<Option<SpotReservation>, ManagedAdmissionFailure> {
         if !self.store.inventory_bound() {
             return Ok(None);
         }
-        let reject = |reason: &str| OmsError::OrderRejected {
-            reason: reason.into(),
-        };
         if intent.asset_class != AssetClass::Spot
             || intent.venue != apexes_core::Venue::Binance
             || intent.quantity <= Decimal::ZERO
             || intent.leverage.is_some()
             || intent.margin_mode.is_some()
         {
-            return Err(reject("invalid managed spot order"));
+            return Err(ManagedRefusal::InvalidIntent.rejection());
         }
         if self
             .spot_scope
             .as_ref()
             .is_some_and(|scope| !scope.contains_key(&intent.symbol))
         {
-            return Err(reject("symbol is outside managed inventory scope"));
+            return Err(ManagedRefusal::OutsideScope.rejection());
         }
         self.spot_reservations
             .retain(|id, _| self.open_orders.contains_key(id));
@@ -1584,24 +1690,24 @@ impl OrderManager {
                 .get(id)
                 .is_none_or(|r| r.commission.is_none())
         }) {
-            return Err(reject(
-                "working order lacks a verified reservation; reconcile before trading",
-            ));
+            return Err(ManagedRefusal::UnverifiedWorkingReservation.rejection());
         }
         if self
             .open_orders
             .values()
             .any(|o| o.exchange_order_id.is_none())
         {
-            return Err(reject("unresolved submission prevents managed trading"));
+            return Err(ManagedRefusal::UnresolvedSubmission.rejection());
         }
         let evidence = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.gateway.spot_preflight(intent),
         )
         .await
-        .map_err(|_| reject("spot preflight timed out"))?
-        .map_err(|reason| OmsError::OrderRejected { reason })?;
+        .map_err(|_| ManagedRefusal::PreflightTimeout.rejection())?
+        .map_err(|reason| {
+            ManagedRefusal::PreflightUnavailable.with_error(OmsError::OrderRejected { reason })
+        })?;
         if evidence.reference_price <= Decimal::ZERO
             || evidence.free_base < Decimal::ZERO
             || evidence.free_quote < Decimal::ZERO
@@ -1612,9 +1718,7 @@ impl OrderManager {
                 scope.get(&intent.symbol) != Some(&(evidence.base.clone(), evidence.quote.clone()))
             })
         {
-            return Err(reject(
-                "invalid spot preflight evidence or instrument identity",
-            ));
+            return Err(ManagedRefusal::InvalidPreflight.rejection());
         }
         if evidence.quantity <= Decimal::ZERO
             || evidence.quantity > intent.quantity
@@ -1628,9 +1732,7 @@ impl OrderManager {
                 _ => false,
             }
         {
-            return Err(reject(
-                "exchange preflight attempted non-passive conformance",
-            ));
+            return Err(ManagedRefusal::NonpassiveConformance.rejection());
         }
         let requires_cap =
             intent.side == Side::Buy && intent.order_type == apexes_core::OrderType::Market;
@@ -1639,9 +1741,7 @@ impl OrderManager {
                 .market_buy_cap
                 .is_some_and(|cap| cap <= Decimal::ZERO || cap != evidence.reference_price)
         {
-            return Err(reject(
-                "missing or invalid exchange-enforceable market-buy cap",
-            ));
+            return Err(ManagedRefusal::MarketBuyCap.rejection());
         }
         let commission = evidence.commission;
         let age = Utc::now() - commission.observed_at;
@@ -1649,7 +1749,7 @@ impl OrderManager {
             || age < chrono::TimeDelta::zero()
             || age > chrono::TimeDelta::seconds(5)
         {
-            return Err(reject("missing, invalid or stale Spot commission evidence"));
+            return Err(ManagedRefusal::CommissionEvidence.rejection());
         }
         // Fees paid in another managed base asset cannot be attributed
         // to this symbol's inventory. Require discount disabled there.
@@ -1660,9 +1760,7 @@ impl OrderManager {
                     .any(|(symbol, (base, _))| symbol != &intent.symbol && base == fee_asset)
             })
         {
-            return Err(reject(
-                "discount fee asset belongs to another managed inventory; disable discount or reconcile scope",
-            ));
+            return Err(ManagedRefusal::DiscountAssetScope.rejection());
         }
         let discount_fee = match commission.discount_asset.as_deref() {
             Some(asset) if asset != evidence.base && asset != evidence.quote => {
@@ -1670,39 +1768,35 @@ impl OrderManager {
                     && (intent.order_type != apexes_core::OrderType::LimitMaker
                         || evidence.price != Some(evidence.reference_price))
                 {
-                    return Err(reject(
-                        "third-asset fee on Spot sells requires a post-only LimitMaker maximum execution-price bound",
-                    ));
+                    return Err(ManagedRefusal::SellPriceBound.rejection());
                 }
-                let balance = evidence.discount_balance.ok_or_else(|| {
-                    reject("third-asset discount fee requires fresh balance and quote conversion")
-                })?;
+                let balance = evidence
+                    .discount_balance
+                    .ok_or_else(|| ManagedRefusal::DiscountBalanceMissing.rejection())?;
                 let age = Utc::now() - balance.observed_at;
                 if !balance.valid()
                     || age < chrono::TimeDelta::zero()
                     || age > chrono::TimeDelta::seconds(5)
                 {
-                    return Err(reject("missing, invalid or stale third-asset fee evidence"));
+                    return Err(ManagedRefusal::DiscountBalanceInvalid.rejection());
                 }
                 let fee_quote = evidence
                     .quantity
                     .checked_mul(evidence.reference_price)
                     .and_then(|notional| notional.checked_mul(commission.discounted_rate))
-                    .ok_or_else(|| reject("third-asset fee notional overflow"))?;
+                    .ok_or_else(|| ManagedRefusal::FeeNotionalOverflow.rejection())?;
                 let amount = fee_quote
                     .checked_div(balance.quote_price)
-                    .ok_or_else(|| reject("third-asset fee conversion overflow"))?
+                    .ok_or_else(|| ManagedRefusal::FeeConversionOverflow.rejection())?
                     .round_dp_with_strategy(8, RoundingStrategy::AwayFromZero);
                 if amount > balance.free {
-                    return Err(reject(
-                        "insufficient free third-asset balance for fee reservation",
-                    ));
+                    return Err(ManagedRefusal::DiscountBalanceInsufficient.rejection());
                 }
                 Some((amount, balance.quote_price, balance.observed_at))
             }
             _ => {
                 if evidence.discount_balance.is_some() {
-                    return Err(reject("unexpected third-asset fee evidence"));
+                    return Err(ManagedRefusal::UnexpectedDiscountEvidence.rejection());
                 }
                 None
             }
@@ -1715,22 +1809,18 @@ impl OrderManager {
             .await?;
         if owned < Decimal::ZERO {
             self.report_health_fault("negative durable strategy spot inventory");
-            return Err(reject(
-                "negative durable spot inventory; reconcile before trading",
-            ));
+            return Err(ManagedRefusal::NegativeInventory.rejection());
         }
         let (asset, receipt_asset, required, free) = match intent.side {
             Side::Sell => {
                 if self.open_orders.values().any(|o| o.symbol == intent.symbol) {
-                    return Err(reject("working orders prevent verified spot reduction"));
+                    return Err(ManagedRefusal::WorkingReduction.rejection());
                 }
                 if owned > evidence.free_base {
                     self.report_health_fault(
                         "strategy spot inventory exceeds free exchange inventory",
                     );
-                    return Err(reject(
-                        "spot inventory discrepancy; reconcile before trading",
-                    ));
+                    return Err(ManagedRefusal::InventoryDiscrepancy.rejection());
                 }
                 // Normal Spot sale fees come from quote receipts, not
                 // base principal. If the discount asset is the base,
@@ -1740,14 +1830,12 @@ impl OrderManager {
                         intent
                             .quantity
                             .checked_mul(Decimal::ONE + commission.rate)
-                            .ok_or_else(|| reject("spot fee reservation overflow"))?
+                            .ok_or_else(|| ManagedRefusal::FeeReservationOverflow.rejection())?
                     } else {
                         intent.quantity
                     };
                 if required > owned {
-                    return Err(reject(
-                        "sale and possible base fee exceed strategy-owned inventory",
-                    ));
+                    return Err(ManagedRefusal::OwnedInventoryInsufficient.rejection());
                 }
                 (evidence.base, evidence.quote, required, evidence.free_base)
             }
@@ -1759,7 +1847,7 @@ impl OrderManager {
                     .quantity
                     .checked_mul(evidence.reference_price)
                     .and_then(|v| v.checked_mul(Decimal::ONE + commission.rate))
-                    .ok_or_else(|| reject("spot reservation amount overflow"))?;
+                    .ok_or_else(|| ManagedRefusal::ReservationOverflow.rejection())?;
                 (evidence.quote, evidence.base, cost, evidence.free_quote)
             }
         };
@@ -1778,14 +1866,10 @@ impl OrderManager {
                         || Some(fee) == existing_fee
                 })
         }) {
-            return Err(reject(
-                "spend asset reserved or awaiting receipt from a working order",
-            ));
+            return Err(ManagedRefusal::WorkingAssetConflict.rejection());
         }
         if required > free {
-            return Err(reject(
-                "insufficient exchange free balance for spot reservation",
-            ));
+            return Err(ManagedRefusal::FreeBalanceInsufficient.rejection());
         }
         Ok(Some(SpotReservation {
             spend_asset: asset,
