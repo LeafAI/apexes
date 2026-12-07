@@ -4,7 +4,7 @@ set +x
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ $# -eq 1 && "$1" == "--help" ]]; then
-    printf '%s\n' 'Usage: run-futures-demo-operator.sh plan CONFIG.json' '       run-futures-demo-operator.sh observe CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256' '       run-futures-demo-operator.sh provision CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --confirm-migration-db-sha256 SHA256' '       run-futures-demo-operator.sh inspect-db migration|runtime' '       run-futures-demo-operator.sh inspect-recovery CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256' '       run-futures-demo-operator.sh audit-recovery|audit-recovery-income|audit-recovery-history CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --confirm-epoch EPOCH --confirm-session-id UUID' '       run-futures-demo-operator.sh prepare-execute|check-runtime|execute CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --duration-seconds N --drain-seconds N --max-orders N --max-market-events N --market-source direct|loopback-relay --drain-policy observe-only|cancel-owned-order [--relay-port PORT]' '       run-futures-demo-operator.sh reconcile-terminal CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --confirm-epoch EPOCH --confirm-session-id UUID --confirm-pending-order UUID --confirm-inspection-sha256 SHA256 --confirm-history-selection-sha256 SHA256 --confirm-history-not-before-ms TIMESTAMP --confirm-journal-write reconcile-terminal-only' 'prepare-execute validates the selected plan and bounds offline; check-runtime inspects the dedicated runtime database without claiming ownership; execute can submit demo orders; never mainnet. Read the plan and independently verify identity before executing. Exit 3 means armed ownership retained.'
+    printf '%s\n' 'Usage: run-futures-demo-operator.sh plan CONFIG.json' '       run-futures-demo-operator.sh observe CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256' '       run-futures-demo-operator.sh provision CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --confirm-migration-db-sha256 SHA256' '       run-futures-demo-operator.sh inspect-db migration|runtime' '       run-futures-demo-operator.sh inspect-recovery CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256' '       run-futures-demo-operator.sh audit-recovery|audit-recovery-income|audit-recovery-history|audit-recovery-flat CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --confirm-epoch EPOCH --confirm-session-id UUID' '       run-futures-demo-operator.sh prepare-execute|check-runtime|execute CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --duration-seconds N --drain-seconds N --max-orders N --max-market-events N --market-source direct|loopback-relay --drain-policy observe-only|cancel-owned-order [--relay-port PORT]' '       run-futures-demo-operator.sh reconcile-terminal CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --confirm-epoch EPOCH --confirm-session-id UUID --confirm-pending-order UUID --confirm-inspection-sha256 SHA256 --confirm-history-selection-sha256 SHA256 --confirm-history-not-before-ms TIMESTAMP --confirm-journal-write reconcile-terminal-only' 'prepare-execute validates the selected plan and bounds offline; check-runtime inspects the dedicated runtime database without claiming ownership; execute can submit demo orders; never mainnet. Read the plan and independently verify identity before executing. Exit 3 means armed ownership retained.'
     exit 0
 fi
 if [[ $# -lt 2 ]]; then
@@ -17,7 +17,7 @@ case "$1" in
         [[ "$2" == /* ]] || set -- "$1" "$PWD/$2"
         [[ -f "$2" ]] || { echo 'ERROR: configuration file required' >&2; exit 2; }
         ;;
-    provision|observe|inspect-recovery|audit-recovery|audit-recovery-income|audit-recovery-history|reconcile-terminal)
+    provision|observe|inspect-recovery|audit-recovery|audit-recovery-income|audit-recovery-history|audit-recovery-flat|reconcile-terminal)
         action="$1"
         config="$2"
         [[ "$config" == /* ]] || config="$PWD/$config"
@@ -32,7 +32,7 @@ case "$1" in
             case "$flag" in
                 --confirm-product|--confirm-owner-sha256|--confirm-runtime-db-sha256|--confirm-plan-sha256) ;;
                 --confirm-epoch|--confirm-session-id)
-                    [[ "$action" == audit-recovery || "$action" == audit-recovery-income || "$action" == audit-recovery-history || "$action" == reconcile-terminal ]] || { echo 'ERROR: recovery marker confirmation is audit-only' >&2; exit 2; }
+                    [[ "$action" == audit-recovery || "$action" == audit-recovery-income || "$action" == audit-recovery-history || "$action" == audit-recovery-flat || "$action" == reconcile-terminal ]] || { echo 'ERROR: recovery marker confirmation is audit-only' >&2; exit 2; }
                     ;;
                 --confirm-pending-order|--confirm-inspection-sha256|--confirm-history-selection-sha256|--confirm-history-not-before-ms|--confirm-journal-write)
                     [[ "$action" == reconcile-terminal ]] || { echo 'ERROR: journal confirmation is reconciliation-only' >&2; exit 2; }
@@ -54,7 +54,7 @@ case "$1" in
             echo 'ERROR: explicit migration database confirmation required' >&2
             exit 2
         fi
-        if [[ "$action" == audit-recovery || "$action" == audit-recovery-income || "$action" == audit-recovery-history || "$action" == reconcile-terminal ]]; then
+        if [[ "$action" == audit-recovery || "$action" == audit-recovery-income || "$action" == audit-recovery-history || "$action" == audit-recovery-flat || "$action" == reconcile-terminal ]]; then
             for flag in --confirm-epoch --confirm-session-id; do
                 [[ "$seen" == *" $flag "* ]] || { echo 'ERROR: explicit original recovery marker required' >&2; exit 2; }
             done

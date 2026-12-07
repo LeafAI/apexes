@@ -991,6 +991,61 @@ fn authenticated_audit_requires_exact_plan_and_explicit_marker_before_environmen
 }
 
 #[test]
+fn paired_flat_audit_requires_exact_plan_and_marker_before_environment() {
+    let f = Fixture::new();
+    let plan = f.plan();
+    let common = f.confirmed("audit-recovery-flat", &plan);
+    let session = "1c5e0000-0000-4000-8000-000000000001";
+    f.parser_refuses(&common);
+    let mut missing = common.clone();
+    missing.extend(["--confirm-epoch".into(), "1".into()]);
+    f.parser_refuses(&missing);
+    let mut args = missing;
+    args.extend(["--confirm-session-id".into(), session.into()]);
+    let url = f.database();
+    let env = [
+        (RUNTIME, url.as_str()),
+        (KEY, FAKE_KEY),
+        (SECRET, FAKE_SECRET),
+    ];
+    for flag in ["--confirm-epoch", "--confirm-session-id"] {
+        let mut extra = args.clone();
+        extra.extend([flag.into(), "1".into()]);
+        f.parser_refuses(&extra);
+    }
+    let mut zero = args.clone();
+    change(&mut zero, "--confirm-epoch", "0");
+    f.refuse(&zero, &env, "explicit positive original epoch");
+    let mut nil = args.clone();
+    change(
+        &mut nil,
+        "--confirm-session-id",
+        "00000000-0000-0000-0000-000000000000",
+    );
+    f.refuse(&nil, &env, "explicit positive original epoch");
+    let mut malformed = args.clone();
+    change(&mut malformed, "--confirm-session-id", "not-a-uuid");
+    f.parser_refuses(&malformed);
+    for flag in [
+        "--confirm-plan-sha256",
+        "--confirm-owner-sha256",
+        "--confirm-runtime-db-sha256",
+    ] {
+        let mut stale = args.clone();
+        change(&mut stale, flag, &"e".repeat(64));
+        f.refuse(&stale, &env, "execution confirmation differs");
+    }
+    f.refuse(
+        &args,
+        &[(MIGRATION, &url), (KEY, FAKE_KEY), (SECRET, FAKE_SECRET)],
+        "missing APEXES_FUTURES_DEMO_DATABASE_URL",
+    );
+    let mut extra = args.clone();
+    extra.extend(["--resume".into(), "true".into()]);
+    f.parser_refuses(&extra);
+}
+
+#[test]
 fn terminal_reconciliation_requires_all_exact_independent_confirmations_before_environment() {
     let f = Fixture::new();
     let plan = f.plan();
