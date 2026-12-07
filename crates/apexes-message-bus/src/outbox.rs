@@ -162,6 +162,46 @@ impl std::fmt::Display for PublishFailure {
 
 impl std::error::Error for PublishFailure {}
 
+/// Exact pending bytes observed at one explicitly selected broker stream
+/// sequence. This is not a publish receipt, deduplication result, proof of
+/// uniqueness, future retention, consumption, or application effects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedPublication {
+    pub producer_sequence: u64,
+    pub stream: String,
+    pub stream_sequence: u64,
+    pub message_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileFailure {
+    /// No reconciliation was attempted; the requested local state or selection
+    /// was invalid, or the opened journal no longer has continuity.
+    Refused(String),
+    /// The selected broker message could not be verified. No publish was sent
+    /// and no pending bytes were cleared by this call.
+    Unverified(String),
+    /// Exact retained bytes were observed, but the durable cleanup outcome is
+    /// uncertain. Reopen the original journal before deciding on further work.
+    CleanupUncertain {
+        observed: RetainedPublication,
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for ReconcileFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self {
+            Self::Refused(reason)
+            | Self::Unverified(reason)
+            | Self::CleanupUncertain { reason, .. } => reason,
+        };
+        f.write_str(reason)
+    }
+}
+
+impl std::error::Error for ReconcileFailure {}
+
 /// Exclusive local producer state. The directory must be private, on a
 /// filesystem supporting atomic rename, file and directory fsync, and OS locks.
 /// Never copy/roll back state, delete the lock, or reuse the producer namespace
@@ -385,6 +425,75 @@ impl ProducerOutbox {
         transport: &dyn DurablePublisher,
     ) -> Result<ConfirmedPublish, PublishFailure> {
         self.send(transport, true).await
+    }
+
+    /// Explicit, read-only broker reconciliation of an attempted publication.
+    /// The operator supplies the **broker stream sequence**, not the producer
+    /// sequence. Only an exact selected message can clear the retained pending
+    /// bytes. No publish, retry, scan, or consumer ACK is performed. A missing
+    /// message is not evidence that the earlier attempt failed.
+    ///
+    /// The caller must independently establish the correct broker account,
+    /// original stream and producer identity. The observation is point-in-time,
+    /// not proof of historical uniqueness or future availability.
+    pub async fn reconcile_pending_retained(
+        &mut self,
+        transport: &crate::jetstream::JetStreamPublisher,
+        stream_sequence: u64,
+    ) -> Result<RetainedPublication, ReconcileFailure> {
+        self.reconcile_with(stream_sequence, |scope, prepared, sequence| async move {
+            transport.verify_retained(&scope, &prepared, sequence).await
+        })
+        .await
+    }
+
+    // The verification callback is private so a public caller cannot forge a
+    // successful observation. Own the immutable selection across the await.
+    async fn reconcile_with<F, Fut>(
+        &mut self,
+        stream_sequence: u64,
+        verify: F,
+    ) -> Result<RetainedPublication, ReconcileFailure>
+    where
+        F: FnOnce(DurableScope, PreparedEvent, u64) -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        self.verify_continuity()
+            .map_err(ReconcileFailure::Refused)?;
+        if stream_sequence == 0 {
+            return Err(ReconcileFailure::Refused(
+                "broker stream sequence must be positive".into(),
+            ));
+        }
+        let prepared = self
+            .state
+            .prepared(&self.scope)
+            .map_err(ReconcileFailure::Refused)?
+            .ok_or_else(|| ReconcileFailure::Refused("outbox has no pending event".into()))?;
+        if !self.state.pending.as_ref().is_some_and(|p| p.attempted) {
+            return Err(ReconcileFailure::Refused(
+                "outbox pending event has not been attempted".into(),
+            ));
+        }
+        let observed = RetainedPublication {
+            producer_sequence: self.state.high_water,
+            stream: prepared.expected_stream().into(),
+            stream_sequence,
+            message_id: prepared.message_id(),
+        };
+        if let Err(reason) = verify(self.scope.clone(), prepared, stream_sequence).await {
+            // Detect concurrent on-disk replacement even on an unsuccessful read.
+            let _ = self.verify_continuity();
+            return Err(ReconcileFailure::Unverified(reason));
+        }
+        let mut next = self.state.clone();
+        next.pending = None;
+        // commit rechecks the same lock, inode and bytes before persisting.
+        if let Err(reason) = self.commit(next) {
+            self.poisoned = true;
+            return Err(ReconcileFailure::CleanupUncertain { observed, reason });
+        }
+        Ok(observed)
     }
 
     async fn send(
@@ -631,3 +740,7 @@ mod tests {
 #[cfg(test)]
 #[path = "outbox/observed_tests.rs"]
 mod observed_tests;
+
+#[cfg(test)]
+#[path = "outbox/retained_tests.rs"]
+mod retained_tests;
