@@ -77,7 +77,7 @@ class ShadowSupervisorTests(unittest.TestCase):
             "#!/usr/bin/python3\n"
             "import json,os,subprocess,sys,time\n"
             "descendant=subprocess.Popen(['/bin/sleep','60'])\n"
-            "open('observed.json','w').write(json.dumps({'descendant_pid':descendant.pid,'argv':sys.argv,'env':{k:os.environ.get(k) for k in ('APEXES_CANARY_SHADOW_ONLY','APEXES_ORDERS_DISABLED','APEXES_LIVE_TRADING_DISABLED','APEXES_CANARY_FENCE','APEXES_CANARY_RELEASE_ID')}}))\n"
+            "open('observed.json','w').write(json.dumps({'descendant_pid':descendant.pid,'argv':sys.argv,'env':{k:os.environ.get(k) for k in ('APEXES_CANARY_SHADOW_ONLY','APEXES_ORDERS_DISABLED','APEXES_LIVE_TRADING_DISABLED','APEXES_CANARY_FENCE','APEXES_CANARY_RELEASE_ID','APEXES_CANARY_WORKLOAD_ID')}}))\n"
             "while True: time.sleep(1)\n"
         )
         source.chmod(0o700)
@@ -121,6 +121,29 @@ class ShadowSupervisorTests(unittest.TestCase):
         self.assertEqual(value["env"]["APEXES_CANARY_FENCE"], "1")
         self.assertEqual(value["env"]["APEXES_CANARY_RELEASE_ID"], identity(self.candidate))
         self.assertFalse(result["deployment_authorized"])
+
+    def test_start_binds_a_valid_workload_identity_to_the_shadow_child(self):
+        result = supervisor.start(
+            self.database, self.stable, self.artifacts, self.state, self.lock,
+            self.workdir, "candidate", "workload-42",
+        )
+        self.running = result["state"]
+        observed = self.workdir / "observed.json"
+        deadline = time.monotonic() + 2
+        while not observed.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        value = json.loads(observed.read_text())
+        self.assertEqual(value["env"]["APEXES_CANARY_WORKLOAD_ID"], "workload-42")
+        self.assertEqual(value["env"]["APEXES_CANARY_SHADOW_ONLY"], "1")
+        self.assertEqual(value["env"]["APEXES_ORDERS_DISABLED"], "1")
+
+    def test_start_refuses_path_like_workload_identity_before_fork(self):
+        with self.assertRaisesRegex(ValueError, "invalid shadow workload identity"):
+            supervisor.start(
+                self.database, self.stable, self.artifacts, self.state, self.lock,
+                self.workdir, "candidate", "../live-orders",
+            )
+        self.assertFalse(self.state.exists())
 
     def test_stop_is_idempotent_and_preserves_fencing_generation(self):
         self.start()

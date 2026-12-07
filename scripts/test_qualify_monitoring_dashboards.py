@@ -258,6 +258,19 @@ class FixtureTests(unittest.TestCase):
 
 
 class QueryHelperTests(unittest.TestCase):
+    def test_http_json_uses_bounded_ci_request_timeout(self):
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = b"{}"
+        with patch.object(qualification, "urlopen", return_value=response) as open_url:
+            self.assertEqual(qualification.http_json("http://127.0.0.1:9090/api/v1/query"), {})
+        self.assertEqual(
+            open_url.call_args.kwargs["timeout"],
+            qualification.REQUEST_TIMEOUT_SECONDS,
+        )
+        self.assertGreater(qualification.REQUEST_TIMEOUT_SECONDS, 2)
+
     def test_query_requires_successful_instant_vector(self):
         with patch.object(qualification, "http_json", return_value={
             "status": "success", "data": {"resultType": "vector", "result": []}

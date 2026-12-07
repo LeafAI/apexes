@@ -30,6 +30,7 @@ RULES = WALL / "rules.yml"
 TOKEN = "monitoring-wall-qualification-token"
 VERSION = "3.16.0"
 DEADLINE = 35
+REQUEST_TIMEOUT_SECONDS = 5
 DASHBOARDS = ("execution", "gateway", "risk", "snapshot-work")
 BUCKETS = ("0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "+Inf")
 LOAD_SECONDS = 5
@@ -239,7 +240,7 @@ def prom_config(token_path, rules_path, engine_targets, gateway_target):
     ))
 
 
-def http_json(url, *, timeout=2):
+def http_json(url, *, timeout=REQUEST_TIMEOUT_SECONDS):
     with urlopen(Request(url, headers={"Accept": "application/json"}), timeout=timeout) as response:
         return json.loads(response.read())
 
@@ -294,7 +295,7 @@ def qualify_exporter_scrape_load(fixtures):
             headers={"Authorization": f"Bearer {TOKEN}", "Accept": "text/plain"},
         )
         started = time.monotonic()
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             require(response.status == 200, "synthetic exporter returned a non-200 response")
             body = response.read(MAX_METRICS_BYTES + 1)
         elapsed_ms = (time.monotonic() - started) * 1000
@@ -590,7 +591,7 @@ def qualify(prometheus_binary):
             base = f"http://127.0.0.1:{port}"
 
             def ready():
-                with urlopen(base + "/-/ready", timeout=2) as response:
+                with urlopen(base + "/-/ready", timeout=REQUEST_TIMEOUT_SECONDS) as response:
                     return response.status == 200 and b"Ready" in response.read(1024)
 
             wait_for(ready, process, log, message="Prometheus did not become ready")

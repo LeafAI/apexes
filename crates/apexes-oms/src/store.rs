@@ -36,8 +36,9 @@ pub use execution_report::{
     ExecutionWindow, MAX_EXECUTION_REPORT_FILLS, MAX_EXECUTION_REPORT_ORDERS,
     MAX_EXECUTION_REPORT_RISK_REFUSALS, MAX_EXECUTION_REPORT_TEXT_BYTES, PostTradeExecutionReport,
     PostTradeExecutionWindowReport, PreTradeRiskRefusalEvidence, PreTradeRiskViolationEvidence,
-    ReservationBreachEvidence, WindowExecutionAmounts, WindowExecutionQuantity,
-    WindowInstrumentSide, WindowTradeEvidence, WindowTradeEvidenceExport, export_execution_report,
+    ReservationBreachEvidence, SubmissionRefusalEvidence, SubmissionRefusalExport,
+    WindowExecutionAmounts, WindowExecutionQuantity, WindowInstrumentSide, WindowTradeEvidence,
+    WindowTradeEvidenceExport, export_execution_report, export_submission_refusals,
     export_window_trade_evidence,
 };
 #[path = "fill_reconciliation.rs"]
@@ -635,6 +636,60 @@ impl OrderStore {
             None,
         )
         .await
+    }
+
+    /// Atomically resolve the exact durable pre-dispatch marker and retain
+    /// its known rejection provenance. No raw gateway or health text enters
+    /// the database. Unknown outcomes must never use this path.
+    pub(crate) async fn record_definite_submission_refusal(
+        &self,
+        order: &Order,
+        reason: Option<&str>,
+    ) -> Result<(), OmsError> {
+        use sha2::{Digest, Sha256};
+        if order.status != OrderStatus::Rejected
+            || order.exchange_order_id.is_some()
+            || order.filled_quantity != rust_decimal::Decimal::ZERO
+            || order.updated_at < order.created_at
+        {
+            return Err(OmsError::InvalidRow {
+                reason: "invalid definite submission refusal".into(),
+            });
+        }
+        let (kind, digest) = match reason {
+            Some(reason) => {
+                let mut hash = Sha256::new();
+                hash.update(b"apexes-gateway-submission-refusal-v1\0");
+                hash.update(reason.as_bytes());
+                (
+                    "gateway_definite_rejection",
+                    Some(format!("{:x}", hash.finalize())),
+                )
+            }
+            None => ("local_health_gate", None),
+        };
+        let result = sqlx::query(
+            "UPDATE orders SET status='Rejected', submission_state='Rejected',
+                 updated_at=$2, submission_refusal_kind=$3,
+                 submission_refusal_sha256=$4, submission_refused_at=$2
+             WHERE id=$1 AND status='New' AND submission_state='Submitting'
+                 AND exchange_order_id IS NULL AND filled_quantity=0
+                 AND submission_refusal_kind IS NULL AND submission_refusal_sha256 IS NULL
+                 AND submission_refused_at IS NULL AND updated_at <= $2
+                 AND NOT EXISTS (SELECT 1 FROM fills WHERE order_id=$1)",
+        )
+        .bind(order.id.0)
+        .bind(order.updated_at)
+        .bind(kind)
+        .bind(digest)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(OmsError::InvalidRow {
+                reason: "definite submission refusal requires exact unresolved marker".into(),
+            });
+        }
+        Ok(())
     }
 
     /// Persist the client ID and a pre-dispatch marker before any exchange I/O.

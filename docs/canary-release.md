@@ -511,7 +511,8 @@ a private owner-only work directory. The child receives the exact
 `--shadow-only --orders-disabled` arguments and explicit
 `APEXES_CANARY_SHADOW_ONLY=1`, `APEXES_ORDERS_DISABLED=1`,
 `APEXES_LIVE_TRADING_DISABLED=1`, release ID and monotonic fencing generation
-in its environment. The executable must remain in the foreground and honor
+in its environment. Cohort-managed children also receive the validated
+`APEXES_CANARY_WORKLOAD_ID` identity. The executable must remain in the foreground and honor
 those shadow-only controls; flags and environment variables are not a sandbox
 against a malicious or incorrectly built binary.
 
@@ -544,6 +545,65 @@ starts the exact stable release selected by the journal. This is a single-host
 shadow-process lifecycle drill, not a live binary/config switch, production
 service integration, authenticated reviewer identity, exchange/account
 reconciliation or production rollback drill.
+
+
+## Bounded shadow cohort execution (#274)
+
+`scripts/canary_cohort_executor.py` connects the immutable offline workload
+assignment to the fenced per-process supervisor. It accepts only the existing
+`shadow_only=true` workload manifest and a current journal generation, and
+starts at most 64 assigned workloads. Each workload gets its own private
+state/lock directory, working directory, supervisor fencing generation and
+`APEXES_CANARY_WORKLOAD_ID`. The process role and release digest must match the
+exact deterministic assignment from `canary_routing.py`.
+
+The executor pins the manifest identity for the complete startup, checks the
+policy head before each launch and after the final launch, and rolls back all
+started children if either input changes or any launch/receipt write fails. A
+canonical private cohort receipt is atomically retained after every process
+start, including role, release, PID/start identity, process group and fence.
+The receipt permanently states `shadow_only=true`,
+`deployment_authorized=false` and `execution_authorized=false`. The cohort
+identity is unique; a stopped cohort is retained as evidence and is not
+restarted in place. Use a new cohort ID for a later run.
+
+Example (create the state/work roots as private owner-only directories and
+supply the exact manifest digest produced by the offline routing review):
+
+```sh
+install -d -m 0700 /var/lib/apexes-canary/cohorts
+install -d -m 0700 /var/lib/apexes-canary/work
+python3 scripts/canary_cohort_executor.py \
+  --state-root /var/lib/apexes-canary/cohorts \
+  --cohort-id qualification-2026-12-07 start \
+  --work-root /var/lib/apexes-canary/work \
+  --database /var/lib/apexes-canary/policy.db \
+  --genesis-release /etc/apexes-canary/genesis.json \
+  --artifact-root /var/lib/apexes-canary/releases \
+  --manifest /var/lib/apexes-canary/workload-manifest.json \
+  --manifest-sha256 "$MANIFEST_SHA256"
+
+python3 scripts/canary_cohort_executor.py \
+  --state-root /var/lib/apexes-canary/cohorts \
+  --cohort-id qualification-2026-12-07 status \
+  --database /var/lib/apexes-canary/policy.db \
+  --genesis-release /etc/apexes-canary/genesis.json
+
+python3 scripts/canary_cohort_executor.py \
+  --state-root /var/lib/apexes-canary/cohorts \
+  --cohort-id qualification-2026-12-07 stop
+```
+
+`status` is healthy only when every recorded child still matches its process
+identity and the current policy digest/generation. A stale policy marks the
+cohort unhealthy but never silently reroutes or restarts a process. `stop`
+uses only the retained supervisor state and lock files; it does not depend on
+the working directories still existing. A missing state file, mismatched PID,
+or live process group paired with a stopped state is **not** treated as proof
+of successful shutdown; the receipt remains `partial-stop` for operator
+reconciliation. The executor never accepts a live mode or order route and is
+not a multi-host orchestrator, live binary/config switch, external durable
+journal, exchange/account reconciliation or production rollback mechanism.
 
 ## Independent signed shadow approval evidence
 

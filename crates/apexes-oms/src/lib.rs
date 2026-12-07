@@ -46,9 +46,10 @@ pub use store::{
     MAX_EXECUTION_REPORT_FILLS, MAX_EXECUTION_REPORT_ORDERS, MAX_EXECUTION_REPORT_RISK_REFUSALS,
     MAX_EXECUTION_REPORT_TEXT_BYTES, OrderStore, PostTradeExecutionReport,
     PostTradeExecutionWindowReport, PreTradeRiskRefusalEvidence, PreTradeRiskViolationEvidence,
-    RecoveryTurnoverReceipt, ReservationBreachEvidence, RollbackBatchMember, SubmissionState,
-    TerminalEvidence, WindowExecutionAmounts, WindowExecutionQuantity, WindowInstrumentSide,
-    WindowTradeEvidence, WindowTradeEvidenceExport, export_execution_report,
+    RecoveryTurnoverReceipt, ReservationBreachEvidence, RollbackBatchMember,
+    SubmissionRefusalEvidence, SubmissionRefusalExport, SubmissionState, TerminalEvidence,
+    WindowExecutionAmounts, WindowExecutionQuantity, WindowInstrumentSide, WindowTradeEvidence,
+    WindowTradeEvidenceExport, export_execution_report, export_submission_refusals,
     export_window_trade_evidence,
 };
 pub use store::{parse_runtime_role_setting, postgres_runtime_role_required};

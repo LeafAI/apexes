@@ -2,7 +2,7 @@
 //! The database URL comes from the environment; never print its value.
 use apexes_oms::{
     ConnectedDatabaseIdentity, ExecutionReportExport, ExecutionWindow, export_execution_report,
-    export_window_trade_evidence,
+    export_submission_refusals, export_window_trade_evidence,
 };
 use serde::Deserialize;
 use sqlx::{Connection, PgConnection};
@@ -95,9 +95,9 @@ fn selection_file(path: &Path) -> Result<Selection, &'static str> {
     Selection::decode(file)
 }
 
-async fn run(path: &Path, trade_evidence: bool) -> Result<bool, &'static str> {
+async fn run(path: &Path, mode: Mode) -> Result<bool, &'static str> {
     let selection = selection_file(path)?;
-    let trade_selection = if trade_evidence {
+    let trade_selection = if mode == Mode::Trade {
         Some((
             selection.window.ok_or("trade evidence requires a window")?,
             selection
@@ -105,6 +105,19 @@ async fn run(path: &Path, trade_evidence: bool) -> Result<bool, &'static str> {
                 .as_deref()
                 .ok_or("trade evidence requires an expected journal digest")?,
         ))
+    } else {
+        None
+    };
+    let refusal_selection = if mode == Mode::Refusal {
+        if selection.window.is_some() {
+            return Err("submission refusal evidence requires complete selection");
+        }
+        Some(
+            selection
+                .expected_journal_sha256
+                .as_deref()
+                .ok_or("submission refusal evidence requires expected journal digest")?,
+        )
     } else {
         None
     };
@@ -119,7 +132,15 @@ async fn run(path: &Path, trade_evidence: bool) -> Result<bool, &'static str> {
     drop(url);
     let identity = selection.identity()?;
     let mut stdout = io::stdout().lock();
-    let reconciled = if let Some((window, digest)) = trade_selection {
+    let reconciled = if let Some(digest) = refusal_selection {
+        let evidence = export_submission_refusals(&mut connection, &identity, digest)
+            .await
+            .map_err(|_| "submission refusal evidence snapshot or admission refused")?;
+        selection.validate_report(&evidence.report)?;
+        serde_json::to_writer_pretty(&mut stdout, &evidence)
+            .map_err(|_| "submission refusal evidence serialization failed")?;
+        evidence.report.reconciled()
+    } else if let Some((window, digest)) = trade_selection {
         let evidence = export_window_trade_evidence(&mut connection, &identity, window, digest)
             .await
             .map_err(|_| "trade evidence snapshot or admission refused")?;
@@ -141,18 +162,30 @@ async fn run(path: &Path, trade_evidence: bool) -> Result<bool, &'static str> {
     Ok(reconciled)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Report,
+    Trade,
+    Refusal,
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (path, trade_evidence) = match args.as_slice() {
-        [path] if path != "--trade-evidence" => (path, false),
-        [flag, path] if flag == "--trade-evidence" => (path, true),
+    let (path, mode) = match args.as_slice() {
+        [path] if path != "--trade-evidence" && path != "--submission-refusals" => {
+            (path, Mode::Report)
+        }
+        [flag, path] if flag == "--trade-evidence" => (path, Mode::Trade),
+        [flag, path] if flag == "--submission-refusals" => (path, Mode::Refusal),
         _ => {
-            eprintln!("usage: export-execution-report [--trade-evidence] <selection.json>");
+            eprintln!(
+                "usage: export-execution-report [--trade-evidence|--submission-refusals] <selection.json>"
+            );
             std::process::exit(1);
         }
     };
-    match run(Path::new(path), trade_evidence).await {
+    match run(Path::new(path), mode).await {
         Ok(true) => {}
         Ok(false) => std::process::exit(2),
         Err(error) => {
