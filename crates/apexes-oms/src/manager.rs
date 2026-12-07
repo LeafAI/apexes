@@ -1537,16 +1537,12 @@ impl OrderManager {
                     )
                     .await);
             }
-            if let Some(r) = &reservation {
-                if let Err(error) = self.store.check_parent_capital(parent, &intent, r).await {
-                    return Err(self
-                        .retain_managed_refusal(
-                            &intent,
-                            ManagedRefusal::ParentCapitalRefused,
-                            error,
-                        )
-                        .await);
-                }
+            if let Some(r) = &reservation
+                && let Err(error) = self.store.check_parent_capital(parent, &intent, r).await
+            {
+                return Err(self
+                    .retain_managed_refusal(&intent, ManagedRefusal::ParentCapitalRefused, error)
+                    .await);
             }
             let mut risk_intent = intent.clone();
             let mut risk_positions = positions.clone();
