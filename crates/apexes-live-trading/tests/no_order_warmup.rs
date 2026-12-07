@@ -1337,3 +1337,293 @@ fn successive_warmup_contracts_do_not_cross_payload_schema_versions() {
         Err(WarmupInspectionError::Mismatch)
     ));
 }
+
+/// Exercise the actual operator binary using independently retained inputs,
+/// not fabricated checkpoint or observation hashes.
+struct ReviewFixture {
+    directory: PathBuf,
+    selection: RecoverySelection,
+    arguments: Vec<String>,
+}
+impl Drop for ReviewFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+impl ReviewFixture {
+    fn new(
+        selection: RecoverySelection,
+        evidence: OpeningObservationEvidence,
+        instruments: &[Instrument],
+        records: &[CompletedObservation],
+        source: &Path,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        let directory =
+            std::env::temp_dir().join(format!("apexes-review-warmup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let selected = directory.join("selection.json");
+        selection.write_new(&selected).unwrap();
+        let opening = directory.join("opening.json");
+        let opening_pin = evidence.retain_selected_envelope(&opening).unwrap();
+        let scope_path = directory.join("scope.json");
+        std::fs::write(
+            &scope_path,
+            apexes_live_trading::warmup_review::encode_instruments(instruments).unwrap(),
+        )
+        .unwrap();
+        let observations = directory.join("observations.json");
+        let scope = instruments
+            .iter()
+            .map(|i| (i.venue, i.symbol.clone()))
+            .collect::<Vec<_>>();
+        let observation_pin = evidence
+            .retain_selected_timing_export(
+                &observations,
+                &"b".repeat(64),
+                selection.receipt(),
+                &scope,
+                records,
+            )
+            .unwrap();
+        let script = directory.join("original.drift");
+        std::fs::copy(source, &script).unwrap();
+        let pin = |path: &Path| format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()));
+        let mut arguments = Vec::new();
+        for (flag, path, digest) in [
+            ("--selection", &selected, pin(&selected)),
+            ("--opening", &opening, opening_pin),
+            ("--instruments", &scope_path, pin(&scope_path)),
+            ("--observations", &observations, observation_pin),
+        ] {
+            arguments.extend([
+                flag.into(),
+                path.to_str().unwrap().into(),
+                format!("{flag}-sha256"),
+                digest,
+            ]);
+        }
+        arguments.extend(["--script".into(), script.to_str().unwrap().into()]);
+        Self {
+            directory,
+            selection,
+            arguments,
+        }
+    }
+
+    fn execute(&self, arguments: &[String]) -> std::process::Output {
+        std::process::Command::new(env!("CARGO_BIN_EXE_review-strategy-warmup"))
+            .args(arguments)
+            .output()
+            .unwrap()
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.directory.join(name)
+    }
+    fn replace_arg(&self, flag: &str, value: &str) -> Vec<String> {
+        let mut args = self.arguments.clone();
+        let index = args.iter().position(|s| s == flag).unwrap() + 1;
+        args[index] = value.into();
+        args
+    }
+    fn refused(&self, args: &[String]) {
+        let output = self.execute(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, b"Warm-up evidence review refused\n");
+    }
+    fn check_match(&self, records: usize, version: u32) {
+        let output = self.execute(&self.arguments);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        let actual: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(actual["schema_version"], 1);
+        assert_eq!(actual["kind"], "offline_source_pinned_warmup_review");
+        assert_eq!(actual["replayed_observations"], records);
+        assert_eq!(actual["instrument_count"], 2);
+        assert_eq!(
+            actual["checkpoint"],
+            serde_json::to_value(self.selection.receipt()).unwrap()
+        );
+        assert_eq!(actual["checkpoint"]["identity"]["payload_version"], version);
+        assert_eq!(actual["checkpoint_matches"], true);
+        assert_eq!(
+            actual["source_sha256"],
+            self.selection.source_sha256().unwrap()
+        );
+        for (field, flag) in [
+            ("selection_sha256", "--selection-sha256"),
+            ("opening_sha256", "--opening-sha256"),
+            ("instruments_sha256", "--instruments-sha256"),
+            ("observations_sha256", "--observations-sha256"),
+        ] {
+            assert_eq!(
+                actual[field],
+                self.arguments[self.arguments.iter().position(|a| a == flag).unwrap() + 1]
+            );
+        }
+        for flag in [
+            "source_completeness_verified",
+            "source_authenticity_verified",
+            "actual_runtime_continuity_verified",
+            "database_replayed",
+            "startup_authorized",
+            "execution_authorized",
+        ] {
+            assert_eq!(actual[flag], false);
+        }
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains(self.directory.to_str().unwrap())
+        );
+        assert_eq!(self.execute(&self.arguments).stdout, output.stdout);
+    }
+}
+
+#[test]
+fn operator_review_replays_actual_v1_and_v2_checkpoints_with_exact_independent_pins() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    let records = vec![
+        record(2, dec!(100), "BTCUSDT"),
+        record(3, dec!(200), "ETHUSDT"),
+        record(4, dec!(105), "BTCUSDT"),
+    ];
+    let (selected, opening) = receipt(&records, &instruments, &script());
+    let v1 = ReviewFixture::new(selected, opening, &instruments, &records, &script());
+    v1.check_match(records.len(), 1);
+    let (selected, opening) = global_receipt(&records, &instruments);
+    let v2 = ReviewFixture::new(selected, opening, &instruments, &records, &global_script());
+    v2.check_match(records.len(), 2);
+    // The selected V2 state cannot be reconstructed with the V1 source.
+    v2.refused(&v2.replace_arg("--script", script().to_str().unwrap()));
+    // The selected V1 opening envelope cannot be substituted for V2.
+    let args = v2.replace_arg("--opening", v1.path("opening.json").to_str().unwrap());
+    v2.refused(&args);
+}
+
+#[test]
+fn operator_review_refuses_mutation_missing_pins_and_wrong_instrument_contract() {
+    use sha2::{Digest, Sha256};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    let records = vec![
+        record(2, dec!(100), "BTCUSDT"),
+        record(3, dec!(200), "ETHUSDT"),
+    ];
+    let (selected, opening) = global_receipt(&records, &instruments);
+    let fixture = ReviewFixture::new(selected, opening, &instruments, &records, &global_script());
+    for flag in [
+        "--selection-sha256",
+        "--opening-sha256",
+        "--instruments-sha256",
+        "--observations-sha256",
+    ] {
+        fixture.refused(&fixture.replace_arg(flag, &"0".repeat(64)));
+        fixture.refused(&fixture.replace_arg(flag, &"A".repeat(64)));
+        let mut args = fixture.arguments.clone();
+        let index = args.iter().position(|a| a == flag).unwrap();
+        args.drain(index..=index + 1);
+        fixture.refused(&args);
+    }
+    let mut args = fixture.arguments.clone();
+    args.extend([
+        "--script".into(),
+        fixture.path("original.drift").to_str().unwrap().into(),
+    ]);
+    fixture.refused(&args);
+    args = fixture.arguments.clone();
+    args.extend(["--database".into(), "never-connect".into()]);
+    fixture.refused(&args);
+
+    let scope_path = fixture.path("scope.json");
+    let original = std::fs::read(&scope_path).unwrap();
+    let mut changed = instruments.clone();
+    changed[0].tick_size = dec!(0.02);
+    let bytes = apexes_live_trading::warmup_review::encode_instruments(&changed).unwrap();
+    std::fs::write(&scope_path, &bytes).unwrap();
+    fixture.refused(&fixture.replace_arg(
+        "--instruments-sha256",
+        &format!("{:x}", Sha256::digest(&bytes)),
+    ));
+    std::fs::write(&scope_path, &original).unwrap();
+    let path = fixture.path("selection.json");
+    let bytes = std::fs::read(&path).unwrap();
+    let mut appended = bytes.clone();
+    appended.push(b'\n');
+    std::fs::write(&path, &appended).unwrap();
+    fixture.refused(&fixture.replace_arg(
+        "--selection-sha256",
+        &format!("{:x}", Sha256::digest(&appended)),
+    ));
+    std::fs::write(&path, bytes).unwrap();
+
+    let oversized = fixture.path("oversized.drift");
+    std::fs::File::create(&oversized)
+        .unwrap()
+        .set_len(4 * 1024 * 1024 + 1)
+        .unwrap();
+    fixture.refused(&fixture.replace_arg("--script", oversized.to_str().unwrap()));
+    let source = fixture.path("original.drift");
+    let original = std::fs::read(&source).unwrap();
+    let mut changed = original.clone();
+    changed.push(b'\n');
+    std::fs::write(&source, changed).unwrap();
+    fixture.refused(&fixture.arguments);
+    std::fs::write(&source, original).unwrap();
+    let observations = fixture.path("observations.json");
+    let original = std::fs::read(&observations).unwrap();
+    let mut changed = original.clone();
+    changed.push(b'\n');
+    std::fs::write(&observations, changed).unwrap();
+    fixture.refused(&fixture.arguments);
+    std::fs::write(&observations, original).unwrap();
+    #[cfg(unix)]
+    {
+        let alias = fixture.path("scope-link");
+        std::os::unix::fs::symlink(&scope_path, &alias).unwrap();
+        fixture.refused(&fixture.replace_arg("--instruments", alias.to_str().unwrap()));
+    }
+    fixture.check_match(records.len(), 2);
+}
+
+#[test]
+fn operator_review_refuses_legacy_selection_even_when_exact_bytes_are_pinned() {
+    use sha2::{Digest, Sha256};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    let records = vec![
+        record(2, dec!(100), "BTCUSDT"),
+        record(3, dec!(200), "ETHUSDT"),
+    ];
+    let (selected, opening) = receipt(&records, &instruments, &script());
+    let fixture = ReviewFixture::new(selected, opening, &instruments, &records, &script());
+    let legacy = RecoverySelection::new(
+        "b".repeat(64),
+        fixture.selection.receipt().clone(),
+        fixture.selection.initial_params(),
+    )
+    .unwrap();
+    let path = fixture.path("legacy.json");
+    legacy.write_new(&path).unwrap();
+    let mut args = fixture.replace_arg("--selection", path.to_str().unwrap());
+    let index = args.iter().position(|a| a == "--selection-sha256").unwrap() + 1;
+    args[index] = format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()));
+    fixture.refused(&args);
+}
