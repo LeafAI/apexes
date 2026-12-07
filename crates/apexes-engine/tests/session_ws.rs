@@ -904,3 +904,157 @@ async fn ambiguous_authorization_cannot_select_an_engine_role() {
     operator.close(None).await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test]
+async fn explicit_named_rotation_preserves_websocket_roles_and_audit_attribution() {
+    use apexes_security::{AuditLog, TokenSet};
+    use std::sync::Arc;
+    use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+
+    const ALICE: &str = "alice-fixture-original-0001";
+    const BOB: &str = "bob-fixture-original-00002";
+    const ALICE_NEXT: &str = "alice-fixture-rotation-0003";
+    const BOB_NEXT: &str = "bob-fixture-rotation-00004";
+    let directory = tempfile::tempdir().unwrap();
+    let audit_path = directory.path().join("overlap.jsonl");
+    let primary = format!("alice:operator:{ALICE},bob:viewer:{BOB}");
+    let rotation = format!("alice:{ALICE_NEXT},bob:{BOB_NEXT}");
+    let tokens = TokenSet::from_values_with_rotation(None, Some(&primary), Some(&rotation))
+        .unwrap()
+        .unwrap();
+    let (port, kill_switch, _keepalive) = spawn_secured_app(apexes_engine::ServerSecurity {
+        tokens: Some(Arc::new(tokens)),
+        audit: Some(Arc::new(AuditLog::open(&audit_path).unwrap())),
+    })
+    .await;
+
+    // Both original and overlapping connections must identify the same
+    // viewer. Test a real control-frame refusal from each connection.
+    for token in [BOB, BOB_NEXT] {
+        let mut ws = connect_as(port, token).await;
+        let status = next_status(&mut ws).await;
+        assert_eq!(
+            (status.actor.as_str(), status.role.as_str()),
+            ("bob", "viewer")
+        );
+        let command = SessionMessage::Command(SessionCommand::Halt {
+            reason: "viewer refusal during overlap".into(),
+            flatten: false,
+        });
+        ws.send(Message::Text(
+            serde_json::to_string(&command).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = ws.next().await.unwrap().unwrap();
+                if let Message::Text(text) = frame
+                    && let SessionMessage::Error { message } = serde_json::from_str(&text).unwrap()
+                {
+                    break message;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(error.contains("bob") && error.contains("viewer"));
+        assert!(!kill_switch.is_engaged());
+        ws.close(None).await.unwrap();
+    }
+
+    let mut original = connect_as(port, ALICE).await;
+    let status = next_status(&mut original).await;
+    assert_eq!(
+        (status.actor.as_str(), status.role.as_str()),
+        ("alice", "operator")
+    );
+    let mut replacement = connect_as(port, ALICE_NEXT).await;
+    let status = next_status(&mut replacement).await;
+    assert_eq!(
+        (status.actor.as_str(), status.role.as_str()),
+        ("alice", "operator")
+    );
+
+    let command = SessionMessage::Command(SessionCommand::Halt {
+        reason: "replacement operator halts".into(),
+        flatten: false,
+    });
+    replacement
+        .send(Message::Text(
+            serde_json::to_string(&command).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let halted = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = next_status(&mut original).await;
+            if status.halted {
+                break status;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        halted.halt_reason.as_deref(),
+        Some("replacement operator halts")
+    );
+    assert!(kill_switch.is_engaged());
+
+    let raw = std::fs::read_to_string(&audit_path).unwrap();
+    let rows: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let count = |actor: &str, action: &str| {
+        rows.iter()
+            .filter(|r| r["actor"] == actor && r["action"] == action)
+            .count()
+    };
+    assert_eq!(count("bob", "ws_connect"), 2);
+    assert_eq!(count("bob", "command_denied"), 2);
+    assert_eq!(count("bob", "command"), 0);
+    assert_eq!(count("alice", "ws_connect"), 2);
+    assert_eq!(count("alice", "command"), 1);
+    for token in [ALICE, BOB, ALICE_NEXT, BOB_NEXT] {
+        assert!(!raw.contains(token));
+    }
+
+    // The final configuration is a separate server startup, not a hot
+    // reload or proof that already-open sockets were revoked in-place.
+    let final_primary = format!("alice:operator:{ALICE_NEXT},bob:viewer:{BOB_NEXT}");
+    let final_tokens = TokenSet::from_values_with_rotation(None, Some(&final_primary), None)
+        .unwrap()
+        .unwrap();
+    let (final_port, final_switch, _final_keepalive) =
+        spawn_secured_app(apexes_engine::ServerSecurity {
+            tokens: Some(Arc::new(final_tokens)),
+            audit: Some(Arc::new(
+                AuditLog::open(&directory.path().join("final.jsonl")).unwrap(),
+            )),
+        })
+        .await;
+    for token in [ALICE, BOB] {
+        let mut req = format!("ws://127.0.0.1:{final_port}/session/ws")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        let result = tokio_tungstenite::connect_async(req).await;
+        match result {
+            Err(Error::Http(response)) => assert_eq!(response.status().as_u16(), 401),
+            _ => panic!("removed credential was not rejected"),
+        }
+    }
+    for (token, actor, role) in [
+        (ALICE_NEXT, "alice", "operator"),
+        (BOB_NEXT, "bob", "viewer"),
+    ] {
+        let mut ws = connect_as(final_port, token).await;
+        let status = next_status(&mut ws).await;
+        assert_eq!((status.actor.as_str(), status.role.as_str()), (actor, role));
+        assert!(!final_switch.is_engaged());
+        ws.close(None).await.unwrap();
+    }
+}
