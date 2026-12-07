@@ -4,7 +4,7 @@ set +x
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ $# -eq 1 && "$1" == "--help" ]]; then
-    printf '%s\n' 'Usage: run-futures-demo-operator.sh plan CONFIG.json' '       run-futures-demo-operator.sh observe CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256' '       run-futures-demo-operator.sh provision CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --confirm-migration-db-sha256 SHA256' '       run-futures-demo-operator.sh inspect-db migration|runtime' '       run-futures-demo-operator.sh inspect-recovery CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256' '       run-futures-demo-operator.sh audit-recovery|audit-recovery-income|audit-recovery-history|audit-recovery-flat CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --confirm-epoch EPOCH --confirm-session-id UUID' '       run-futures-demo-operator.sh prepare-execute|check-runtime|execute CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --duration-seconds N --drain-seconds N --max-orders N --max-market-events N --market-source direct|loopback-relay --drain-policy observe-only|cancel-owned-order [--relay-port PORT]' '       run-futures-demo-operator.sh reconcile-terminal CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --confirm-epoch EPOCH --confirm-session-id UUID --confirm-pending-order UUID --confirm-inspection-sha256 SHA256 --confirm-history-selection-sha256 SHA256 --confirm-history-not-before-ms TIMESTAMP --confirm-journal-write reconcile-terminal-only' 'prepare-execute validates the selected plan and bounds offline; check-runtime inspects the dedicated runtime database without claiming ownership; execute can submit demo orders; never mainnet. Read the plan and independently verify identity before executing. Exit 3 means armed ownership retained.'
+    printf '%s\n' 'Usage: run-futures-demo-operator.sh plan CONFIG.json' '       run-futures-demo-operator.sh observe CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256' '       run-futures-demo-operator.sh provision CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --confirm-migration-db-sha256 SHA256' '       run-futures-demo-operator.sh inspect-db migration|runtime' '       run-futures-demo-operator.sh inspect-recovery CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256' '       run-futures-demo-operator.sh audit-recovery|audit-recovery-income|audit-recovery-history|audit-recovery-flat CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --confirm-epoch EPOCH --confirm-session-id UUID' '       run-futures-demo-operator.sh prepare-execute|check-runtime|execute CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --duration-seconds N --drain-seconds N --max-orders N --max-market-events N --market-source direct|loopback-relay --drain-policy observe-only|cancel-owned-order [--relay-port PORT]' '       run-futures-demo-operator.sh reconcile-terminal CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --confirm-epoch EPOCH --confirm-session-id UUID --confirm-pending-order UUID --confirm-inspection-sha256 SHA256 --confirm-history-selection-sha256 SHA256 --confirm-history-not-before-ms TIMESTAMP --confirm-journal-write reconcile-terminal-only' '       run-futures-demo-operator.sh inspect-local-archive|preserve-local-archive|audit-archived-flat CONFIG.json --confirm-product binance-usdm-demo --confirm-owner-sha256 SHA256 --confirm-runtime-db-sha256 SHA256 --confirm-plan-sha256 SHA256 --confirm-migration-db-sha256 SHA256 --confirm-epoch EPOCH --confirm-session-id UUID [action-specific archive confirmations]' 'prepare-execute validates the selected plan and bounds offline; check-runtime inspects the dedicated runtime database without claiming ownership; execute can submit demo orders; never mainnet. Read the plan and independently verify identity before executing. Exit 3 means armed ownership retained.'
     exit 0
 fi
 if [[ $# -lt 2 ]]; then
@@ -64,6 +64,35 @@ case "$1" in
                 [[ "$seen" == *" $flag "* ]] || { echo 'ERROR: explicit journal-write confirmations required' >&2; exit 2; }
             done
         fi
+        set -- "$action" "$config" "${flags[@]}"
+        ;;
+    inspect-local-archive|preserve-local-archive|audit-archived-flat)
+        action="$1"
+        config="$2"
+        [[ "$config" == /* ]] || config="$PWD/$config"
+        [[ -f "$config" ]] || { echo 'ERROR: configuration file required' >&2; exit 2; }
+        shift 2
+        flags=("$@")
+        required_flags=(--confirm-product --confirm-owner-sha256 --confirm-runtime-db-sha256 --confirm-plan-sha256 --confirm-migration-db-sha256 --confirm-epoch --confirm-session-id)
+        case "$action" in
+            preserve-local-archive) required_flags+=(--confirm-archive-sha256 --confirm-archive-write) ;;
+            audit-archived-flat) required_flags+=(--confirm-archive-sha256 --confirm-inspection-sha256) ;;
+        esac
+        seen=' '
+        while [[ $# -gt 0 ]]; do
+            flag="$1"
+            allowed=false
+            for permitted in "${required_flags[@]}"; do
+                [[ "$flag" != "$permitted" ]] || allowed=true
+            done
+            [[ "$allowed" == true && $# -ge 2 && -n "$2" && "$2" != --* && "$seen" != *" $flag "* ]] ||
+                { echo 'ERROR: archive confirmation missing, unsupported or duplicated' >&2; exit 2; }
+            seen="$seen$flag "
+            shift 2
+        done
+        for flag in "${required_flags[@]}"; do
+            [[ "$seen" == *" $flag "* ]] || { echo 'ERROR: explicit archive confirmations required' >&2; exit 2; }
+        done
         set -- "$action" "$config" "${flags[@]}"
         ;;
     prepare-execute|check-runtime|execute)

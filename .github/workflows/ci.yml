@@ -138,6 +138,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_rehearse_futures_demo_recovery.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_flat_readiness.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_paired_audit.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_archived_audit.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_terminal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_terminal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_prepare_futures_demo_workspace.py -v
@@ -709,6 +710,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_rehearse_futures_demo_recovery.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_flat_readiness.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_paired_audit.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_archived_audit.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_terminal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_terminal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_prepare_futures_demo_workspace.py -v

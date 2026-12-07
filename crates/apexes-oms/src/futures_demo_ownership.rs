@@ -2989,4 +2989,160 @@ mod tests {
         );
         f.cleanup().await;
     }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn archived_audit_lock_requires_selected_archive_and_poison_on_drift() {
+        use recovery::archive::{acquire_archived_audit, preserve_local_archive};
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(250),
+                Decimal::from(250),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        drop(lease);
+        let candidate = archive_candidate(&f, epoch, session)
+            .await
+            .unwrap()
+            .candidate;
+        assert!(matches!(
+            acquire_archived_audit(
+                &f.migration_url,
+                &f.migration_identity,
+                &f.owner,
+                &candidate
+            )
+            .await,
+            Err(Error::Recovery)
+        ));
+        preserve_local_archive(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            &candidate,
+        )
+        .await
+        .unwrap();
+        let mut bad = candidate.clone();
+        bad.snapshot_sha256 = "f".repeat(64);
+        assert!(matches!(
+            acquire_archived_audit(&f.migration_url, &f.migration_identity, &f.owner, &bad).await,
+            Err(Error::Recovery)
+        ));
+        assert!(matches!(
+            acquire_archived_audit(&f.runtime_url, &f.runtime_identity, &f.owner, &candidate).await,
+            Err(Error::Identity)
+        ));
+        let original =
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await
+                .unwrap();
+        let mut guard = acquire_archived_audit(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            &candidate,
+        )
+        .await
+        .unwrap();
+        assert_eq!(guard.evidence(), &original);
+        assert!(matches!(f.claim_writer().await, Err(Error::Busy)));
+        guard.verify_unchanged().await.unwrap();
+        f.exec(format!(
+            "UPDATE {}.futures_demo_recovery_archive SET snapshot_text='corrupted'",
+            f.schema
+        ))
+        .await;
+        assert_eq!(guard.verify_unchanged().await, Err(Error::Recovery));
+        assert_eq!(guard.verify_unchanged().await, Err(Error::Lease));
+        drop(guard);
+        assert_eq!(f.row().await.phase, "execution_unresolved");
+        assert_eq!(
+            original,
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await
+                .unwrap()
+        );
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn archived_audit_guard_refuses_changed_live_rows_and_archive_grants() {
+        use recovery::archive::{acquire_archived_audit, preserve_local_archive};
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(250),
+                Decimal::from(250),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        drop(lease);
+        let candidate = archive_candidate(&f, epoch, session)
+            .await
+            .unwrap()
+            .candidate;
+        preserve_local_archive(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            &candidate,
+        )
+        .await
+        .unwrap();
+        let mut guard = acquire_archived_audit(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            &candidate,
+        )
+        .await
+        .unwrap();
+        f.exec(format!(
+            "GRANT SELECT ON {}.futures_demo_recovery_archive TO {}",
+            f.schema, f.role
+        ))
+        .await;
+        assert_eq!(guard.verify_unchanged().await, Err(Error::Role));
+        assert_eq!(guard.verify_unchanged().await, Err(Error::Lease));
+        drop(guard);
+        f.exec(format!(
+            "REVOKE SELECT ON {}.futures_demo_recovery_archive FROM {}",
+            f.schema, f.role
+        ))
+        .await;
+        let mut guard = acquire_archived_audit(
+            &f.migration_url,
+            &f.migration_identity,
+            &f.owner,
+            &candidate,
+        )
+        .await
+        .unwrap();
+        f.exec(format!(
+            "UPDATE {}.futures_demo_startup_baseline SET wallet_usdt=251,available_usdt=251",
+            f.schema
+        ))
+        .await;
+        assert_eq!(guard.verify_unchanged().await, Err(Error::Recovery));
+        assert_eq!(guard.verify_unchanged().await, Err(Error::Lease));
+        drop(guard);
+        assert_eq!(f.row().await.phase, "execution_unresolved");
+        f.cleanup().await;
+    }
 }
