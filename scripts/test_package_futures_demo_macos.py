@@ -111,6 +111,34 @@ class MacArtifactTests(unittest.TestCase):
         self.assertNotEqual(refusal.returncode, 0)
         self.assertFalse(refusal.stdout)
 
+    def test_installed_recovery_rehearsal_verifies_without_native_execution(self):
+        from test_review_futures_demo_recovery import scoped_fixture
+        from test_review_futures_demo_operator import encoded
+
+        self.pack()
+        self.install()
+        args, plan, local, _, history = scoped_fixture()
+        flags = []
+        for name, raw in (("plan", plan), ("inspection", encoded(local)), ("audit", encoded(history))):
+            path = self.root / (name + ".stdout")
+            path.write_bytes(raw)
+            path.chmod(0o600)
+            flags += ["--" + name, str(path), "--" + name + "-sha256", sha(raw)]
+        for key in ("product", "owner_sha256", "runtime_database_sha256", "epoch",
+                    "session_id", "inspection_exit_code", "audit_exit_code"):
+            flags += ["--" + key.replace("_", "-"), str(getattr(args, key))]
+        command = [sys.executable, "-B", str(self.output / "rehearse_futures_demo_recovery.py")]
+        raw = subprocess.check_output(command + ["rehearse"] + flags)
+        result = json.loads(raw)
+        self.assertEqual(result["hypothetical_delta"]["trade_count"], 1)
+        self.assertFalse(result["recovery_finalization_authorized"])
+        retained = self.root / "rehearsal.stdout"
+        retained.write_bytes(raw)
+        retained.chmod(0o600)
+        self.assertEqual(raw, subprocess.check_output(
+            command + ["verify"] + flags + ["--rehearsal", str(retained),
+                                           "--rehearsal-sha256", sha(raw)]))
+
     def test_deterministic_archive_bytes(self):
         first = self.pack()
         output = self.root / "second.tar"
