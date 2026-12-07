@@ -869,6 +869,79 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     check_spot_trade_review(&path, &report_bytes.stdout, &output.stdout, 2);
     evidence.validate().unwrap();
     assert_eq!(evidence.trades.len(), 1);
+
+    // Add a legacy rejected row and a retained local refusal to the disposable
+    // journal. Neither has an exchange identity or fill.
+    let mut legacy = order.clone();
+    legacy.id = apexes_core::OrderId(Uuid::new_v4());
+    legacy.exchange_order_id = None;
+    legacy.status = OrderStatus::Rejected;
+    legacy.filled_quantity = Decimal::ZERO;
+    store.upsert_order(&legacy).await.unwrap();
+    let mut retained = legacy.clone();
+    retained.id = apexes_core::OrderId(Uuid::new_v4());
+    store.upsert_order(&retained).await.unwrap();
+    sqlx::query("UPDATE orders SET submission_refusal_kind='local_health_gate', submission_refused_at=updated_at WHERE id=$1")
+        .bind(retained.id.0).execute(&pool).await.unwrap();
+    let complete = store.post_trade_execution_report().await.unwrap();
+    selection.as_object_mut().unwrap().remove("window");
+    selection["expected_journal_sha256"] = serde_json::json!(complete.journal_sha256);
+    let run_refusals = |value: &serde_json::Value| {
+        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_export-execution-report"))
+            .arg("--submission-refusals")
+            .arg(&path)
+            .env("APEXES_EXECUTION_REPORT_POSTGRES_URL", &reader_url)
+            .output()
+            .unwrap()
+    };
+    let result = run_refusals(&selection);
+    assert_eq!(
+        result.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let refusals: apexes_oms::SubmissionRefusalExport =
+        serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(refusals.report.journal_sha256(), complete.journal_sha256);
+    assert_eq!(refusals.rejected_orders.len(), 2);
+    assert!(
+        refusals
+            .rejected_orders
+            .iter()
+            .any(|row| row.order_id == legacy.id.0
+                && row.refusal_kind.is_none()
+                && row.refused_at.is_none())
+    );
+    assert!(
+        refusals
+            .rejected_orders
+            .iter()
+            .any(|row| row.order_id == retained.id.0
+                && row.refusal_kind.as_deref() == Some("local_health_gate")
+                && row.refused_at.is_some())
+    );
+    assert_eq!(
+        refusals,
+        apexes_oms::export_submission_refusals(&mut reader, &identity, &complete.journal_sha256)
+            .await
+            .unwrap()
+    );
+    let mut wrong = selection.clone();
+    wrong["expected_journal_sha256"] = serde_json::json!("0".repeat(64));
+    let output = run_refusals(&wrong);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    wrong = selection.clone();
+    wrong
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_journal_sha256");
+    assert_eq!(run_refusals(&wrong).status.code(), Some(1));
+    wrong = selection.clone();
+    wrong["window"] = serde_json::json!(window);
+    assert_eq!(run_refusals(&wrong).status.code(), Some(1));
 }
 
 /// Real producer-to-attestation contract, exercised only in the dedicated
