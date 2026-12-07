@@ -214,7 +214,8 @@ PromQL expression remains byte-for-byte unchanged. It does not run Grafana,
 verify rendered pixels, use real feeds or establish production thresholds.
 
 The runtime drill now also performs a bounded synthetic scrape-load phase
-against two engine fixtures and two gateway/engine-role fixtures, with 16
+against three engine fixtures (including one stale-health fixture) and one
+gateway fixture, with 16
 concurrent authenticated scrape workers and 32 requests per target. It records
 per-target payload size, p50/p95/maximum scrape latency and aggregate request
 rate, refusing missing requests, unauthorized targets or oversized bodies.
@@ -226,6 +227,61 @@ requires at least 20 successful queries, query p95 below 1.5 seconds,
 scrape p95 below 1.5 seconds, each request below two seconds, and at least
 two fresh scrapes per target during the query phase. These thresholds are CI regression bounds for this small synthetic
 fixture, not production SLOs or real-feed capacity claims.
+
+The qualification transport deliberately uses direct literal IPv4 loopback
+HTTP, with neither environment proxy discovery nor redirect following.
+The fixture listen queue is explicitly sized for the 16-worker budget and
+concurrent background Prometheus scrapes instead of inheriting a
+Python-version-specific default. The load schedule interleaves all four
+targets so that it exercises simultaneous cross-role load, not just a
+burst against the first listener. The single-listener regression test
+separately retains the original full 16-worker burst and the same latency
+thresholds. Neither the request timeout nor the p95/max acceptance
+thresholds have been relaxed.
+
+The response reader enforces the original 2 MiB metrics-body bound and a
+separate 4 MiB bound for query JSON; malformed HTTP framing, ambiguous
+lengths, non-identity content encoding, redirects, non-200 status and
+truncated or oversized payloads fail closed. Connections and responses
+are closed even on errors. The socket timeout is an inactivity bound, not
+an independently enforced whole-response deadline. Only trusted local
+synthetic peers are supported by this transport.
+
+Each direct metrics response must carry exactly one valid role-specific
+counter divisible by its fixture increment. The derived positive scrape
+ordinal must be distinct within that target's observation set and fall
+between its pre/post fixture counters. Interleaved background scrapes may
+create gaps, but duplicate responses, cached samples and wrong-role
+counters cannot silently satisfy the load gate. Each target receipt now
+records distinct sample counts, first/last ordinals and total fixture
+scrapes during the load. Duplicate/empty target selection is refused.
+Query coverage must include every configured load expression as well as
+the existing total-query and scrape-progress checks.
+
+The new transport and load-contract tests use real local HTTP peers and
+verify malformed framing, timeout, duplicate observations, unauthorized
+targets, proxy isolation, redirect refusal, full single-target bursts
+and concurrent background scrapes. These tests exercise synthetic fixture
+correctness, not externally deployed service performance.
+
+2026-12-08 runner-racknerd qualification: Prometheus 3.16.0 was obtained
+from the upstream Linux amd64 release archive with independently checked
+release asset SHA-256
+`68727009472a2c02e1ff7f062fd5b3e637285bffc8fc2d340c76fb449d6e0f34`.
+The actual Prometheus dashboard drill passed all 32 targets/expressions,
+including per-instance degraded/missing/unauthorized/stale state checks.
+It completed 128 distinct authenticated direct scrapes, with worst
+per-target p95 25.49 ms and maximum 25.59 ms. The five-second query load
+completed 11,342 queries across all six expressions, p95 6.45 ms and
+maximum 21.07 ms, with five background scrapes per target and zero query
+errors. The full receipt is retained at
+`docs/evidence/monitoring-wall-isolated-load-2026-12-08.json`.
+These are one local observation, not a guarantee of CI or production
+latency. The hosted CI path still uses the digest-pinned container; the
+release binary used locally is not claimed to be that exact container
+artifact. Physical multi-screen presentation and live-feed qualification
+remain outstanding.
+
 
 2026-12-07 runtime load observation: the pinned Prometheus 3.16.0 executable
 was extracted from the digest-pinned image and the complete dashboard query

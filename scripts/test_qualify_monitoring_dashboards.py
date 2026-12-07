@@ -1,5 +1,8 @@
 """Offline contract tests for the real-Prometheus dashboard query qualification."""
 import hashlib
+import os
+import socket
+import socketserver
 from pathlib import Path
 import tempfile
 import threading
@@ -152,6 +155,15 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(result["requests"], 128)
         self.assertTrue(result["authenticated"])
         self.assertTrue(result["payload_bounded"])
+        self.assertTrue(result["direct_loopback_only"])
+        self.assertTrue(result["distinct_target_samples_verified"])
+        self.assertEqual(result["target_schedule"],"round_robin")
+        self.assertGreaterEqual(result["fixture_listen_backlog"], 4*qualification.SCRAPE_LOAD_WORKERS)
+        for target in result["per_target"].values():
+            self.assertEqual(target["distinct_scrape_ordinals"],32)
+            self.assertEqual(target["first_scrape_ordinal"],1)
+            self.assertEqual(target["last_scrape_ordinal"],32)
+            self.assertEqual(target["all_fixture_scrapes_during_load"],32)
         self.assertEqual(set(result["per_target"]), {
             self.engine.address, second_engine.address,
             self.gateway.address, second_gateway.address,
@@ -167,6 +179,69 @@ class FixtureTests(unittest.TestCase):
         self.gateway.set_state(denied=True)
         with self.assertRaises(Exception):
             qualification.qualify_exporter_scrape_load((self.engine, self.gateway))
+
+    def test_full_single_listener_burst_preserves_original_worker_and_latency_budget(self):
+        self.assertGreaterEqual(self.engine.server.request_queue_size,64)
+        receipt = qualification.qualify_exporter_scrape_load((self.engine,))
+        self.assertEqual(receipt["workers"],16)
+        self.assertEqual(receipt["requests"],32)
+        target = receipt["per_target"][self.engine.address]
+        self.assertEqual(target["distinct_scrape_ordinals"],32)
+        self.assertLess(target["latency_ms_p95"],1500)
+        self.assertLess(target["latency_ms_max"],2000)
+
+    def test_interleaved_actual_targets_preserve_counts_under_external_scrapes(self):
+        stop = threading.Event()
+        errors = []
+        def scrape_concurrently():
+            while not stop.is_set():
+                try:
+                    for fixture in (self.engine,self.gateway):
+                        qualification.loopback_get(f"http://{fixture.address}/metrics",
+                            accept="text/plain",limit=qualification.MAX_METRICS_BYTES,
+                            token=qualification.TOKEN)
+                except Exception as error:
+                    errors.append(error)
+                    break
+        thread=threading.Thread(target=scrape_concurrently)
+        thread.start()
+        try:
+            receipt=qualification.qualify_exporter_scrape_load((self.engine,self.gateway))
+        finally:
+            stop.set()
+            thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(errors)
+        self.assertEqual(receipt["requests"],64)
+        for target in receipt["per_target"].values():
+            self.assertEqual(target["distinct_scrape_ordinals"],32)
+            self.assertGreaterEqual(target["all_fixture_scrapes_during_load"],32)
+            self.assertGreaterEqual(target["last_scrape_ordinal"]-target["first_scrape_ordinal"],31)
+
+    def test_duplicate_or_empty_targets_refuse_before_requests(self):
+        for targets in ([],[self.engine,self.engine],[self.engine]*17):
+            with self.assertRaisesRegex(ValueError,"invalid or duplicate"):
+                qualification.qualify_exporter_scrape_load(targets)
+        self.assertEqual(self.engine.scrapes,0)
+
+    def test_cached_duplicate_scrape_response_is_not_qualification(self):
+        repeated=self.engine._metrics(1)
+        with patch.object(qualification,"loopback_get",return_value=repeated):
+            with self.assertRaisesRegex(ValueError,"repeated or inconsistent"):
+                qualification.qualify_exporter_scrape_load((self.engine,))
+
+    def test_wrong_role_and_invalid_ordinal_refuse(self):
+        good=self.engine._metrics(3)
+        self.assertEqual(qualification.sample_ordinal(good,"engine"),3)
+        self.assertEqual(qualification.sample_ordinal(self.gateway._metrics(4),"gateway"),4)
+        for raw in (good+b'apexes_orders_submitted_total{result="accepted"} 300\n',
+                    good.replace(b'accepted"} 300',b'accepted"} 301'),
+                    good.replace(b'accepted"} 300',b'accepted"} 0'),
+                    good.replace(b'accepted"} 300',b'accepted"} +300'),
+                    good.replace(b'accepted"} 300',b'accepted"} 3e2'),
+                    self.gateway._metrics(3)):
+            with self.assertRaises(ValueError):
+                qualification.sample_ordinal(raw,"engine")
 
     def test_latency_percentile_uses_nearest_rank_and_refuses_empty_samples(self):
         self.assertEqual(qualification.percentile([9, 1, 4, 2, 8], 50), 4)
@@ -257,18 +332,126 @@ class FixtureTests(unittest.TestCase):
         self.assertIn("evaluation_interval: 1s", config)
 
 
+class RawLoopbackTransportTests(unittest.TestCase):
+    """Real HTTP peers; no remote URL, proxy or redirect can receive a token."""
+
+    def server(self, response):
+        requests = []
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.settimeout(2)
+                raw = b""
+                while b"\r\n\r\n" not in raw and len(raw)<8192:
+                    chunk=self.request.recv(4096)
+                    if not chunk:
+                        return
+                    raw+=chunk
+                requests.append(raw)
+                try:
+                    self.request.sendall(response)
+                except (BrokenPipeError,ConnectionResetError):
+                    pass
+        listener=socketserver.ThreadingTCPServer(("127.0.0.1",0),Handler)
+        listener.daemon_threads=True
+        thread=threading.Thread(target=listener.serve_forever,kwargs={"poll_interval":.01})
+        thread.start()
+        def close():
+            listener.shutdown()
+            listener.server_close()
+            thread.join(timeout=2)
+        self.addCleanup(close)
+        return f"http://127.0.0.1:{listener.server_address[1]}", requests
+
+    def get(self, base, **kwargs):
+        return qualification.loopback_get(base+"/metrics",accept="text/plain",
+                                           limit=32,**kwargs)
+
+    def test_ignores_proxy_environment_and_does_not_forward_redirect(self):
+        target,calls=self.server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+        redirect,redirects=self.server(
+            f"HTTP/1.1 302 Found\r\nLocation: {target}/metrics\r\nContent-Length: 0\r\n\r\n".encode())
+        with patch.dict(os.environ,{"http_proxy":target,"HTTP_PROXY":target,
+                                    "https_proxy":target,"no_proxy":"","NO_PROXY":""}):
+            with self.assertRaisesRegex(ValueError,"HTTP status 302"):
+                self.get(redirect,token=qualification.TOKEN)
+            self.assertFalse(calls)
+            self.assertEqual(len(redirects),1)
+            self.assertIn(("Authorization: Bearer "+qualification.TOKEN).encode(),redirects[0])
+            self.assertEqual(self.get(target),b"OK")
+        self.assertEqual(len(calls),1)
+        self.assertNotIn(b"Authorization:",calls[0])
+
+    def test_nonlocal_or_ambiguous_endpoints_refuse_before_connect(self):
+        for url in ("http://localhost:80/metrics","https://127.0.0.1:80/metrics",
+                    "http://127.0.0.1/metrics","http://127.0.0.1:80@evil.test/metrics",
+                    "http://127.0.0.1:80//other","http://127.0.0.1:80/metrics#x",
+                    "http://127.0.0.2:80/metrics","http://[::1]:80/metrics",
+                    "http://user@127.0.0.1:80/metrics","http://127.0.0.1:0/metrics"):
+            with patch.object(qualification.http.client,"HTTPConnection") as connect:
+                with self.assertRaises(ValueError):
+                    qualification.loopback_get(url,accept="text/plain",limit=32)
+                connect.assert_not_called()
+
+    def test_payload_bound_content_length_chunked_and_eof_framing(self):
+        for frame,expected in [
+            (b"Content-Length: 2\r\n\r\nOK",b"OK"),
+            (b"Transfer-Encoding: chunked\r\n\r\n2\r\nOK\r\n0\r\n\r\n",b"OK"),
+            (b"Connection: close\r\n\r\nOK",b"OK"),
+            (b"Content-Length: 33\r\n\r\n"+b"x"*33,None),
+            (b"Content-Length: 3\r\n\r\nOK",None),
+            (b"Transfer-Encoding: chunked\r\n\r\n21\r\n"+b"x"*33+b"\r\n0\r\n\r\n",None),
+            (b"Connection: close\r\n\r\n"+b"x"*33,None),
+            (b"Content-Length: 2\r\nContent-Length: 2\r\n\r\nOK",None),
+            (b"Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n",None),
+            (b"Content-Length: 2\r\nContent-Encoding: gzip\r\n\r\nOK",None),
+            (b"Transfer-Encoding: gzip\r\n\r\nOK",None),
+            (b"Content-Length: -2\r\n\r\nOK",None),
+        ]:
+            with self.subTest(frame=frame):
+                base,_=self.server(b"HTTP/1.1 200 OK\r\n"+frame)
+                if expected is None:
+                    with self.assertRaises(ValueError):
+                        self.get(base)
+                else:
+                    self.assertEqual(self.get(base),expected)
+
+    def test_status_refusal_and_malformed_http_have_no_partial_body(self):
+        for response in (b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 6\r\n\r\nsecret",
+                         b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+                         b"NOT HTTP\r\n\r\n"):
+            base,_=self.server(response)
+            with self.assertRaises(ValueError) as refused:
+                self.get(base)
+            self.assertNotIn("secret",str(refused.exception))
+
+    def test_socket_timeout_is_not_a_successful_response(self):
+        with socket.socket() as server:
+            server.bind(("127.0.0.1",0))
+            server.listen(1)
+            port=server.getsockname()[1]
+            stopped=threading.Event()
+            def stall():
+                connection,_=server.accept()
+                with connection:
+                    stopped.wait(1)
+            worker=threading.Thread(target=stall)
+            worker.start()
+            try:
+                with self.assertRaises(TimeoutError):
+                    qualification.loopback_get(f"http://127.0.0.1:{port}/metrics",
+                        accept="text/plain",limit=32,timeout=.05)
+            finally:
+                stopped.set()
+                worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+
+
 class QueryHelperTests(unittest.TestCase):
     def test_http_json_uses_bounded_ci_request_timeout(self):
-        response = Mock()
-        response.__enter__ = Mock(return_value=response)
-        response.__exit__ = Mock(return_value=False)
-        response.read.return_value = b"{}"
-        with patch.object(qualification, "urlopen", return_value=response) as open_url:
+        with patch.object(qualification, "loopback_get", return_value=b"{}") as get:
             self.assertEqual(qualification.http_json("http://127.0.0.1:9090/api/v1/query"), {})
-        self.assertEqual(
-            open_url.call_args.kwargs["timeout"],
-            qualification.REQUEST_TIMEOUT_SECONDS,
-        )
+        self.assertEqual(get.call_args.kwargs["timeout"], qualification.REQUEST_TIMEOUT_SECONDS)
+        self.assertEqual(get.call_args.kwargs["limit"], qualification.MAX_QUERY_BYTES)
         self.assertGreater(qualification.REQUEST_TIMEOUT_SECONDS, 2)
 
     def test_query_requires_successful_instant_vector(self):

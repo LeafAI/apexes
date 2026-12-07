@@ -1,0 +1,187 @@
+{
+  "concurrent_exporter_scrape_load": {
+    "authenticated": true,
+    "direct_loopback_only": true,
+    "distinct_target_samples_verified": true,
+    "duration_seconds": 0.109,
+    "fixture_listen_backlog": 64,
+    "payload_bounded": true,
+    "per_target": {
+      "127.0.0.1:38681": {
+        "all_fixture_scrapes_during_load": 33,
+        "distinct_scrape_ordinals": 32,
+        "first_scrape_ordinal": 3,
+        "last_scrape_ordinal": 35,
+        "latency_ms_max": 20.93,
+        "latency_ms_p50": 10.02,
+        "latency_ms_p95": 16.42,
+        "payload_bytes_max": 1558,
+        "requests": 32,
+        "role": "engine"
+      },
+      "127.0.0.1:40319": {
+        "all_fixture_scrapes_during_load": 32,
+        "distinct_scrape_ordinals": 32,
+        "first_scrape_ordinal": 4,
+        "last_scrape_ordinal": 35,
+        "latency_ms_max": 20.04,
+        "latency_ms_p50": 11.62,
+        "latency_ms_p95": 17.89,
+        "payload_bytes_max": 774,
+        "requests": 32,
+        "role": "gateway"
+      },
+      "127.0.0.1:41103": {
+        "all_fixture_scrapes_during_load": 33,
+        "distinct_scrape_ordinals": 32,
+        "first_scrape_ordinal": 3,
+        "last_scrape_ordinal": 35,
+        "latency_ms_max": 25.59,
+        "latency_ms_p50": 17.28,
+        "latency_ms_p95": 25.49,
+        "payload_bytes_max": 1544,
+        "requests": 32,
+        "role": "engine"
+      },
+      "127.0.0.1:43367": {
+        "all_fixture_scrapes_during_load": 32,
+        "distinct_scrape_ordinals": 32,
+        "first_scrape_ordinal": 3,
+        "last_scrape_ordinal": 34,
+        "latency_ms_max": 12.98,
+        "latency_ms_p50": 7.22,
+        "latency_ms_p95": 12.09,
+        "payload_bytes_max": 1544,
+        "requests": 32,
+        "role": "engine"
+      }
+    },
+    "requests": 128,
+    "requests_per_second": 1173.43,
+    "synthetic_only": true,
+    "target_schedule": "round_robin",
+    "workers": 16
+  },
+  "concurrent_query_load": {
+    "concurrent_workers": 8,
+    "duration_seconds": 5.002,
+    "query_count": 11342,
+    "query_counts_by_expression": {
+      "apexes_wall:engine_feed_state": 1891,
+      "apexes_wall:gateway_feed_state": 1892,
+      "apexes_wall:gateway_received_per_second": 1890,
+      "apexes_wall:order_attempts_per_second": 1890,
+      "apexes_wall:order_nonaccepted_percent": 1889,
+      "apexes_wall:order_submit_p99_seconds": 1890
+    },
+    "query_errors": 0,
+    "query_latency_ms_max": 21.07,
+    "query_latency_ms_p50": 3.15,
+    "query_latency_ms_p95": 6.45,
+    "query_requests_per_second": 2267.28,
+    "synthetic_feed_scrapes_during_load": {
+      "127.0.0.1:38681": 5,
+      "127.0.0.1:40319": 5,
+      "127.0.0.1:41103": 5,
+      "127.0.0.1:43367": 5
+    },
+    "synthetic_only": true
+  },
+  "dashboard_expressions_checked": 32,
+  "dashboard_sha256": {
+    "execution": "876490d8b282f96270bb8f9f267effa7c57708ab17591d9d6f48fa49a1e2e207",
+    "gateway": "52f63d90ee74bdae114b39691d480fbe7a27acce2f1d2867716a0dde4735464a",
+    "risk": "53631a1a47cd0666a7196c2f5eaea75f60ab307ec33d48f1dc0624908843cfb3",
+    "snapshot-work": "801f63eef22425f92299badc7711845e6c6fb3fd0b287f08b6c09a3466de8182"
+  },
+  "dashboard_targets_checked": 32,
+  "degraded_engine_feed_states": {
+    "127.0.0.1:38681": 0.0,
+    "127.0.0.1:41103": 1.0,
+    "127.0.0.1:43367": 2.0
+  },
+  "degraded_gateway_feed_state": {
+    "127.0.0.1:40319": 1.0
+  },
+  "gateway_cache_book_percent": 5.0,
+  "gateway_snapshot_book_reuse_percent": 60.0,
+  "healthy_engine_instances": [
+    "127.0.0.1:41103",
+    "127.0.0.1:43367"
+  ],
+  "healthy_gateway_feed_state": {
+    "127.0.0.1:40319": 2.0
+  },
+  "healthy_gateway_instances": [
+    "127.0.0.1:40319"
+  ],
+  "initial_engine_feed_states": {
+    "127.0.0.1:38681": 0.0,
+    "127.0.0.1:41103": 2.0,
+    "127.0.0.1:43367": 2.0
+  },
+  "initial_panel_series": {
+    "execution:(apexes_market_data_idle_seconds{job=\"apexes-engine\"}) and (time() - timestamp(apexes_market_data_idle_seconds{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh": 2,
+    "execution:(rate(apexes_operator_status_frames_total{job=\"apexes-engine\"}[5m])) and (time() - timestamp(apexes_operator_status_frames_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh": 3,
+    "execution:(rate(apexes_rest_requests_total{job=\"apexes-engine\"}[5m])) and (time() - timestamp(apexes_rest_requests_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh": 6,
+    "execution:apexes_wall:engine_feed_state": 3,
+    "execution:apexes_wall:order_attempts_per_second": 3,
+    "execution:apexes_wall:order_nonaccepted_percent": 3,
+    "execution:apexes_wall:order_submit_p99_seconds": 3,
+    "gateway:(apexes_gateway_idle_seconds{job=\"apexes-gateway\"}) and (time() - timestamp(apexes_gateway_idle_seconds{job=\"apexes-gateway\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh": 1,
+    "gateway:(rate(apexes_gateway_events_forwarded_total{job=\"apexes-gateway\"}[5m])) and (time() - timestamp(apexes_gateway_events_forwarded_total{job=\"apexes-gateway\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh": 1,
+    "gateway:apexes_wall:gateway_cache_book_percent": 1,
+    "gateway:apexes_wall:gateway_cache_invalidations_per_second": 1,
+    "gateway:apexes_wall:gateway_cache_level_percent": 1,
+    "gateway:apexes_wall:gateway_depth_rejected_per_second": 1,
+    "gateway:apexes_wall:gateway_feed_state": 1,
+    "gateway:apexes_wall:gateway_lagged_clients_per_second": 1,
+    "gateway:apexes_wall:gateway_received_per_second": 1,
+    "gateway:apexes_wall:gateway_write_timeouts_per_second": 1,
+    "risk:(apexes_kill_switch_engaged{job=\"apexes-engine\"}) and (time() - timestamp(apexes_kill_switch_engaged{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh": 3,
+    "risk:(apexes_stream_connected{job=\"apexes-engine\"}) and (time() - timestamp(apexes_stream_connected{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh": 6,
+    "risk:(apexes_unflattened_positions{job=\"apexes-engine\"}) and (time() - timestamp(apexes_unflattened_positions{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh": 3,
+    "risk:rate(apexes_reconcile_changes_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_reconcile_changes_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh": 3,
+    "risk:rate(apexes_reconcile_runs_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_reconcile_runs_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh": 6,
+    "risk:rate(apexes_rest_rate_limited_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_rest_rate_limited_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh": 3,
+    "risk:rate(apexes_stream_reconnects_total{job=\"apexes-engine\"}[5m]) and (time() - timestamp(apexes_stream_reconnects_total{job=\"apexes-engine\"}) <= 45) and on(job,instance) apexes_wall:scrape_fresh": 3,
+    "snapshot-work:apexes_wall:gateway_snapshot_book_reuse_percent": 1,
+    "snapshot-work:apexes_wall:gateway_snapshot_built_books_per_second": 1,
+    "snapshot-work:apexes_wall:gateway_snapshot_built_levels_per_second": 1,
+    "snapshot-work:apexes_wall:gateway_snapshot_level_materialization_percent": 1,
+    "snapshot-work:apexes_wall:gateway_snapshot_logical_books_per_second": 1,
+    "snapshot-work:apexes_wall:gateway_snapshot_logical_levels_per_second": 1,
+    "snapshot-work:apexes_wall:gateway_snapshot_reused_books_per_second": 1,
+    "snapshot-work:apexes_wall:gateway_snapshot_subscriptions_per_second": 1
+  },
+  "instance_isolation_verified": true,
+  "missing_engine_feed_states": {
+    "127.0.0.1:38681": 0.0,
+    "127.0.0.1:41103": 2.0,
+    "127.0.0.1:43367": 0.0
+  },
+  "missing_values_not_zero_filled": true,
+  "nonaccepted_percent": 13.793103448275861,
+  "order_submit_p99_seconds": 2.5,
+  "production_qualified": false,
+  "prometheus_version": "3.16.0",
+  "qualification_rule_interval_seconds": 1,
+  "qualification_rules_sha256": "2512a7510c9575e44934c2f5237f6fd0ef1a8ab65e75edc449bcc06a5f0dd5f4",
+  "rules_sha256": "a5bc45e0a009eae23054b1e3cc5952591429a3a47b72f8c267e2ba0b5de7e842",
+  "schema_version": 1,
+  "stale_engine_feed_states": {
+    "127.0.0.1:38681": 0.0,
+    "127.0.0.1:41103": 2.0,
+    "127.0.0.1:43367": 0.0
+  },
+  "stale_throughput_suppressed": true,
+  "synthetic_only": true,
+  "unauthorized_engine_feed_states": {
+    "127.0.0.1:38681": 0.0,
+    "127.0.0.1:41103": 1.0,
+    "127.0.0.1:43367": 0.0
+  },
+  "unauthorized_gateway_feed_state": {
+    "127.0.0.1:40319": 0.0
+  }
+}
