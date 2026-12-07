@@ -28,6 +28,7 @@ SCRIPT_NAMES = {
     b"test_package_futures_demo_macos.py", b"select_futures_demo_macos_ci.py",
     b"test_select_futures_demo_macos_ci.py",
     b"qualify_futures_demo_binary_evidence.py",
+    b"qualify_futures_demo_archive_native.py", b"test_qualify_futures_demo_archive_native.py",
     b"review_futures_demo_operator.py", b"bundle_futures_demo_evidence.py",
     b"review_futures_demo_setup.py", b"bundle_futures_demo_setup.py",
     b"review_futures_demo_recovery.py", b"bundle_futures_demo_recovery.py",

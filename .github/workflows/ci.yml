@@ -140,6 +140,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_paired_audit.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_archived_audit.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_finalization.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_futures_demo_archive_native.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_terminal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_terminal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_prepare_futures_demo_workspace.py -v
@@ -530,6 +531,7 @@ jobs:
           python3 -B scripts/qualify_futures_demo_binary_evidence.py --binary target/debug/futures-demo-operator
           python3 -B scripts/qualify_futures_demo_native.py --binary target/debug/futures-demo-operator
           python3 -B scripts/qualify_futures_demo_runtime_grants.py --ci-binary target/debug/futures-demo-operator
+          python3 -B scripts/qualify_futures_demo_archive_native.py --ci-binary target/debug/futures-demo-operator
       - name: Qualify actual synthetic OTLP HTTP exporter
         shell: bash
         run: |
@@ -713,6 +715,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_paired_audit.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_archived_audit.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_finalization.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_futures_demo_archive_native.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_futures_demo_terminal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_terminal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_prepare_futures_demo_workspace.py -v
