@@ -112,6 +112,7 @@ pub use recovery_observation::{
 };
 
 mod recovery_warmup;
+pub mod warmup_review;
 pub use recovery_warmup::{
     WarmupInspectionError, inspect_no_order_warmup, inspect_retained_source_pinned_warmup,
     inspect_source_pinned_warmup,

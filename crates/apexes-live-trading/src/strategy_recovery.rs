@@ -255,9 +255,25 @@ impl RecoverySelection {
 
     /// Read only the explicitly selected, bounded regular file.
     pub fn read(path: &Path) -> Result<Self> {
+        Self::decode(&read_receipt_file(path)?)
+    }
+
+    /// Read the exact independently selected canonical receipt bytes.
+    pub fn read_selected(path: &Path, sha256: &str) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        if !digest_valid(sha256) {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
         let bytes = read_receipt_file(path)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
+            return Err(StrategyRecoveryError::InvalidReceipt);
+        }
+        Self::decode(&bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
         let selection: Self =
-            serde_json::from_slice(&bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+            serde_json::from_slice(bytes).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
         // Refuse altered or ambiguous encodings (including duplicate fields).
         if selection.encode()? != bytes {
             return Err(StrategyRecoveryError::InvalidReceipt);
