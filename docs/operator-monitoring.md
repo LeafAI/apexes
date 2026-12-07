@@ -263,3 +263,67 @@ clear cannot establish a new occurrence. Acknowledgement does not clear
 a condition, release a halt, submit orders, alter risk, or send an engine
 command. Existing UI-local acknowledgements are unchanged; native UI
 integration, external delivery and multi-host incident drills remain open.
+
+## External shared-alert delivery (#265)
+
+`scripts/relay_session_alerts.py` is an opt-in, one-shot delivery worker
+for the authenticated shared session alert API. Run it periodically with
+a scheduler on the engine host. Use one independently configured worker
+state directory per session and destination. The source must be the
+explicit loopback address and port of the read-only alert endpoint; the
+destination must be an HTTPS webhook with a valid certificate and no URL
+credentials, query or fragment. Configure a viewer credential for the
+source and a distinct webhook credential through
+`APEXES_ALERT_SOURCE_TOKEN` and `APEXES_ALERT_WEBHOOK_TOKEN`.
+Neither credential is written to the outbox or report. Protect the
+configuration and state directory; the latter must be private (0700),
+absolute, and owned by the service user. The relay does not use proxies
+or follow redirects. Example configuration (trusted local file):
+
+```json
+{
+  "schema_version": 1,
+  "session_id": "explicit-engine-session-id",
+  "source": "http://127.0.0.1:8765/session/alerts",
+  "webhook": "https://alerts.example.org/apexes"
+}
+```
+
+```sh
+python3 scripts/relay_session_alerts.py --config /trusted/alerts.json \
+  --state-dir /trusted/private/session-alerts
+```
+
+Every new unacknowledged occurrence is committed to a SQLite outbox before
+delivery. The POST body contains only the schema version, event type,
+session ID, alert kind, occurrence UUID and first-observed UTC timestamp.
+The webhook receives a stable `Idempotency-Key` header derived from the
+configured scope and occurrence. A 2xx response records acceptance,
+not downstream notification or operator acknowledgement. Failures and
+uncertain delivery outcomes are retried with the identical key and body.
+The receiver must deduplicate that key; a crash after a successful POST
+but before the local commit may otherwise cause duplicates.
+
+Already-acknowledged occurrences first observed by the relay are retained
+as suppressed tombstones. Previously queued events are not deleted on
+later acknowledgement or clearing, because their delivery may already
+have occurred. No operator identity is sent to the webhook. Changes in
+session, source or webhook require new state; do not delete the old outbox
+merely to retry. The scope retains at most 10,000 occurrence records and
+drains at most eight pending events per invocation, in insertion order.
+An exhausted state directory refuses new records without silently
+evicting the deduplication history. Plan controlled archival and rotation
+before capacity is exhausted. A local lock prevents overlapping invocations.
+
+The worker validates a bounded, exact source snapshot; it never fabricates
+alerts on a failed poll. Previously queued events can still be delivered
+during source failure. Exit 0 means the poll and drain succeeded with no
+pending events; exit 2 means polling/delivery failed or work remains;
+exit 1 means configuration/state admission or processing failed. Monitor
+these exits independently. A poll cannot recover occurrences that clear
+before observation; this is not an exhaustive incident journal. The relay
+never acknowledges alerts, changes engine health, alters risk controls,
+or executes orders. Tests cover restart retry, bounded durable state,
+credential separation, real loopback HTTP, and TLS-verified local HTTPS
+delivery. Real external recipient setup and multi-host incident drills
+remain deployment qualification tasks.
