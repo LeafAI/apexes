@@ -9,10 +9,12 @@ It does not contact an Apexes engine, gateway, account or external service.
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import math
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -20,9 +22,7 @@ import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import time
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 WALL = ROOT / "deploy/monitoring/wall"
@@ -43,6 +43,12 @@ SCRAPE_LOAD_WORKERS = 16
 SCRAPE_LOAD_MAX_P95_MS = 1500
 SCRAPE_LOAD_MAX_REQUEST_MS = 2000
 MAX_METRICS_BYTES = 2 * 1024 * 1024
+MAX_QUERY_BYTES = 4 * 1024 * 1024
+# Python versions have different TCPServer defaults (including a backlog
+# of five). Keep enough queue capacity for all configured load workers,
+# simultaneous Prometheus scrapes and the fixture's other local probes.
+FIXTURE_LISTEN_BACKLOG = max(ThreadingHTTPServer.request_queue_size, SCRAPE_LOAD_WORKERS * 4)
+MAX_FIXTURE_TARGETS = 16
 LOAD_QUERIES = (
     "apexes_wall:engine_feed_state",
     "apexes_wall:gateway_feed_state",
@@ -88,6 +94,11 @@ def _counter(name, value, labels=None):
     return f"{name}{label_text} {value}"
 
 
+class FixtureHTTPServer(ThreadingHTTPServer):
+    request_queue_size = FIXTURE_LISTEN_BACKLOG
+    daemon_threads = True
+
+
 class MetricsFixture:
     def __init__(self, role, *, idle=5, stream_active=True):
         require(role in ("engine", "gateway"), "invalid fixture role")
@@ -99,8 +110,7 @@ class MetricsFixture:
         self.stream_active = stream_active
         self.missing_market_idle = False
         self.stale_market_idle = False
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
-        self.server.daemon_threads = True
+        self.server = FixtureHTTPServer(("127.0.0.1", 0), self._handler())
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -128,7 +138,12 @@ class MetricsFixture:
                 self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    # A refused/timed-out client has already failed its own
+                    # qualification. Do not emit an unrelated fixture traceback.
+                    return
 
             def log_message(self, *_args):
                 return
@@ -240,9 +255,59 @@ def prom_config(token_path, rules_path, engine_targets, gateway_target):
     ))
 
 
+def loopback_get(url, *, accept, limit, token=None, timeout=REQUEST_TIMEOUT_SECONDS):
+    """One bounded local HTTP response. No proxies, redirects or DNS lookup.
+
+    The existing socket timeout remains in effect; the load qualifier
+    separately checks actual elapsed request time against unchanged budgets.
+    This client only serves the isolated synthetic qualification, not a
+    general remote monitoring transport.
+    """
+    parsed = urlsplit(url)
+    require(parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
+            and parsed.port is not None and parsed.port > 0 and parsed.netloc == f"127.0.0.1:{parsed.port}"
+            and not parsed.fragment and parsed.path.startswith("/")
+            and not parsed.path.startswith("//"), "nonlocal qualification endpoint")
+    require(type(limit) is int and 0 < limit <= MAX_QUERY_BYTES
+            and 0 < timeout <= REQUEST_TIMEOUT_SECONDS, "invalid request bound")
+    target = parsed.path + ("?" + parsed.query if parsed.query else "")
+    require(all(33 <= ord(c) <= 126 for c in target), "invalid request target")
+    headers = {"Accept": accept, "Accept-Encoding": "identity", "Connection": "close"}
+    if token is not None:
+        require(token == TOKEN, "invalid synthetic credential")
+        headers["Authorization"] = "Bearer " + token
+    connection = http.client.HTTPConnection("127.0.0.1", parsed.port, timeout=timeout)
+    try:
+        connection.request("GET", target, headers=headers)
+        with connection.getresponse() as response:
+            require(response.status == 200, f"qualification HTTP status {response.status}")
+            require(response.getheader("Content-Encoding", "identity").lower() == "identity",
+                    "encoded qualification response refused")
+            lengths = response.headers.get_all("Content-Length", [])
+            transfers = response.headers.get_all("Transfer-Encoding", [])
+            require(len(lengths) <= 1 and len(transfers) <= 1
+                    and not (lengths and transfers), "ambiguous HTTP response framing")
+            if transfers:
+                require(transfers[0].lower() == "chunked", "unsupported transfer encoding")
+            length = None
+            if lengths:
+                require(re.fullmatch(r"[0-9]{1,10}", lengths[0]) is not None,
+                        "invalid HTTP content length")
+                length = int(lengths[0])
+                require(length <= limit, "qualification payload exceeded bound")
+            body = response.read(limit + 1)
+            require(len(body) <= limit and (length is None or len(body) == length),
+                    "qualification payload exceeded bound or was truncated")
+            return body
+    except http.client.HTTPException as error:
+        raise ValueError("invalid qualification HTTP response") from error
+    finally:
+        connection.close()
+
+
 def http_json(url, *, timeout=REQUEST_TIMEOUT_SECONDS):
-    with urlopen(Request(url, headers={"Accept": "application/json"}), timeout=timeout) as response:
-        return json.loads(response.read())
+    return json.loads(loopback_get(url, accept="application/json", limit=MAX_QUERY_BYTES,
+                                  timeout=timeout))
 
 
 def query(base, expression):
@@ -264,7 +329,7 @@ def wait_for(predicate, process, log, *, timeout=DEADLINE, message="Prometheus c
             value = predicate()
             if value:
                 return value
-        except (URLError, HTTPError, TimeoutError, ValueError, KeyError) as error:
+        except (OSError, ValueError, KeyError) as error:
             last_error = str(error)
         time.sleep(0.25)
     raise TimeoutError(message + (f": {last_error}" if last_error else ""))
@@ -282,46 +347,75 @@ def percentile(values, percent):
     return ordered[math.ceil(percent / 100 * len(ordered)) - 1]
 
 
+def fixture_addresses(fixtures):
+    addresses = [fixture.address for fixture in fixtures]
+    require(0 < len(addresses) <= MAX_FIXTURE_TARGETS and len(set(addresses)) == len(addresses),
+            "invalid or duplicate qualification targets")
+    return addresses
+
+
+def sample_ordinal(body, role):
+    """Prove each direct response came from a distinct synthetic scrape.
+
+    Prometheus itself may scrape concurrently, so gaps are expected; duplicate
+    direct responses, mismatched roles and malformed counters are not.
+    """
+    metrics = {
+        "engine": (b'apexes_orders_submitted_total{result="accepted"} ', 100),
+        "gateway": (b"apexes_gateway_events_received_total ", 1000),
+    }
+    require(role in metrics, "invalid synthetic target role")
+    prefix, factor = metrics[role]
+    matches = [line[len(prefix):] for line in body.splitlines() if line.startswith(prefix)]
+    require(len(matches) == 1 and re.fullmatch(rb"[0-9]{1,20}", matches[0]) is not None,
+            "synthetic exporter omitted or duplicated its role counter")
+    count = int(matches[0])
+    require(count > 0 and count % factor == 0, "invalid synthetic scrape counter")
+    return count // factor
+
+
 def qualify_exporter_scrape_load(fixtures):
     """Exercise authenticated synthetic exporter scrape paths concurrently."""
-    targets = [fixture for fixture in fixtures for _ in range(SCRAPE_LOAD_REQUESTS_PER_TARGET)]
-    latencies = {fixture.address: [] for fixture in fixtures}
-    byte_counts = {fixture.address: [] for fixture in fixtures}
-    lock = threading.Lock()
+    fixtures = tuple(fixtures)
+    addresses = fixture_addresses(fixtures)
+    require(all(fixture.role in ("engine", "gateway") for fixture in fixtures),
+            "invalid synthetic target role")
+    # Interleave roles/targets to exercise all listeners concurrently, instead
+    # of queuing the first 32 requests against one listener before the next.
+    # A single-target fixture still exercises the full 16-worker burst.
+    targets = [fixture for _ in range(SCRAPE_LOAD_REQUESTS_PER_TARGET) for fixture in fixtures]
+    before = {fixture.address: fixture.scrapes for fixture in fixtures}
+    samples = {address: [] for address in addresses}
 
     def scrape(fixture):
-        request = Request(
-            f"http://{fixture.address}/metrics",
-            headers={"Authorization": f"Bearer {TOKEN}", "Accept": "text/plain"},
-        )
         started = time.monotonic()
-        with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-            require(response.status == 200, "synthetic exporter returned a non-200 response")
-            body = response.read(MAX_METRICS_BYTES + 1)
+        body = loopback_get(f"http://{fixture.address}/metrics", accept="text/plain",
+                            limit=MAX_METRICS_BYTES, token=TOKEN)
         elapsed_ms = (time.monotonic() - started) * 1000
         require(0 < len(body) <= MAX_METRICS_BYTES,
                 "synthetic exporter payload was empty or exceeded the scrape bound")
-        expected = (b"apexes_orders_submitted_total" if fixture.role == "engine"
-                    else b"apexes_gateway_events_received_total")
-        require(expected in body, "synthetic exporter omitted its role-specific metric")
-        with lock:
-            latencies[fixture.address].append(elapsed_ms)
-            byte_counts[fixture.address].append(len(body))
-        return fixture.address
+        ordinal = sample_ordinal(body, fixture.role)
+        return fixture.address, elapsed_ms, len(body), ordinal
 
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=SCRAPE_LOAD_WORKERS,
                             thread_name_prefix="metrics-scrape") as pool:
-        completed = list(pool.map(scrape, targets))
+        for address, elapsed_ms, size, ordinal in pool.map(scrape, targets):
+            samples[address].append((elapsed_ms, size, ordinal))
     elapsed = time.monotonic() - started
-    require(len(completed) == len(targets), "not all synthetic scrape requests completed")
     per_target = {}
     for fixture in fixtures:
-        values = latencies[fixture.address]
+        values = samples[fixture.address]
         require(len(values) == SCRAPE_LOAD_REQUESTS_PER_TARGET,
                 f"synthetic target {fixture.address} lost scrape observations")
-        p95 = percentile(values, 95)
-        maximum = max(values)
+        ordinals = [ordinal for _, _, ordinal in values]
+        after = fixture.scrapes
+        require(len(set(ordinals)) == len(values) and min(ordinals) > before[fixture.address]
+                and max(ordinals) <= after and after - before[fixture.address] >= len(values),
+                "synthetic target returned repeated or inconsistent scrape samples")
+        latencies = [ms for ms, _, _ in values]
+        p95 = percentile(latencies, 95)
+        maximum = max(latencies)
         require(p95 < SCRAPE_LOAD_MAX_P95_MS,
                 f"synthetic exporter p95 exceeded {SCRAPE_LOAD_MAX_P95_MS} ms: {p95:.1f}")
         require(maximum < SCRAPE_LOAD_MAX_REQUEST_MS,
@@ -329,19 +423,29 @@ def qualify_exporter_scrape_load(fixtures):
         per_target[fixture.address] = {
             "role": fixture.role,
             "requests": len(values),
-            "payload_bytes_max": max(byte_counts[fixture.address]),
-            "latency_ms_p50": round(percentile(values, 50), 2),
+            "payload_bytes_max": max(size for _, size, _ in values),
+            "latency_ms_p50": round(percentile(latencies, 50), 2),
             "latency_ms_p95": round(p95, 2),
             "latency_ms_max": round(maximum, 2),
+            "distinct_scrape_ordinals": len(set(ordinals)),
+            "first_scrape_ordinal": min(ordinals),
+            "last_scrape_ordinal": max(ordinals),
+            "all_fixture_scrapes_during_load": after - before[fixture.address],
         }
+    completed = sum(len(values) for values in samples.values())
+    require(completed == len(targets), "not all synthetic scrape requests completed")
     return {
-        "requests": len(completed),
+        "requests": completed,
         "workers": SCRAPE_LOAD_WORKERS,
         "duration_seconds": round(elapsed, 3),
-        "requests_per_second": round(len(completed) / elapsed, 2),
+        "requests_per_second": round(completed / elapsed, 2),
         "per_target": per_target,
         "authenticated": True,
         "payload_bounded": True,
+        "direct_loopback_only": True,
+        "distinct_target_samples_verified": True,
+        "fixture_listen_backlog": FIXTURE_LISTEN_BACKLOG,
+        "target_schedule": "round_robin",
         "synthetic_only": True,
     }
 
@@ -353,6 +457,10 @@ def qualify_query_load(
     min_scrapes=2,
 ):
     """Measure bounded Prometheus query latency under concurrent synthetic load."""
+    fixtures = tuple(fixtures)
+    fixture_addresses(fixtures)
+    require(type(workers) is int and 1 <= workers <= LOAD_WORKERS and duration_seconds > 0,
+            "invalid query load budget")
     before = {fixture.address: fixture.scrapes for fixture in fixtures}
     deadline = time.monotonic() + duration_seconds
     latencies = []
@@ -389,6 +497,7 @@ def qualify_query_load(
     require(not errors, "concurrent Prometheus queries failed: " + "; ".join(errors[:4]))
     require(len(latencies) >= min_queries,
             f"concurrent query load produced only {len(latencies)} observations")
+    require(all(count > 0 for count in counts.values()), "one or more load expressions were not exercised")
     p50 = percentile(latencies, 50)
     p95 = percentile(latencies, 95)
     maximum = max(latencies)
@@ -591,8 +700,7 @@ def qualify(prometheus_binary):
             base = f"http://127.0.0.1:{port}"
 
             def ready():
-                with urlopen(base + "/-/ready", timeout=REQUEST_TIMEOUT_SECONDS) as response:
-                    return response.status == 200 and b"Ready" in response.read(1024)
+                return b"Ready" in loopback_get(base + "/-/ready", accept="text/plain", limit=1024)
 
             wait_for(ready, process, log, message="Prometheus did not become ready")
             panel_counts, panel_count, expression_count = wait_for_dashboard_panels(
@@ -654,8 +762,7 @@ def main():
     args = parser.parse_args()
     try:
         receipt = qualify(args.prometheus)
-    except (OSError, ValueError, RuntimeError, TimeoutError, URLError,
-            subprocess.SubprocessError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"monitoring dashboard qualification refused: {error}", file=__import__("sys").stderr)
         return 1
     print(json.dumps(receipt, sort_keys=True, indent=2))
