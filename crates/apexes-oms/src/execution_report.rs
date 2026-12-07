@@ -47,6 +47,52 @@ pub struct ExecutionQuantityKey {
     pub side: String,
 }
 
+// JSON object keys cannot encode a composite symbol/side key. Keep the
+// native map, but serialize an ordered entry array with unambiguous fields.
+mod quantity_entries {
+    use super::{BTreeMap, Decimal, ExecutionQuantityKey};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        symbol: String,
+        side: String,
+        quantity: Decimal,
+    }
+
+    pub fn serialize<S: Serializer>(
+        quantities: &BTreeMap<ExecutionQuantityKey, Decimal>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        quantities
+            .iter()
+            .map(|(key, quantity)| Entry {
+                symbol: key.symbol.clone(),
+                side: key.side.clone(),
+                quantity: *quantity,
+            })
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<ExecutionQuantityKey, Decimal>, D::Error> {
+        let mut quantities = BTreeMap::new();
+        for entry in Vec::<Entry>::deserialize(deserializer)? {
+            let key = ExecutionQuantityKey {
+                symbol: entry.symbol,
+                side: entry.side,
+            };
+            if quantities.insert(key, entry.quantity).is_some() {
+                return Err(D::Error::custom("duplicate execution quantity identity"));
+            }
+        }
+        Ok(quantities)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionJournalException {
     pub code: String,
@@ -121,6 +167,7 @@ pub struct PostTradeExecutionReport {
     pub unpriced_fee_count: u64,
     pub order_status_counts: BTreeMap<String, u64>,
     pub submission_state_counts: BTreeMap<String, u64>,
+    #[serde(with = "quantity_entries")]
     pub filled_quantity_by_symbol_side: BTreeMap<ExecutionQuantityKey, Decimal>,
     pub fees_by_asset: BTreeMap<String, Decimal>,
     pub reconciled: bool,
@@ -260,7 +307,7 @@ fn build_report(
 ) -> Result<PostTradeExecutionReport, OmsError> {
     let mut order_by_id = BTreeMap::new();
     let mut report = PostTradeExecutionReport {
-        schema_version: 2,
+        schema_version: 3,
         scope: "all_oms_execution_and_refusal_evidence_in_connected_schema".into(),
         database: database.clone(),
         schema: schema.clone(),
@@ -1303,6 +1350,25 @@ mod tests {
         );
         assert_eq!(first.fees_by_asset["USDT"], Decimal::new(2, 1));
         assert_eq!(first.journal_sha256.len(), 64);
+        let wire = serde_json::to_value(&first).unwrap();
+        assert_eq!(wire["schema_version"], 3);
+        assert_eq!(
+            wire["filled_quantity_by_symbol_side"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            serde_json::from_value::<PostTradeExecutionReport>(wire.clone()).unwrap(),
+            first
+        );
+        let mut duplicate = wire;
+        let entries = duplicate["filled_quantity_by_symbol_side"]
+            .as_array_mut()
+            .unwrap();
+        entries.push(entries[0].clone());
+        assert!(serde_json::from_value::<PostTradeExecutionReport>(duplicate).is_err());
     }
 
     #[test]
@@ -1384,7 +1450,7 @@ mod tests {
             std::slice::from_ref(&refusal),
         )
         .unwrap();
-        assert_eq!(report.schema_version, 2);
+        assert_eq!(report.schema_version, 3);
         assert_eq!(report.pre_trade_risk_refusal_count, 1);
         assert_eq!(report.pre_trade_risk_refusals.len(), 1);
         assert_eq!(

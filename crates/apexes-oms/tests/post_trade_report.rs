@@ -509,7 +509,7 @@ async fn oms_execution_report_reconciles_authoritative_orders_fills_and_breaches
     let empty = store.post_trade_execution_window(empty).await.unwrap();
     assert!(empty.fill_ids.is_empty());
     assert_eq!(empty.snapshot_journal_sha256, report.journal_sha256);
-    assert_eq!(report.schema_version, 2);
+    assert_eq!(report.schema_version, 3);
     assert_eq!(
         report.pre_trade_risk_refusal_count,
         before.pre_trade_risk_refusal_count + 1
@@ -763,6 +763,12 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
             .await
             .unwrap()
     );
+    check_export_attestation(&path, &output.stdout, 0);
+    let mut complete = selection.clone();
+    complete.as_object_mut().unwrap().remove("window");
+    let output = run(&complete);
+    assert_eq!(output.status.code(), Some(0));
+    check_export_attestation(&path, &output.stdout, 0);
     selection["expected_journal_sha256"] = serde_json::json!("f".repeat(64));
     let output = run(&selection);
     assert_eq!(output.status.code(), Some(1));
@@ -786,4 +792,59 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     let decoded: apexes_oms::ExecutionReportExport =
         serde_json::from_slice(&output.stdout).unwrap();
     assert!(!decoded.reconciled());
+    check_export_attestation(&path, &output.stdout, 2);
+}
+
+/// Real producer-to-attestation contract, exercised only in the dedicated
+/// private cluster qualification step. Signature tests independently use
+/// actual Ed25519 keys and detached signatures.
+fn check_export_attestation(selection: &std::path::Path, report: &[u8], exit: u32) {
+    use sha2::{Digest, Sha256};
+    let directory =
+        std::env::temp_dir().join(format!("apexes-export-attestation-{}", Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Remove(directory.clone());
+    let report_path = directory.join("report.json");
+    let message = directory.join("message.bin");
+    std::fs::write(&report_path, report).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/attest_execution_export.py");
+    let selection_digest = format!("{:x}", Sha256::digest(std::fs::read(selection).unwrap()));
+    let report_digest = format!("{:x}", Sha256::digest(report));
+    let output = std::process::Command::new("python3")
+        .arg("-B")
+        .arg(script)
+        .arg("prepare")
+        .arg("--selection")
+        .arg(selection)
+        .arg("--selection-sha256")
+        .arg(selection_digest)
+        .arg("--report")
+        .arg(report_path)
+        .arg("--report-sha256")
+        .arg(&report_digest)
+        .arg("--output")
+        .arg(&message)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["statement"]["report_sha256"], report_digest);
+    assert_eq!(receipt["statement"]["reported_exit_code"], exit);
+    assert_eq!(receipt["signature_verified"], false);
+    assert!(
+        std::fs::read(message)
+            .unwrap()
+            .starts_with(b"APEXES-RESTRICTED-EXECUTION-EXPORT-SIGNATURE-V1\n")
+    );
 }
