@@ -21,6 +21,18 @@ pub struct InboxSelection {
     pub durable: String,
     pub inbox_dir: PathBuf,
     pub prefix_count: u16,
+    /// Independently retained broker incarnation/policy selection.
+    /// Omitted only for legacy configurations; never auto-replaced.
+    #[serde(default, deserialize_with = "deserialize_policy_pin")]
+    pub policy_sha256: Option<String>,
+}
+
+// Omission is legacy compatibility, but an explicit null is not an
+// independently selected digest and must not quietly downgrade a bind.
+fn deserialize_policy_pin<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 impl InboxSelection {
@@ -39,6 +51,9 @@ impl InboxSelection {
     }
 
     pub fn scope(&self) -> Result<DurableScope, String> {
+        if let Some(pin) = &self.policy_sha256 {
+            apexes_message_bus::jetstream_consumer::validate_policy_sha256(pin)?;
+        }
         let prefix = format!("binance-{}-", self.network);
         if !self.inbox_dir.is_absolute()
             || !(1..=1024).contains(&self.prefix_count)
@@ -69,8 +84,52 @@ impl InboxSelection {
         )
     }
 
+    /// Never silently fall back to an unpinned bind when a pin was selected.
+    pub async fn bind_consumer(
+        &self,
+        client: async_nats::Client,
+        timeout: Duration,
+    ) -> Result<JetStreamConsumer, String> {
+        let scope = self.scope()?;
+        match &self.policy_sha256 {
+            Some(pin) => {
+                JetStreamConsumer::bind_guarded_pinned(
+                    client,
+                    scope,
+                    self.durable.clone(),
+                    timeout,
+                    pin,
+                )
+                .await
+            }
+            None => {
+                JetStreamConsumer::bind_guarded(client, scope, self.durable.clone(), timeout).await
+            }
+        }
+    }
+
     pub fn open(&self) -> Result<ConsumerInbox, String> {
-        ConsumerInbox::open(&self.inbox_dir, self.scope()?, self.durable.clone())
+        match &self.policy_sha256 {
+            Some(pin) => ConsumerInbox::open_pinned(
+                &self.inbox_dir,
+                self.scope()?,
+                self.durable.clone(),
+                pin,
+            ),
+            None => ConsumerInbox::open(&self.inbox_dir, self.scope()?, self.durable.clone()),
+        }
+    }
+
+    pub fn create(&self) -> Result<ConsumerInbox, String> {
+        match &self.policy_sha256 {
+            Some(pin) => ConsumerInbox::create_pinned(
+                &self.inbox_dir,
+                self.scope()?,
+                self.durable.clone(),
+                pin,
+            ),
+            None => ConsumerInbox::create(&self.inbox_dir, self.scope()?, self.durable.clone()),
+        }
     }
 
     /// Read the explicitly selected contiguous prefix, not a broker tail.
@@ -91,6 +150,7 @@ pub async fn capture(
     }
     let mut captured = 0;
     for _ in 0..max_deliveries {
+        inbox.verify_consumer(consumer)?;
         let Some(delivery) = consumer.next().await? else {
             break;
         };
@@ -116,13 +176,7 @@ impl InboxTail {
             return Err("invalid inbox tail idle pull bound".into());
         }
         let inbox = selection.open()?;
-        let consumer = JetStreamConsumer::bind_guarded(
-            client,
-            selection.scope()?,
-            selection.durable.clone(),
-            timeout,
-        )
-        .await?;
+        let consumer = selection.bind_consumer(client, timeout).await?;
         Ok(Self(apexes_message_bus::inbox::InboxTail::new(
             inbox,
             consumer,
@@ -170,6 +224,7 @@ mod tests {
             durable: "engine-1".into(),
             inbox_dir: root.path().into(),
             prefix_count: 1024,
+            policy_sha256: None,
         };
         assert!(selection.scope().is_ok());
         selection.network = BinanceNetwork::Testnet;
@@ -181,6 +236,68 @@ mod tests {
         selection.durable = "bad.durable".into();
         assert!(selection.scope().is_err());
     }
+    #[test]
+    fn selected_policy_pin_is_optional_but_never_silently_downgraded() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("selection.json");
+        let mut config = serde_json::json!({
+            "network":"testnet","symbol":"BTCUSDT",
+            "stream":"binance-testnet-market","producer":"binance-testnet-feed",
+            "durable":"engine-1","inbox_dir":root.path(),"prefix_count":2
+        });
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(InboxSelection::load(&path).unwrap().policy_sha256.is_none());
+        config["policy_sha256"] = serde_json::json!("a".repeat(64));
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        assert_eq!(
+            InboxSelection::load(&path).unwrap().policy_sha256,
+            Some("a".repeat(64))
+        );
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("A".repeat(64)),
+            serde_json::json!(42),
+        ] {
+            config["policy_sha256"] = bad;
+            std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+            assert!(InboxSelection::load(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn config_creation_and_reopen_cannot_change_durable_journal_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let mut selection = InboxSelection {
+            network: BinanceNetwork::Testnet,
+            symbol: "BTCUSDT".into(),
+            stream: "binance-testnet-market".into(),
+            producer: "binance-testnet-feed".into(),
+            durable: "engine-1".into(),
+            inbox_dir: root.path().into(),
+            prefix_count: 1,
+            policy_sha256: Some("a".repeat(64)),
+        };
+        drop(selection.create().unwrap());
+        let raw = std::fs::read(root.path().join("consumer.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(value["version"], 2);
+        assert_eq!(value["policy_sha256"], "a".repeat(64));
+        assert_eq!(selection.open().unwrap().high_water().unwrap(), 0);
+        selection.policy_sha256 = None;
+        assert!(selection.open().is_err());
+        assert!(selection.create().is_err());
+        selection.policy_sha256 = Some("b".repeat(64));
+        assert!(selection.open().is_err());
+        assert!(selection.create().is_err());
+        assert_eq!(
+            std::fs::read(root.path().join("consumer.json")).unwrap(),
+            raw
+        );
+        selection.policy_sha256 = Some("a".repeat(64));
+        assert_eq!(selection.open().unwrap().high_water().unwrap(), 0);
+    }
+
     #[test]
     fn selected_batch_prefix_returns_exact_count_and_refuses_incomplete_selection() {
         use apexes_core::TradeEvent;
@@ -206,6 +323,7 @@ mod tests {
             durable: "engine-1".into(),
             inbox_dir: root.path().into(),
             prefix_count: 2,
+            policy_sha256: None,
         };
         let scope = selection.scope().unwrap();
         drop(ConsumerInbox::create(root.path(), scope.clone(), selection.durable.clone()).unwrap());

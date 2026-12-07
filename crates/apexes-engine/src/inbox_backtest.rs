@@ -89,6 +89,7 @@ mod tests {
             durable: "engine-1".into(),
             inbox_dir: path.into(),
             prefix_count: 2,
+            policy_sha256: None,
         }
     }
     fn config() -> LaunchConfig {
