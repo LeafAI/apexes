@@ -609,13 +609,17 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     let pool = fixture_pool().await;
     let store = OrderStore::new(&url).await.unwrap();
     let id = Uuid::new_v4();
-    let symbol = format!("EXPORT{}USDT", &id.simple().to_string()[..8]);
-    let order = execution_order(id, &symbol, OrderStatus::Filled, dec!(2));
+    // Fixed, independently specified Spot wire fixture for the offline
+    // producer-to-reviewer contract. No network or actual account access.
+    let at = chrono::DateTime::from_timestamp_millis(1796601600000).unwrap();
+    let mut order = execution_order(id, "BTCUSDT", OrderStatus::Filled, dec!(2));
+    order.exchange_order_id = Some("42".into());
+    order.created_at = at - chrono::Duration::seconds(1);
+    order.updated_at = at;
+    let mut fill = execution_fill(&order, dec!(2));
+    fill.filled_at = at;
     store.upsert_order(&order).await.unwrap();
-    store
-        .insert_fill(&execution_fill(&order, dec!(2)), "export-trade")
-        .await
-        .unwrap();
+    store.insert_fill(&fill, "123").await.unwrap();
     let full = store.post_trade_execution_report().await.unwrap();
 
     sqlx::query("CREATE ROLE execution_report_reader LOGIN NOINHERIT")
@@ -658,7 +662,7 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     assert_eq!(export.report, ExecutionReportBody::Complete(full.clone()));
     let window = ExecutionWindow::new(
         order.created_at - chrono::Duration::seconds(1),
-        chrono::Utc::now() + chrono::Duration::seconds(1),
+        at + chrono::Duration::seconds(1),
     )
     .unwrap();
     let expected = store.post_trade_execution_window(window).await.unwrap();
@@ -767,9 +771,10 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     let evidence: apexes_oms::WindowTradeEvidenceExport =
         serde_json::from_slice(&output.stdout).unwrap();
     evidence.validate().unwrap();
+    let trade_bytes = output.stdout.clone();
     assert_eq!(evidence.trades.len(), 1);
     assert_eq!(evidence.trades[0].order_id, id);
-    assert_eq!(evidence.trades[0].exchange_trade_id, "export-trade");
+    assert_eq!(evidence.trades[0].exchange_trade_id, "123");
     assert_eq!(evidence.trades[0].quantity, dec!(2));
     assert_eq!(
         evidence.report,
@@ -818,6 +823,7 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
             .unwrap()
     );
     check_export_attestation(&path, &output.stdout, 0);
+    check_spot_trade_review(&path, &output.stdout, &trade_bytes, 0);
     let mut complete = selection.clone();
     complete.as_object_mut().unwrap().remove("window");
     let output = run(&complete);
@@ -858,6 +864,9 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
         serde_json::from_slice(&output.stdout).unwrap();
     assert!(!evidence.report.reconciled());
     assert_eq!(evidence.report, decoded);
+    let report_bytes = run(&selection);
+    assert_eq!(report_bytes.status.code(), Some(2));
+    check_spot_trade_review(&path, &report_bytes.stdout, &output.stdout, 2);
     evidence.validate().unwrap();
     assert_eq!(evidence.trades.len(), 1);
 }
@@ -913,5 +922,50 @@ fn check_export_attestation(selection: &std::path::Path, report: &[u8], exit: u3
         std::fs::read(message)
             .unwrap()
             .starts_with(b"APEXES-RESTRICTED-EXECUTION-EXPORT-SIGNATURE-V1\n")
+    );
+}
+
+/// Run the actual offline comparator and signature CLI over the exact
+/// restricted producer bytes. The venue response is a controlled fixture.
+fn check_spot_trade_review(
+    selection: &std::path::Path,
+    report: &[u8],
+    evidence: &[u8],
+    status: u32,
+) {
+    let directory = std::env::temp_dir().join(format!("apexes-spot-review-{}", Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Remove(directory.clone());
+    let selection_path = directory.join("selection.json");
+    std::fs::copy(selection, &selection_path).unwrap();
+    let report_path = directory.join("report.json");
+    let evidence_path = directory.join("evidence.json");
+    std::fs::write(&report_path, report).unwrap();
+    std::fs::write(&evidence_path, evidence).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/qualify_spot_trade_review.py");
+    let output = std::process::Command::new("python3")
+        .arg("-B")
+        .arg(script)
+        .arg("--selection")
+        .arg(selection_path)
+        .arg("--report")
+        .arg(report_path)
+        .arg("--evidence")
+        .arg(evidence_path)
+        .arg("--expected-status")
+        .arg(status.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
