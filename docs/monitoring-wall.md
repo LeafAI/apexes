@@ -80,6 +80,27 @@ validate both 24-column layouts, non-overlap, instant state mapping,
 data source, refresh and read-only mounts. CI starts no trading
 service.
 
+The same `scripts/check_monitoring.sh` run also starts an isolated Compose
+project containing only the pinned Prometheus and Grafana services. It never
+starts an Apexes engine, gateway, Postgres, ClickHouse or trading process.
+`scripts/qualify_monitoring_grafana.py` checks the live Grafana 13.3.2 API for
+the exact five provisioned dashboard UIDs and titles, read-only Prometheus
+datasource, required authentication, panel identities/types, exact query
+expressions/ref IDs/datasource UIDs, unchanged grid coordinates, non-overlapping
+24-column layouts, and dashboard refresh/time-range settings. The test tears
+down the isolated Compose project and its volumes even when qualification
+fails.
+
+Its machine-readable synthetic receipt includes hashes of all dashboard JSON
+and Grafana provisioning YAML, counts the 40 panels and 52 query targets, and
+explicitly records `production_qualified=false`. The provisioned monitoring
+wall and snapshot-work dashboards are read-only. The pre-existing `apexes-engine`
+overview dashboard is deliberately reported as editable because its checked-in
+source says `editable=true`; this existing behaviour is not silently rewritten.
+A successful Grafana API check is not a screenshot or pixel-level visual
+review. It does not close the physical display, real-feed, alert-routing or
+remote-access qualification gates.
+
 Remaining qualification: real Grafana rendering and multi-display
 kiosk review, sustained actual feed load/latency and error coverage,
 deployment-specific thresholds, alert routing and remote access

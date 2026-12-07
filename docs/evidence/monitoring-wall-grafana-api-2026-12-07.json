@@ -1,0 +1,85 @@
+{
+  "authentication_required": true,
+  "dashboard_count": 5,
+  "dashboard_sha256": {
+    "apexes-engine": "26ba93d4b7c068cf90f6a05c959ff9c31e8445d17034e132f6a0cb692f90306d",
+    "apexes-gateway-snapshot-work": "801f63eef22425f92299badc7711845e6c6fb3fd0b287f08b6c09a3466de8182",
+    "apexes-wall-execution": "876490d8b282f96270bb8f9f267effa7c57708ab17591d9d6f48fa49a1e2e207",
+    "apexes-wall-gateway": "52f63d90ee74bdae114b39691d480fbe7a27acce2f1d2867716a0dde4735464a",
+    "apexes-wall-risk": "53631a1a47cd0666a7196c2f5eaea75f60ab307ec33d48f1dc0624908843cfb3"
+  },
+  "dashboards": [
+    {
+      "editable": true,
+      "grid_no_overlap": true,
+      "panel_count": 15,
+      "query_target_count": 20,
+      "refresh": "30s",
+      "time_from": "now-6h",
+      "title": "Apexes engine",
+      "uid": "apexes-engine"
+    },
+    {
+      "editable": false,
+      "grid_no_overlap": true,
+      "panel_count": 7,
+      "query_target_count": 7,
+      "refresh": "15s",
+      "time_from": "now-30m",
+      "title": "Apexes wall 1 \u2014 Execution",
+      "uid": "apexes-wall-execution"
+    },
+    {
+      "editable": false,
+      "grid_no_overlap": true,
+      "panel_count": 7,
+      "query_target_count": 10,
+      "refresh": "15s",
+      "time_from": "now-30m",
+      "title": "Apexes wall 2 \u2014 Market data",
+      "uid": "apexes-wall-gateway"
+    },
+    {
+      "editable": false,
+      "grid_no_overlap": true,
+      "panel_count": 7,
+      "query_target_count": 7,
+      "refresh": "15s",
+      "time_from": "now-30m",
+      "title": "Apexes wall 3 \u2014 Risk and reconciliation",
+      "uid": "apexes-wall-risk"
+    },
+    {
+      "editable": false,
+      "grid_no_overlap": true,
+      "panel_count": 4,
+      "query_target_count": 8,
+      "refresh": "15s",
+      "time_from": "now-30m",
+      "title": "Apexes diagnostics \u2014 Gateway snapshot work",
+      "uid": "apexes-gateway-snapshot-work"
+    }
+  ],
+  "datasource": {
+    "access": "proxy",
+    "isDefault": true,
+    "name": "Apexes Prometheus",
+    "readOnly": true,
+    "type": "prometheus",
+    "uid": "apexes-prometheus",
+    "url": "http://prometheus:9090"
+  },
+  "datasource_read_only": true,
+  "grafana_image": "grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101",
+  "grafana_version": "13.3.2",
+  "panel_count": 40,
+  "production_qualified": false,
+  "provisioning_sha256": {
+    "dashboard_provider": "9a286c026237683ce30da984010ca7800e41249c9fc7843f5f9ac775d465a26d",
+    "datasource": "a97d260d79eb0e05b554109e23c57250a7e0ec5d004199a93492094ffe960ab9"
+  },
+  "query_target_count": 52,
+  "schema_version": 1,
+  "synthetic_only": true,
+  "wall_dashboards_read_only": true
+}
