@@ -82,6 +82,7 @@ if [[ "${1:-}" == --rust ]]; then
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-message-bus --locked --test jetstream_immediate_recovery -- --ignored --test-threads=1 --nocapture
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-message-bus --locked --test jetstream_stream_policy -- --ignored --test-threads=1
     APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-engine --locked --bin apexes-engine inbox_backtest::tests::real_broker_gateway_to_engine_recovery -- --ignored --exact --test-threads=1
+    APEXES_TEST_NATS_SERVER="$tmp/nats-server" cargo test -p apexes-engine --locked --test jetstream_inbox_audit_process -- --ignored --test-threads=1
     if [[ "${2:-}" == --partition ]]; then
         # Compile unprivileged; only the resulting dedicated test executable
         # runs inside the disposable network namespace.
