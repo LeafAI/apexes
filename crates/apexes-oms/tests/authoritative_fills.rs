@@ -1824,6 +1824,72 @@ async fn managed_refusal_audit_write_failure_latches_health_without_submission()
 
 #[tokio::test]
 #[ignore]
+async fn authenticated_wallet_request_requires_exact_managed_spot_scope() {
+    use apexes_core::{Instrument, MarketType, SpotWalletBalance, SpotWalletSnapshot};
+    let fixture = Fixture::new().await;
+    let pair = Instrument::new(
+        "BTCUSDT",
+        MarketType::Crypto,
+        Venue::Binance,
+        AssetClass::Spot,
+        Some("BTC".into()),
+        Some("USDT".into()),
+        dec!(0.01),
+        dec!(0.001),
+        Decimal::ONE,
+    )
+    .unwrap();
+    let scope = [pair.clone()];
+    let manager = fixture.manager().await;
+    assert!(manager.spot_wallet_request(&scope).is_none());
+    let manager = manager.with_spot_scope(&scope);
+    assert!(manager.spot_wallet_request(&[]).is_none());
+    assert!(
+        manager
+            .spot_wallet_request(&[pair.clone(), pair.clone()])
+            .is_none()
+    );
+    let mut wrong = pair.clone();
+    wrong.base_currency = Some("ETH".into());
+    assert!(manager.spot_wallet_request(&[wrong]).is_none());
+    assert!(manager.spot_wallet_request(&scope).unwrap().await.is_err());
+    let now = Utc::now();
+    fixture.gateway.set_spot_wallet(Some(
+        SpotWalletSnapshot::new(
+            now,
+            now,
+            [
+                (
+                    "BTC".into(),
+                    SpotWalletBalance {
+                        free: dec!(0),
+                        locked: dec!(2),
+                    },
+                ),
+                (
+                    "USDT".into(),
+                    SpotWalletBalance {
+                        free: dec!(100),
+                        locked: dec!(3),
+                    },
+                ),
+            ],
+        )
+        .unwrap(),
+    ));
+    let request = manager.spot_wallet_request(&scope).unwrap();
+    // The request owns the gateway and does not borrow the manager.
+    drop(manager);
+    let wallet = request.await.unwrap();
+    let view = wallet.observation(&pair, Utc::now()).unwrap();
+    assert_eq!(view.base.free, Decimal::ZERO);
+    assert_eq!(view.base.locked, dec!(2));
+    assert_eq!(view.quote.free, dec!(100));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn definite_submission_refusal_write_failure_preserves_unresolved_guard() {
     let fixture = Fixture::new().await;
     let mut manager = fixture.manager().await;

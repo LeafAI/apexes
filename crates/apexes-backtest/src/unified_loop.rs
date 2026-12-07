@@ -1787,6 +1787,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
                 let market = market.map(|m| m.with_margin_input_coverage(ledger.margin_input_coverage(&m.instrument().symbol, &mark_prices, &config.margin_tiers)));
                 let observed_funding = market.and_then(|m| funding_report.as_ref()?.observed_policy.as_ref()?.callback_observation(m.instrument(), timestamp));
                 let market = market.map(|m| m.with_observed_funding(observed_funding.as_ref(), timestamp));
+                let market = market.map(|m| m.with_spot_wallet(executor.spot_wallet_observation(m.instrument(), timestamp), timestamp));
                 let ctx = StrategyContext {
                     health: executor.health_observation(),
                     capital: arrivals.as_ref().and_then(|q| q.capital_snapshot(&config.instruments, ledger.positions(), ledger.balances())),

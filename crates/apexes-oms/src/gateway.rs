@@ -174,6 +174,12 @@ pub trait ExecutionGateway: Send + Sync {
         Err("spot sell inventory is not supported".into())
     }
 
+    /// Read a bounded authenticated Spot-only account wallet observation.
+    /// Unsupported gateways do not imply zero balances.
+    async fn spot_wallet_snapshot(&self) -> Result<apexes_core::SpotWalletSnapshot, String> {
+        Err("authenticated Spot wallet unavailable".into())
+    }
+
     /// Read the authenticated account-level Spot fee schedule without
     /// submitting an order. Unsupported gateways must report unavailable;
     /// they must never manufacture a zero-fee schedule.

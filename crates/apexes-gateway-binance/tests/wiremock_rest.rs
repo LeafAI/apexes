@@ -236,6 +236,99 @@ fn spot_instrument() -> Instrument {
 }
 
 #[tokio::test]
+async fn spot_wallet_snapshot_uses_only_signed_spot_account_and_keeps_locked_distinct() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/account"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "balances": [
+                {"asset":"BTC","free":"0","locked":"2.25"},
+                {"asset":"USDT","free":"100.01","locked":"3.5"},
+                {"asset":"BNB","free":"1","locked":"0"}
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    let before = Utc::now();
+    let snapshot = gateway.spot_wallet_snapshot().await.unwrap();
+    let after = Utc::now();
+    let view = snapshot.observation(&spot_instrument(), after).unwrap();
+    assert!(before <= view.requested_at && view.received_at <= after);
+    assert_eq!(view.base.free, dec!(0));
+    assert_eq!(view.base.locked, dec!(2.25));
+    assert_eq!(view.quote.free, dec!(100.01));
+    assert_eq!(view.quote.locked, dec!(3.5));
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.method.as_str() == "GET" && !r.url.path().starts_with("/fapi"))
+    );
+    let account = requests
+        .iter()
+        .find(|r| r.url.path() == "/api/v3/account")
+        .unwrap();
+    assert!(account.headers.contains_key("x-mbx-apikey"));
+    assert!(
+        account
+            .url
+            .query_pairs()
+            .any(|(k, v)| k == "signature" && !v.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn spot_wallet_snapshot_refuses_invalid_account_data_and_missing_asset() {
+    for balances in [
+        serde_json::json!([{"asset":"BTC","free":"1","locked":"0"},{"asset":"BTC","free":"2","locked":"0"}]),
+        serde_json::json!([{"asset":"BTC","free":"-1","locked":"0"}]),
+        serde_json::json!([{"asset":"btc","free":"1","locked":"0"}]),
+        serde_json::json!([]),
+    ] {
+        let server = MockServer::start().await;
+        mount_clock(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/account"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"balances":balances})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(
+            gateway_against(&server)
+                .await
+                .spot_wallet_snapshot()
+                .await
+                .is_err()
+        );
+    }
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/account"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"balances":[{"asset":"BTC","free":"1","locked":"0"}]}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let snapshot = gateway_against(&server)
+        .await
+        .spot_wallet_snapshot()
+        .await
+        .unwrap();
+    assert!(
+        snapshot
+            .observation(&spot_instrument(), Utc::now())
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn spot_fee_schedule_reads_signed_account_commission_and_uses_worst_case_roles() {
     let server = MockServer::start().await;
     mount_clock(&server).await;
