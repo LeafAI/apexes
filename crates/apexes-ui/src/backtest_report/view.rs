@@ -6,106 +6,7 @@ use super::{
 use apexes_core::Side;
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 
-fn show_single_benchmark(
-    ui: &mut egui::Ui,
-    evidence: &apexes_backtest::benchmark::BenchmarkEvidence,
-) {
-    use apexes_backtest::benchmark::BenchmarkEvidence as Evidence;
-    match evidence {
-        Evidence::Available { policy, comparison } => {
-            ui.label(format!(
-                "Available · {} · {}",
-                policy.symbol, comparison.quote_currency
-            ));
-            ui.label(format!("Strategy return: {}", comparison.strategy_return));
-            ui.label(format!("Cash return: {}", comparison.cash_return));
-            ui.label(format!(
-                "Buy-and-hold return: {}",
-                comparison.buy_hold_return
-            ));
-            ui.label(format!(
-                "Excess vs buy-and-hold: {}",
-                comparison.excess_vs_buy_hold
-            ));
-            ui.label(format!(
-                "Observed horizon: {} — {}",
-                comparison.start_at, comparison.end_at
-            ));
-        }
-        Evidence::Unavailable { policy, reason } => {
-            ui.label(format!("Unavailable · {}", policy.symbol));
-            ui.label(format!("Reason: {reason}"));
-        }
-        Evidence::LeveragedAvailable { policy, comparison } => {
-            ui.label(format!(
-                "Available · {} · {}× · {}",
-                policy.symbol, policy.leverage, comparison.quote_currency
-            ));
-            ui.label(format!("Strategy return: {}", comparison.strategy_return));
-            ui.label(format!(
-                "Leveraged reference return: {}",
-                comparison.benchmark_return
-            ));
-            ui.label(format!(
-                "Synthetic entry/exit/holding costs: {} / {} / {}",
-                comparison.entry_cost, comparison.exit_cost, comparison.holding_cost
-            ));
-            ui.label(format!(
-                "Excess vs reference: {}",
-                comparison.excess_vs_benchmark
-            ));
-        }
-        Evidence::LeveragedUnavailable { policy, reason } => {
-            ui.label(format!(
-                "Unavailable · {} · {}×",
-                policy.symbol, policy.leverage
-            ));
-            ui.label(format!("Reason: {reason}"));
-        }
-    }
-}
-
-fn show_portfolio_benchmark(
-    ui: &mut egui::Ui,
-    evidence: &apexes_backtest::portfolio_benchmark::PortfolioBenchmarkEvidence,
-) {
-    use apexes_backtest::portfolio_benchmark::PortfolioBenchmarkEvidence as Evidence;
-    match evidence {
-        Evidence::Available { comparison, .. } => {
-            ui.label(format!(
-                "Available · {:?} · {}",
-                comparison.method, comparison.quote_currency
-            ));
-            ui.label(format!("Strategy return: {}", comparison.strategy_return));
-            ui.label(format!(
-                "Reference portfolio return: {}",
-                comparison.portfolio_return
-            ));
-            ui.label(format!("Cash return: {}", comparison.cash_return));
-            ui.label(format!(
-                "Excess vs reference portfolio: {}",
-                comparison.excess_vs_portfolio
-            ));
-            for instrument in &comparison.instruments {
-                ui.label(format!(
-                    "{} · weight {} · contribution {} · return {}",
-                    instrument.symbol,
-                    instrument.weight,
-                    instrument.contribution,
-                    instrument.instrument_return
-                ));
-            }
-        }
-        Evidence::Unavailable { policy, reason } => {
-            ui.label(format!(
-                "Unavailable · {} · {} allocations",
-                policy.quote_currency,
-                policy.allocations.len()
-            ));
-            ui.label(format!("Reason: {reason}"));
-        }
-    }
-}
+use super::benchmark_view::{PortfolioPages, show_portfolio, show_single};
 
 pub struct ReportApp {
     primary: ReportModel,
@@ -129,6 +30,7 @@ pub struct ReportApp {
     episode_filter: EpisodeFilter,
     episode_page: usize,
     fill_cache: FillCache,
+    benchmark_pages: [PortfolioPages; 2],
 }
 
 impl ReportApp {
@@ -168,6 +70,7 @@ impl ReportApp {
             episode_filter: EpisodeFilter::All,
             episode_page: 0,
             fill_cache: FillCache::default(),
+            benchmark_pages: Default::default(),
         })
     }
 
@@ -258,23 +161,32 @@ impl ReportApp {
                 });
         });
         ui.collapsing("Benchmark evidence", |ui| {
-            for (label, model) in std::iter::once(("Primary", &self.primary))
+            ui.label("Retained producer assertions. Returns, weights and excess returns are fractional units (0.1 = 10%). No cross-currency aggregation, replay, or promotion authorization.");
+            for (index, (label, model)) in std::iter::once(("Primary", &self.primary))
                 .chain(self.comparison.as_ref().map(|model| ("Comparison", model)))
+                .enumerate()
             {
-                ui.label(format!("{label} — single-instrument benchmark"));
-                if let Some(evidence) = model.benchmark() {
-                    show_single_benchmark(ui, evidence);
-                } else {
-                    ui.label("No single-instrument benchmark was retained.");
-                }
-                ui.label(format!("{label} — portfolio benchmark"));
-                if let Some(evidence) = model.portfolio_benchmark() {
-                    show_portfolio_benchmark(ui, evidence);
-                } else {
-                    ui.label("No portfolio benchmark was retained.");
-                }
+                ui.push_id(index, |ui| {
+                    ui.collapsing(format!("{label} benchmark details"), |ui| {
+                        ui.monospace(format!("Exact result: {}", model.id()));
+                        ui.label(format!("Producer schema: {}", model.producer_schema()));
+                        ui.heading("Single-instrument reference");
+                        if let Some(evidence) = model.benchmark() {
+                            show_single(ui, evidence);
+                        } else {
+                            ui.label("No single-instrument benchmark was retained.");
+                        }
+                        ui.separator();
+                        ui.heading("Portfolio reference");
+                        if let Some(evidence) = model.portfolio_benchmark() {
+                            show_portfolio(ui, evidence, &mut self.benchmark_pages[index]);
+                        } else {
+                            ui.label("No portfolio benchmark was retained.");
+                        }
+                    });
+                });
             }
-            ui.label("Benchmark evidence is shown exactly as retained. Unavailable status is not zero return; reference methodologies and quote currencies are not interchangeable.");
+            ui.label("Unavailable is not zero return. Synthetic reference costs are not observed exchange funding.");
         });
         // Apply navigation before updating the plot projection this frame.
         ui.collapsing("Sampled drawdown episodes", |ui| {

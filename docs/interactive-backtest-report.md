@@ -172,3 +172,41 @@ measurement is a renderer smoke baseline, not a production SLA or a substitute
 for profiling at the 100,000-sample/fill safety limits. Manual visual review
 against a retained real historical run remains outstanding because no
 suitable real historical research result was available in this runner session.
+
+### Full retained benchmark inspection
+
+The benchmark section keeps primary and comparison result receipts separate.
+Each expanded detail panel identifies its exact result ID and admitted
+producer schema. Legacy outputs are admitted only when both producer and
+schema-version fields are absent. An explicit compatibility marker, partial
+version pair, null or unsupported producer/version is refused; it cannot
+masquerade as a historical unversioned report.
+
+The single-instrument view distinguishes the cash-funded Spot reference
+from the synthetic fixed-unit leveraged reference. It retains the configured
+symbol, reference-age budget, exact observed horizon and final reference
+timestamp, start/end prices, initial/final strategy equity and every retained
+return/excess value. The leveraged variant also shows the configured leverage,
+entry/exit/holding cost assumptions in basis points, fixed units, opening and
+closing notional, gross reference P&L, each synthetic cost, final benchmark
+equity and unleveraged price return. No synthetic holding charge is labelled
+as observed funding.
+
+The portfolio view retains the configured quote currency, age budget,
+allocation weights, cash weight/capital, initial and final strategy and
+reference equity and all retained portfolio/cash/excess returns. Allocation
+and per-instrument observations are independently paged, 16 records per page.
+Each instrument can be expanded to inspect its venue, weight, capital,
+reference timestamps and prices, contribution and final holding value.
+Primary and comparison pagination are independent and keep source ordering.
+Unavailable evidence retains the configured policy and reason; absence or
+unavailability never becomes a zero return.
+
+Rates, weights and contributions are displayed in their exact fractional
+units (0.1 = 10%), not rounded percentages. Only the displayed reference age
+is derived from the two retained timestamps. These panels do not validate
+market-source completeness, recompute benchmark methodology, compare across
+quote currencies or authorize promotion. The previously established immutable
+receipt closure remains the admission boundary. Unit tests cover full field
+projection, exact decimal display and bounded paging over 100,000 rows.
+Physical display review of a real historical report remains outstanding.

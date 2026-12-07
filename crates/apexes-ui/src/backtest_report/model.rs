@@ -47,20 +47,21 @@ pub struct TradeRow {
     pub fee_currency: Option<String>,
 }
 
-fn legacy_report_producer() -> String {
-    "legacy-unversioned".into()
-}
-
-fn legacy_report_schema_version() -> u32 {
-    0
+// A missing field is legacy; a present null or partial pair is not.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
 struct ReportOutput {
-    #[serde(default = "legacy_report_producer")]
-    producer: String,
-    #[serde(default = "legacy_report_schema_version")]
-    schema_version: u32,
+    #[serde(default, deserialize_with = "present")]
+    producer: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    schema_version: Option<u32>,
     #[serde(default)]
     benchmark: Option<BenchmarkEvidence>,
     #[serde(default)]
@@ -128,6 +129,7 @@ impl FillWindow {
 pub struct ReportModel {
     id: String,
     experiment: Experiment,
+    producer_schema: String,
     equity: Vec<(DateTime<Utc>, Decimal)>,
     drawdown: Vec<Decimal>,
     returns: Vec<Decimal>,
@@ -147,12 +149,16 @@ impl ReportModel {
         }
         let report: ReportOutput =
             serde_json::from_slice(receipt.output()).map_err(|_| ReportError::UnsupportedOutput)?;
-        let legacy_v1 = report.producer == "legacy-unversioned" && report.schema_version == 0;
-        let explicit_v1 = report.producer == apexes_backtest::report::REPORT_PRODUCER
-            && report.schema_version == apexes_backtest::report::REPORT_SCHEMA_VERSION;
-        if !(legacy_v1 || explicit_v1) {
-            return Err(ReportError::UnsupportedOutput);
-        }
+        let producer_schema = match (report.producer.as_deref(), report.schema_version) {
+            (None, None) => "legacy unversioned (compatibility)".into(),
+            (Some(producer), Some(version))
+                if producer == apexes_backtest::report::REPORT_PRODUCER
+                    && version == apexes_backtest::report::REPORT_SCHEMA_VERSION =>
+            {
+                format!("{producer} v{version}")
+            }
+            _ => return Err(ReportError::UnsupportedOutput),
+        };
         if report.equity_curve.is_empty()
             || report.equity_curve.len() > MAX_POINTS
             || report.trades.len() > MAX_TRADES
@@ -196,6 +202,7 @@ impl ReportModel {
         Ok(Self {
             id: id.into(),
             experiment: receipt.experiment().clone(),
+            producer_schema,
             equity: report.equity_curve,
             drawdown,
             returns,
@@ -208,6 +215,10 @@ impl ReportModel {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub fn producer_schema(&self) -> &str {
+        &self.producer_schema
     }
 
     pub fn experiment(&self) -> &Experiment {

@@ -1,6 +1,7 @@
 //! Read-only interactive reports from exact retained experiment receipts.
 //! Receipt inspection is not execution verification or deployment approval.
 
+mod benchmark_view;
 mod breakdown;
 mod episodes;
 mod model;
