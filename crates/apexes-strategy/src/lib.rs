@@ -46,6 +46,8 @@ pub use depth_book_context::{
 
 pub mod funding_context;
 pub use funding_context::ObservedFundingContext;
+pub mod next_funding_context;
+pub use next_funding_context::NextFundingContext;
 
 pub mod cost_context;
 pub use cost_context::{CostObservation, CostSource, FeeRole};

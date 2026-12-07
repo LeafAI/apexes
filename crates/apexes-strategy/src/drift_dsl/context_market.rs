@@ -84,6 +84,44 @@ fn observed_funding_value(observation: &crate::ObservedFundingContext) -> DriftV
     ])
 }
 
+fn next_funding_value(context: crate::NextFundingContext) -> DriftValue {
+    let snapshot = context.clone();
+    let estimate: drift_script::NativeFn = Arc::new(move |args| {
+        let snapshot = snapshot.clone();
+        Box::pin(async move {
+            let [DriftValue::Number(quantity)] = args.as_slice() else {
+                return DriftValue::Undefined;
+            };
+            Decimal::try_from(*quantity)
+                .ok()
+                .and_then(|quantity| snapshot.estimate_payment(quantity))
+                .map_or(DriftValue::Null, number)
+        })
+    });
+    object([
+        ("source", string("indicative_mark_price_funding")),
+        ("source_id", string(context.source_id())),
+        ("symbol", string(context.symbol())),
+        ("venue", string("binance")),
+        ("quote_currency", string(context.quote_currency())),
+        ("payload_sha256", string(context.payload_sha256())),
+        ("event_at", string(&context.event_at().to_rfc3339())),
+        ("received_at", string(&context.received_at().to_rfc3339())),
+        ("decision_at", string(&context.decision_at().to_rfc3339())),
+        (
+            "next_boundary",
+            string(&context.next_boundary().to_rfc3339()),
+        ),
+        ("mark_price", number(context.mark_price())),
+        ("rate", number(context.rate())),
+        (
+            "rate_bps",
+            context.rate_bps().map_or(DriftValue::Null, number),
+        ),
+        ("estimate_payment", DriftValue::NativeFunction(estimate)),
+    ])
+}
+
 fn instrument_value(instrument: &apexes_core::Instrument) -> DriftValue {
     let asset_class = match instrument.asset_class {
         AssetClass::Spot => "spot",
@@ -743,6 +781,11 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
                 .map_or(DriftValue::Null, live_depth_cost_value),
         );
         fields.insert(
+            "next_funding".into(),
+            crate::NextFundingContext::for_event(event, context)
+                .map_or(DriftValue::Null, next_funding_value),
+        );
+        fields.insert(
             "capital".into(),
             context
                 .capital
@@ -762,6 +805,96 @@ mod tests {
     use apexes_core::{PriceLevel, Venue};
     use chrono::{TimeDelta, Utc};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn next_funding_callback_exposes_detached_estimator_and_refuses_noncausal_events() {
+        use crate::next_funding_context::tests::{at, instrument, update};
+        use std::collections::HashMap;
+        let instrument = instrument();
+        let event = MarketEvent::MarkPrice(update(dec!(0.001)));
+        let rules = HashMap::new();
+        let market =
+            InstrumentContext::for_event(&event, std::slice::from_ref(&instrument), &rules);
+        let context = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &HashMap::new(),
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now: at(),
+            market,
+            book: None,
+            depth_book: None,
+            costs: None,
+            capital: None,
+            health: None,
+        };
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &event, &context);
+        let DriftValue::Object(fields) = value else {
+            panic!("context object");
+        };
+        let Some(DriftValue::Object(funding)) = fields.get("next_funding") else {
+            panic!("next funding unavailable");
+        };
+        assert!(
+            matches!(funding.get("source"), Some(DriftValue::String(value)) if value.as_str() == "indicative_mark_price_funding")
+        );
+        assert!(
+            matches!(funding.get("quote_currency"), Some(DriftValue::String(value)) if value.as_str() == "USDT")
+        );
+        assert!(
+            matches!(funding.get("rate_bps"), Some(DriftValue::Number(value)) if *value == 10.0)
+        );
+        assert!(
+            matches!(funding.get("payload_sha256"), Some(DriftValue::String(value)) if value.len() == 64)
+        );
+        let Some(DriftValue::NativeFunction(estimate)) = funding.get("estimate_payment") else {
+            panic!("estimate function");
+        };
+        for (q, expected) in [(2.0, 2.0), (-2.0, -2.0)] {
+            assert!(
+                matches!(futures::executor::block_on(estimate(vec![DriftValue::Number(q)])), DriftValue::Number(value) if value == expected)
+            );
+        }
+        assert!(matches!(
+            futures::executor::block_on(estimate(vec![DriftValue::Number(0.0)])),
+            DriftValue::Null
+        ));
+        assert!(matches!(
+            futures::executor::block_on(estimate(vec![DriftValue::Number(f64::INFINITY)])),
+            DriftValue::Null
+        ));
+        assert!(matches!(
+            futures::executor::block_on(estimate(vec![string("invalid")])),
+            DriftValue::Undefined
+        ));
+        let early = StrategyContext {
+            now: at() - TimeDelta::milliseconds(75),
+            ..context
+        };
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &event, &early);
+        let DriftValue::Object(fields) = value else {
+            panic!("context object");
+        };
+        assert!(matches!(fields.get("next_funding"), Some(DriftValue::Null)));
+        let tick = MarketEvent::Tick(apexes_core::Tick {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            timestamp: at(),
+            bid_price: dec!(999),
+            ask_price: dec!(1001),
+            bid_size: dec!(1),
+            ask_size: dec!(1),
+        });
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &tick, &early);
+        let DriftValue::Object(fields) = value else {
+            panic!("context object");
+        };
+        assert!(matches!(fields.get("next_funding"), Some(DriftValue::Null)));
+    }
 
     #[test]
     fn cost_value_exposes_live_source_time_and_discount_availability() {
