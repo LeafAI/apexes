@@ -28,7 +28,8 @@ MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_DASHBOARD_SOURCE_BYTES = 1024 * 1024
 MAX_PASSWORD_BYTES = 4096
 DEFAULT_TIMEOUT_SECONDS = 3
-DEFAULT_DEADLINE_SECONDS = 60
+DEFAULT_DEADLINE_SECONDS = 120
+RETRYABLE_HTTP_STATUSES = frozenset((404, 408, 425, 429, 500, 502, 503, 504))
 DASHBOARDS = {
     "apexes-engine": ROOT / "deploy/grafana/apexes-engine.json",
     "apexes-wall-execution": ROOT / "deploy/monitoring/wall/execution.json",
@@ -309,6 +310,36 @@ def _require_authentication(base_url, timeout=DEFAULT_TIMEOUT_SECONDS):
     return True
 
 
+def _load_provisioned_state(base_url, password, timeout, stop, sources):
+    """Retry bounded reads while Grafana finishes publishing dashboards."""
+    last_error = None
+    while time.monotonic() < stop:
+        try:
+            datasources = validate_datasources(
+                _request_json(base_url, "/api/datasources", password, timeout)
+            )
+            dashboards = []
+            for uid, source in sources.items():
+                payload = _request_json(
+                    base_url, f"/api/dashboards/uid/{uid}", password, timeout
+                )
+                dashboards.append(validate_dashboard(uid, payload, source))
+            return datasources, dashboards
+        except HTTPError as error:
+            if error.code not in RETRYABLE_HTTP_STATUSES:
+                raise
+            last_error = f"Grafana API returned HTTP {error.code}"
+            error.close()
+        except (OSError, URLError, TimeoutError, ValueError) as error:
+            last_error = str(error)
+
+        remaining = stop - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.5, remaining))
+
+    raise TimeoutError(f"Grafana dashboard APIs did not become ready: {last_error}")
+
+
 def qualify(base_url, password, *, timeout=DEFAULT_TIMEOUT_SECONDS, deadline=DEFAULT_DEADLINE_SECONDS):
     require(is_loopback_url(base_url), "Grafana URL must be an explicit loopback HTTP address")
     require(type(password) is str and 8 <= len(password.encode("utf-8")) <= MAX_PASSWORD_BYTES,
@@ -334,11 +365,9 @@ def qualify(base_url, password, *, timeout=DEFAULT_TIMEOUT_SECONDS, deadline=DEF
     else:
         raise TimeoutError(f"Grafana provisioning did not become ready: {last_error}")
 
-    datasources = validate_datasources(_request_json(base_url, "/api/datasources", password, timeout))
-    dashboards = []
-    for uid, source in sources.items():
-        payload = _request_json(base_url, f"/api/dashboards/uid/{uid}", password, timeout)
-        dashboards.append(validate_dashboard(uid, payload, source))
+    datasources, dashboards = _load_provisioned_state(
+        base_url, password, timeout, stop, sources
+    )
     _require_authentication(base_url, timeout)
     return {
         "schema_version": 1,

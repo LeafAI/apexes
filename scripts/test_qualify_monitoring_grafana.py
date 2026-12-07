@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import threading
 import unittest
+from urllib.error import HTTPError, URLError
 from unittest import mock
 
 import qualify_monitoring_grafana as qualification
@@ -238,6 +239,45 @@ class GrafanaHttpIntegrationTests(unittest.TestCase):
         self.assertIs(receipt["production_qualified"], False)
         self.assertGreater(receipt["panel_count"], 0)
         self.assertGreater(receipt["query_target_count"], 0)
+
+    def test_dashboard_timeout_is_retried_during_provisioning(self):
+        original = qualification._request_json
+        uid = next(iter(self.fixture.sources))
+        attempts = 0
+
+        def request(base_url, path, password, timeout=qualification.DEFAULT_TIMEOUT_SECONDS):
+            nonlocal attempts
+            if path == f"/api/dashboards/uid/{uid}" and attempts == 0:
+                attempts += 1
+                raise URLError("timed out")
+            return original(base_url, path, password, timeout)
+
+        with mock.patch.object(qualification, "_request_json", side_effect=request), \
+                mock.patch.object(qualification.time, "sleep"):
+            receipt = qualification.qualify(
+                self.fixture.url, self.fixture.password, timeout=1, deadline=3
+            )
+        self.assertEqual(attempts, 1)
+        self.assertEqual(receipt["dashboard_count"], 5)
+
+    def test_dashboard_authorization_failure_is_not_retried(self):
+        original = qualification._request_json
+        unauthorized = 0
+
+        def request(base_url, path, password, timeout=qualification.DEFAULT_TIMEOUT_SECONDS):
+            nonlocal unauthorized
+            if path == "/api/datasources":
+                unauthorized += 1
+                raise HTTPError(base_url + path, 401, "unauthorized", None, None)
+            return original(base_url, path, password, timeout)
+
+        with mock.patch.object(qualification, "_request_json", side_effect=request):
+            with self.assertRaises(HTTPError) as raised:
+                qualification.qualify(
+                    self.fixture.url, self.fixture.password, timeout=1, deadline=3
+                )
+        raised.exception.close()
+        self.assertEqual(unauthorized, 1)
 
     def test_qualification_fails_closed_when_grafana_allows_anonymous_dashboard_api(self):
         self.fixture.close()
