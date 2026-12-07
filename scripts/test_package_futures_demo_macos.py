@@ -139,6 +139,31 @@ class MacArtifactTests(unittest.TestCase):
             command + ["verify"] + flags + ["--rehearsal", str(retained),
                                            "--rehearsal-sha256", sha(raw)]))
 
+    def test_installed_terminal_selection_uses_only_pinned_offline_evidence(self):
+        from test_review_futures_demo_recovery import scoped_fixture
+        from test_review_futures_demo_operator import encoded
+        import review_futures_demo_terminal as terminal
+
+        self.pack()
+        self.install()
+        args, plan, local, _, history = scoped_fixture()
+        flags = []
+        for name, raw in (("plan", plan), ("inspection", encoded(local)), ("audit", encoded(history))):
+            path = self.root / (name + ".stdout")
+            path.write_bytes(raw)
+            path.chmod(0o600)
+            flags += ["--" + name, str(path), "--" + name + "-sha256", sha(raw)]
+        for key in ("product", "owner_sha256", "runtime_database_sha256", "epoch",
+                    "session_id", "inspection_exit_code", "audit_exit_code"):
+            flags += ["--" + key.replace("_", "-"), str(getattr(args, key))]
+        cmd = [sys.executable, "-B", str(self.output / "review_futures_demo_terminal.py"),
+               "select", *flags]
+        selected = json.loads(subprocess.check_output(cmd))
+        self.assertEqual(selected["confirmed_history_selection_sha256"], terminal.selection_pin(history))
+        self.assertFalse(selected["journal_write_authorized"])
+        self.assertFalse(selected["resume_authorized"])
+        self.assertEqual(selected["confirmed_pending_order"], local["pending_order"])
+
     def test_deterministic_archive_bytes(self):
         first = self.pack()
         output = self.root / "second.tar"
