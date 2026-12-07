@@ -889,3 +889,253 @@ async fn pinned_observation_binds_exact_application_scope_and_refuses_wrong_pin(
     .await
     .unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn pinned_inbox_reopen_replays_exact_unacked_prefix_then_extends() {
+    use apexes_message_bus::inbox::{CommitOutcome, ConsumerInbox};
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (selected, stream, observer) = guarded_fixture(&client, "PIN_INBOX_REPLAY").await;
+        let pin = observer.observe_policy_sha256().await.unwrap();
+        drop(observer);
+        let root = tempfile::tempdir().unwrap();
+        let mut inbox =
+            ConsumerInbox::create_pinned(root.path(), selected.clone(), "worker".into(), &pin)
+                .unwrap();
+        let mut consumer = pinned_bind(&client, &selected, &pin).await.unwrap();
+        inbox.verify_consumer(&consumer).unwrap();
+        publish_guarded_fixture(&client, &selected, 1).await;
+        let delivery = consumer.next().await.unwrap().unwrap();
+        assert_eq!(inbox.commit(&delivery).unwrap(), CommitOutcome::Appended);
+        drop(delivery);
+        drop(consumer);
+        drop(inbox);
+        let raw = std::fs::read(root.path().join("consumer.json")).unwrap();
+        let mut inbox =
+            ConsumerInbox::open_pinned(root.path(), selected.clone(), "worker".into(), &pin)
+                .unwrap();
+        let mut consumer = pinned_bind(&client, &selected, &pin).await.unwrap();
+        let replay = consumer.next().await.unwrap().unwrap();
+        assert_eq!(replay.sequence(), 1);
+        assert!(replay.deliveries() >= 2);
+        let result = inbox.commit_and_ack_observed(replay).await.unwrap();
+        assert_eq!(result.outcome, CommitOutcome::AlreadyCommitted);
+        assert_eq!(
+            std::fs::read(root.path().join("consumer.json")).unwrap(),
+            raw
+        );
+        publish_guarded_fixture(&client, &selected, 2).await;
+        let next = consumer.next().await.unwrap().unwrap();
+        assert_eq!(
+            inbox.commit_and_ack(next).await.unwrap(),
+            CommitOutcome::Appended
+        );
+        assert_eq!(inbox.high_water().unwrap(), 2);
+        let worker: async_nats::jetstream::consumer::PullConsumer =
+            stream.get_consumer("worker").await.unwrap();
+        assert_eq!(worker.cached_info().ack_floor.stream_sequence, 2);
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("consumer.json")).unwrap())
+                .unwrap();
+        assert_eq!(state["version"], 2);
+        assert_eq!(state["policy_sha256"], pin);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn pinned_inbox_refuses_unpinned_delivery_before_commit_or_ack() {
+    use apexes_message_bus::inbox::{CommitAckFailure, ConsumerInbox};
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (selected, stream, mut unpinned) = guarded_fixture(&client, "PIN_INBOX_UNPINNED").await;
+        let pin = unpinned.observe_policy_sha256().await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut inbox =
+            ConsumerInbox::create_pinned(root.path(), selected.clone(), "worker".into(), &pin)
+                .unwrap();
+        assert!(inbox.verify_consumer(&unpinned).is_err());
+        let raw = std::fs::read(root.path().join("consumer.json")).unwrap();
+        publish_guarded_fixture(&client, &selected, 1).await;
+        let delivery = unpinned.next().await.unwrap().unwrap();
+        let result = inbox.commit_and_ack_observed(delivery).await;
+        assert!(matches!(result, Err(CommitAckFailure::CommitRefused(_))));
+        assert_eq!(inbox.high_water().unwrap(), 0);
+        assert_eq!(
+            std::fs::read(root.path().join("consumer.json")).unwrap(),
+            raw
+        );
+        let worker: async_nats::jetstream::consumer::PullConsumer =
+            stream.get_consumer("worker").await.unwrap();
+        assert_eq!(worker.cached_info().ack_floor.stream_sequence, 0);
+        drop(unpinned);
+        let mut pinned = pinned_bind(&client, &selected, &pin).await.unwrap();
+        let replay = pinned.next().await.unwrap().unwrap();
+        assert!(replay.deliveries() >= 2);
+        inbox.commit_and_ack(replay).await.unwrap();
+        assert_eq!(inbox.high_water().unwrap(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn tail_and_journal_refuse_freshly_selected_replacement_consumer() {
+    use apexes_message_bus::inbox::{ConsumerInbox, InboxTail};
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (selected, stream, original) = guarded_fixture(&client, "PIN_INBOX_REPLACED").await;
+        let original_pin = original.observe_policy_sha256().await.unwrap();
+        drop(original);
+        let root = tempfile::tempdir().unwrap();
+        let inbox = ConsumerInbox::create_pinned(
+            root.path(),
+            selected.clone(),
+            "worker".into(),
+            &original_pin,
+        )
+        .unwrap();
+        stream.delete_consumer("worker").await.unwrap();
+        stream
+            .create_consumer(consumer_config(&selected, "worker"))
+            .await
+            .unwrap();
+        let alternate = JetStreamConsumer::bind_guarded(
+            client.clone(),
+            selected.clone(),
+            "worker".into(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let alternate_pin = alternate.observe_policy_sha256().await.unwrap();
+        assert_ne!(original_pin, alternate_pin);
+        drop(alternate);
+        let replacement = pinned_bind(&client, &selected, &alternate_pin)
+            .await
+            .unwrap();
+        assert!(inbox.verify_consumer(&replacement).is_err());
+        assert!(InboxTail::new(inbox, replacement, 2, 1).is_err());
+        assert!(
+            ConsumerInbox::open_pinned(
+                root.path(),
+                selected.clone(),
+                "worker".into(),
+                &alternate_pin
+            )
+            .is_err()
+        );
+        let original = ConsumerInbox::open_pinned(
+            root.path(),
+            selected.clone(),
+            "worker".into(),
+            &original_pin,
+        )
+        .unwrap();
+        assert_eq!(original.high_water().unwrap(), 0);
+        let worker: async_nats::jetstream::consumer::PullConsumer =
+            stream.get_consumer("worker").await.unwrap();
+        assert_eq!(worker.cached_info().delivered.stream_sequence, 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn pinned_tail_keeps_original_policy_while_replaying_and_extending() {
+    use apexes_message_bus::inbox::{ConsumerInbox, InboxTail};
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (selected, _, observer) = guarded_fixture(&client, "PIN_INBOX_TAIL").await;
+        let pin = observer.observe_policy_sha256().await.unwrap();
+        drop(observer);
+        let root = tempfile::tempdir().unwrap();
+        let mut inbox =
+            ConsumerInbox::create_pinned(root.path(), selected.clone(), "worker".into(), &pin)
+                .unwrap();
+        let mut consumer = pinned_bind(&client, &selected, &pin).await.unwrap();
+        publish_guarded_fixture(&client, &selected, 1).await;
+        inbox
+            .commit_and_ack(consumer.next().await.unwrap().unwrap())
+            .await
+            .unwrap();
+        drop(inbox);
+        drop(consumer);
+        let inbox =
+            ConsumerInbox::open_pinned(root.path(), selected.clone(), "worker".into(), &pin)
+                .unwrap();
+        let consumer = pinned_bind(&client, &selected, &pin).await.unwrap();
+        let mut tail = InboxTail::new(inbox, consumer, 2, 1).unwrap();
+        assert_eq!(tail.retained_prefix().unwrap(), vec![trade("event-1")]);
+        assert_eq!(tail.next_event().await.unwrap(), Some(trade("event-1")));
+        publish_guarded_fixture(&client, &selected, 2).await;
+        assert_eq!(tail.next_event().await.unwrap(), Some(trade("event-2")));
+        assert_eq!(tail.next_event().await.unwrap(), None);
+        drop(tail);
+        let inbox =
+            ConsumerInbox::open_pinned(root.path(), selected, "worker".into(), &pin).unwrap();
+        assert_eq!(
+            inbox.read_prefix(2).unwrap(),
+            vec![trade("event-1"), trade("event-2")]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn legacy_inbox_refuses_pinned_consumer_without_explicit_migration() {
+    use apexes_message_bus::inbox::{CommitAckFailure, ConsumerInbox};
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (selected, stream, observer) = guarded_fixture(&client, "PIN_LEGACY").await;
+        let pin = observer.observe_policy_sha256().await.unwrap();
+        drop(observer);
+        let root = tempfile::tempdir().unwrap();
+        let mut inbox =
+            ConsumerInbox::create(root.path(), selected.clone(), "worker".into()).unwrap();
+        let mut pinned = pinned_bind(&client, &selected, &pin).await.unwrap();
+        assert!(inbox.verify_consumer(&pinned).is_err());
+        let raw = std::fs::read(root.path().join("consumer.json")).unwrap();
+        publish_guarded_fixture(&client, &selected, 1).await;
+        let delivery = pinned.next().await.unwrap().unwrap();
+        assert!(matches!(
+            inbox.commit_and_ack_observed(delivery).await,
+            Err(CommitAckFailure::CommitRefused(_))
+        ));
+        assert_eq!(inbox.high_water().unwrap(), 0);
+        assert_eq!(
+            std::fs::read(root.path().join("consumer.json")).unwrap(),
+            raw
+        );
+        let worker: async_nats::jetstream::consumer::PullConsumer =
+            stream.get_consumer("worker").await.unwrap();
+        assert_eq!(worker.cached_info().ack_floor.stream_sequence, 0);
+        drop(pinned);
+        let mut legacy = JetStreamConsumer::bind_guarded(
+            client.clone(),
+            selected,
+            "worker".into(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let delivery = legacy.next().await.unwrap().unwrap();
+        assert!(delivery.deliveries() >= 2);
+        inbox.commit_and_ack(delivery).await.unwrap();
+        assert_eq!(inbox.high_water().unwrap(), 1);
+    })
+    .await
+    .unwrap();
+}

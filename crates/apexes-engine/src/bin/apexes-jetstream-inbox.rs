@@ -2,7 +2,6 @@
 #[cfg(unix)]
 mod unix {
     use apexes_engine::jetstream_inbox::{InboxSelection, capture, connect};
-    use apexes_message_bus::inbox::ConsumerInbox;
     use clap::Parser;
     use std::{path::PathBuf, time::Duration};
 
@@ -66,9 +65,7 @@ mod unix {
         let mut consumer = config.bind_consumer(connect().await?, timeout).await?;
         let mut inbox = match existing.take() {
             Some(inbox) => inbox,
-            None => {
-                ConsumerInbox::create(&config.inbox_dir, config.scope()?, config.durable.clone())?
-            }
+            None => config.create()?,
         };
         let delivered = capture(&mut inbox, &mut consumer, max_deliveries).await?;
         println!(

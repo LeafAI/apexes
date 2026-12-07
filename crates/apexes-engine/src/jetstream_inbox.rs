@@ -109,7 +109,27 @@ impl InboxSelection {
     }
 
     pub fn open(&self) -> Result<ConsumerInbox, String> {
-        ConsumerInbox::open(&self.inbox_dir, self.scope()?, self.durable.clone())
+        match &self.policy_sha256 {
+            Some(pin) => ConsumerInbox::open_pinned(
+                &self.inbox_dir,
+                self.scope()?,
+                self.durable.clone(),
+                pin,
+            ),
+            None => ConsumerInbox::open(&self.inbox_dir, self.scope()?, self.durable.clone()),
+        }
+    }
+
+    pub fn create(&self) -> Result<ConsumerInbox, String> {
+        match &self.policy_sha256 {
+            Some(pin) => ConsumerInbox::create_pinned(
+                &self.inbox_dir,
+                self.scope()?,
+                self.durable.clone(),
+                pin,
+            ),
+            None => ConsumerInbox::create(&self.inbox_dir, self.scope()?, self.durable.clone()),
+        }
     }
 
     /// Read the explicitly selected contiguous prefix, not a broker tail.
@@ -130,6 +150,7 @@ pub async fn capture(
     }
     let mut captured = 0;
     for _ in 0..max_deliveries {
+        inbox.verify_consumer(consumer)?;
         let Some(delivery) = consumer.next().await? else {
             break;
         };
@@ -242,6 +263,39 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
             assert!(InboxSelection::load(&path).is_err());
         }
+    }
+
+    #[test]
+    fn config_creation_and_reopen_cannot_change_durable_journal_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let mut selection = InboxSelection {
+            network: BinanceNetwork::Testnet,
+            symbol: "BTCUSDT".into(),
+            stream: "binance-testnet-market".into(),
+            producer: "binance-testnet-feed".into(),
+            durable: "engine-1".into(),
+            inbox_dir: root.path().into(),
+            prefix_count: 1,
+            policy_sha256: Some("a".repeat(64)),
+        };
+        drop(selection.create().unwrap());
+        let raw = std::fs::read(root.path().join("consumer.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(value["version"], 2);
+        assert_eq!(value["policy_sha256"], "a".repeat(64));
+        assert_eq!(selection.open().unwrap().high_water().unwrap(), 0);
+        selection.policy_sha256 = None;
+        assert!(selection.open().is_err());
+        assert!(selection.create().is_err());
+        selection.policy_sha256 = Some("b".repeat(64));
+        assert!(selection.open().is_err());
+        assert!(selection.create().is_err());
+        assert_eq!(
+            std::fs::read(root.path().join("consumer.json")).unwrap(),
+            raw
+        );
+        selection.policy_sha256 = Some("a".repeat(64));
+        assert_eq!(selection.open().unwrap().high_water().unwrap(), 0);
     }
 
     #[test]

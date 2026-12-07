@@ -3,7 +3,7 @@
 use crate::journal_files::{self, JournalLock, SnapshotStamp};
 use crate::{
     durable::DurableScope,
-    jetstream_consumer::{AckFailure, Delivery},
+    jetstream_consumer::{AckFailure, Delivery, validate_policy_sha256},
 };
 use apexes_core::MarketEvent;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,8 @@ struct Snapshot {
     version: u8,
     scope: String,
     durable: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy_sha256: Option<String>,
     // Index + 1 is the producer sequence. Keep exact bytes, not only hashes.
     payloads: Vec<String>,
 }
@@ -39,8 +41,17 @@ fn decode(scope: &DurableScope, sequence: u64, payload: &[u8]) -> Result<MarketE
 }
 
 impl Snapshot {
-    fn validate(&self, scope: &DurableScope, durable: &str) -> Result<(), String> {
-        if self.version != 1
+    fn validate(
+        &self,
+        scope: &DurableScope,
+        durable: &str,
+        selected: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(pin) = self.policy_sha256.as_deref() {
+            validate_policy_sha256(pin)?;
+        }
+        if self.version != if selected.is_some() { 2 } else { 1 }
+            || self.policy_sha256.as_deref() != selected
             || self.scope != scope.identity()?
             || self.durable != durable
             || self.payloads.len() > MAX_EVENTS
@@ -190,6 +201,27 @@ impl ConsumerInbox {
     /// Create only for a new consumer in an empty private directory. Never
     /// recreate a lost journal for an existing acknowledged subscription.
     pub fn create(directory: &Path, scope: DurableScope, durable: String) -> Result<Self, String> {
+        Self::create_inner(directory, scope, durable, None)
+    }
+
+    /// Create a version-2 journal for an independently selected policy.
+    /// No existing journal is migrated or overwritten.
+    pub fn create_pinned(
+        directory: &Path,
+        scope: DurableScope,
+        durable: String,
+        policy_sha256: &str,
+    ) -> Result<Self, String> {
+        validate_policy_sha256(policy_sha256)?;
+        Self::create_inner(directory, scope, durable, Some(policy_sha256))
+    }
+
+    fn create_inner(
+        directory: &Path,
+        scope: DurableScope,
+        durable: String,
+        policy_sha256: Option<&str>,
+    ) -> Result<Self, String> {
         let file = lock(directory, &durable, true)?;
         for entry in fs::read_dir(directory).map_err(|e| format!("read inbox directory: {e}"))? {
             if entry
@@ -201,9 +233,10 @@ impl ConsumerInbox {
             }
         }
         let state = Snapshot {
-            version: 1,
+            version: if policy_sha256.is_some() { 2 } else { 1 },
             scope: scope.identity()?,
             durable,
+            policy_sha256: policy_sha256.map(str::to_owned),
             payloads: Vec::new(),
         };
         let (stamp, bytes) = persist_checked(directory, &state, || {
@@ -228,6 +261,27 @@ impl ConsumerInbox {
 
     /// Load and validate the full committed prefix before removing staging.
     pub fn open(directory: &Path, scope: DurableScope, durable: String) -> Result<Self, String> {
+        Self::open_inner(directory, scope, durable, None)
+    }
+
+    /// Open only the explicitly selected version-2 journal. Refuse an
+    /// omitted, changed or legacy policy before removing staging bytes.
+    pub fn open_pinned(
+        directory: &Path,
+        scope: DurableScope,
+        durable: String,
+        policy_sha256: &str,
+    ) -> Result<Self, String> {
+        validate_policy_sha256(policy_sha256)?;
+        Self::open_inner(directory, scope, durable, Some(policy_sha256))
+    }
+
+    fn open_inner(
+        directory: &Path,
+        scope: DurableScope,
+        durable: String,
+        policy_sha256: Option<&str>,
+    ) -> Result<Self, String> {
         let file = lock(directory, &durable, false)?;
         let (bytes, stamp) =
             journal_files::read_stamped_snapshot(&directory.join(STATE), MAX_BYTES)?;
@@ -235,7 +289,7 @@ impl ConsumerInbox {
         if serde_json::to_vec(&state).map_err(|_| "encode inbox state")? != bytes {
             return Err("noncanonical inbox state".into());
         }
-        state.validate(&scope, &durable)?;
+        state.validate(&scope, &durable, policy_sha256)?;
         sync_directory(directory)?;
         match fs::remove_file(directory.join(STAGING)) {
             Ok(()) => sync_directory(directory)?,
@@ -337,12 +391,32 @@ impl ConsumerInbox {
         Ok(events)
     }
 
+    /// Check the selected local journal and consumer pairing before any
+    /// pull. A pin is an admission selection, not broker provenance.
+    pub fn verify_consumer(
+        &self,
+        consumer: &crate::jetstream_consumer::JetStreamConsumer,
+    ) -> Result<(), String> {
+        self.check_read()?;
+        let (scope, durable) = consumer.identity();
+        if scope != &self.scope
+            || durable != self.state.durable
+            || consumer.selected_policy_sha256() != self.state.policy_sha256.as_deref()
+        {
+            return Err("inbox consumer identity or independently selected policy mismatch".into());
+        }
+        Ok(())
+    }
+
     /// Commit a validated delivery without ack. Exact replays do not append.
     /// A gap, conflicting replay or wrong consumer is an error, never an ack.
     pub fn commit(&mut self, delivery: &Delivery<'_>) -> Result<CommitOutcome, String> {
         let (scope, durable) = delivery.identity();
-        if scope != &self.scope || durable != self.state.durable {
-            return Err("inbox delivery identity mismatch".into());
+        if scope != &self.scope
+            || durable != self.state.durable
+            || delivery.selected_policy_sha256() != self.state.policy_sha256.as_deref()
+        {
+            return Err("inbox delivery identity or independently selected policy mismatch".into());
         }
         self.append(delivery.sequence(), delivery.payload())
     }
@@ -468,12 +542,8 @@ impl InboxTail {
         target: u16,
         max_empty_pulls: u8,
     ) -> Result<Self, String> {
-        let (scope, durable) = consumer.identity();
-        if scope != &inbox.scope
-            || durable != inbox.state.durable
-            || !(1..=1024).contains(&target)
-            || !(1..=10).contains(&max_empty_pulls)
-        {
+        inbox.verify_consumer(&consumer)?;
+        if !(1..=1024).contains(&target) || !(1..=10).contains(&max_empty_pulls) {
             return Err("invalid tail identity, bounds or existing prefix".into());
         }
         Ok(Self {
@@ -962,3 +1032,6 @@ mod tests {
 #[cfg(test)]
 #[path = "inbox/continuity_tests.rs"]
 mod continuity_tests;
+
+#[cfg(test)]
+mod policy_tests;

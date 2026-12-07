@@ -27,6 +27,13 @@ pub struct JetStreamConsumer {
 }
 
 impl JetStreamConsumer {
+    #[cfg(unix)]
+    pub(crate) fn selected_policy_sha256(&self) -> Option<&str> {
+        self.guard
+            .as_ref()
+            .and_then(|guard| guard.selected_sha256.as_deref())
+    }
+
     /// The configured consumer must retain unacknowledged messages for retry
     /// (unlimited deliveries), use explicit ack, and allow one pending ack.
     /// The caller must provision a durable file-backed limits-retention stream,
@@ -120,6 +127,8 @@ impl JetStreamConsumer {
             scope: scope.clone(),
             durable: durable.clone(),
             expected: PolicyIdentity::new(&stream_info, consumer.cached_info()),
+            #[cfg(unix)]
+            selected_sha256: expected_sha256.map(str::to_owned),
             refused: AtomicBool::new(false),
             timeout,
         });
@@ -318,6 +327,8 @@ struct PolicyGuard {
     scope: DurableScope,
     durable: String,
     expected: PolicyIdentity,
+    #[cfg(unix)]
+    selected_sha256: Option<String>,
     refused: AtomicBool,
     timeout: Duration,
 }
@@ -413,6 +424,13 @@ pub struct Delivery<'a> {
 }
 
 impl Delivery<'_> {
+    #[cfg(unix)]
+    pub(crate) fn selected_policy_sha256(&self) -> Option<&str> {
+        self.guard
+            .as_ref()
+            .and_then(|guard| guard.selected_sha256.as_deref())
+    }
+
     #[cfg(unix)]
     pub(crate) fn identity(&self) -> (&DurableScope, &str) {
         (self.scope, self.durable)
