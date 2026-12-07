@@ -88,6 +88,45 @@ impl JetStreamConsumer {
         guard.expected.sha256(&guard.scope, &guard.durable)
     }
 
+    /// Read the currently selected durable's ACK floor without issuing a
+    /// pull or ACK. Requires the independent policy pin and scoped raw
+    /// message read permission. This is not an atomic broker snapshot.
+    #[cfg(unix)]
+    pub(crate) async fn read_ack_floor(&mut self) -> Result<AckFloorReadback, String> {
+        let guard = self
+            .guard
+            .as_ref()
+            .ok_or("pinned policy required for ACK floor audit")?;
+        if guard.selected_sha256.is_none() {
+            return Err("pinned policy required for ACK floor audit".into());
+        }
+        let result = tokio::time::timeout(self.timeout, async {
+            let before = AckProgress::from_info(&guard.checked_info().await?)?;
+            let first = guard.retained_floor(&before).await?;
+            let between = AckProgress::from_info(&guard.checked_info().await?)?;
+            if before != between {
+                return Err("JetStream ACK progress changed during observation".into());
+            }
+            let repeat = guard.retained_floor(&between).await?;
+            let after = AckProgress::from_info(&guard.checked_info().await?)?;
+            if before != after || first != repeat {
+                return Err(
+                    "JetStream ACK progress or retained bytes changed during observation".into(),
+                );
+            }
+            Ok(AckFloorReadback {
+                progress: after,
+                retained: repeat,
+            })
+        })
+        .await
+        .unwrap_or_else(|_| Err("JetStream ACK floor audit deadline elapsed".to_owned()));
+        if result.is_err() {
+            guard.refused.store(true, Ordering::Release);
+        }
+        result
+    }
+
     async fn bind_inner(
         client: async_nats::Client,
         scope: DurableScope,
@@ -333,42 +372,150 @@ struct PolicyGuard {
     timeout: Duration,
 }
 
+/// Bounded consumer progress projection. Stream, consumer and producer
+/// sequences are different namespaces; never compare them as counts.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AckProgress {
+    pub ack_floor_consumer_sequence: u64,
+    pub ack_floor_stream_sequence: u64,
+    pub delivered_consumer_sequence: u64,
+    pub delivered_stream_sequence: u64,
+    pub num_ack_pending: usize,
+    pub num_redelivered: usize,
+    pub num_pending: u64,
+}
+
+#[cfg(unix)]
+impl AckProgress {
+    fn from_info(info: &jetstream::consumer::Info) -> Result<Self, String> {
+        let value = Self {
+            ack_floor_consumer_sequence: info.ack_floor.consumer_sequence,
+            ack_floor_stream_sequence: info.ack_floor.stream_sequence,
+            delivered_consumer_sequence: info.delivered.consumer_sequence,
+            delivered_stream_sequence: info.delivered.stream_sequence,
+            num_ack_pending: info.num_ack_pending,
+            num_redelivered: info.num_redelivered,
+            num_pending: info.num_pending,
+        };
+        value.validate(info.num_waiting)?;
+        Ok(value)
+    }
+
+    fn validate(&self, waiting: usize) -> Result<(), String> {
+        if waiting != 0
+            || self.num_ack_pending > 1
+            || self.ack_floor_consumer_sequence > self.delivered_consumer_sequence
+            || self.ack_floor_stream_sequence > self.delivered_stream_sequence
+            || (self.ack_floor_consumer_sequence == 0) != (self.ack_floor_stream_sequence == 0)
+        {
+            return Err("JetStream ACK progress is contradictory or a pull is waiting".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RetainedFloor {
+    pub(crate) producer_sequence: u64,
+    pub(crate) payload: Vec<u8>,
+}
+
+#[cfg(unix)]
+pub(crate) struct AckFloorReadback {
+    pub(crate) progress: AckProgress,
+    pub(crate) retained: Option<RetainedFloor>,
+}
+
 impl PolicyGuard {
     async fn check(&self) -> Result<(), String> {
+        self.checked_info().await.map(|_| ())
+    }
+
+    async fn checked_info(&self) -> Result<jetstream::consumer::Info, String> {
         if self.refused.load(Ordering::Acquire) {
             return Err("JetStream policy guard latched; explicit rebind required".into());
         }
         // A cancelled check must not leave the handle admitted. The only
         // path that clears the latch is a complete successful observation.
         self.refused.store(true, Ordering::Release);
-        let checked: Result<(), String> = tokio::time::timeout(self.timeout, async {
-            let stream = self
-                .context
-                .get_stream(self.scope.stream())
-                .await
-                .map_err(|_| "JetStream policy stream lookup failed".to_owned())?;
-            jetstream_policy::validate_stream(&stream.cached_info().config, &self.scope)?;
-            let consumer: PullConsumer = stream
-                .get_consumer(&self.durable)
-                .await
-                .map_err(|_| "JetStream policy consumer lookup failed".to_owned())?;
-            validate_consumer(
-                consumer.cached_info(),
-                &self.scope,
-                &self.durable,
-                self.timeout,
-            )?;
-            let actual = PolicyIdentity::new(stream.cached_info(), consumer.cached_info());
-            if actual != self.expected {
-                return Err("JetStream admitted stream or consumer identity/policy changed".into());
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| "JetStream policy check deadline elapsed".to_owned())?;
-        checked?;
+        let checked: Result<jetstream::consumer::Info, String> =
+            tokio::time::timeout(self.timeout, async {
+                let stream = self
+                    .context
+                    .get_stream(self.scope.stream())
+                    .await
+                    .map_err(|_| "JetStream policy stream lookup failed".to_owned())?;
+                jetstream_policy::validate_stream(&stream.cached_info().config, &self.scope)?;
+                let consumer: PullConsumer = stream
+                    .get_consumer(&self.durable)
+                    .await
+                    .map_err(|_| "JetStream policy consumer lookup failed".to_owned())?;
+                validate_consumer(
+                    consumer.cached_info(),
+                    &self.scope,
+                    &self.durable,
+                    self.timeout,
+                )?;
+                let actual = PolicyIdentity::new(stream.cached_info(), consumer.cached_info());
+                if actual != self.expected {
+                    return Err(
+                        "JetStream admitted stream or consumer identity/policy changed".into(),
+                    );
+                }
+                Ok(consumer.cached_info().clone())
+            })
+            .await
+            .map_err(|_| "JetStream policy check deadline elapsed".to_owned())?;
+        let info = checked?;
         self.refused.store(false, Ordering::Release);
-        Ok(())
+        Ok(info)
+    }
+
+    #[cfg(unix)]
+    async fn retained_floor(
+        &self,
+        progress: &AckProgress,
+    ) -> Result<Option<RetainedFloor>, String> {
+        let sequence = progress.ack_floor_stream_sequence;
+        if sequence == 0 {
+            return Ok(None);
+        }
+        let stream = self
+            .context
+            .get_stream(self.scope.stream())
+            .await
+            .map_err(|_| "JetStream ACK floor stream lookup failed".to_owned())?;
+        jetstream_policy::validate_stream(&stream.cached_info().config, &self.scope)?;
+        if stream.cached_info().created.unix_timestamp_nanos() != self.expected.stream_created_ns
+            || stream.cached_info().config != self.expected.stream_config
+        {
+            return Err("JetStream ACK floor stream identity/policy changed".into());
+        }
+        let raw = stream
+            .get_raw_message(sequence)
+            .await
+            .map_err(|_| "selected ACK floor retained message unavailable".to_owned())?;
+        if raw.sequence != sequence
+            || single_header(&raw.headers, header::NATS_EXPECTED_STREAM)? != self.scope.stream()
+        {
+            return Err("retained ACK floor stream identity differs".into());
+        }
+        let (producer_sequence, _) = self
+            .scope
+            .decode(
+                raw.subject.as_str(),
+                single_header(&raw.headers, header::NATS_MESSAGE_ID)?,
+                &raw.payload,
+            )
+            .map_err(|_| {
+                "retained ACK floor producer identity or canonical bytes differ".to_owned()
+            })?;
+        Ok(Some(RetainedFloor {
+            producer_sequence,
+            payload: raw.payload.to_vec(),
+        }))
     }
 }
 
@@ -488,6 +635,39 @@ async fn confirm_ack<E>(
 #[cfg(test)]
 mod ack_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ack_progress_refuses_contradictory_counters_and_waiting_pull() {
+        let valid = AckProgress {
+            ack_floor_consumer_sequence: 1,
+            ack_floor_stream_sequence: 20,
+            delivered_consumer_sequence: 2,
+            delivered_stream_sequence: 30,
+            num_ack_pending: 1,
+            num_redelivered: 0,
+            num_pending: 5,
+        };
+        assert!(valid.validate(0).is_ok());
+        assert!(valid.validate(1).is_err());
+        let mut changed = valid.clone();
+        changed.ack_floor_consumer_sequence = 3;
+        assert!(changed.validate(0).is_err());
+        changed = valid.clone();
+        changed.ack_floor_stream_sequence = 31;
+        assert!(changed.validate(0).is_err());
+        changed = valid.clone();
+        changed.num_ack_pending = 2;
+        assert!(changed.validate(0).is_err());
+        changed = valid.clone();
+        changed.ack_floor_consumer_sequence = 0;
+        assert!(changed.validate(0).is_err());
+        changed.ack_floor_stream_sequence = 0;
+        assert!(changed.validate(0).is_ok());
+        changed = valid;
+        changed.ack_floor_stream_sequence = 0;
+        assert!(changed.validate(0).is_err());
+    }
 
     #[test]
     fn policy_hash_canonicalizes_nested_object_keys_but_not_arrays() {
