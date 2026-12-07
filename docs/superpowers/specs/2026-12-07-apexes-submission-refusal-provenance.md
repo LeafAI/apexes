@@ -63,8 +63,10 @@ rejected order sorted by local UUID. It includes instrument identity,
 created/updated timestamps and nullable refusal kind, refusal observation
 time and gateway reason digest. All three are null for unclassified
 rows. This is a snapshot projection, not exhaustive history or proof of
-venue completeness. The existing signature tool accepts the embedded
-ordinary report format only; pin the entire new envelope independently.
+venue completeness. The ordinary signature tool accepts the embedded report format only.
+Use the dedicated detached refusal-evidence attestation described in
+[post-trade-reporting.md](../../post-trade-reporting.md) to bind the complete
+outer envelope independently.
 Exit 0/2 preserves the complete report reconciliation status; exit 1
 refuses admission or output. Discard incomplete output.
 

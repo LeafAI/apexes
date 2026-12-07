@@ -656,3 +656,79 @@ incorrect configuration and socket permissions refuse. The HMAC
 configuration remains supported. This does not qualify a real exchange
 account, its permissions or independent custody, and no actual configured
 agent or account is accessed during tests.
+
+### Detached attestation for submission refusal evidence
+
+The complete restricted `export-execution-report --submission-refusals`
+envelope has its own detached Ed25519 attestation domain. The ordinary
+execution-report signature covers only the original embedded report
+format, not this additional rejected-order projection.
+
+Retain the exact selection file (complete scope, mandatory expected
+journal digest), exact refusal export, and independently established
+SHA-256 pins. The attestation utility refuses window selection,
+unknown schemas, inconsistent order status totals, missing or duplicate
+rejected orders, noncanonical or out-of-order UUIDs, invalid instrument
+identities, inconsistent timestamps, and partial or contradictory
+refusal provenance. It preserves legacy unknown provenance as
+`unclassified`, never upgrading it into a confirmed gateway refusal.
+Known local refusals have no gateway digest, and known definite gateway
+refusals require the exact retained lowercase SHA-256 commitment.
+The verifier computes classification totals from the admitted rows,
+not from an external summary. There is a 64 MiB evidence limit and
+a separate 100,000 rejected-row limit.
+
+Prepare the domain-separated message, review its entire statement and
+independently selected evidence, then sign using the authorized
+custodian's Ed25519 key in the approved custody environment:
+
+```sh
+umask 077
+python3 scripts/attest_submission_refusals.py prepare \
+  --selection selection.json --selection-sha256 "$SELECTION_PIN" \
+  --evidence submission-refusals.json --evidence-sha256 "$EVIDENCE_PIN" \
+  --output refusal-message.bin
+
+openssl pkeyutl -sign -rawin -inkey custodian.key \
+  -in refusal-message.bin -out refusal-signature.bin
+```
+
+The signing command is an example for a separately authorized signer;
+the Python utility never opens private keys. Verify the detached
+signature with an independently pinned SHA-256 fingerprint of the
+Ed25519 public key's DER SubjectPublicKeyInfo:
+
+```sh
+python3 scripts/attest_submission_refusals.py verify \
+  --selection selection.json --selection-sha256 "$SELECTION_PIN" \
+  --evidence submission-refusals.json --evidence-sha256 "$EVIDENCE_PIN" \
+  --public-key custodian.pem --signer-key-sha256 "$SIGNER_PIN" \
+  --signature refusal-signature.bin --output refusal-verification.json
+```
+
+Both commands return zero on successful preparation/verification and
+one on refusal. The signed statement independently records the
+producer's reported exit code (0 reconciled, 2 exceptions) and does
+not turn an exception report into a reconciled one. The outer evidence
+digest binds every original byte, including whitespace; the separate
+embedded-report digest is derived from its canonical representation
+and is not a claim about a separately acquired report file. Output
+files are created exclusively with private permissions. Verification
+reconstructs the statement from the selected bytes; it does not trust
+a caller-provided message or verification receipt.
+
+Retain the selection, evidence, detached signature, public key,
+trusted pins, and verification receipt under independent durable
+custody. Reverify on retrieval. A receipt is not itself a retention
+policy, object-lock proof or timestamp authority. The signature
+establishes only that the pinned signer signed the exact admitted
+statement and evidence digest. It neither independently replays the
+database nor proves complete projection membership, the preimage
+of a gateway reason commitment, authenticated exchange rejection,
+regulatory certification or execution authorization. Actual independent
+archive deployment and raw venue-source reconciliation remain open.
+
+The qualification suite exercises real disposable Ed25519 keys,
+malformed projections and changed evidence. The restricted PostgreSQL
+export integration also prepares and verifies the exact actual producer
+bytes, including unknown and local refusal rows, using disposable keys.
