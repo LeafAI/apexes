@@ -509,6 +509,9 @@ impl BinanceExecutionGateway {
         if !status.is_success() {
             return Err(format!("spot balances: HTTP {status}"));
         }
+        if body.len() > 1024 * 1024 {
+            return Err("oversized Spot balance response".into());
+        }
         let spot: SpotAccountResponse =
             serde_json::from_str(&body).map_err(|_| "invalid spot balance response".to_string())?;
         let mut balances = HashMap::new();
@@ -1201,6 +1204,26 @@ impl ExecutionGateway for BinanceExecutionGateway {
     fn supports_reduce_only(&self) -> bool {
         !self.spot_only
     }
+    async fn spot_wallet_snapshot(&self) -> Result<apexes_core::SpotWalletSnapshot, String> {
+        let requested_at = Utc::now();
+        let balances = self.spot_balances().await?;
+        let received_at = Utc::now();
+        apexes_core::SpotWalletSnapshot::new(
+            requested_at,
+            received_at,
+            balances.into_iter().map(|(asset, balance)| {
+                (
+                    asset,
+                    apexes_core::SpotWalletBalance {
+                        free: balance.free,
+                        locked: balance.locked,
+                    },
+                )
+            }),
+        )
+        .ok_or_else(|| "invalid or stale authenticated Spot wallet observation".into())
+    }
+
     async fn spot_fee_schedule(&self, instrument: &Instrument) -> Result<SpotFeeSchedule, String> {
         if instrument.venue != Venue::Binance || instrument.asset_class != AssetClass::Spot {
             return Err("live Spot fee schedule requires Binance Spot".into());

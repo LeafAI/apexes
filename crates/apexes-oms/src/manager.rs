@@ -158,6 +158,9 @@ pub struct OrderManager {
     unsent_order_grace: std::time::Duration,
 }
 
+pub type SpotWalletRequest =
+    Pin<Box<dyn Future<Output = Result<apexes_core::SpotWalletSnapshot, String>> + Send + 'static>>;
+
 impl OrderManager {
     /// Build an owned read-only fee observation request. The returned future
     /// owns the gateway handle, so callers can release the OMS lock before
@@ -168,6 +171,24 @@ impl OrderManager {
     ) -> Pin<Box<dyn Future<Output = Result<SpotFeeSchedule, String>> + Send + 'static>> {
         let gateway = Arc::clone(&self.gateway);
         Box::pin(async move { gateway.spot_fee_schedule(&instrument).await })
+    }
+
+    /// The request is scoped to the exact inventory-bound Spot session.
+    /// Own the gateway handle so the account query never holds the OMS lock.
+    pub fn spot_wallet_request(&self, instruments: &[Instrument]) -> Option<SpotWalletRequest> {
+        if instruments.len() > 32
+            || !self.store.inventory_bound()
+            || !self.matches_restored_spot_scope(instruments)
+            || instruments
+                .iter()
+                .any(|i| apexes_core::spot_wallet::wallet_pair(i).is_none())
+        {
+            return None;
+        }
+        let gateway = Arc::clone(&self.gateway);
+        Some(Box::pin(
+            async move { gateway.spot_wallet_snapshot().await },
+        ))
     }
 
     /// Constructs a new manager, rebuilding `open_orders` from

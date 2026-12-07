@@ -15,6 +15,7 @@ pub mod instrument;
 pub mod market_data;
 pub mod order;
 pub mod registry;
+pub mod spot_wallet;
 pub mod symbol_rules;
 
 pub use account::{FundMovement, FundMovementStatus, WalletId};
@@ -28,4 +29,5 @@ pub use market_data::{
     MarketDataProvider, MarketEvent, PriceLevel, Tick, TradeEvent,
 };
 pub use order::{MarginMode, Order, OrderId, OrderStatus, OrderType, Side};
+pub use spot_wallet::{SpotWalletBalance, SpotWalletObservation, SpotWalletSnapshot};
 pub use symbol_rules::{Conformed, RuleViolation, SymbolRules};

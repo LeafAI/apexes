@@ -202,6 +202,16 @@ pub trait OrderExecutor: Send + Sync {
         None
     }
 
+    /// Authenticated account-level Spot wallet observation, not strategy
+    /// allocation or permission to trade. Unsupported sources are unavailable.
+    fn spot_wallet_observation(
+        &self,
+        _instrument: &apexes_core::Instrument,
+        _now: DateTime<Utc>,
+    ) -> Option<apexes_core::SpotWalletObservation> {
+        None
+    }
+
     /// Read-only simulated or authenticated live fee observations. Unknown
     /// routes and unavailable live fee sources do not imply a zero rate.
     fn cost_observation(
