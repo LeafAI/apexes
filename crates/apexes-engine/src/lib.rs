@@ -19,6 +19,7 @@ pub mod futures_demo_run;
 pub mod gateway_client;
 pub mod launch_config;
 pub mod mtls;
+pub mod promotion_ingress;
 pub mod protocol;
 pub mod server;
 
