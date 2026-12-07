@@ -2713,13 +2713,14 @@ mod tests {
         let archived_fills = value["fills"].as_array().unwrap();
         for order in &before.orders {
             for fill in &order.fills {
-                assert!(
-                    archived_fills
-                        .iter()
-                        .any(|row| row["id"] == fill.fill.id.0.to_string()
-                            && row["exchange_trade_id"] == fill.exchange_trade_id.to_string()
-                            && row["delivery_seq"].as_i64().is_some_and(|n| n > 0))
-                );
+                assert!(archived_fills.iter().any(|row| {
+                    row["id"] == fill.fill.id.0.to_string()
+                        && row["exchange_trade_id"]
+                            .as_str()
+                            .and_then(|id| id.parse::<i64>().ok())
+                            == Some(fill.exchange_trade_id)
+                        && row["delivery_seq"].as_i64().is_some_and(|n| n > 0)
+                }));
             }
         }
         assert_eq!(
