@@ -3,7 +3,9 @@
 use crate::journal_files::{self, JournalLock, SnapshotStamp};
 use crate::{
     durable::DurableScope,
-    jetstream_consumer::{AckFailure, Delivery, validate_policy_sha256},
+    jetstream_consumer::{
+        AckFailure, AckProgress, Delivery, JetStreamConsumer, validate_policy_sha256,
+    },
 };
 use apexes_core::MarketEvent;
 use serde::{Deserialize, Serialize};
@@ -45,6 +47,111 @@ pub struct PrefixObservation {
     pub checkpoint: PrefixCheckpoint,
     pub committed_high_water: u64,
     pub staging_present: bool,
+}
+
+/// Read-only receipt of a stable broker observation and exact local
+/// prefix comparison. It is not an ACK, cleanup or restart capability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AckFloorObservation {
+    pub policy_sha256: String,
+    pub checkpoint: PrefixCheckpoint,
+    pub committed_high_water: u64,
+    pub staging_present: bool,
+    pub progress: AckProgress,
+    pub retained_producer_sequence: Option<u64>,
+    pub retained_payload_sha256: Option<String>,
+    pub retained_floor_bytes_match: bool,
+    pub floor_within_independent_checkpoint: bool,
+}
+
+/// Holds the existing cooperating local journal lock during the audit,
+/// without exposing mutation or staging cleanup methods.
+pub struct AckFloorAudit {
+    inbox: ConsumerInbox,
+    checkpoint: PrefixCheckpoint,
+}
+
+impl AckFloorAudit {
+    pub fn open(
+        directory: &Path,
+        scope: DurableScope,
+        durable: String,
+        policy_sha256: &str,
+        checkpoint: &PrefixCheckpoint,
+    ) -> Result<Self, String> {
+        let inbox = ConsumerInbox::read_selected(
+            directory,
+            scope,
+            durable,
+            Some(policy_sha256),
+            Some(checkpoint),
+        )?;
+        Ok(Self {
+            inbox,
+            checkpoint: checkpoint.clone(),
+        })
+    }
+
+    pub async fn observe(
+        self,
+        mut consumer: JetStreamConsumer,
+    ) -> Result<AckFloorObservation, String> {
+        let mut inbox = self.inbox;
+        inbox.verify_consumer(&consumer)?;
+        inbox.verify_continuity()?;
+        let staging_present = staging_present(&inbox.directory)?;
+        let readback = consumer.read_ack_floor().await?;
+        let high_water = inbox.high_water()?;
+        let (producer, payload_sha256, within) = match readback.retained {
+            Some(message) => {
+                let index = message
+                    .producer_sequence
+                    .checked_sub(1)
+                    .ok_or("invalid ACK floor producer sequence")?;
+                if index >= high_water {
+                    return Err("broker ACK floor extends beyond committed local inbox".into());
+                }
+                if inbox.state.payloads[index as usize].as_bytes() != message.payload {
+                    return Err("retained ACK floor differs from exact local payload".into());
+                }
+                (
+                    Some(message.producer_sequence),
+                    Some(format!("{:x}", Sha256::digest(&message.payload))),
+                    message.producer_sequence <= u64::from(self.checkpoint.count),
+                )
+            }
+            None => (None, None, false),
+        };
+        if staging_present != self::staging_present(&inbox.directory)? {
+            return Err("inbox staging presence changed during ACK floor audit".into());
+        }
+        if inbox.prefix_checkpoint(self.checkpoint.count)? != self.checkpoint {
+            return Err("independently selected inbox checkpoint differs".into());
+        }
+        Ok(AckFloorObservation {
+            policy_sha256: inbox
+                .state
+                .policy_sha256
+                .clone()
+                .ok_or("pinned inbox policy required")?,
+            checkpoint: self.checkpoint,
+            committed_high_water: high_water,
+            staging_present,
+            progress: readback.progress,
+            retained_producer_sequence: producer,
+            retained_payload_sha256: payload_sha256,
+            retained_floor_bytes_match: producer.is_some(),
+            floor_within_independent_checkpoint: within,
+        })
+    }
+}
+
+fn staging_present(directory: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(directory.join(STAGING)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("inspect inbox staging: {e}")),
+    }
 }
 
 fn hash_frame(hash: &mut Sha256, bytes: &[u8]) {
@@ -371,11 +478,7 @@ impl ConsumerInbox {
     ) -> Result<PrefixObservation, String> {
         let mut inbox = Self::read_selected(directory, scope, durable, policy_sha256, checkpoint)?;
         let selected = inbox.prefix_checkpoint(count)?;
-        let staging_present = match fs::symlink_metadata(directory.join(STAGING)) {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(format!("inspect inbox staging: {e}")),
-        };
+        let staging_present = staging_present(directory)?;
         let committed_high_water = inbox.high_water()?;
         Ok(PrefixObservation {
             checkpoint: selected,

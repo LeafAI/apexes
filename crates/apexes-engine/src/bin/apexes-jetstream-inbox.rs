@@ -11,19 +11,23 @@ mod unix {
         #[arg(long)]
         config: PathBuf,
         /// Initialize a new empty inbox; omitted means open existing only.
-        #[arg(long, conflicts_with_all = ["inspect_policy", "inspect_prefix"])]
+        #[arg(long, conflicts_with_all = ["inspect_policy", "inspect_prefix", "inspect_ack_floor"])]
         create: bool,
         /// Read-only policy observation. Does not open or create an inbox,
         /// pull a delivery, ACK, or alter the selected broker configuration.
-        #[arg(long, conflicts_with_all = ["max_deliveries", "inspect_prefix"])]
+        #[arg(long, conflicts_with_all = ["max_deliveries", "inspect_prefix", "inspect_ack_floor"])]
         inspect_policy: bool,
         /// Inspect an existing committed local prefix; never connects to NATS.
         #[arg(long, conflicts_with_all = ["max_deliveries", "timeout_seconds"])]
         inspect_prefix: bool,
         #[arg(long, requires = "inspect_prefix", required_if_eq("inspect_prefix", "true"), value_parser = clap::value_parser!(u16).range(1..=1024))]
         checkpoint_count: Option<u16>,
+        /// Read-only broker ACK-floor correlation with an independently
+        /// pinned local inbox. Requires scoped retained message read access.
+        #[arg(long, conflicts_with_all = ["max_deliveries", "inspect_prefix", "checkpoint_count"])]
+        inspect_ack_floor: bool,
         /// Maximum broker deliveries (including redeliveries).
-        #[arg(long, required_unless_present_any = ["inspect_policy", "inspect_prefix"], value_parser = clap::value_parser!(u16).range(1..=1024))]
+        #[arg(long, required_unless_present_any = ["inspect_policy", "inspect_prefix", "inspect_ack_floor"], value_parser = clap::value_parser!(u16).range(1..=1024))]
         max_deliveries: Option<u16>,
         #[arg(long, required_unless_present = "inspect_prefix", value_parser = clap::value_parser!(u16).range(2..=30))]
         timeout_seconds: Option<u16>,
@@ -64,6 +68,29 @@ mod unix {
                 .ok_or("explicit broker timeout required")?
                 .into(),
         );
+        if cli.inspect_ack_floor {
+            let audit = config.open_ack_floor_audit()?;
+            let consumer = config.bind_consumer(connect().await?, timeout).await?;
+            let observation = audit.observe(consumer).await?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "version": "apexes-inbox-ack-floor-observation-v1",
+                    "network": config.network.to_string(), "symbol": config.symbol,
+                    "stream": config.stream, "producer": config.producer, "durable": config.durable,
+                    "observation": observation,
+                    "point_in_time_only": true,
+                    "broker_provenance_verified": false,
+                    "complete_ack_history_verified": false,
+                    "distributed_ownership_verified": false,
+                    "durable_ack_survival_verified": false,
+                    "resume_authorized": false, "cleanup_authorized": false,
+                    "journal_mutated": false, "staging_removed": false,
+                    "pull_attempted": false, "ack_attempted": false,
+                })
+            );
+            return Ok(());
+        }
         if cli.inspect_policy {
             let consumer = config.bind_consumer(connect().await?, timeout).await?;
             let policy_sha256 = consumer.observe_policy_sha256().await?;
@@ -186,6 +213,33 @@ mod unix {
             ] {
                 assert!(parse_local(&extra).is_err(), "{extra:?}");
             }
+        }
+
+        #[test]
+        fn ack_floor_observation_requires_broker_timeout_and_no_mutation_flags() {
+            let cli = parse(&["--inspect-ack-floor"]).unwrap();
+            assert!(cli.inspect_ack_floor);
+            assert!(!cli.create);
+            assert!(cli.max_deliveries.is_none());
+            for args in [
+                vec!["--inspect-ack-floor", "--create"],
+                vec!["--inspect-ack-floor", "--max-deliveries", "1"],
+                vec!["--inspect-ack-floor", "--inspect-policy"],
+                vec![
+                    "--inspect-ack-floor",
+                    "--inspect-prefix",
+                    "--checkpoint-count",
+                    "1",
+                ],
+                vec!["--inspect-ack-floor", "--checkpoint-count", "1"],
+                vec!["--inspect-ack-floor", "--inspect-ack-floor"],
+            ] {
+                assert!(parse(&args).is_err(), "{args:?}");
+            }
+            assert!(
+                Cli::try_parse_from(["inbox", "--config", "selection.json", "--inspect-ack-floor"])
+                    .is_err()
+            );
         }
 
         #[test]

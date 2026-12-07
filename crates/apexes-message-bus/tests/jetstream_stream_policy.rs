@@ -1139,3 +1139,383 @@ async fn legacy_inbox_refuses_pinned_consumer_without_explicit_migration() {
     .await
     .unwrap();
 }
+
+#[cfg(unix)]
+mod ack_floor_audit {
+    use super::*;
+    use apexes_message_bus::{
+        durable::DurablePublisher,
+        inbox::{AckFloorAudit, ConsumerInbox, PrefixCheckpoint},
+    };
+
+    async fn fixture(
+        client: &async_nats::Client,
+        name: &str,
+    ) -> (DurableScope, async_nats::jetstream::stream::Stream, String) {
+        let (scope, stream, observer) = guarded_fixture(client, name).await;
+        let pin = observer.observe_policy_sha256().await.unwrap();
+        (scope, stream, pin)
+    }
+
+    fn selected(
+        root: &std::path::Path,
+        scope: &DurableScope,
+        pin: &str,
+        checkpoint: &PrefixCheckpoint,
+    ) -> AckFloorAudit {
+        AckFloorAudit::open(root, scope.clone(), "worker".into(), pin, checkpoint).unwrap()
+    }
+
+    fn stage(root: &std::path::Path) -> Vec<u8> {
+        std::fs::write(root.join(".consumer.tmp"), b"uncertain staging").unwrap();
+        std::fs::read(root.join("consumer.json")).unwrap()
+    }
+
+    fn unchanged(root: &std::path::Path, raw: &[u8]) {
+        assert_eq!(std::fs::read(root.join("consumer.json")).unwrap(), raw);
+        assert_eq!(
+            std::fs::read(root.join(".consumer.tmp")).unwrap(),
+            b"uncertain staging"
+        );
+    }
+
+    async fn floor(stream: &async_nats::jetstream::stream::Stream) -> u64 {
+        let worker: async_nats::jetstream::consumer::PullConsumer =
+            stream.get_consumer("worker").await.unwrap();
+        worker.cached_info().ack_floor.stream_sequence
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn exact_ack_floor_readback_preserves_stage_and_distinguishes_unselected_suffix() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let (scope, stream, pin) = fixture(&client, "FLOOR_EXACT").await;
+            let root = tempfile::tempdir().unwrap();
+            let mut inbox =
+                ConsumerInbox::create_pinned(root.path(), scope.clone(), "worker".into(), &pin)
+                    .unwrap();
+            let mut consumer = pinned_bind(&client, &scope, &pin).await.unwrap();
+            publish_guarded_fixture(&client, &scope, 1).await;
+            inbox
+                .commit_and_ack(consumer.next().await.unwrap().unwrap())
+                .await
+                .unwrap();
+            let first = inbox.prefix_checkpoint(1).unwrap();
+            publish_guarded_fixture(&client, &scope, 2).await;
+            inbox
+                .commit_and_ack(consumer.next().await.unwrap().unwrap())
+                .await
+                .unwrap();
+            let second = inbox.prefix_checkpoint(2).unwrap();
+            drop(inbox);
+            drop(consumer);
+            let raw = stage(root.path());
+            let audit = selected(root.path(), &scope, &pin, &first);
+            let readback = audit
+                .observe(pinned_bind(&client, &scope, &pin).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(readback.checkpoint, first);
+            assert_eq!(readback.committed_high_water, 2);
+            assert_eq!(readback.retained_producer_sequence, Some(2));
+            assert!(readback.retained_floor_bytes_match);
+            assert!(!readback.floor_within_independent_checkpoint);
+            assert!(readback.staging_present);
+            assert_eq!(readback.progress.ack_floor_stream_sequence, 2);
+            assert_eq!(readback.progress.num_ack_pending, 0);
+            assert_eq!(readback.retained_payload_sha256.as_ref().unwrap().len(), 64);
+            let audit = selected(root.path(), &scope, &pin, &second);
+            let readback = audit
+                .observe(pinned_bind(&client, &scope, &pin).await.unwrap())
+                .await
+                .unwrap();
+            assert!(readback.floor_within_independent_checkpoint);
+            assert_eq!(floor(&stream).await, 2);
+            unchanged(root.path(), &raw);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn committed_unacked_event_is_not_claimed_as_acknowledged() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let (scope, stream, pin) = fixture(&client, "FLOOR_UNACKED").await;
+            let root = tempfile::tempdir().unwrap();
+            let mut inbox =
+                ConsumerInbox::create_pinned(root.path(), scope.clone(), "worker".into(), &pin)
+                    .unwrap();
+            let mut consumer = pinned_bind(&client, &scope, &pin).await.unwrap();
+            publish_guarded_fixture(&client, &scope, 1).await;
+            let delivery = consumer.next().await.unwrap().unwrap();
+            inbox.commit(&delivery).unwrap();
+            drop(delivery);
+            drop(consumer);
+            let checkpoint = inbox.prefix_checkpoint(1).unwrap();
+            drop(inbox);
+            let raw = stage(root.path());
+            let readback = selected(root.path(), &scope, &pin, &checkpoint)
+                .observe(pinned_bind(&client, &scope, &pin).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(readback.progress.ack_floor_stream_sequence, 0);
+            assert_eq!(readback.progress.num_ack_pending, 1);
+            assert_eq!(readback.retained_producer_sequence, None);
+            assert_eq!(readback.retained_payload_sha256, None);
+            assert!(!readback.retained_floor_bytes_match);
+            assert!(!readback.floor_within_independent_checkpoint);
+            assert_eq!(floor(&stream).await, 0);
+            unchanged(root.path(), &raw);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn ack_floor_beyond_local_prefix_refuses_even_when_original_checkpoint_matches() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let (scope, stream, pin) = fixture(&client, "FLOOR_AHEAD").await;
+            let root = tempfile::tempdir().unwrap();
+            let mut inbox =
+                ConsumerInbox::create_pinned(root.path(), scope.clone(), "worker".into(), &pin)
+                    .unwrap();
+            let mut consumer = pinned_bind(&client, &scope, &pin).await.unwrap();
+            publish_guarded_fixture(&client, &scope, 1).await;
+            inbox
+                .commit_and_ack(consumer.next().await.unwrap().unwrap())
+                .await
+                .unwrap();
+            let checkpoint = inbox.prefix_checkpoint(1).unwrap();
+            drop(inbox);
+            // Simulate an external application acknowledging without
+            // extending this local journal, or an unselected suffix loss.
+            publish_guarded_fixture(&client, &scope, 2).await;
+            consumer.next().await.unwrap().unwrap().ack().await.unwrap();
+            drop(consumer);
+            let raw = stage(root.path());
+            let result = selected(root.path(), &scope, &pin, &checkpoint)
+                .observe(pinned_bind(&client, &scope, &pin).await.unwrap())
+                .await;
+            assert!(result.unwrap_err().contains("beyond committed local inbox"));
+            assert_eq!(floor(&stream).await, 2);
+            unchanged(root.path(), &raw);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn deleted_retained_ack_floor_refuses_without_guessing_producer_sequence() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let (scope, stream, pin) = fixture(&client, "FLOOR_DELETED").await;
+            let root = tempfile::tempdir().unwrap();
+            let mut inbox =
+                ConsumerInbox::create_pinned(root.path(), scope.clone(), "worker".into(), &pin)
+                    .unwrap();
+            let mut consumer = pinned_bind(&client, &scope, &pin).await.unwrap();
+            publish_guarded_fixture(&client, &scope, 1).await;
+            inbox
+                .commit_and_ack(consumer.next().await.unwrap().unwrap())
+                .await
+                .unwrap();
+            let checkpoint = inbox.prefix_checkpoint(1).unwrap();
+            drop(inbox);
+            drop(consumer);
+            assert!(stream.delete_message(1).await.unwrap());
+            let raw = stage(root.path());
+            let result = selected(root.path(), &scope, &pin, &checkpoint)
+                .observe(pinned_bind(&client, &scope, &pin).await.unwrap())
+                .await;
+            assert!(result.unwrap_err().contains("retained message unavailable"));
+            assert_eq!(floor(&stream).await, 1);
+            unchanged(root.path(), &raw);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn matching_count_and_policy_do_not_admit_conflicting_retained_payload() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let (scope, stream, pin) = fixture(&client, "FLOOR_CONFLICT").await;
+            let root = tempfile::tempdir().unwrap();
+            let mut inbox =
+                ConsumerInbox::create_pinned(root.path(), scope.clone(), "worker".into(), &pin)
+                    .unwrap();
+            // The independently selected local bytes are valid but differ
+            // from what the broker actually delivered and acknowledged.
+            let mut consumer = pinned_bind(&client, &scope, &pin).await.unwrap();
+            publish_guarded_fixture(&client, &scope, 1).await;
+            inbox
+                .commit_and_ack(consumer.next().await.unwrap().unwrap())
+                .await
+                .unwrap();
+            drop(inbox);
+            drop(consumer);
+            // Explicitly construct a contradictory local fixture without
+            // granting any public journal mutation API. Retain the same
+            // envelope sequence, canonical encoding, and policy pin.
+            let path = root.path().join("consumer.json");
+            let original = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(original.matches("event-1").count(), 1);
+            std::fs::write(&path, original.replace("event-1", "independent-local")).unwrap();
+            let mut inbox =
+                ConsumerInbox::open_pinned(root.path(), scope.clone(), "worker".into(), &pin)
+                    .unwrap();
+            let checkpoint = inbox.prefix_checkpoint(1).unwrap();
+            drop(inbox);
+            let raw = stage(root.path());
+            let result = selected(root.path(), &scope, &pin, &checkpoint)
+                .observe(pinned_bind(&client, &scope, &pin).await.unwrap())
+                .await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .contains("differs from exact local payload")
+            );
+            assert_eq!(floor(&stream).await, 1);
+            unchanged(root.path(), &raw);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn filtered_multisubject_stream_uses_producer_sequence_not_stream_sequence() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let selected_scope = scope("FLOOR_MULTI", "guarded");
+            let other = scope("FLOOR_MULTI", "other");
+            let stream = async_nats::jetstream::new(client.clone())
+                .create_stream(stream_config(
+                    selected_scope.stream(),
+                    vec![selected_scope.subject(), other.subject()],
+                ))
+                .await
+                .unwrap();
+            stream
+                .create_consumer(consumer_config(&selected_scope, "worker"))
+                .await
+                .unwrap();
+            let observer = JetStreamConsumer::bind_guarded(
+                client.clone(),
+                selected_scope.clone(),
+                "worker".into(),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            let pin = observer.observe_policy_sha256().await.unwrap();
+            drop(observer);
+            let publisher =
+                JetStreamPublisher::new(client.clone(), Duration::from_secs(3)).unwrap();
+            let receipt = publisher
+                .publish(&other.prepare(1, trade("other-1")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(receipt.stream_sequence, 1);
+            let receipt = publisher
+                .publish(&selected_scope.prepare(1, trade("event-1")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(receipt.stream_sequence, 2);
+            let root = tempfile::tempdir().unwrap();
+            let mut inbox = ConsumerInbox::create_pinned(
+                root.path(),
+                selected_scope.clone(),
+                "worker".into(),
+                &pin,
+            )
+            .unwrap();
+            let mut consumer = pinned_bind(&client, &selected_scope, &pin).await.unwrap();
+            inbox
+                .commit_and_ack(consumer.next().await.unwrap().unwrap())
+                .await
+                .unwrap();
+            let checkpoint = inbox.prefix_checkpoint(1).unwrap();
+            drop(inbox);
+            drop(consumer);
+            let raw = stage(root.path());
+            let readback = selected(root.path(), &selected_scope, &pin, &checkpoint)
+                .observe(pinned_bind(&client, &selected_scope, &pin).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(readback.progress.ack_floor_stream_sequence, 2);
+            assert_eq!(readback.progress.ack_floor_consumer_sequence, 1);
+            assert_eq!(readback.retained_producer_sequence, Some(1));
+            assert!(readback.floor_within_independent_checkpoint);
+            assert_eq!(floor(&stream).await, 2);
+            unchanged(root.path(), &raw);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn audit_requires_independent_checkpoint_and_exact_pinned_consumer() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let (scope, stream, pin) = fixture(&client, "FLOOR_ADMISSION").await;
+            let root = tempfile::tempdir().unwrap();
+            let mut inbox =
+                ConsumerInbox::create_pinned(root.path(), scope.clone(), "worker".into(), &pin)
+                    .unwrap();
+            let mut consumer = pinned_bind(&client, &scope, &pin).await.unwrap();
+            publish_guarded_fixture(&client, &scope, 1).await;
+            inbox
+                .commit(&consumer.next().await.unwrap().unwrap())
+                .unwrap();
+            let checkpoint = inbox.prefix_checkpoint(1).unwrap();
+            drop(inbox);
+            drop(consumer);
+            let raw = stage(root.path());
+            let bad = PrefixCheckpoint {
+                count: 1,
+                sha256: "f".repeat(64),
+            };
+            assert!(
+                AckFloorAudit::open(root.path(), scope.clone(), "worker".into(), &pin, &bad)
+                    .is_err()
+            );
+            assert!(
+                AckFloorAudit::open(
+                    root.path(),
+                    scope.clone(),
+                    "worker".into(),
+                    &"f".repeat(64),
+                    &checkpoint
+                )
+                .is_err()
+            );
+            let unpinned = JetStreamConsumer::bind_guarded(
+                client.clone(),
+                scope.clone(),
+                "worker".into(),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            assert!(
+                selected(root.path(), &scope, &pin, &checkpoint)
+                    .observe(unpinned)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(floor(&stream).await, 0);
+            unchanged(root.path(), &raw);
+        })
+        .await
+        .unwrap();
+    }
+}

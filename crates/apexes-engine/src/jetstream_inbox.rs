@@ -2,7 +2,7 @@
 use apexes_core::{MarketEvent, Venue, binance_network::BinanceNetwork};
 use apexes_message_bus::{
     durable::DurableScope,
-    inbox::{ConsumerInbox, PrefixCheckpoint, PrefixObservation},
+    inbox::{AckFloorAudit, ConsumerInbox, PrefixCheckpoint, PrefixObservation},
     jetstream_consumer::JetStreamConsumer,
 };
 use serde::Deserialize;
@@ -160,6 +160,26 @@ impl InboxSelection {
             self.policy_sha256.as_deref(),
             self.prefix_checkpoint.as_ref(),
             count,
+        )
+    }
+
+    /// Lock and verify the original committed journal before connecting to
+    /// the broker. This read-only handle never removes staging.
+    pub fn open_ack_floor_audit(&self) -> Result<AckFloorAudit, String> {
+        let pin = self
+            .policy_sha256
+            .as_deref()
+            .ok_or("independent policy pin required for ACK floor audit")?;
+        let checkpoint = self
+            .prefix_checkpoint
+            .as_ref()
+            .ok_or("independent prefix checkpoint required for ACK floor audit")?;
+        AckFloorAudit::open(
+            &self.inbox_dir,
+            self.scope()?,
+            self.durable.clone(),
+            pin,
+            checkpoint,
         )
     }
 
@@ -372,6 +392,48 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
             assert!(InboxSelection::load(&path).is_err());
         }
+    }
+
+    #[test]
+    fn ack_floor_admission_requires_both_independent_selections_before_broker_access() {
+        let root = tempfile::tempdir().unwrap();
+        let mut selection = InboxSelection {
+            network: BinanceNetwork::Testnet,
+            symbol: "BTCUSDT".into(),
+            stream: "binance-testnet-market".into(),
+            producer: "binance-testnet-feed".into(),
+            durable: "engine-1".into(),
+            inbox_dir: root.path().into(),
+            prefix_count: 1,
+            policy_sha256: None,
+            prefix_checkpoint: None,
+        };
+        assert!(selection.open_ack_floor_audit().is_err());
+        selection.policy_sha256 = Some("a".repeat(64));
+        assert!(selection.open_ack_floor_audit().is_err());
+        selection.prefix_checkpoint = Some(PrefixCheckpoint {
+            count: 1,
+            sha256: "b".repeat(64),
+        });
+        assert!(selection.open_ack_floor_audit().is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+        selection.prefix_checkpoint = None;
+        drop(selection.create().unwrap());
+        let raw = std::fs::read(root.path().join("consumer.json")).unwrap();
+        std::fs::write(root.path().join(".consumer.tmp"), b"uncertain").unwrap();
+        selection.prefix_checkpoint = Some(PrefixCheckpoint {
+            count: 1,
+            sha256: "b".repeat(64),
+        });
+        assert!(selection.open_ack_floor_audit().is_err());
+        assert_eq!(
+            std::fs::read(root.path().join("consumer.json")).unwrap(),
+            raw
+        );
+        assert_eq!(
+            std::fs::read(root.path().join(".consumer.tmp")).unwrap(),
+            b"uncertain"
+        );
     }
 
     #[test]
