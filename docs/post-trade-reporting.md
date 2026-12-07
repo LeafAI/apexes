@@ -326,3 +326,62 @@ revocation and RLS. Run it in a disposable private socket-only cluster via
 `python3 -B scripts/qualify_execution_report_export.py --pg-bindir "$(pg_config --bindir)"`
 as an unprivileged user. CI runs this test in that isolated step rather than
 against the shared service used by the ordinary OMS test suite.
+
+### Independently signed export retention
+
+`scripts/attest_execution_export.py` prepares a domain-separated Ed25519
+signature message over the exact selection and restricted export bytes.
+The verifier requires independently pinned selection/report SHA-256 values
+and a pinned signer public-key fingerprint (SHA-256 of DER SubjectPublicKeyInfo).
+It checks the supported envelope and producer versions, database identity,
+complete/window selection, nanosecond-precise interval, expected journal
+digest (if specified), report counts and reported reconciliation status.
+Both reconciled and exception reports can be retained: the latter explicitly
+record reported exit code 2 rather than claiming a successful reconciliation.
+The reported exit status is derived from the retained report, not an
+independent observation of the original process exit.
+
+Example with trusted digests supplied through environment variables and
+a separately controlled Ed25519 signing key:
+
+```sh
+umask 077
+python3 scripts/attest_execution_export.py prepare \
+  --selection selection.json --selection-sha256 "$SELECTION_SHA256" \
+  --report report.json --report-sha256 "$REPORT_SHA256" \
+  --output message.bin
+# Review the prepared statement before signing on the independent signer.
+openssl pkeyutl -sign -inkey signer-private.pem -rawin \
+  -in message.bin -out signature.bin
+python3 scripts/attest_execution_export.py verify \
+  --selection selection.json --selection-sha256 "$SELECTION_SHA256" \
+  --report report.json --report-sha256 "$REPORT_SHA256" \
+  --public-key signer-public.pem --signature signature.bin \
+  --signer-key-sha256 "$SIGNER_SPKI_SHA256" --output receipt.json
+```
+
+The private key is never read by the attestation tool. A verification
+receipt records the exact signed message digest, signer fingerprint,
+signature digest and selected report metadata. Existing outputs cannot be
+overwritten; symlinks, hardlinked inputs and changed input identities are
+refused. The selection is bounded to 4096 bytes, the report to 64 MiB.
+Exact byte changes (including formatting) invalidate the signature.
+Retain the selection, report, trusted fingerprint, signature and receipt
+in an independently controlled private evidence store. No upload or
+external durability claim is made. The signer attests the retained bytes,
+not source authenticity, complete account/venue reconciliation, financial
+accuracy, or regulatory certification. In particular, this tool does not
+recompute the journal from database rows or validate every nested report
+field; the export's reconciliation decision remains a producer assertion.
+The dedicated PostgreSQL integration tests feed actual complete, windowed
+and exception export bytes to the attestation preparation command.
+
+Complete report producer schema version 3 replaces the composite-key quantity
+map's invalid JSON object encoding with a sorted array of
+`{"symbol":"BTCUSDT","side":"Buy","quantity":"2"}` entries. The native
+Rust map remains unchanged. Duplicate entries refuse on decoding.
+Version 2 complete reports with nonempty fill quantities could not serialize
+successfully; old empty version-2 reports must be re-exported rather than
+silently interpreted as version 3. The underlying v2 journal digest algorithm,
+restricted export envelope version 1 and window producer version 1 remain
+unchanged.
