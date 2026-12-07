@@ -23,6 +23,7 @@ SUPPORT = (
     "bundle_futures_demo_setup.py",
     "review_futures_demo_recovery.py",
     "bundle_futures_demo_recovery.py",
+    "prepare_futures_demo_workspace.py",
 )
 MAX_BINARY_BYTES = 512 * 1024 * 1024
 MAX_SCRIPT_BYTES = 256 * 1024
