@@ -29,5 +29,6 @@ pub mod theme;
 pub mod time_axis;
 pub mod trade_heatmap;
 pub mod ui;
+pub mod validation_report;
 pub mod value_axis;
 pub mod widgets;

@@ -7,6 +7,10 @@ use std::collections::HashMap;
 /// Structured, serializable backtest results (design spec §8, §10). No
 /// rendering/charting code is part of this crate -- visualization is
 /// sub-project #13's responsibility, consuming this data directly.
+/// Stable producer identity and schema version for retained report payloads.
+pub const REPORT_PRODUCER: &str = "apexes-backtest";
+pub const REPORT_SCHEMA_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BacktestReport {
     pub overall: SerializablePerformanceSummary,
@@ -56,6 +60,26 @@ pub struct BacktestReport {
     pub funding: Option<crate::funding_attribution::FundingReport>,
 }
 
+impl BacktestReport {
+    /// Serialize the current report contract with an explicit producer and
+    /// schema version. Consumers must refuse unknown producer/version pairs.
+    pub fn versioned_output_value(&self) -> Result<serde_json::Value, serde_json::Error> {
+        let mut value = serde_json::to_value(self)?;
+        let object = value
+            .as_object_mut()
+            .expect("BacktestReport serializes as an object");
+        object.insert(
+            "producer".into(),
+            serde_json::Value::String(REPORT_PRODUCER.into()),
+        );
+        object.insert(
+            "schema_version".into(),
+            serde_json::Value::from(REPORT_SCHEMA_VERSION),
+        );
+        Ok(value)
+    }
+}
+
 /// `PerformanceSummary` (Task 13) does not itself derive `Serialize`/
 /// `Deserialize` (it lives in `performance.rs` and has no reason to
 /// depend on `serde` directly); this wrapper type in `report.rs` mirrors
@@ -87,5 +111,49 @@ impl From<PerformanceSummary> for SerializablePerformanceSummary {
             turnover: summary.turnover,
             trade_count: summary.trade_count,
         }
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn versioned_output_value_identifies_the_exact_report_producer_contract() {
+        let summary = SerializablePerformanceSummary {
+            total_pnl: rust_decimal::Decimal::ZERO,
+            sharpe: rust_decimal::Decimal::ZERO,
+            sortino: rust_decimal::Decimal::ZERO,
+            calmar: rust_decimal::Decimal::ZERO,
+            max_drawdown: rust_decimal::Decimal::ZERO,
+            win_rate: rust_decimal::Decimal::ZERO,
+            profit_factor: rust_decimal::Decimal::ZERO,
+            turnover: rust_decimal::Decimal::ZERO,
+            trade_count: 0,
+        };
+        let report = BacktestReport {
+            overall: summary,
+            per_symbol: HashMap::new(),
+            per_venue: HashMap::new(),
+            equity_curve: vec![],
+            trades: vec![],
+            spot_pnl: HashMap::new(),
+            simulated_fees: None,
+            simulated_execution: None,
+            historical_rule_selection: None,
+            simulated_depth: None,
+            event_latency: None,
+            historical_dataset: None,
+            replay_identity: None,
+            execution_performance: None,
+            drawdown_duration: None,
+            benchmark: None,
+            portfolio_benchmark: None,
+            funding: None,
+        };
+        let value = report.versioned_output_value().unwrap();
+        assert_eq!(value["producer"], REPORT_PRODUCER);
+        assert_eq!(value["schema_version"], REPORT_SCHEMA_VERSION);
+        assert!(value["overall"].is_object());
     }
 }

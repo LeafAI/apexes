@@ -132,3 +132,43 @@ retained evidence.
 
 
 2026-12-06: the current retained-report branch passes all 19 report integration tests, including large comparison rendering (12,000 samples and fills per report across repeated headless frames), bounded 20,000-fill activity projection, exact fee attribution and comparison guards. Feature 9.5 is now recorded In Progress. Manual visual review against a real retained run, production-scale latency profiling and producer schema evolution remain open; no production-readiness or profitability claim is made.
+
+## Benchmark and walk-forward receipts
+
+The report's **Benchmark evidence** section renders retained single-instrument
+Spot/leveraged and portfolio benchmark evidence, including explicit unavailable
+reasons, quote currency, method, returns, excess returns, observed horizon and
+per-instrument portfolio contributions. It does not turn unavailable evidence
+into zero, combine currencies, or imply that distinct benchmark methodologies
+are interchangeable.
+
+New `BacktestReport` producers should serialize through
+`BacktestReport::versioned_output_value`, which records producer
+`apexes-backtest` and schema version `1`. The viewer accepts that exact pair;
+unknown producers, unknown versions and partial producer/version metadata are
+refused. Payloads with both metadata fields absent are treated as legacy v1
+for backwards compatibility. A future incompatible producer must increment
+its version and add an explicit viewer decoder before publication.
+
+Walk-forward results have a separate receipt viewer:
+
+```sh
+cargo run --locked -p apexes-ui --bin apexes-walk-forward-report -- \\
+  --store /path/to/research-artifacts --validation <64-character-result-id>
+```
+
+The viewer calls `ValidationReceipt::load` for the exact result ID. This
+verifies the retained plan, frozen final selection, every nested constrained
+search receipt, and recomputed aggregate verdict before displaying anything.
+It then loads each referenced search receipt and displays per-trial net P&L,
+drawdown, turnover, trade count and feasibility alongside fold-forward,
+holdout and stress verdicts. Not-evaluated and rejected stages remain explicit.
+This is research evidence only, not a promotion decision.
+
+2026-12-07: the headless large-comparison smoke test measured 94 ms for five
+render frames with two synthetic reports of 12,000 equity samples and 12,000
+fills each (24,000 samples and 24,000 fills across the comparison). This
+measurement is a renderer smoke baseline, not a production SLA or a substitute
+for profiling at the 100,000-sample/fill safety limits. Manual visual review
+against a retained real historical run remains outstanding because no
+suitable real historical research result was available in this runner session.

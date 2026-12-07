@@ -221,6 +221,86 @@ fn refuses_missing_evidence_and_invalid_report_shape() {
 }
 
 #[test]
+fn producer_schema_versions_fail_closed_and_legacy_reports_remain_readable() {
+    let fixture = Fixture::new();
+    let experiment = fixture.experiment("schema", "dataset");
+
+    let mut explicit = output();
+    explicit["producer"] = json!("apexes-backtest");
+    explicit["schema_version"] = json!(1);
+    let id = fixture.result(&experiment, &explicit);
+    assert!(ReportModel::load(&fixture.store, &id).is_ok());
+
+    for (producer, version) in [
+        ("apexes-backtest", 2),
+        ("unknown-producer", 1),
+        ("apexes-backtest", 0),
+    ] {
+        let mut unsupported = output();
+        unsupported["producer"] = json!(producer);
+        unsupported["schema_version"] = json!(version);
+        let id = fixture.result(&experiment, &unsupported);
+        assert!(matches!(
+            ReportModel::load(&fixture.store, &id),
+            Err(ReportError::UnsupportedOutput)
+        ));
+    }
+
+    let mut partial = output();
+    partial["schema_version"] = json!(1);
+    let id = fixture.result(&experiment, &partial);
+    assert!(matches!(
+        ReportModel::load(&fixture.store, &id),
+        Err(ReportError::UnsupportedOutput)
+    ));
+
+    let mut null_metadata = output();
+    null_metadata["producer"] = Value::Null;
+    null_metadata["schema_version"] = Value::Null;
+    let id = fixture.result(&experiment, &null_metadata);
+    assert!(matches!(
+        ReportModel::load(&fixture.store, &id),
+        Err(ReportError::UnsupportedOutput)
+    ));
+}
+
+#[test]
+fn benchmark_evidence_is_retained_and_exposed_without_reinterpreting_unavailable_status() {
+    let fixture = Fixture::new();
+    let mut data = output();
+    data["benchmark"] = json!({
+        "status": "unavailable",
+        "policy": { "symbol": "BTCUSDT", "max_end_age_ms": 1000 },
+        "reason": "final reference is stale"
+    });
+    data["portfolio_benchmark"] = json!({
+        "status": "unavailable",
+        "policy": {
+            "allocations": [{"symbol": "BTCUSDT", "weight": "0.5"}],
+            "quote_currency": "USDT",
+            "max_end_age_ms": 1000
+        },
+        "reason": "incomplete benchmark universe"
+    });
+    let id = fixture.result(&fixture.experiment("benchmark", "dataset"), &data);
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    assert!(
+        matches!(model.benchmark(), Some(apexes_backtest::benchmark::BenchmarkEvidence::Unavailable { reason, .. }) if reason == "final reference is stale")
+    );
+    assert!(
+        matches!(model.portfolio_benchmark(), Some(apexes_backtest::portfolio_benchmark::PortfolioBenchmarkEvidence::Unavailable { reason, .. }) if reason == "incomplete benchmark universe")
+    );
+    let mut harness = Harness::builder().build_eframe(|_cc| ReportApp::new(model, None).unwrap());
+    harness.step();
+    assert!(
+        harness
+            .query_all_by_label_contains("Benchmark evidence")
+            .next()
+            .is_some()
+    );
+}
+
+#[test]
 fn retained_report_and_comparison_render_headlessly() {
     let fixture = Fixture::new();
     let alpha = fixture.result(&fixture.experiment("alpha", "dataset"), &output());

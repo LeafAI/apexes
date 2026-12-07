@@ -922,6 +922,7 @@ dependencies = [
  "apexes-market-data",
  "apexes-message-bus",
  "apexes-oms",
+ "apexes-optimize",
  "apexes-research",
  "apexes-risk",
  "apexes-security",

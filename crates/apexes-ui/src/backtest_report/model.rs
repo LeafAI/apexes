@@ -1,3 +1,6 @@
+use apexes_backtest::{
+    benchmark::BenchmarkEvidence, portfolio_benchmark::PortfolioBenchmarkEvidence,
+};
 use apexes_core::{Side, Venue};
 use apexes_research::{Experiment, ResearchStore};
 use chrono::{DateTime, Utc};
@@ -44,8 +47,24 @@ pub struct TradeRow {
     pub fee_currency: Option<String>,
 }
 
+fn legacy_report_producer() -> String {
+    "legacy-unversioned".into()
+}
+
+fn legacy_report_schema_version() -> u32 {
+    0
+}
+
 #[derive(Deserialize)]
 struct ReportOutput {
+    #[serde(default = "legacy_report_producer")]
+    producer: String,
+    #[serde(default = "legacy_report_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    benchmark: Option<BenchmarkEvidence>,
+    #[serde(default)]
+    portfolio_benchmark: Option<PortfolioBenchmarkEvidence>,
     overall: apexes_backtest::report::SerializablePerformanceSummary,
     equity_curve: Vec<(DateTime<Utc>, Decimal)>,
     trades: Vec<TradeRow>,
@@ -114,6 +133,8 @@ pub struct ReportModel {
     returns: Vec<Decimal>,
     trades: Vec<TradeRow>,
     overall: apexes_backtest::report::SerializablePerformanceSummary,
+    benchmark: Option<BenchmarkEvidence>,
+    portfolio_benchmark: Option<PortfolioBenchmarkEvidence>,
 }
 
 impl ReportModel {
@@ -126,6 +147,12 @@ impl ReportModel {
         }
         let report: ReportOutput =
             serde_json::from_slice(receipt.output()).map_err(|_| ReportError::UnsupportedOutput)?;
+        let legacy_v1 = report.producer == "legacy-unversioned" && report.schema_version == 0;
+        let explicit_v1 = report.producer == apexes_backtest::report::REPORT_PRODUCER
+            && report.schema_version == apexes_backtest::report::REPORT_SCHEMA_VERSION;
+        if !(legacy_v1 || explicit_v1) {
+            return Err(ReportError::UnsupportedOutput);
+        }
         if report.equity_curve.is_empty()
             || report.equity_curve.len() > MAX_POINTS
             || report.trades.len() > MAX_TRADES
@@ -174,6 +201,8 @@ impl ReportModel {
             returns,
             trades: report.trades,
             overall: report.overall,
+            benchmark: report.benchmark,
+            portfolio_benchmark: report.portfolio_benchmark,
         })
     }
 
@@ -207,6 +236,14 @@ impl ReportModel {
 
     pub fn overall(&self) -> &apexes_backtest::report::SerializablePerformanceSummary {
         &self.overall
+    }
+
+    pub fn benchmark(&self) -> Option<&BenchmarkEvidence> {
+        self.benchmark.as_ref()
+    }
+
+    pub fn portfolio_benchmark(&self) -> Option<&PortfolioBenchmarkEvidence> {
+        self.portfolio_benchmark.as_ref()
     }
 
     pub fn sample_window(&self, first: usize, last: usize) -> Option<FillWindow> {
