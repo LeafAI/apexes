@@ -1,4 +1,4 @@
-use super::projection::{FillCache, PlotCache, TradeActivityProjection};
+use super::projection::{ActivityCache, FillCache, PlotCache};
 use super::{
     DrawdownEpisodes, EpisodeFilter, FillFilter, GroupFee, PLOT_POINT_LIMIT, ReportError,
     ReportModel, SampleRange,
@@ -29,7 +29,8 @@ pub struct ReportApp {
     secondary_episodes: bool,
     episode_filter: EpisodeFilter,
     episode_page: usize,
-    fill_cache: FillCache,
+    fill_cache: [FillCache; 2],
+    activity_cache: [ActivityCache; 2],
     benchmark_pages: [PortfolioPages; 2],
 }
 
@@ -69,7 +70,8 @@ impl ReportApp {
             secondary_episodes: false,
             episode_filter: EpisodeFilter::All,
             episode_page: 0,
-            fill_cache: FillCache::default(),
+            fill_cache: Default::default(),
+            activity_cache: Default::default(),
             benchmark_pages: Default::default(),
         })
     }
@@ -282,15 +284,30 @@ impl ReportApp {
                     plot.line(Line::new(name, PlotPoints::from(projection.points.clone())));
                 }
             });
-        let primary_activity = TradeActivityProjection::filtered(
-            &self.primary,
-            self.plot_range,
-            &self.symbol,
-            self.side,
-        )
-        .expect("validated primary sample range");
+        ui.label("Shared trade activity and fill filters");
+        ui.horizontal(|ui| {
+            ui.label("Symbol contains");
+            if ui.text_edit_singleline(&mut self.symbol).changed() {
+                self.reset_fill_pages();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Side");
+            let previous = self.side;
+            ui.selectable_value(&mut self.side, None, "All sides");
+            ui.selectable_value(&mut self.side, Some(Side::Buy), "Buy");
+            ui.selectable_value(&mut self.side, Some(Side::Sell), "Sell");
+            if self.side != previous {
+                self.reset_fill_pages();
+            }
+        });
+        let [primary_cache, comparison_cache] = &mut self.activity_cache;
+        let primary_activity = primary_cache
+            .get(&self.primary, self.plot_range, &self.symbol, self.side)
+            .expect("validated primary sample range");
         let comparison_activity = self.comparison.as_ref().map(|model| {
-            TradeActivityProjection::filtered(model, self.plot_range, &self.symbol, self.side)
+            comparison_cache
+                .get(model, self.plot_range, &self.symbol, self.side)
                 .expect("aligned comparison sample range")
         });
         ui.label(format!(
@@ -398,22 +415,6 @@ impl ReportApp {
         {
             self.reset_fill_pages();
         }
-        ui.horizontal(|ui| {
-            ui.label("Symbol contains");
-            if ui.text_edit_singleline(&mut self.symbol).changed() {
-                self.reset_fill_pages();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Side");
-            let previous = self.side;
-            ui.selectable_value(&mut self.side, None, "All sides");
-            ui.selectable_value(&mut self.side, Some(Side::Buy), "Buy");
-            ui.selectable_value(&mut self.side, Some(Side::Sell), "Sell");
-            if self.side != previous {
-                self.reset_fill_pages();
-            }
-        });
         if ui
             .checkbox(
                 &mut self.filter_window,
@@ -464,7 +465,7 @@ impl ReportApp {
                     .expect("bounded sample indices")
             }),
         };
-        let selection = self.fill_cache.get(report, filter);
+        let selection = self.fill_cache[usize::from(self.secondary_trades)].get(report, filter);
         let count = selection.len();
         match selection.summary() {
             Ok(summary) => {

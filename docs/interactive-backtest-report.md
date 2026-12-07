@@ -210,3 +210,67 @@ quote currencies or authorize promotion. The previously established immutable
 receipt closure remains the admission boundary. Unit tests cover full field
 projection, exact decimal display and bounded paging over 100,000 rows.
 Physical display review of a real historical report remains outstanding.
+
+### Frame-cost and capacity qualification
+
+The trade activity and density plots previously rebuilt their bounded
+projections on every rendered frame, including frames that only moved
+the sample inspector or changed a fill page. The viewer now retains one
+activity projection per immutable receipt, keyed by its exact result ID,
+inclusive sample range, symbol substring and selected side. A changed key
+rebuilds only that receipt's projection; an invalid range discards the old
+projection rather than returning stale results. No unbounded history of
+filter results is retained. Projection construction no longer allocates
+a temporary vector proportional to the number of selected fills: it
+counts only up to the bucket ceiling, then streams the filtered rows into
+the same exact bucket calculation. Equal-time and zero-fill semantics,
+inclusive windows and bounded chart point counts are unchanged.
+
+The primary and comparison exact fill selections also use separate
+single-entry caches. Switching between receipts with unchanged filter
+values no longer redoes the complete per-symbol fee attribution and
+breakdown. Changing filters invalidates the corresponding entry. Cached
+rows, native fee groups and Decimal totals remain tied to the immutable
+report identity; nothing in the retained receipts is modified. Shared
+symbol and side controls now precede the activity charts, so one edit
+affects both activity plots and the exact fill table in the same frame.
+The fill table's optional UTC window remains independent of the plot
+window.
+
+The ordinary unit suite uses independently retained receipt identities
+and checks exact-key cache reuse, all invalidation dimensions, separate
+comparison counts, empty filters, invalid ranges and exact fill/fee
+selection parity. Run the opt-in capacity test on the intended host:
+
+```sh
+cargo test --locked -p apexes-ui --test backtest_report \
+  retained_report_independent_capacity_limits -- --ignored --exact --nocapture
+```
+
+It retains and loads two aligned synthetic reports for each case:
+100,000 equity samples with 20,000 fills per result, and independently
+40,000 fills with four equity samples per result. Both cases obey the
+16 MiB per-output admission cap and the research store’s distinct 64 MiB
+encoded-artifact cap. A 100,000-fill compact payload fits the viewer byte
+limit but was refused by the upstream encoded-artifact cap on the runner;
+we do not weaken that cap or claim full retained 100,000-fill qualification. It checks exact count reconciliation and
+filtered-fill parity before measuring initial app/frame cost and twenty
+unchanged frames. Measurements include headless layout and rendering
+preparation, not physical-display presentation or GPU latency. The
+retention/load cost is reported separately; no machine-dependent
+latency threshold is used as a correctness assertion. This qualification
+uses synthetic research receipts, not a historical performance claim.
+
+2026-12-08 runner-racknerd, unoptimized test build, private temporary
+directory on the root filesystem (milliseconds, one observed run):
+
+| Per-result samples | Per-result fills | Retained output bytes | Pair retention | Pair load | App initialization + first frame | 20 warm frames |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100,000 | 20,000 | 6,060,190 | 22,967 | 20,429 | 225 | 160 |
+| 4 | 40,000 | 5,020,332 | 19,990 | 17,680 | 191 | 174 |
+
+The temporary filesystem initially ran out of space; use a dedicated
+temporary directory with sufficient storage for the encoded research
+artifacts. The measured retention and admission cost remains substantial
+and is distinct from repeated frame cost. Physical display, real
+historical receipts and the full retained fill ceiling remain unqualified.
