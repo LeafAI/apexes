@@ -32,11 +32,12 @@ pub use checkpoint_store::{
 #[path = "execution_report.rs"]
 mod execution_report;
 pub use execution_report::{
-    ExecutionJournalException, ExecutionQuantityKey, ExecutionWindow, MAX_EXECUTION_REPORT_FILLS,
-    MAX_EXECUTION_REPORT_ORDERS, MAX_EXECUTION_REPORT_RISK_REFUSALS,
-    MAX_EXECUTION_REPORT_TEXT_BYTES, PostTradeExecutionReport, PostTradeExecutionWindowReport,
-    PreTradeRiskRefusalEvidence, PreTradeRiskViolationEvidence, ReservationBreachEvidence,
-    WindowExecutionAmounts, WindowExecutionQuantity, WindowInstrumentSide,
+    ExecutionJournalException, ExecutionQuantityKey, ExecutionReportBody, ExecutionReportExport,
+    ExecutionWindow, MAX_EXECUTION_REPORT_FILLS, MAX_EXECUTION_REPORT_ORDERS,
+    MAX_EXECUTION_REPORT_RISK_REFUSALS, MAX_EXECUTION_REPORT_TEXT_BYTES, PostTradeExecutionReport,
+    PostTradeExecutionWindowReport, PreTradeRiskRefusalEvidence, PreTradeRiskViolationEvidence,
+    ReservationBreachEvidence, WindowExecutionAmounts, WindowExecutionQuantity,
+    WindowInstrumentSide, export_execution_report,
 };
 #[path = "fill_reconciliation.rs"]
 mod fill_reconciliation;

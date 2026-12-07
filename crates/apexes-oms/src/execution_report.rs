@@ -13,10 +13,13 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, types::Json};
+use sqlx::{Connection, FromRow, PgConnection, Postgres, Transaction, types::Json};
 use uuid::Uuid;
 
-use crate::{OmsError, store::OrderStore};
+use crate::{
+    OmsError,
+    store::{ConnectedDatabaseIdentity, OrderStore},
+};
 
 #[path = "execution_window.rs"]
 mod window;
@@ -777,39 +780,151 @@ impl OrderStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let database: String = sqlx::query_scalar("SELECT current_database()")
-            .fetch_one(&mut *tx)
-            .await?;
-        let schema: String = sqlx::query_scalar("SELECT current_schema()")
-            .fetch_one(&mut *tx)
-            .await?;
-        let order_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders")
-            .fetch_one(&mut *tx)
-            .await?;
-        let fill_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills")
-            .fetch_one(&mut *tx)
-            .await?;
-        let risk_refusal_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM oms_pre_trade_risk_refusals")
-                .fetch_one(&mut *tx)
-                .await?;
-        if order_count > MAX_EXECUTION_REPORT_ORDERS
-            || fill_count > MAX_EXECUTION_REPORT_FILLS
-            || risk_refusal_count > MAX_EXECUTION_REPORT_RISK_REFUSALS
-        {
-            return Err(invalid("OMS execution journal exceeds report row bounds"));
+        let snapshot = read_snapshot(&mut tx).await?;
+        tx.commit().await?;
+        Ok(snapshot)
+    }
+}
+
+/// Report-only entry point: no store initialization, migration or runtime lease.
+/// Requires a distinct read-only database principal and a preselected identity.
+pub async fn export_execution_report(
+    connection: &mut PgConnection,
+    expected: &ConnectedDatabaseIdentity,
+    window: Option<ExecutionWindow>,
+) -> Result<ExecutionReportExport, OmsError> {
+    if let Some(window) = window {
+        window.validate()?;
+    }
+    let mut tx = connection.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout = '30s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    expected.verify_connection(&mut tx).await?;
+    require_report_relations(&mut tx).await?;
+    let snapshot = read_snapshot(&mut tx).await?;
+    tx.commit().await?;
+    let full = snapshot.report()?;
+    let report = match window {
+        Some(window) => ExecutionReportBody::Window(build_window_report(
+            window,
+            full,
+            &snapshot.orders,
+            &snapshot.fills,
+        )?),
+        None => ExecutionReportBody::Complete(full),
+    };
+    Ok(ExecutionReportExport {
+        schema_version: 1,
+        database_identity_sha256: expected.sha256().to_owned(),
+        report,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ExecutionReportBody {
+    Complete(PostTradeExecutionReport),
+    Window(PostTradeExecutionWindowReport),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionReportExport {
+    pub schema_version: u32,
+    pub database_identity_sha256: String,
+    pub report: ExecutionReportBody,
+}
+
+impl ExecutionReportExport {
+    pub fn journal_sha256(&self) -> &str {
+        match &self.report {
+            ExecutionReportBody::Complete(report) => &report.journal_sha256,
+            ExecutionReportBody::Window(report) => &report.snapshot_journal_sha256,
         }
-        let text_bytes: i64 = sqlx::query_scalar(
+    }
+    pub fn reconciled(&self) -> bool {
+        match &self.report {
+            ExecutionReportBody::Complete(report) => report.reconciled,
+            ExecutionReportBody::Window(report) => report.snapshot_reconciled,
+        }
+    }
+}
+
+async fn require_report_relations(tx: &mut Transaction<'_, Postgres>) -> Result<(), OmsError> {
+    // Check effective grants (including inherited/PUBLIC and column grants),
+    // not role names. Verify exact physical table resolution before using the
+    // existing unqualified journal queries. This is not global DB attestation.
+    let principal_ok: bool = sqlx::query_scalar(
+        "SELECT current_user = session_user AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+         FROM pg_catalog.pg_roles WHERE rolname = current_user"
+    ).fetch_one(&mut **tx).await?;
+    if !principal_ok {
+        return Err(invalid("report requires restricted login principal"));
+    }
+    for table in ["orders", "fills", "oms_pre_trade_risk_refusals"] {
+        let admitted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM pg_catalog.pg_class c
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+               WHERE c.oid = pg_catalog.to_regclass($1)
+                 AND n.nspname = pg_catalog.current_schema()
+                 AND c.relkind = 'r' AND NOT c.relrowsecurity
+                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid OR i.inhrelid = c.oid)
+                 AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+                 AND NOT pg_catalog.has_table_privilege(c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                 AND NOT pg_catalog.has_any_column_privilege(c.oid, 'INSERT,UPDATE,REFERENCES')
+                 AND NOT pg_catalog.pg_has_role(c.relowner, 'MEMBER')
+                 AND NOT pg_catalog.has_schema_privilege(n.oid, 'CREATE')
+             )"
+        ).bind(table).fetch_one(&mut **tx).await?;
+        if !admitted {
+            return Err(invalid("report relation or read-only grants refused"));
+        }
+    }
+    Ok(())
+}
+
+async fn read_snapshot(tx: &mut Transaction<'_, Postgres>) -> Result<ExecutionSnapshot, OmsError> {
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&mut **tx)
+        .await?;
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&mut **tx)
+        .await?;
+    let order_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders")
+        .fetch_one(&mut **tx)
+        .await?;
+    let fill_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fills")
+        .fetch_one(&mut **tx)
+        .await?;
+    let risk_refusal_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM oms_pre_trade_risk_refusals")
+            .fetch_one(&mut **tx)
+            .await?;
+    if order_count > MAX_EXECUTION_REPORT_ORDERS
+        || fill_count > MAX_EXECUTION_REPORT_FILLS
+        || risk_refusal_count > MAX_EXECUTION_REPORT_RISK_REFUSALS
+    {
+        return Err(invalid("OMS execution journal exceeds report row bounds"));
+    }
+    let text_bytes: i64 = sqlx::query_scalar(
             "SELECT
                 COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(asset_class)+octet_length(side)+octet_length(order_type)+COALESCE(octet_length(exchange_order_id),0)+octet_length(status)+octet_length(submission_state)+COALESCE(octet_length(margin_mode),0)+COALESCE(octet_length(reserved_spend_asset),0)+COALESCE(octet_length(reserved_receipt_asset),0)+COALESCE(octet_length(reserved_discount_asset),0)) FROM orders),0)
               + COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(side)+octet_length(exchange_trade_id)+COALESCE(octet_length(fee_currency),0)) FROM fills),0)
               + COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(asset_class)+octet_length(side)+octet_length(order_type)+COALESCE(octet_length(margin_mode),0)+octet_length(violations::text)) FROM oms_pre_trade_risk_refusals),0)",
         )
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
-        check_report_bounds(order_count, fill_count, text_bytes)?;
-        let orders: Vec<OrderJournalRow> = sqlx::query_as(
-            "SELECT id, exchange_order_id, symbol, venue, asset_class, side, order_type,
+    check_report_bounds(order_count, fill_count, text_bytes)?;
+    let orders: Vec<OrderJournalRow> = sqlx::query_as(
+        "SELECT id, exchange_order_id, symbol, venue, asset_class, side, order_type,
                     quantity, price, leverage, margin_mode, reduce_only, filled_quantity, status,
                     created_at, updated_at, submission_state, reservation_breached,
                     reserved_spend_asset, reserved_receipt_asset, reserved_amount,
@@ -818,38 +933,36 @@ impl OrderStore {
                     reserved_discount_asset, reserved_discount_amount, reserved_discount_price,
                     reserved_discount_at, parent_allocation_id, ems_parent_id, ems_dispatch_id
              FROM orders ORDER BY id",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        let fills: Vec<FillJournalRow> = sqlx::query_as(
-            "SELECT id, order_id, exchange_trade_id, symbol, venue, side, price,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let fills: Vec<FillJournalRow> = sqlx::query_as(
+        "SELECT id, order_id, exchange_trade_id, symbol, venue, side, price,
                     quantity, fee, fee_currency, filled_at
              FROM fills ORDER BY order_id, venue, symbol, exchange_trade_id, id",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        let risk_refusals: Vec<RiskRefusalJournalRow> = sqlx::query_as(
-            "SELECT id, occurred_at, symbol, venue, asset_class, side, order_type,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let risk_refusals: Vec<RiskRefusalJournalRow> = sqlx::query_as(
+        "SELECT id, occurred_at, symbol, venue, asset_class, side, order_type,
                     quantity, price, stop_price, leverage, margin_mode, violations, reduce_only
              FROM oms_pre_trade_risk_refusals ORDER BY occurred_at,id",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        if orders.len() as i64 != order_count
-            || fills.len() as i64 != fill_count
-            || risk_refusals.len() as i64 != risk_refusal_count
-        {
-            return Err(invalid("OMS snapshot row counts changed"));
-        }
-        tx.commit().await?;
-        Ok(ExecutionSnapshot {
-            database,
-            schema,
-            orders,
-            fills,
-            risk_refusals,
-        })
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    if orders.len() as i64 != order_count
+        || fills.len() as i64 != fill_count
+        || risk_refusals.len() as i64 != risk_refusal_count
+    {
+        return Err(invalid("OMS snapshot row counts changed"));
     }
+    Ok(ExecutionSnapshot {
+        database,
+        schema,
+        orders,
+        fills,
+        risk_refusals,
+    })
 }
 
 #[cfg(test)]

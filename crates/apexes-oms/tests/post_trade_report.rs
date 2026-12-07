@@ -593,3 +593,197 @@ async fn oms_execution_report_reconciles_authoritative_orders_fills_and_breaches
         .await
         .unwrap();
 }
+
+/// Uses a separately provisioned restricted login, not the migration principal.
+/// The override is deliberately restricted to the disposable socket-only
+/// cluster checked by fixture_pool(); no roles are created on shared services.
+#[tokio::test]
+#[ignore = "requires private socket-only PostgreSQL qualification cluster"]
+async fn readonly_execution_export_binds_principal_snapshot_and_window() {
+    use apexes_oms::{
+        ConnectedDatabaseIdentity, ExecutionReportBody, ExecutionWindow, export_execution_report,
+    };
+    use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
+    let url = std::env::var("APEXES_POST_TRADE_TEST_POSTGRES_URL")
+        .expect("private qualification cluster required");
+    let pool = fixture_pool().await;
+    let store = OrderStore::new(&url).await.unwrap();
+    let id = Uuid::new_v4();
+    let symbol = format!("EXPORT{}USDT", &id.simple().to_string()[..8]);
+    let order = execution_order(id, &symbol, OrderStatus::Filled, dec!(2));
+    store.upsert_order(&order).await.unwrap();
+    store
+        .insert_fill(&execution_fill(&order, dec!(2)), "export-trade")
+        .await
+        .unwrap();
+    let full = store.post_trade_execution_report().await.unwrap();
+
+    sqlx::query("CREATE ROLE execution_report_reader LOGIN NOINHERIT")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("GRANT USAGE ON SCHEMA public TO execution_report_reader")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "GRANT SELECT ON orders, fills, oms_pre_trade_risk_refusals TO execution_report_reader",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let options = url
+        .parse::<PgConnectOptions>()
+        .unwrap()
+        .username("execution_report_reader");
+    let mut reader = PgConnection::connect_with(&options).await.unwrap();
+    let reader_url = url.replacen("qualification@", "execution_report_reader@", 1);
+    assert_ne!(url, reader_url);
+    let identity = OrderStore::inspect_connected_database(&reader_url)
+        .await
+        .unwrap();
+    let wrong = ConnectedDatabaseIdentity::from_sha256("0".repeat(64)).unwrap();
+
+    assert!(
+        export_execution_report(&mut reader, &wrong, None)
+            .await
+            .is_err()
+    );
+    let export = export_execution_report(&mut reader, &identity, None)
+        .await
+        .unwrap();
+    assert_eq!(export.database_identity_sha256, identity.sha256());
+    assert_eq!(export.journal_sha256(), full.journal_sha256);
+    assert_eq!(export.reconciled(), full.reconciled);
+    assert_eq!(export.report, ExecutionReportBody::Complete(full.clone()));
+    let window = ExecutionWindow::new(
+        order.created_at - chrono::Duration::seconds(1),
+        chrono::Utc::now() + chrono::Duration::seconds(1),
+    )
+    .unwrap();
+    let expected = store.post_trade_execution_window(window).await.unwrap();
+    let export = export_execution_report(&mut reader, &identity, Some(window))
+        .await
+        .unwrap();
+    assert_eq!(export.report, ExecutionReportBody::Window(expected));
+    assert_eq!(export.journal_sha256(), full.journal_sha256);
+
+    // Column grants, table grants and RLS cannot silently truncate or mutate evidence.
+    sqlx::query("GRANT UPDATE (quantity) ON orders TO execution_report_reader")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        export_execution_report(&mut reader, &identity, None)
+            .await
+            .is_err()
+    );
+    sqlx::query("REVOKE UPDATE (quantity) ON orders FROM execution_report_reader")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE orders ENABLE ROW LEVEL SECURITY")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        export_execution_report(&mut reader, &identity, None)
+            .await
+            .is_err()
+    );
+    sqlx::query("ALTER TABLE orders DISABLE ROW LEVEL SECURITY")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("REVOKE SELECT ON fills FROM execution_report_reader")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        export_execution_report(&mut reader, &identity, None)
+            .await
+            .is_err()
+    );
+    sqlx::query("GRANT SELECT ON fills TO execution_report_reader")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut owner = PgConnection::connect(&url).await.unwrap();
+    let owner_identity = OrderStore::inspect_connected_database(&url).await.unwrap();
+    assert!(
+        export_execution_report(&mut owner, &owner_identity, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        export_execution_report(&mut reader, &identity, None)
+            .await
+            .unwrap()
+            .report,
+        ExecutionReportBody::Complete(full.clone())
+    );
+    assert_eq!(store.post_trade_execution_report().await.unwrap(), full);
+
+    // Exercise the real executable, exact digest refusal, and exit status.
+    let path =
+        std::env::temp_dir().join(format!("apexes-report-selection-{}.json", Uuid::new_v4()));
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Remove(path.clone());
+    let mut selection = serde_json::json!({
+        "schema_version": 1,
+        "database_identity_sha256": identity.sha256(),
+        "window": window,
+        "expected_journal_sha256": full.journal_sha256,
+    });
+    let run = |value: &serde_json::Value| {
+        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_export-execution-report"))
+            .arg(&path)
+            .env("APEXES_EXECUTION_REPORT_POSTGRES_URL", &reader_url)
+            .output()
+            .unwrap()
+    };
+    let output = run(&selection);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let decoded: apexes_oms::ExecutionReportExport =
+        serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        decoded,
+        export_execution_report(&mut reader, &identity, Some(window))
+            .await
+            .unwrap()
+    );
+    selection["expected_journal_sha256"] = serde_json::json!("f".repeat(64));
+    let output = run(&selection);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    selection
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_journal_sha256");
+    sqlx::query("UPDATE orders SET reservation_breached=true WHERE id=$1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let output = run(&selection);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let decoded: apexes_oms::ExecutionReportExport =
+        serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!decoded.reconciled());
+}
