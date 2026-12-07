@@ -1584,3 +1584,128 @@ fn strict_spot_owner_matches_legacy_engine_encoding_and_binds_network() {
         other.owner_fingerprint(&strategy, &instruments).unwrap()
     );
 }
+
+#[tokio::test]
+async fn spot_fee_schedule_uses_worst_side_and_discounts_standard_fees_only() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/account/commission"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "symbol": "BTCUSDT",
+            "standardCommission": {
+                "maker": "0.001", "taker": "0.002",
+                "buyer": "0.0001", "seller": "0.0003"
+            },
+            "specialCommission": {
+                "maker": "0.0005", "taker": "0.0002",
+                "buyer": "0.00005", "seller": "0.0001"
+            },
+            "taxCommission": {
+                "maker": "0.0001", "taker": "0.0003",
+                "buyer": "0.00001", "seller": "0.00002"
+            },
+            "discount": {
+                "enabledForAccount": true, "enabledForSymbol": true,
+                "discountAsset": "BNB", "discount": "0.25"
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let gateway = gateway_against(&server).await;
+    let schedule = gateway.spot_fee_schedule(&spot_instrument()).await.unwrap();
+
+    // The sell-side components are more expensive for both liquidity roles.
+    // The discount multiplier applies only to standard commission; special
+    // and tax components remain fully reserved in the discount asset.
+    assert_eq!(schedule.maker_rate, dec!(0.00202));
+    assert_eq!(schedule.taker_rate, dec!(0.00292));
+    assert_eq!(schedule.discounted_maker_rate, dec!(0.001045));
+    assert_eq!(schedule.discounted_taker_rate, dec!(0.001195));
+    assert_eq!(schedule.discount_asset.as_deref(), Some("BNB"));
+    assert!(schedule.valid());
+}
+
+#[tokio::test]
+async fn spot_fee_schedule_fails_closed_on_malformed_enabled_discount_evidence() {
+    let base = serde_json::json!({
+        "symbol": "BTCUSDT",
+        "standardCommission": {
+            "maker": "0.001", "taker": "0.0012",
+            "buyer": "0.0001", "seller": "0.0002"
+        },
+        "specialCommission": {
+            "maker": "0.0001", "taker": "0.0001",
+            "buyer": "0.00001", "seller": "0.00002"
+        },
+        "taxCommission": {
+            "maker": "0.0001", "taker": "0.0001",
+            "buyer": "0.00001", "seller": "0.00002"
+        },
+        "discount": {
+            "enabledForAccount": true, "enabledForSymbol": true,
+            "discountAsset": "BNB", "discount": "0.25"
+        }
+    });
+    let mut cases = Vec::new();
+
+    let mut missing_asset = base.clone();
+    missing_asset["discount"]
+        .as_object_mut()
+        .unwrap()
+        .remove("discountAsset");
+    cases.push(("missing enabled asset", missing_asset));
+
+    let mut lowercase_asset = base.clone();
+    lowercase_asset["discount"]["discountAsset"] = serde_json::json!("bnb");
+    cases.push(("lowercase enabled asset", lowercase_asset));
+
+    let mut punctuated_asset = base.clone();
+    punctuated_asset["discount"]["discountAsset"] = serde_json::json!("BNB-USD");
+    cases.push(("punctuated enabled asset", punctuated_asset));
+
+    let mut excessive_discount = base.clone();
+    excessive_discount["discount"]["discount"] = serde_json::json!("1.0001");
+    cases.push(("discount above one", excessive_discount));
+
+    let mut negative_discount = base.clone();
+    negative_discount["discount"]["discount"] = serde_json::json!("-0.01");
+    cases.push(("negative discount", negative_discount));
+
+    let mut excessive_combined_rate = base.clone();
+    excessive_combined_rate["standardCommission"]["maker"] = serde_json::json!("0.999");
+    excessive_combined_rate["standardCommission"]["buyer"] = serde_json::json!("0.001");
+    cases.push(("combined maker rate reaches one", excessive_combined_rate));
+
+    let mut missing_side_component = base.clone();
+    missing_side_component["taxCommission"]
+        .as_object_mut()
+        .unwrap()
+        .remove("seller");
+    cases.push(("missing sell-side tax component", missing_side_component));
+
+    let mut wrong_symbol = base.clone();
+    wrong_symbol["symbol"] = serde_json::json!("ETHUSDT");
+    cases.push(("wrong symbol", wrong_symbol));
+
+    for (label, body) in cases {
+        let server = MockServer::start().await;
+        mount_clock(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/account/commission"))
+            .and(query_param("symbol", "BTCUSDT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let gateway = gateway_against(&server).await;
+        assert!(
+            gateway.spot_fee_schedule(&spot_instrument()).await.is_err(),
+            "malformed commission evidence must be refused: {label}"
+        );
+    }
+}

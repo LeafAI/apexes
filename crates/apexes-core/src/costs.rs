@@ -89,5 +89,26 @@ mod tests {
         let mut invalid = schedule();
         invalid.discount_asset = None;
         assert!(!invalid.valid());
+
+        let mut invalid = schedule();
+        invalid.discount_asset = Some("bnb".into());
+        assert!(!invalid.valid());
+
+        let mut invalid = schedule();
+        invalid.discount_asset = Some("BNB-USD".into());
+        assert!(!invalid.valid());
+
+        let mut invalid = schedule();
+        invalid.discount_asset = Some(String::new());
+        assert!(!invalid.valid());
+
+        let mut invalid = schedule();
+        invalid.discounted_maker_rate = Decimal::ZERO;
+        invalid.discount_asset = None;
+        assert!(!invalid.valid());
+
+        let mut invalid = schedule();
+        invalid.discounted_maker_rate = Decimal::ONE;
+        assert!(!invalid.valid());
     }
 }
