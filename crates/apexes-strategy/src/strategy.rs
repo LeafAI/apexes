@@ -273,6 +273,9 @@ pub struct StrategyContext<'a> {
     pub market: Option<crate::InstrumentContext<'a>>,
     /// Validated simulated remaining depth or event-bound live top-of-book quote.
     pub book: Option<crate::BookObservation>,
+    /// Bounded, synchronized live L2 depth. This is separate from top-of-book
+    /// and unavailable when the upstream source cannot prove continuity.
+    pub depth_book: Option<crate::DepthBookObservation>,
     /// Frozen simulated or fresh authenticated live fee evidence for the event instrument.
     pub costs: Option<crate::CostObservation>,
     /// Tracked local Spot reservations; absent when unsupported. Missing asset entries are unknown.
@@ -558,6 +561,7 @@ mod tests {
             capital: None,
             costs: None,
             book: None,
+            depth_book: None,
             market: None,
             positions: &positions,
             balances: &balances,
@@ -608,6 +612,7 @@ mod tests {
             capital: None,
             costs: None,
             book: None,
+            depth_book: None,
             market: None,
             positions: &positions,
             balances: &balances,

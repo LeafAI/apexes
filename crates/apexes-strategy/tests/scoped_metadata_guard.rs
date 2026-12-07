@@ -113,6 +113,7 @@ fn invoke(
         capital: None,
         costs: None,
         book: None,
+        depth_book: None,
         market,
         positions: &HashMap::new(),
         balances: &HashMap::new(),

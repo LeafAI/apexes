@@ -522,6 +522,7 @@ fn settled_decision<S: Strategy>(
         now: at,
         market: Some(market),
         book: None,
+        depth_book: None,
         costs: None,
         capital: None,
         health: None,

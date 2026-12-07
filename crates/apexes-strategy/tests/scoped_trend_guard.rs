@@ -191,6 +191,7 @@ fn evaluate(
         capital: None,
         costs,
         book: None,
+        depth_book: None,
         market,
         positions: &account.positions,
         balances: &HashMap::new(),

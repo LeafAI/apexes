@@ -306,6 +306,101 @@ fn crossing_value(crossing: crate::ModeledCrossingContext) -> DriftValue {
     ])
 }
 
+fn depth_book_value(book: &crate::DepthBookObservation) -> DriftValue {
+    let snapshot = book.clone();
+    let estimate_slippage: drift_script::NativeFn = Arc::new(move |args| {
+        let snapshot = snapshot.clone();
+        Box::pin(async move {
+            let [DriftValue::String(side), DriftValue::Number(quantity)] = args.as_slice() else {
+                return DriftValue::Undefined;
+            };
+            let side = match side.as_str() {
+                "buy" => apexes_core::Side::Buy,
+                "sell" => apexes_core::Side::Sell,
+                _ => return DriftValue::Undefined,
+            };
+            Decimal::try_from(*quantity)
+                .ok()
+                .and_then(|quantity| snapshot.estimate_walk_slippage_bps(side, quantity))
+                .map_or(DriftValue::Null, number)
+        })
+    });
+    let quote_snapshot = book.clone();
+    let estimate_quote_notional: drift_script::NativeFn = Arc::new(move |args| {
+        let snapshot = quote_snapshot.clone();
+        Box::pin(async move {
+            let [DriftValue::String(side), DriftValue::Number(quantity)] = args.as_slice() else {
+                return DriftValue::Undefined;
+            };
+            let side = match side.as_str() {
+                "buy" => apexes_core::Side::Buy,
+                "sell" => apexes_core::Side::Sell,
+                _ => return DriftValue::Undefined,
+            };
+            Decimal::try_from(*quantity)
+                .ok()
+                .and_then(|quantity| snapshot.estimate_walk_quote_notional(side, quantity))
+                .map_or(DriftValue::Null, number)
+        })
+    });
+    object([
+        ("symbol", string(&book.symbol)),
+        ("venue", string(super::convert::venue_to_str(book.venue))),
+        (
+            "source",
+            string(match book.source {
+                crate::DepthBookSource::BinanceBarterSynchronizedL2 => {
+                    "binance_barter_synchronized_l2"
+                }
+                crate::DepthBookSource::BinanceNativeRangeL2 => "binance_native_range_l2",
+            }),
+        ),
+        (
+            "integrity",
+            string(match book.integrity {
+                crate::DepthBookIntegrity::SnapshotOnly => "snapshot_only",
+                crate::DepthBookIntegrity::Contiguous => "contiguous",
+                crate::DepthBookIntegrity::VerifiedRanges => "verified_ranges",
+            }),
+        ),
+        ("observed_at", string(&book.observed_at.to_rfc3339())),
+        ("decision_at", string(&book.decision_at.to_rfc3339())),
+        ("age_ms", DriftValue::Number(book.age_ms() as f64)),
+        ("max_age_ms", DriftValue::Number(f64::from(book.max_age_ms))),
+        ("sequence", string(&book.sequence.to_string())),
+        (
+            "best_bid",
+            book.bids
+                .first()
+                .copied()
+                .map_or(DriftValue::Null, level_value),
+        ),
+        (
+            "best_ask",
+            book.asks
+                .first()
+                .copied()
+                .map_or(DriftValue::Null, level_value),
+        ),
+        (
+            "bids",
+            DriftValue::Array(book.bids.iter().copied().map(level_value).collect()),
+        ),
+        (
+            "asks",
+            DriftValue::Array(book.asks.iter().copied().map(level_value).collect()),
+        ),
+        (
+            "estimate_walk_slippage_bps",
+            DriftValue::NativeFunction(estimate_slippage),
+        ),
+        (
+            "estimate_walk_quote_notional",
+            DriftValue::NativeFunction(estimate_quote_notional),
+        ),
+    ])
+}
+
 fn cost_value(costs: &crate::CostObservation) -> DriftValue {
     let snapshot = costs.clone();
     let estimate: drift_script::NativeFn = Arc::new(move |args| {
@@ -547,6 +642,14 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
             .as_ref()
             .filter(|book| market.is_some() && book.matches_at(event, context.now));
         fields.insert("book".into(), book.map_or(DriftValue::Null, book_value));
+        let depth_book = context
+            .depth_book
+            .as_ref()
+            .filter(|book| market.is_some() && book.matches_at(event, context.now));
+        fields.insert(
+            "depth_book".into(),
+            depth_book.map_or(DriftValue::Null, depth_book_value),
+        );
         let costs = context
             .costs
             .as_ref()
@@ -570,7 +673,10 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::BookSource;
+    use crate::{
+        BookSource, DepthBookIntegrity, DepthBookObservation, DepthBookSource, InstrumentContext,
+        StrategyContext,
+    };
     use apexes_core::{PriceLevel, Venue};
     use chrono::{TimeDelta, Utc};
     use rust_decimal_macros::dec;
@@ -631,6 +737,168 @@ mod tests {
         assert!(matches!(
             fields.get("funding_rate_bps"),
             Some(DriftValue::Null)
+        ));
+    }
+
+    #[test]
+    fn attach_exposes_depth_only_for_matching_event_and_callback_time() {
+        use std::collections::HashMap;
+
+        let at = Utc::now();
+        let now = at + TimeDelta::milliseconds(10);
+        let instrument = apexes_core::Instrument::new(
+            "BTCUSDT",
+            apexes_core::MarketType::Crypto,
+            Venue::Binance,
+            apexes_core::AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let rules = HashMap::new();
+        let event = apexes_core::MarketEvent::Tick(apexes_core::Tick {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bid_price: dec!(100),
+            bid_size: dec!(1),
+            ask_price: dec!(101),
+            ask_size: dec!(1),
+            timestamp: now,
+        });
+        let market =
+            InstrumentContext::for_event(&event, std::slice::from_ref(&instrument), &rules)
+                .expect("unique event instrument");
+        let positions = HashMap::new();
+        let balances = HashMap::new();
+        let open_orders = HashMap::new();
+        let open_parent_orders = HashMap::new();
+        let margin_status = HashMap::new();
+        let depth_book = DepthBookObservation {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            observed_at: at,
+            decision_at: now,
+            max_age_ms: crate::depth_book_context::LIVE_DEPTH_MAX_AGE_MS,
+            sequence: 12,
+            integrity: DepthBookIntegrity::VerifiedRanges,
+            source: DepthBookSource::BinanceNativeRangeL2,
+            bids: vec![PriceLevel {
+                price: dec!(100),
+                quantity: dec!(2),
+            }],
+            asks: vec![PriceLevel {
+                price: dec!(101),
+                quantity: dec!(2),
+            }],
+        };
+        let context = StrategyContext {
+            positions: &positions,
+            balances: &balances,
+            open_orders: &open_orders,
+            open_parent_orders: &open_parent_orders,
+            margin_status: &margin_status,
+            now,
+            market: Some(market),
+            book: None,
+            depth_book: Some(depth_book),
+            costs: None,
+            capital: None,
+            health: None,
+        };
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &event, &context);
+        let DriftValue::Object(fields) = value else {
+            panic!("context object")
+        };
+        assert!(matches!(
+            fields.get("depth_book"),
+            Some(DriftValue::Object(_))
+        ));
+
+        let stale_context = StrategyContext {
+            depth_book: Some(DepthBookObservation {
+                decision_at: now - TimeDelta::milliseconds(1),
+                ..context.depth_book.unwrap()
+            }),
+            ..context
+        };
+        let mut stale_value = DriftValue::Object(HashMap::new());
+        attach(&mut stale_value, &event, &stale_context);
+        let DriftValue::Object(stale_fields) = stale_value else {
+            panic!("context object")
+        };
+        assert!(matches!(
+            stale_fields.get("depth_book"),
+            Some(DriftValue::Null)
+        ));
+    }
+
+    #[test]
+    fn depth_book_value_exposes_verified_source_levels_and_walk_estimators() {
+        let at = Utc::now();
+        let book = DepthBookObservation {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            observed_at: at,
+            decision_at: at + TimeDelta::milliseconds(10),
+            max_age_ms: crate::depth_book_context::LIVE_DEPTH_MAX_AGE_MS,
+            sequence: 12,
+            integrity: DepthBookIntegrity::VerifiedRanges,
+            source: DepthBookSource::BinanceNativeRangeL2,
+            bids: vec![
+                PriceLevel {
+                    price: dec!(100),
+                    quantity: dec!(2),
+                },
+                PriceLevel {
+                    price: dec!(99),
+                    quantity: dec!(3),
+                },
+            ],
+            asks: vec![
+                PriceLevel {
+                    price: dec!(101),
+                    quantity: dec!(2),
+                },
+                PriceLevel {
+                    price: dec!(102),
+                    quantity: dec!(3),
+                },
+            ],
+        };
+        let DriftValue::Object(fields) = depth_book_value(&book) else {
+            panic!("depth book context must be an object");
+        };
+        assert!(matches!(
+            fields.get("source"),
+            Some(DriftValue::String(source)) if source.as_str() == "binance_native_range_l2"
+        ));
+        assert!(matches!(
+            fields.get("integrity"),
+            Some(DriftValue::String(integrity)) if integrity.as_str() == "verified_ranges"
+        ));
+        assert!(matches!(
+            fields.get("sequence"),
+            Some(DriftValue::String(sequence)) if sequence.as_str() == "12"
+        ));
+        assert!(matches!(
+            fields.get("bids"),
+            Some(DriftValue::Array(levels)) if levels.len() == 2
+        ));
+        assert!(matches!(
+            fields.get("asks"),
+            Some(DriftValue::Array(levels)) if levels.len() == 2
+        ));
+        assert!(matches!(
+            fields.get("estimate_walk_slippage_bps"),
+            Some(DriftValue::NativeFunction(_))
+        ));
+        assert!(matches!(
+            fields.get("estimate_walk_quote_notional"),
+            Some(DriftValue::NativeFunction(_))
         ));
     }
 
