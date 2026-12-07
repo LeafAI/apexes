@@ -127,6 +127,46 @@ impl JetStreamConsumer {
         result
     }
 
+    /// Scan the exact selected subject from stream sequence one twice.
+    /// This is a bounded comparison of retained data, not historical
+    /// completeness or an ACK proof. Caller holds the local journal lock.
+    #[cfg(unix)]
+    pub(crate) async fn read_retained_prefix(
+        &mut self,
+        payloads: &[String],
+    ) -> Result<(AckProgress, Vec<RetainedPrefixRow>), String> {
+        if !(1..=1024).contains(&payloads.len()) {
+            return Err("invalid retained prefix count".into());
+        }
+        let guard = self
+            .guard
+            .as_ref()
+            .ok_or("pinned policy required for retained prefix audit")?;
+        if guard.selected_sha256.is_none() {
+            return Err("pinned policy required for retained prefix audit".into());
+        }
+        let result = tokio::time::timeout(self.timeout, async {
+            let before = AckProgress::from_info(&guard.checked_info().await?)?;
+            let first = guard.scan_prefix(payloads).await?;
+            let between = AckProgress::from_info(&guard.checked_info().await?)?;
+            if before != between {
+                return Err("JetStream progress changed during retained prefix audit".into());
+            }
+            let repeat = guard.scan_prefix(payloads).await?;
+            let after = AckProgress::from_info(&guard.checked_info().await?)?;
+            if before != after || first != repeat {
+                return Err("JetStream progress or retained prefix mapping changed".into());
+            }
+            Ok((after, repeat))
+        })
+        .await
+        .unwrap_or_else(|_| Err("JetStream retained prefix audit deadline elapsed".into()));
+        if result.is_err() {
+            guard.refused.store(true, Ordering::Release);
+        }
+        result
+    }
+
     async fn bind_inner(
         client: async_nats::Client,
         scope: DurableScope,
@@ -428,6 +468,15 @@ pub(crate) struct AckFloorReadback {
     pub(crate) retained: Option<RetainedFloor>,
 }
 
+/// Exact producer-to-stream mapping for one observed retained payload.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RetainedPrefixRow {
+    pub producer_sequence: u64,
+    pub stream_sequence: u64,
+    pub payload_sha256: String,
+}
+
 impl PolicyGuard {
     async fn check(&self) -> Result<(), String> {
         self.checked_info().await.map(|_| ())
@@ -471,6 +520,62 @@ impl PolicyGuard {
         let info = checked?;
         self.refused.store(false, Ordering::Release);
         Ok(info)
+    }
+
+    #[cfg(unix)]
+    async fn scan_prefix(&self, payloads: &[String]) -> Result<Vec<RetainedPrefixRow>, String> {
+        let stream = self
+            .context
+            .get_stream(self.scope.stream())
+            .await
+            .map_err(|_| "JetStream retained prefix stream lookup failed".to_owned())?;
+        jetstream_policy::validate_stream(&stream.cached_info().config, &self.scope)?;
+        if stream.cached_info().created.unix_timestamp_nanos() != self.expected.stream_created_ns
+            || stream.cached_info().config != self.expected.stream_config
+        {
+            return Err("JetStream retained prefix stream identity/policy changed".into());
+        }
+        let subject = self.scope.subject();
+        let mut rows = Vec::with_capacity(payloads.len());
+        let mut next = 1;
+        for (index, local) in payloads.iter().enumerate() {
+            let raw = stream
+                .raw_message_builder()
+                .sequence(next)
+                .next_by_subject(subject.clone())
+                .send()
+                .await
+                .map_err(|_| "selected retained prefix message unavailable".to_owned())?;
+            if raw.sequence < next
+                || raw.subject.as_str() != subject
+                || single_header(&raw.headers, header::NATS_EXPECTED_STREAM)? != self.scope.stream()
+            {
+                return Err("retained prefix stream or subject identity differs".into());
+            }
+            let (producer, _) = self
+                .scope
+                .decode(
+                    raw.subject.as_str(),
+                    single_header(&raw.headers, header::NATS_MESSAGE_ID)?,
+                    &raw.payload,
+                )
+                .map_err(|_| {
+                    "retained prefix producer identity or canonical bytes differ".to_owned()
+                })?;
+            if producer != index as u64 + 1 || raw.payload.as_ref() != local.as_bytes() {
+                return Err("retained prefix producer sequence or exact local bytes differ".into());
+            }
+            rows.push(RetainedPrefixRow {
+                producer_sequence: producer,
+                stream_sequence: raw.sequence,
+                payload_sha256: format!("{:x}", Sha256::digest(&raw.payload)),
+            });
+            next = raw
+                .sequence
+                .checked_add(1)
+                .ok_or("retained stream sequence exhausted")?;
+        }
+        Ok(rows)
     }
 
     #[cfg(unix)]

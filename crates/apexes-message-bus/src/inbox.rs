@@ -4,7 +4,8 @@ use crate::journal_files::{self, JournalLock, SnapshotStamp};
 use crate::{
     durable::DurableScope,
     jetstream_consumer::{
-        AckFailure, AckProgress, Delivery, JetStreamConsumer, validate_policy_sha256,
+        AckFailure, AckProgress, Delivery, JetStreamConsumer, RetainedPrefixRow,
+        validate_policy_sha256,
     },
 };
 use apexes_core::MarketEvent;
@@ -64,6 +65,18 @@ pub struct AckFloorObservation {
     pub floor_within_independent_checkpoint: bool,
 }
 
+/// Exact retained prefix evidence, independently selected on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RetainedPrefixObservation {
+    pub policy_sha256: String,
+    pub checkpoint: PrefixCheckpoint,
+    pub committed_high_water: u64,
+    pub staging_present: bool,
+    pub progress: AckProgress,
+    pub rows: Vec<RetainedPrefixRow>,
+    pub ack_floor_mapped_producer_sequence: Option<u64>,
+}
+
 /// Holds the existing cooperating local journal lock during the audit,
 /// without exposing mutation or staging cleanup methods.
 pub struct AckFloorAudit {
@@ -89,6 +102,47 @@ impl AckFloorAudit {
         Ok(Self {
             inbox,
             checkpoint: checkpoint.clone(),
+        })
+    }
+
+    /// Consume a read-only audit and pinned consumer. Scan only the
+    /// independently selected prefix, never the unselected local suffix.
+    pub async fn observe_retained_prefix(
+        self,
+        mut consumer: JetStreamConsumer,
+    ) -> Result<RetainedPrefixObservation, String> {
+        let mut inbox = self.inbox;
+        inbox.verify_consumer(&consumer)?;
+        inbox.verify_continuity()?;
+        let stage = staging_present(&inbox.directory)?;
+        let high_water = inbox.high_water()?;
+        let (progress, rows) = consumer
+            .read_retained_prefix(&inbox.state.payloads[..usize::from(self.checkpoint.count)])
+            .await?;
+        if stage != staging_present(&inbox.directory)? {
+            return Err("inbox staging presence changed during retained prefix audit".into());
+        }
+        if inbox.prefix_checkpoint(self.checkpoint.count)? != self.checkpoint {
+            return Err("independently selected inbox checkpoint differs".into());
+        }
+        // No mapping is asserted for zero or a floor outside the exact
+        // observed rows; stream and producer sequences are not equivalent.
+        let mapped = rows
+            .iter()
+            .find(|row| row.stream_sequence == progress.ack_floor_stream_sequence)
+            .map(|row| row.producer_sequence);
+        Ok(RetainedPrefixObservation {
+            policy_sha256: inbox
+                .state
+                .policy_sha256
+                .clone()
+                .ok_or("pinned inbox policy required")?,
+            checkpoint: self.checkpoint,
+            committed_high_water: high_water,
+            staging_present: stage,
+            progress,
+            rows,
+            ack_floor_mapped_producer_sequence: mapped,
         })
     }
 

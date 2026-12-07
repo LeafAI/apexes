@@ -1147,6 +1147,7 @@ mod ack_floor_audit {
         durable::DurablePublisher,
         inbox::{AckFloorAudit, ConsumerInbox, PrefixCheckpoint},
     };
+    use sha2::Digest;
 
     async fn fixture(
         client: &async_nats::Client,
@@ -1513,6 +1514,278 @@ mod ack_floor_audit {
                     .is_err()
             );
             assert_eq!(floor(&stream).await, 0);
+            unchanged(root.path(), &raw);
+        })
+        .await
+        .unwrap();
+    }
+    async fn prefix_fixture(
+        client: &async_nats::Client,
+        name: &str,
+        count: u64,
+        acknowledge: bool,
+    ) -> (
+        DurableScope,
+        async_nats::jetstream::stream::Stream,
+        String,
+        tempfile::TempDir,
+        PrefixCheckpoint,
+    ) {
+        let (scope, stream, pin) = fixture(client, name).await;
+        let root = tempfile::tempdir().unwrap();
+        let mut inbox =
+            ConsumerInbox::create_pinned(root.path(), scope.clone(), "worker".into(), &pin)
+                .unwrap();
+        let mut consumer = pinned_bind(client, &scope, &pin).await.unwrap();
+        for seq in 1..=count {
+            publish_guarded_fixture(client, &scope, seq).await;
+            let delivery = consumer.next().await.unwrap().unwrap();
+            if acknowledge || seq < count {
+                inbox.commit_and_ack(delivery).await.unwrap();
+            } else {
+                inbox.commit(&delivery).unwrap();
+            }
+        }
+        let checkpoint = inbox.prefix_checkpoint(count as u16).unwrap();
+        drop(inbox);
+        drop(consumer);
+        (scope, stream, pin, root, checkpoint)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn retained_prefix_twice_correlates_every_selected_row_and_preserves_stage() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let (scope, stream, pin, root, checkpoint) =
+                prefix_fixture(&client, "PREFIX_ALL", 3, true).await;
+            let raw = stage(root.path());
+            let audit = selected(root.path(), &scope, &pin, &checkpoint);
+            let result = audit
+                .observe_retained_prefix(pinned_bind(&client, &scope, &pin).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(result.checkpoint, checkpoint);
+            assert_eq!(result.committed_high_water, 3);
+            assert_eq!(result.rows.len(), 3);
+            for (index, row) in result.rows.iter().enumerate() {
+                let sequence = index as u64 + 1;
+                assert_eq!(row.producer_sequence, sequence);
+                assert_eq!(row.stream_sequence, sequence);
+                assert_eq!(
+                    row.payload_sha256,
+                    format!(
+                        "{:x}",
+                        sha2::Sha256::digest(
+                            scope
+                                .prepare(sequence, trade(&format!("event-{sequence}")))
+                                .unwrap()
+                                .payload()
+                        )
+                    )
+                );
+            }
+            assert_eq!(result.ack_floor_mapped_producer_sequence, Some(3));
+            assert!(result.staging_present);
+            assert_eq!(floor(&stream).await, 3);
+            unchanged(root.path(), &raw);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn retained_prefix_refuses_deleted_first_or_middle_even_if_floor_matches() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            for deleted in [1, 2] {
+                let (scope, stream, pin, root, checkpoint) =
+                    prefix_fixture(&client, &format!("PREFIX_MISSING_{deleted}"), 3, true).await;
+                assert!(stream.delete_message(deleted).await.unwrap());
+                let raw = stage(root.path());
+                let error = selected(root.path(), &scope, &pin, &checkpoint)
+                    .observe_retained_prefix(pinned_bind(&client, &scope, &pin).await.unwrap())
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.contains("retained prefix producer sequence or exact local bytes differ"),
+                    "{error}"
+                );
+                assert_eq!(floor(&stream).await, 3);
+                unchanged(root.path(), &raw);
+                async_nats::jetstream::new(client.clone())
+                    .delete_stream(scope.stream())
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn retained_prefix_refuses_deleted_final_row() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let (scope, stream, pin, root, checkpoint) =
+                prefix_fixture(&client, "PREFIX_END", 2, true).await;
+            assert!(stream.delete_message(2).await.unwrap());
+            let raw = stage(root.path());
+            let error = selected(root.path(), &scope, &pin, &checkpoint)
+                .observe_retained_prefix(pinned_bind(&client, &scope, &pin).await.unwrap())
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("retained prefix message unavailable"),
+                "{error}"
+            );
+            assert_eq!(floor(&stream).await, 2);
+            unchanged(root.path(), &raw);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn retained_prefix_refuses_conflicting_earlier_payload_with_matching_floor() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let (scope, stream, pin, root, _) =
+                prefix_fixture(&client, "PREFIX_CONFLICT", 3, true).await;
+            let path = root.path().join("consumer.json");
+            let original = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(original.matches("event-1").count(), 1);
+            std::fs::write(&path, original.replace("event-1", "different-first")).unwrap();
+            let mut inbox =
+                ConsumerInbox::open_pinned(root.path(), scope.clone(), "worker".into(), &pin)
+                    .unwrap();
+            let checkpoint = inbox.prefix_checkpoint(3).unwrap();
+            drop(inbox);
+            let raw = stage(root.path());
+            let error = selected(root.path(), &scope, &pin, &checkpoint)
+                .observe_retained_prefix(pinned_bind(&client, &scope, &pin).await.unwrap())
+                .await
+                .unwrap_err();
+            assert!(error.contains("exact local bytes differ"), "{error}");
+            assert_eq!(floor(&stream).await, 3);
+            unchanged(root.path(), &raw);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn retained_prefix_does_not_claim_ack_for_unacked_event_or_unselected_suffix() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let (scope, stream, pin, root, checkpoint) =
+                prefix_fixture(&client, "PREFIX_UNACKED", 3, false).await;
+            let mut inbox =
+                ConsumerInbox::open_pinned(root.path(), scope.clone(), "worker".into(), &pin)
+                    .unwrap();
+            let first = inbox.prefix_checkpoint(1).unwrap();
+            drop(inbox);
+            let raw = stage(root.path());
+            let complete = selected(root.path(), &scope, &pin, &checkpoint)
+                .observe_retained_prefix(pinned_bind(&client, &scope, &pin).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(complete.rows.len(), 3);
+            assert_eq!(complete.ack_floor_mapped_producer_sequence, Some(2));
+            assert_eq!(complete.progress.num_ack_pending, 1);
+            let limited = selected(root.path(), &scope, &pin, &first)
+                .observe_retained_prefix(pinned_bind(&client, &scope, &pin).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(limited.rows.len(), 1);
+            assert_eq!(limited.committed_high_water, 3);
+            assert_eq!(limited.ack_floor_mapped_producer_sequence, None);
+            assert_eq!(floor(&stream).await, 2);
+            unchanged(root.path(), &raw);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn retained_prefix_maps_interleaved_subjects_without_conflating_sequences() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let chosen = scope("PREFIX_MULTI", "guarded");
+            let other = scope("PREFIX_MULTI", "other");
+            let stream = async_nats::jetstream::new(client.clone())
+                .create_stream(stream_config(
+                    chosen.stream(),
+                    vec![chosen.subject(), other.subject()],
+                ))
+                .await
+                .unwrap();
+            stream
+                .create_consumer(consumer_config(&chosen, "worker"))
+                .await
+                .unwrap();
+            let observer = JetStreamConsumer::bind_guarded(
+                client.clone(),
+                chosen.clone(),
+                "worker".into(),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            let pin = observer.observe_policy_sha256().await.unwrap();
+            drop(observer);
+            let publisher =
+                JetStreamPublisher::new(client.clone(), Duration::from_secs(3)).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let mut inbox =
+                ConsumerInbox::create_pinned(root.path(), chosen.clone(), "worker".into(), &pin)
+                    .unwrap();
+            let mut consumer = pinned_bind(&client, &chosen, &pin).await.unwrap();
+            for seq in 1..=3 {
+                publisher
+                    .publish(&other.prepare(seq, trade(&format!("other-{seq}"))).unwrap())
+                    .await
+                    .unwrap();
+                publisher
+                    .publish(&chosen.prepare(seq, trade(&format!("event-{seq}"))).unwrap())
+                    .await
+                    .unwrap();
+                inbox
+                    .commit_and_ack(consumer.next().await.unwrap().unwrap())
+                    .await
+                    .unwrap();
+            }
+            let checkpoint = inbox.prefix_checkpoint(3).unwrap();
+            drop(inbox);
+            drop(consumer);
+            let raw = stage(root.path());
+            let result = selected(root.path(), &chosen, &pin, &checkpoint)
+                .observe_retained_prefix(pinned_bind(&client, &chosen, &pin).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                result
+                    .rows
+                    .iter()
+                    .map(|row| row.stream_sequence)
+                    .collect::<Vec<_>>(),
+                vec![2, 4, 6]
+            );
+            assert_eq!(
+                result
+                    .rows
+                    .iter()
+                    .map(|row| row.producer_sequence)
+                    .collect::<Vec<_>>(),
+                vec![1, 2, 3]
+            );
+            assert_eq!(result.ack_floor_mapped_producer_sequence, Some(3));
+            assert_eq!(floor(&stream).await, 6);
             unchanged(root.path(), &raw);
         })
         .await

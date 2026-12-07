@@ -11,11 +11,11 @@ mod unix {
         #[arg(long)]
         config: PathBuf,
         /// Initialize a new empty inbox; omitted means open existing only.
-        #[arg(long, conflicts_with_all = ["inspect_policy", "inspect_prefix", "inspect_ack_floor"])]
+        #[arg(long, conflicts_with_all = ["inspect_policy", "inspect_prefix", "inspect_ack_floor", "inspect_retained_prefix"])]
         create: bool,
         /// Read-only policy observation. Does not open or create an inbox,
         /// pull a delivery, ACK, or alter the selected broker configuration.
-        #[arg(long, conflicts_with_all = ["max_deliveries", "inspect_prefix", "inspect_ack_floor"])]
+        #[arg(long, conflicts_with_all = ["max_deliveries", "inspect_prefix", "inspect_ack_floor", "inspect_retained_prefix"])]
         inspect_policy: bool,
         /// Inspect an existing committed local prefix; never connects to NATS.
         #[arg(long, conflicts_with_all = ["max_deliveries", "timeout_seconds"])]
@@ -26,8 +26,12 @@ mod unix {
         /// pinned local inbox. Requires scoped retained message read access.
         #[arg(long, conflicts_with_all = ["max_deliveries", "inspect_prefix", "checkpoint_count"])]
         inspect_ack_floor: bool,
+        /// Read-only comparison of independently selected local prefix
+        /// against retained broker messages, without pulling or ACKing.
+        #[arg(long, conflicts_with_all = ["max_deliveries", "inspect_prefix", "inspect_ack_floor", "checkpoint_count"])]
+        inspect_retained_prefix: bool,
         /// Maximum broker deliveries (including redeliveries).
-        #[arg(long, required_unless_present_any = ["inspect_policy", "inspect_prefix", "inspect_ack_floor"], value_parser = clap::value_parser!(u16).range(1..=1024))]
+        #[arg(long, required_unless_present_any = ["inspect_policy", "inspect_prefix", "inspect_ack_floor", "inspect_retained_prefix"], value_parser = clap::value_parser!(u16).range(1..=1024))]
         max_deliveries: Option<u16>,
         #[arg(long, required_unless_present = "inspect_prefix", value_parser = clap::value_parser!(u16).range(2..=30))]
         timeout_seconds: Option<u16>,
@@ -68,6 +72,30 @@ mod unix {
                 .ok_or("explicit broker timeout required")?
                 .into(),
         );
+        if cli.inspect_retained_prefix {
+            let audit = config.open_ack_floor_audit()?;
+            let consumer = config.bind_consumer(connect().await?, timeout).await?;
+            let observation = audit.observe_retained_prefix(consumer).await?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "version": "apexes-inbox-retained-prefix-observation-v1",
+                    "network": config.network.to_string(), "symbol": config.symbol,
+                    "stream": config.stream, "producer": config.producer, "durable": config.durable,
+                    "observation": observation,
+                    "point_in_time_only": true,
+                    "broker_provenance_verified": false,
+                    "complete_ack_history_verified": false,
+                    "complete_stream_history_verified": false,
+                    "distributed_ownership_verified": false,
+                    "durable_ack_survival_verified": false,
+                    "resume_authorized": false, "cleanup_authorized": false,
+                    "journal_mutated": false, "staging_removed": false,
+                    "pull_attempted": false, "ack_attempted": false,
+                })
+            );
+            return Ok(());
+        }
         if cli.inspect_ack_floor {
             let audit = config.open_ack_floor_audit()?;
             let consumer = config.bind_consumer(connect().await?, timeout).await?;
@@ -239,6 +267,39 @@ mod unix {
             assert!(
                 Cli::try_parse_from(["inbox", "--config", "selection.json", "--inspect-ack-floor"])
                     .is_err()
+            );
+        }
+
+        #[test]
+        fn retained_prefix_observation_cannot_be_combined_with_any_other_action() {
+            let cli = parse(&["--inspect-retained-prefix"]).unwrap();
+            assert!(cli.inspect_retained_prefix);
+            assert!(!cli.create);
+            assert!(cli.max_deliveries.is_none());
+            for args in [
+                vec!["--inspect-retained-prefix", "--create"],
+                vec!["--inspect-retained-prefix", "--max-deliveries", "1"],
+                vec!["--inspect-retained-prefix", "--inspect-policy"],
+                vec![
+                    "--inspect-retained-prefix",
+                    "--inspect-prefix",
+                    "--checkpoint-count",
+                    "1",
+                ],
+                vec!["--inspect-retained-prefix", "--inspect-ack-floor"],
+                vec!["--inspect-retained-prefix", "--checkpoint-count", "1"],
+                vec!["--inspect-retained-prefix", "--inspect-retained-prefix"],
+            ] {
+                assert!(parse(&args).is_err(), "{args:?}");
+            }
+            assert!(
+                Cli::try_parse_from([
+                    "inbox",
+                    "--config",
+                    "selection.json",
+                    "--inspect-retained-prefix"
+                ])
+                .is_err()
             );
         }
 
