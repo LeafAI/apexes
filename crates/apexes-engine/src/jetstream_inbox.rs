@@ -116,7 +116,7 @@ impl InboxTail {
             return Err("invalid inbox tail idle pull bound".into());
         }
         let inbox = selection.open()?;
-        let consumer = JetStreamConsumer::bind(
+        let consumer = JetStreamConsumer::bind_guarded(
             client,
             selection.scope()?,
             selection.durable.clone(),

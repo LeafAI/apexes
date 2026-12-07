@@ -24,7 +24,7 @@ mod unix {
     pub async fn run() -> Result<(), String> {
         let cli = Cli::parse();
         let config = InboxSelection::load(&cli.config)?;
-        let mut consumer = JetStreamConsumer::bind(
+        let mut consumer = JetStreamConsumer::bind_guarded(
             connect().await?,
             config.scope()?,
             config.durable.clone(),

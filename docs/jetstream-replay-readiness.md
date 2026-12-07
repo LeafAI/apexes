@@ -90,3 +90,80 @@ not select the same leader. Neither a valid receipt nor a successful
 suite establishes physical multi-host independence, production
 transport qualification or authorization to deploy. External host
 qualification and operator attestation remain separate.
+
+## Guarded pull-consumer policy continuity
+
+Refs #240. The finite inbox capture CLI and network-qualified engine inbox
+tail now select the guarded pull-consumer adapter. A generic library caller
+can explicitly opt in via `JetStreamConsumer::bind_guarded`; the existing
+`bind` entry point retains its original bind-time-only contract.
+
+Guarded admission remembers the exact stream and consumer configuration
+returned by the broker at initial admission, together with both broker
+creation timestamps. It uses the same retention, subject, pull and ACK
+policy validation as the existing adapter. Before each pull, after a
+successful pull (including an empty batch), and immediately before sending
+a broker ACK, it obtains fresh stream and consumer INFO responses and
+compares the admitted configuration and creation identity. Normal delivery
+counters and changing stream state are not configuration changes.
+
+An observed incompatible policy, compatible-but-different configuration,
+recreated identity, lookup error or check timeout permanently refuses the
+current guarded handle. Cancellation during the policy check also leaves
+the handle refused. Restoring an observed changed configuration does not
+clear that latch; an operator must explicitly review the selected stream,
+consumer and retained journal before binding a new handle. The adapter
+does not modify, repair, create or delete broker resources.
+
+The added checks need the existing scoped STREAM.INFO and CONSUMER.INFO
+permissions throughout the session, not only at bind time. Each check
+has the configured timeout and consists of two sequential INFO requests.
+A successful guarded pull therefore adds four INFO requests (two before
+and two after), and its total deadline may reach three times the original
+per-pull timeout. The guarded ACK adds two INFO requests and may take up
+to twice the configured timeout. This favors explicit fail-closed
+continuity over maximum throughput. The caller must size the ACK wait,
+request budget and retained history for the observed broker latency.
+A slow check may lead to an exact redelivery; it does not extend ACK wait
+or introduce automatic acknowledgements.
+
+If a post-pull check fails, the message is not returned to the
+application and no ACK is sent. If the pre-ACK check fails after a local
+inbox commit, the existing typed committed-but-unconfirmed error contains
+`AckFailure::PolicyRefusedBeforeAck`. This particular failure means
+that the invocation did not send an ACK, distinct from an ACK transport
+error or elapsed confirmation deadline. The durable local commit must
+not be rolled back; explicitly review/rebind and reconcile exact
+redeliveries through the existing idempotent inbox.
+
+The check is a point-in-time observation, not a broker-atomic fence,
+an independently authenticated generation identifier, or exclusive
+consumer ownership. It cannot detect changes restored entirely between
+checks, nor prevent races between the last INFO response and an ACK.
+It does not persist the admitted identity across process restart or
+prove historical stream completeness or external custody. Continue to
+require controlled provisioning, exclusive ownership and independent
+retention/recovery evidence. Never treat a fresh rebind alone as
+authorization for trading effects.
+
+The existing real-broker stream-policy suite now includes seven additional
+guard cases: normal progress and empty pulls, compatible retention change
+and latch after restoration, same-name consumer replacement, same-name
+stream replacement, a missing consumer followed by replacement, a
+change after a pending pull is established, and a change between
+delivery and local commit/ACK. The last case verifies
+the actual inbox's retained commit, zero broker ACK floor, and exact
+idempotent redelivery after explicitly binding a new handle.
+
+Run with the selected isolated NATS executable:
+
+```sh
+APEXES_TEST_NATS_SERVER=/absolute/path/to/nats-server \
+  cargo test --locked -p apexes-message-bus --test jetstream_stream_policy \
+  -- --ignored --test-threads=1
+```
+
+The existing CI JetStream drill includes this suite. Local qualification
+on NATS 2.15.3 used disposable brokers and local journals only; physical
+multi-host performance and production reconnect/retention policy
+qualification remain open.
