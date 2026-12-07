@@ -2,8 +2,11 @@
 //! owner/session is pinned before any exchange request. No finalization.
 use super::{KEY, PlanConfirmation, RUNTIME_URL, SECRET, print, recovery, required};
 use apexes_gateway_binance::futures_demo_account::{
-    BinanceFuturesDemoAccount, recovery_audit::AuthenticatedRecoveryReport,
-    recovery_history::RecoveryHistoryReport, recovery_income::AuthenticatedIncomeReport,
+    BinanceFuturesDemoAccount,
+    recovery_audit::AuthenticatedRecoveryReport,
+    recovery_flat::{FlatRecoveryReport, admit_flat_journal},
+    recovery_history::RecoveryHistoryReport,
+    recovery_income::AuthenticatedIncomeReport,
 };
 use apexes_oms::futures_demo_ownership::recovery::{
     RecoveryAuditLock, RecoveryEvidence, RecoveryPhase,
@@ -209,10 +212,65 @@ pub(super) fn history_report(
     }))
 }
 
+fn flat_report(local: Value, remote: &FlatRecoveryReport) -> Result<Value, String> {
+    let first = history_report(local.clone(), &remote.first)?;
+    let repeat = history_report(local.clone(), &remote.repeat)?;
+    let mut stable_first = first.clone();
+    let mut stable_repeat = repeat.clone();
+    for path in [
+        "/income_audit/income_observation",
+        "/order_history_observation",
+    ] {
+        for candidate in [&mut stable_first, &mut stable_repeat] {
+            let object = candidate
+                .pointer_mut(path)
+                .and_then(Value::as_object_mut)
+                .ok_or("flat history observation missing")?;
+            object.remove("first_end_ms");
+            object.remove("second_end_ms");
+        }
+    }
+    if stable_first != stable_repeat
+        || remote.repeat.income.income.first_end_ms <= remote.first.second_end_ms
+        || remote.final_account != remote.repeat.income.known.observed_account
+    {
+        return Err("flat recovery exact repeated observation differs".into());
+    }
+    Ok(json!({
+        "flat_audit_version": "apexes-futures-demo-paired-flat-audit-v1",
+        "action": "audit-recovery-flat",
+        "local_snapshot": local,
+        "first_history_audit": first,
+        "repeat_history_audit": repeat,
+        "final_account": {
+            "wallet_usdt": remote.final_account.wallet_usdt.to_string(),
+            "available_usdt": remote.final_account.available_usdt.to_string(),
+            "position_quantity": remote.final_account.position_quantity.to_string(),
+            "isolated_wallet": remote.final_account.isolated_wallet.to_string(),
+        },
+        "same_guard_repeated_flat_history_observed": true,
+        "original_owner_inspection_required": true,
+        "complete_exchange_history_verified": false,
+        "atomic_exchange_snapshot_verified": false,
+        "all_symbol_conditional_history_verified": false,
+        "exclusive_account_use_verified": false,
+        "uncommitted_suffix_written": false,
+        "owner_marker_changed": false,
+        "ownership_reserved": false,
+        "strategy_execution_enabled": false,
+        "authenticated_demo_qualification_claimed": false,
+        "ownership_release_authorized": false,
+        "resume_authorized": false,
+        "automatic_restart_allowed": false,
+    }))
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Scope {
     Known,
     Income,
     History,
+    Flat,
 }
 
 pub(super) async fn run(args: AuditArgs, scope: Scope) -> Result<u8, String> {
@@ -231,6 +289,9 @@ pub(super) async fn run(args: AuditArgs, scope: Scope) -> Result<u8, String> {
         args.confirm_epoch,
         args.confirm_session_id,
     )?;
+    if matches!(scope, Scope::Flat) {
+        admit_flat_journal(guard.evidence()).map_err(|e| e.to_string())?;
+    }
     let account = BinanceFuturesDemoAccount::new(required(KEY)?, required(SECRET)?)
         .map_err(|e| e.to_string())?;
     selected
@@ -238,6 +299,17 @@ pub(super) async fn run(args: AuditArgs, scope: Scope) -> Result<u8, String> {
         .map_err(|e| e.to_string())?;
     let local = recovery::selected_report(&selected, &confirmed, guard.evidence());
     let output = match scope {
+        Scope::Flat => {
+            let remote = account
+                .audit_unresolved_flat(
+                    &selected.policy,
+                    &selected.summary.configuration_sha256,
+                    &mut guard,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            flat_report(local, &remote)?
+        }
         Scope::History => {
             let remote = account
                 .audit_unresolved_history(
@@ -277,6 +349,12 @@ pub(super) async fn run(args: AuditArgs, scope: Scope) -> Result<u8, String> {
         args.confirm_epoch,
         args.confirm_session_id,
     )?;
+    if matches!(scope, Scope::Flat) {
+        // The offline verifier deliberately caps the complete outer artifact.
+        if super::report_text(&output)?.len() > 256 * 1024 {
+            return Err("paired flat audit exceeds private receipt size bound".into());
+        }
+    }
     print(output)?;
     Ok(0)
 }
