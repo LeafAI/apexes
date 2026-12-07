@@ -100,7 +100,10 @@ def amount(value):
 
 
 def decode(raw, expected, now):
-    row = audit.parse(raw, MAX_RESPONSE)
+    return validate_observation(audit.parse(raw, MAX_RESPONSE), expected, now)
+
+
+def validate_observation(row, expected, now):
     fields(row, ("schema_version", "session_id", "mode", "network", "strategy",
                  "equity_currency", "observed_at", "snapshot_at", "snapshot_state",
                  "halted", "blocks_submissions", "health_phase", "equity_priced",
@@ -262,8 +265,12 @@ def collect(args, environment=os.environ, loader=fetch):
                    for row, token, ctx in zip(selected, tokens, contexts)]
         observations = [task.result() for task in pending]
     completed_ns = time.time_ns()
-    receipt = rollup(selected, observations, completed_ns)
-    receipt["config_sha256"] = attestation.sha(raw)
+    return build_receipt(selected, observations, completed_ns, attestation.sha(raw)), completed_ns
+
+
+def build_receipt(selected, observations, now, pin):
+    receipt = rollup(selected, observations, now)
+    receipt["config_sha256"] = pin
     if any("tls" in row for row in selected):
         receipt["schema_version"] = 2
         # Record selected transport only; do not claim a failed connection
@@ -274,7 +281,7 @@ def collect(args, environment=os.environ, loader=fetch):
             if tls is not None:
                 item["server_ca_sha256"] = tls["server_ca"]["sha256"]
                 item["client_cert_sha256"] = tls["client_cert"]["sha256"]
-    return receipt, completed_ns
+    return receipt
 
 
 def run(args, environment=os.environ, loader=fetch):

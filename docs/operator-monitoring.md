@@ -617,3 +617,97 @@ tests use only disposable local HTTP sessions and SQLite stores; they
 exercise repeated sweeps, distinct scope, unauthorized/unavailable
 states, recovery observations, concurrent serialization, actual
 uncommitted process exit, invalid inputs and chain/head tampering.
+
+#### Optional exact fleet receipt archive and offline review
+
+The ordinary incident journal deliberately excludes account amounts.
+Its sweep receipt digest alone cannot establish the preimage. To retain
+the exact collector output used for each new sweep, explicitly opt into
+a separate private receipt archive. **Unlike the incident journal, the
+archive contains sensitive account and strategy financial projections.**
+It is not encrypted by this implementation. Use an appropriately
+protected filesystem, restricted access and a custody/retention policy
+appropriate for those values. Do not use a public or shared directory.
+
+```sh
+umask 077
+mkdir -m 700 /private/fleet/receipts
+python3 scripts/record_fleet_incidents.py record \
+  --config selected-fleet.json --config-sha256 "$FLEET_PIN" \
+  --history /private/fleet/history/incidents.sqlite \
+  --head-sha256 "$PREVIOUS_HEAD" \
+  --receipt-archive /private/fleet/receipts
+```
+
+Use this option from the first sweep of a new history if full preimage
+review will be required. Existing histories are not rewritten or filled
+with invented receipts. Without the option, the previous minimal
+history and credential behavior is unchanged. The record result now
+reports whether that invocation retained its preimage.
+
+Each archived file contains the exact canonical collector receipt bytes
+named by their SHA-256 digest plus `.json`. The archive is private,
+caller-owned, non-symlinked, with only singly linked regular 0600
+receipt files. Its bounds are 4,096 files, 256 KiB per receipt and
+512 MiB total; the recorder conservatively reserves the maximum next
+receipt size before sending network requests. The same selected
+configuration and original completion timestamp govern validation.
+Selected transport pins are retained, not bearer tokens, private keys,
+credential paths or endpoint URLs. Identical receipts (for example,
+multiple completely unavailable sweeps) may share one content-addressed
+file without conflating their distinct history timestamps and sequence
+numbers.
+
+While holding the existing history write transaction, the recorder
+validates the emitted receipt, creates its private file exclusively,
+synchronizes the file and directory, and only then appends the digest
+reference. An identical existing preimage is checked and synchronized,
+never replaced. A failed receipt write prevents the history commit.
+A failed database commit can leave an unreferenced file; this is not an
+acknowledged observation. A partially written or corrupt archive file
+fails closed and requires operator review. No automatic deletion or
+replacement takes place. The two filesystems are not a distributed
+atomic transaction. Keep the directory and ancestors trusted, dedicate
+one archive to one history, and prevent unrelated writers or directory
+replacement. Durable local storage is not proof of independent custody.
+
+Review the full nonempty history and all referenced preimages offline
+using its independently retained head:
+
+```sh
+python3 scripts/record_fleet_incidents.py review-archive \
+  --config selected-fleet.json --config-sha256 "$FLEET_PIN" \
+  --history /private/fleet/history/incidents.sqlite \
+  --head-sha256 "$RETAINED_HEAD" \
+  --receipt-archive /private/fleet/receipts
+```
+
+The reviewer requires the exact history head and configuration,
+verifies the complete chain, opens each referenced receipt by its
+digest, verifies canonical bytes and the selected instrument-independent
+session identity and transport, and reproduces the complete rollup
+using the original sweep completion time. It recomputes counts, exact
+native-currency subtotals and financial freshness rather than trusting
+stored totals. It then independently reproduces both incident-state
+axes and compares them to the journal. The original emitted receipt
+has already suppressed stale/unpriced amounts; the reviewer never
+reconstructs those omitted values or claims to validate original HTTP
+response bytes. Unavailable observations remain unavailable.
+
+A successful review emits only summary counts and selected digests,
+not the archived financial values, with explicit non-claims about
+continuous coverage, external authenticity, independent custody and
+trading or acknowledgement authorization. Missing preimages, modified
+bytes, unsafe filesystem entries, invalid selected transport, incorrect
+subtotals, forged incident states and unmatched heads refuse without a
+positive report. Unreferenced files are counted, not interpreted as
+observations or fully semantically validated. A history recorded
+without source retention cannot pass a full archive review unless its
+exact original preimages are independently available. Actual external
+custody and multi-host incident response remain outstanding.
+
+The new integration suite exercises disposable authenticated local
+HTTP collection, private exact preimage retention, credential-free
+CLI review, repeated unavailable receipts, archive admission and
+capacity, rollback with a retained orphan, incorrect totals and incident
+projections, and selected mTLS metadata without reading private keys.
