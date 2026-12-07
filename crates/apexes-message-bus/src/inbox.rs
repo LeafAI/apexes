@@ -140,6 +140,7 @@ pub enum CommitAckFailure {
     /// No ACK was attempted, even if bytes were committed.
     PersistenceUncertain(String),
     /// The local commit succeeded, but the broker confirmation was not observed.
+    /// A policy refusal explicitly means this call did not attempt the ACK.
     AckUnconfirmed {
         committed: CommittedDelivery,
         failure: AckFailure,

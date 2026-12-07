@@ -9,7 +9,11 @@ use async_nats::{
     },
 };
 use futures::StreamExt;
-use std::{marker::PhantomData, time::Duration};
+use std::{
+    marker::PhantomData,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 /// Bind only to a caller-owned durable consumer. No creation or configuration
 /// changes are performed. The caller must ensure exclusive consumer ownership.
@@ -18,6 +22,7 @@ pub struct JetStreamConsumer {
     scope: DurableScope,
     durable: String,
     timeout: Duration,
+    guard: Option<PolicyGuard>,
 }
 
 impl JetStreamConsumer {
@@ -31,6 +36,30 @@ impl JetStreamConsumer {
         durable: String,
         timeout: Duration,
     ) -> Result<Self, String> {
+        Self::bind_inner(client, scope, durable, timeout, false).await
+    }
+
+    /// Opt-in point-in-time policy guard. Recheck the admitted stream and
+    /// consumer before and after each pull, and before explicit ACK.
+    /// A failed check permanently refuses this handle. Requires the same
+    /// read-only INFO permissions as bind, on every guarded operation.
+    /// Not a distributed ownership lock or a broker-atomic fence.
+    pub async fn bind_guarded(
+        client: async_nats::Client,
+        scope: DurableScope,
+        durable: String,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::bind_inner(client, scope, durable, timeout, true).await
+    }
+
+    async fn bind_inner(
+        client: async_nats::Client,
+        scope: DurableScope,
+        durable: String,
+        timeout: Duration,
+        guarded: bool,
+    ) -> Result<Self, String> {
         if durable.is_empty()
             || durable.len() > 64
             || !durable
@@ -42,45 +71,35 @@ impl JetStreamConsumer {
         }
         let mut context = jetstream::new(client);
         context.set_timeout(timeout);
-        let consumer: PullConsumer = tokio::time::timeout(timeout, async {
+        let (stream_info, consumer) = tokio::time::timeout(timeout, async {
             let stream = context
                 .get_stream(scope.stream())
                 .await
                 .map_err(|_| "JetStream stream lookup failed".to_string())?;
             jetstream_policy::validate_stream(&stream.cached_info().config, &scope)?;
-            stream
+            let consumer: PullConsumer = stream
                 .get_consumer(&durable)
                 .await
-                .map_err(|_| "JetStream durable consumer lookup failed".to_string())
+                .map_err(|_| "JetStream durable consumer lookup failed".to_string())?;
+            Ok::<_, String>((stream.cached_info().clone(), consumer))
         })
         .await
         .map_err(|_| "JetStream consumer bind deadline elapsed".to_string())??;
-        let info = consumer.cached_info();
-        let c = &info.config;
-        if info.stream_name != scope.stream()
-            || info.name != durable
-            || c.durable_name.as_deref() != Some(durable.as_str())
-            || c.deliver_subject.is_some()
-            || c.filter_subject != scope.subject()
-            || !c.filter_subjects.is_empty()
-            || c.ack_policy != AckPolicy::Explicit
-            || c.deliver_policy != DeliverPolicy::All
-            || c.max_ack_pending != 1
-            || c.max_deliver != -1
-            || c.headers_only
-            || c.memory_storage
-            || !c.inactive_threshold.is_zero()
-            || !c.backoff.is_empty()
-            || c.ack_wait < Duration::from_secs(1)
-            || !jetstream_policy::compatible_pull_expiry(c.max_expires, timeout)
-        {
-            return Err("incompatible durable pull consumer configuration".into());
-        }
+        validate_consumer(consumer.cached_info(), &scope, &durable, timeout)?;
+        let guard = guarded.then(|| PolicyGuard {
+            context,
+            scope: scope.clone(),
+            durable: durable.clone(),
+            expected: PolicyIdentity::new(&stream_info, consumer.cached_info()),
+            refused: AtomicBool::new(false),
+            timeout,
+        });
         Ok(Self {
             consumer,
             scope,
             durable,
             timeout,
+            guard,
         })
     }
 
@@ -93,6 +112,9 @@ impl JetStreamConsumer {
     /// the returned value leaves it unacknowledged. An empty batch is not
     /// proof of stream completeness. Errors never acknowledge poison data.
     pub async fn next(&mut self) -> Result<Option<Delivery<'_>>, String> {
+        if let Some(guard) = &self.guard {
+            guard.check().await?;
+        }
         let expires = self.timeout - Duration::from_secs(1);
         let message = tokio::time::timeout(self.timeout, async {
             let mut batch = self
@@ -111,6 +133,9 @@ impl JetStreamConsumer {
         })
         .await
         .map_err(|_| "JetStream pull deadline elapsed".to_string())??;
+        if let Some(guard) = &self.guard {
+            guard.check().await?;
+        }
         let Some(message) = message else {
             return Ok(None);
         };
@@ -153,8 +178,105 @@ impl JetStreamConsumer {
             deliveries,
             message,
             timeout: self.timeout,
+            guard: self.guard.as_ref(),
             _owner: PhantomData,
         }))
+    }
+}
+
+fn validate_consumer(
+    info: &jetstream::consumer::Info,
+    scope: &DurableScope,
+    durable: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let c = &info.config;
+    if info.stream_name != scope.stream()
+        || info.name != durable
+        || c.durable_name.as_deref() != Some(durable)
+        || c.deliver_subject.is_some()
+        || c.filter_subject != scope.subject()
+        || !c.filter_subjects.is_empty()
+        || c.ack_policy != AckPolicy::Explicit
+        || c.deliver_policy != DeliverPolicy::All
+        || c.max_ack_pending != 1
+        || c.max_deliver != -1
+        || c.headers_only
+        || c.memory_storage
+        || !c.inactive_threshold.is_zero()
+        || !c.backoff.is_empty()
+        || c.ack_wait < Duration::from_secs(1)
+        || !jetstream_policy::compatible_pull_expiry(c.max_expires, timeout)
+    {
+        return Err("incompatible durable pull consumer configuration".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PolicyIdentity {
+    stream_created_ns: i128,
+    consumer_created_ns: i128,
+    stream_config: jetstream::stream::Config,
+    consumer_config: jetstream::consumer::Config,
+}
+
+impl PolicyIdentity {
+    fn new(stream: &jetstream::stream::Info, consumer: &jetstream::consumer::Info) -> Self {
+        Self {
+            stream_created_ns: stream.created.unix_timestamp_nanos(),
+            consumer_created_ns: consumer.created.unix_timestamp_nanos(),
+            stream_config: stream.config.clone(),
+            consumer_config: consumer.config.clone(),
+        }
+    }
+}
+
+struct PolicyGuard {
+    context: jetstream::Context,
+    scope: DurableScope,
+    durable: String,
+    expected: PolicyIdentity,
+    refused: AtomicBool,
+    timeout: Duration,
+}
+
+impl PolicyGuard {
+    async fn check(&self) -> Result<(), String> {
+        if self.refused.load(Ordering::Acquire) {
+            return Err("JetStream policy guard latched; explicit rebind required".into());
+        }
+        // A cancelled check must not leave the handle admitted. The only
+        // path that clears the latch is a complete successful observation.
+        self.refused.store(true, Ordering::Release);
+        let checked: Result<(), String> = tokio::time::timeout(self.timeout, async {
+            let stream = self
+                .context
+                .get_stream(self.scope.stream())
+                .await
+                .map_err(|_| "JetStream policy stream lookup failed".to_owned())?;
+            jetstream_policy::validate_stream(&stream.cached_info().config, &self.scope)?;
+            let consumer: PullConsumer = stream
+                .get_consumer(&self.durable)
+                .await
+                .map_err(|_| "JetStream policy consumer lookup failed".to_owned())?;
+            validate_consumer(
+                consumer.cached_info(),
+                &self.scope,
+                &self.durable,
+                self.timeout,
+            )?;
+            let actual = PolicyIdentity::new(stream.cached_info(), consumer.cached_info());
+            if actual != self.expected {
+                return Err("JetStream admitted stream or consumer identity/policy changed".into());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| "JetStream policy check deadline elapsed".to_owned())?;
+        checked?;
+        self.refused.store(false, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -172,6 +294,8 @@ fn single_header(headers: &HeaderMap, name: async_nats::HeaderName) -> Result<&s
 pub enum AckFailure {
     DeadlineElapsed,
     BrokerOrTransport,
+    /// A guarded admission check failed; this call did not send an ACK.
+    PolicyRefusedBeforeAck,
 }
 
 impl std::fmt::Display for AckFailure {
@@ -179,6 +303,9 @@ impl std::fmt::Display for AckFailure {
         f.write_str(match self {
             Self::DeadlineElapsed => "JetStream ack deadline elapsed (outcome ambiguous)",
             Self::BrokerOrTransport => "JetStream ack failed (outcome may be ambiguous)",
+            Self::PolicyRefusedBeforeAck => {
+                "JetStream policy refused before ACK (no ACK sent by this call)"
+            }
         })
     }
 }
@@ -200,6 +327,7 @@ pub struct Delivery<'a> {
     deliveries: i64,
     message: jetstream::Message,
     timeout: Duration,
+    guard: Option<&'a PolicyGuard>,
     _owner: PhantomData<&'a mut JetStreamConsumer>,
 }
 
@@ -238,6 +366,12 @@ impl Delivery<'_> {
     /// Typed version of the same explicit broker-confirmed ACK operation.
     /// No retry or negative acknowledgment is issued on failure.
     pub async fn ack_observed(self) -> Result<(), AckFailure> {
+        if let Some(guard) = self.guard {
+            guard
+                .check()
+                .await
+                .map_err(|_| AckFailure::PolicyRefusedBeforeAck)?;
+        }
         confirm_ack(self.timeout, self.message.double_ack()).await
     }
 }

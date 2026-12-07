@@ -375,3 +375,277 @@ async fn finite_pull_expiry_must_cover_configured_request() {
     .await
     .expect("bounded expiry test");
 }
+
+// Actual disposable broker policy observations, not cached bind handles.
+async fn guarded_fixture(
+    client: &async_nats::Client,
+    name: &str,
+) -> (
+    DurableScope,
+    async_nats::jetstream::stream::Stream,
+    JetStreamConsumer,
+) {
+    let selected = scope(name, "guarded");
+    let stream = async_nats::jetstream::new(client.clone())
+        .create_stream(stream_config(selected.stream(), vec![selected.subject()]))
+        .await
+        .unwrap();
+    stream
+        .create_consumer(consumer_config(&selected, "worker"))
+        .await
+        .unwrap();
+    let consumer = JetStreamConsumer::bind_guarded(
+        client.clone(),
+        selected.clone(),
+        "worker".into(),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    (selected, stream, consumer)
+}
+
+async fn publish_guarded_fixture(client: &async_nats::Client, scope: &DurableScope, seq: u64) {
+    use apexes_message_bus::durable::DurablePublisher;
+    let publisher = JetStreamPublisher::new(client.clone(), Duration::from_secs(3)).unwrap();
+    let event = scope.prepare(seq, trade(&format!("event-{seq}"))).unwrap();
+    let receipt = publisher.publish(&event).await.unwrap();
+    assert_eq!(receipt.stream_sequence, seq);
+}
+
+async fn assert_guard_refused(consumer: &mut JetStreamConsumer, expected: &str) {
+    match consumer.next().await {
+        Err(error) => assert!(error.contains(expected), "{error}"),
+        Ok(_) => panic!("guarded pull did not refuse"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn guarded_pull_allows_normal_progress_and_explicit_ack() {
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (selected, stream, mut consumer) = guarded_fixture(&client, "GUARD_OK").await;
+        for seq in 1..=3 {
+            publish_guarded_fixture(&client, &selected, seq).await;
+            let delivery = consumer.next().await.unwrap().unwrap();
+            assert_eq!(delivery.sequence(), seq);
+            assert_eq!(delivery.stream_sequence(), seq);
+            delivery.ack().await.unwrap();
+        }
+        let worker: async_nats::jetstream::consumer::PullConsumer =
+            stream.get_consumer("worker").await.unwrap();
+        assert_eq!(worker.cached_info().ack_floor.stream_sequence, 3);
+        assert!(consumer.next().await.unwrap().is_none());
+        publish_guarded_fixture(&client, &selected, 4).await;
+        let delivery = consumer.next().await.unwrap().unwrap();
+        assert_eq!(delivery.sequence(), 4);
+        delivery.ack().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn compatible_stream_change_latches_until_explicit_rebind() {
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (selected, stream, mut consumer) = guarded_fixture(&client, "GUARD_STREAM").await;
+        publish_guarded_fixture(&client, &selected, 1).await;
+        let context = async_nats::jetstream::new(client.clone());
+        let original = stream.cached_info().config.clone();
+        let mut changed = original.clone();
+        changed.max_age = Duration::from_secs(7200);
+        context.update_stream(changed).await.unwrap();
+        assert_guard_refused(&mut consumer, "identity/policy changed").await;
+        let worker: async_nats::jetstream::consumer::PullConsumer =
+            stream.get_consumer("worker").await.unwrap();
+        assert_eq!(worker.cached_info().delivered.stream_sequence, 0);
+        context.update_stream(original).await.unwrap();
+        assert_guard_refused(&mut consumer, "latched").await;
+        let mut fresh = JetStreamConsumer::bind_guarded(
+            client.clone(),
+            selected,
+            "worker".into(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let delivery = fresh.next().await.unwrap().unwrap();
+        assert_eq!(delivery.sequence(), 1);
+        delivery.ack().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn consumer_replacement_with_same_config_refuses_before_pull() {
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (selected, stream, mut consumer) = guarded_fixture(&client, "GUARD_CONSUMER").await;
+        let previous: async_nats::jetstream::consumer::PullConsumer =
+            stream.get_consumer("worker").await.unwrap();
+        stream.delete_consumer("worker").await.unwrap();
+        let new = stream
+            .create_consumer(consumer_config(&selected, "worker"))
+            .await
+            .unwrap();
+        assert_ne!(new.cached_info().created, previous.cached_info().created);
+        assert_eq!(new.cached_info().config, previous.cached_info().config);
+        publish_guarded_fixture(&client, &selected, 1).await;
+        assert_guard_refused(&mut consumer, "identity/policy changed").await;
+        let current: async_nats::jetstream::consumer::PullConsumer =
+            stream.get_consumer("worker").await.unwrap();
+        assert_eq!(current.cached_info().delivered.stream_sequence, 0);
+        assert_guard_refused(&mut consumer, "latched").await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn same_named_stream_replacement_refuses_before_pull() {
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (selected, stream, mut consumer) = guarded_fixture(&client, "GUARD_RECREATED").await;
+        let context = async_nats::jetstream::new(client.clone());
+        let original = stream.cached_info().config.clone();
+        let created = stream.cached_info().created;
+        context.delete_stream(selected.stream()).await.unwrap();
+        let new = context.create_stream(original).await.unwrap();
+        assert_ne!(created, new.cached_info().created);
+        new.create_consumer(consumer_config(&selected, "worker"))
+            .await
+            .unwrap();
+        publish_guarded_fixture(&client, &selected, 1).await;
+        assert_guard_refused(&mut consumer, "identity/policy changed").await;
+        let worker: async_nats::jetstream::consumer::PullConsumer =
+            new.get_consumer("worker").await.unwrap();
+        assert_eq!(worker.cached_info().delivered.stream_sequence, 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn policy_change_during_pending_pull_withholds_delivery() {
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (selected, stream, mut consumer) = guarded_fixture(&client, "GUARD_PENDING").await;
+        let mutation = async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let worker: async_nats::jetstream::consumer::PullConsumer =
+                        stream.get_consumer("worker").await.unwrap();
+                    if worker.cached_info().num_waiting > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let mut changed = stream.cached_info().config.clone();
+            changed.max_age = Duration::from_secs(7200);
+            async_nats::jetstream::new(client.clone())
+                .update_stream(changed)
+                .await
+                .unwrap();
+            publish_guarded_fixture(&client, &selected, 1).await;
+        };
+        tokio::join!(
+            mutation,
+            assert_guard_refused(&mut consumer, "identity/policy changed")
+        );
+        let worker: async_nats::jetstream::consumer::PullConsumer =
+            stream.get_consumer("worker").await.unwrap();
+        assert_eq!(worker.cached_info().ack_floor.stream_sequence, 0);
+        assert_guard_refused(&mut consumer, "latched").await;
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn policy_refusal_after_local_commit_preserves_unacked_delivery() {
+    use apexes_message_bus::{
+        inbox::{CommitAckFailure, ConsumerInbox},
+        jetstream_consumer::AckFailure,
+    };
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (selected, stream, mut consumer) = guarded_fixture(&client, "GUARD_ACK").await;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("inbox");
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        let mut inbox = ConsumerInbox::create(&path, selected.clone(), "worker".into()).unwrap();
+        publish_guarded_fixture(&client, &selected, 1).await;
+        let delivery = consumer.next().await.unwrap().unwrap();
+        let mut changed = consumer_config(&selected, "worker");
+        changed.ack_wait = Duration::from_secs(2);
+        stream.update_consumer(changed).await.unwrap();
+        let failure = inbox.commit_and_ack_observed(delivery).await.unwrap_err();
+        assert!(matches!(
+            failure,
+            CommitAckFailure::AckUnconfirmed {
+                failure: AckFailure::PolicyRefusedBeforeAck,
+                ..
+            }
+        ));
+        assert_eq!(inbox.read_prefix(1).unwrap().len(), 1);
+        let worker: async_nats::jetstream::consumer::PullConsumer =
+            stream.get_consumer("worker").await.unwrap();
+        assert_eq!(worker.cached_info().ack_floor.stream_sequence, 0);
+        assert_guard_refused(&mut consumer, "latched").await;
+        let mut fresh = JetStreamConsumer::bind_guarded(
+            client.clone(),
+            selected,
+            "worker".into(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let delivery = fresh.next().await.unwrap().unwrap();
+        assert_eq!(delivery.sequence(), 1);
+        inbox.commit_and_ack(delivery).await.unwrap();
+        assert_eq!(inbox.read_prefix(1).unwrap().len(), 1);
+        let worker: async_nats::jetstream::consumer::PullConsumer =
+            stream.get_consumer("worker").await.unwrap();
+        assert_eq!(worker.cached_info().ack_floor.stream_sequence, 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+async fn missing_consumer_policy_refuses_and_latches_before_replacement() {
+    let (_broker, client) = Broker::start().await;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (selected, stream, mut consumer) = guarded_fixture(&client, "GUARD_MISSING").await;
+        stream.delete_consumer("worker").await.unwrap();
+        assert_guard_refused(&mut consumer, "policy consumer lookup failed").await;
+        stream
+            .create_consumer(consumer_config(&selected, "worker"))
+            .await
+            .unwrap();
+        publish_guarded_fixture(&client, &selected, 1).await;
+        assert_guard_refused(&mut consumer, "latched").await;
+        let worker: async_nats::jetstream::consumer::PullConsumer =
+            stream.get_consumer("worker").await.unwrap();
+        assert_eq!(worker.cached_info().delivered.stream_sequence, 0);
+    })
+    .await
+    .unwrap();
+}
