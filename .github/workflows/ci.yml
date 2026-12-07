@@ -370,11 +370,21 @@ jobs:
       # others truncate). Their #[ignore]d tests are included here.
       - name: Postgres-backed tests
         run: |
-          cargo test -p apexes-oms --locked -- --include-ignored --test-threads=1
+          cargo test -p apexes-oms --locked -- --include-ignored --test-threads=1 --skip readonly_execution_export_binds_principal_snapshot_and_window
           cargo test -p apexes-ems --locked -- --include-ignored --test-threads=1
           cargo test -p apexes-live-trading --locked -- --include-ignored --test-threads=1
           cargo test -p apexes-engine --locked --test account_catalog -- --ignored --test-threads=1
           cargo test -p apexes-gateway-binance --locked --lib durable_fixture -- --ignored --test-threads=1
+      - name: Qualify restricted execution report export in private PostgreSQL
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v pg_config >/dev/null || [ ! -x "$(pg_config --bindir)/initdb" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql
+          fi
+          python3 -B scripts/qualify_execution_report_export.py --pg-bindir "$(pg_config --bindir)"
       - name: Qualify isolated native ClickHouse backup and restore
         timeout-minutes: 8
         shell: bash

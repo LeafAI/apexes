@@ -320,3 +320,9 @@ partial stdout on exit 1. Preserve sensitive reports privately. This is
 local journal evidence rather than account attribution, exchange
 reconciliation or regulatory certification. Independent report signing
 and external reconciliation remain separate.
+
+The restricted-reader integration creates a dedicated login and tests grant
+revocation and RLS. Run it in a disposable private socket-only cluster via
+`python3 -B scripts/qualify_execution_report_export.py --pg-bindir "$(pg_config --bindir)"`
+as an unprivileged user. CI runs this test in that isolated step rather than
+against the shared service used by the ordinary OMS test suite.
