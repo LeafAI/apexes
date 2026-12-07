@@ -92,6 +92,57 @@ def qualify_workspace(install, pin, root, config, plan_bytes, prepare_bytes):
     return True
 
 
+def qualify_terminal_admission(install, pin, root, selected, *, product_route=False):
+    """Check the actual packaged mutation boundary with no real credentials."""
+    base = ["reconcile-terminal", *selected[:9]]
+    flags = [
+        "--confirm-epoch", "1",
+        "--confirm-session-id", "1c5e0000-0000-4000-8000-000000000001",
+        "--confirm-pending-order", "1c5e0000-0000-4000-8000-000000000002",
+        "--confirm-inspection-sha256", "a" * 64,
+        "--confirm-history-selection-sha256", "b" * 64,
+        "--confirm-history-not-before-ms", "8000",
+        "--confirm-journal-write", "reconcile-terminal-only",
+    ]
+    for i in range(0, len(flags), 2):
+        incomplete = base + flags[:i] + flags[i + 2:]
+        out, err = invoke(install, pin, root, incomplete, 2)
+        q.require(not out and err, "native reconciliation missing confirmation must refuse")
+        if product_route:
+            out, err = invoke_selected(install, pin, root, incomplete, 2)
+            q.require(not out and err, "product reconciliation missing confirmation must refuse")
+    for flag, bad in (
+        ("--confirm-epoch", "0"),
+        ("--confirm-pending-order", "00000000-0000-0000-0000-000000000000"),
+        ("--confirm-inspection-sha256", "bad"),
+        ("--confirm-history-selection-sha256", "bad"),
+        ("--confirm-history-not-before-ms", "0"),
+        ("--confirm-journal-write", "resume"),
+    ):
+        changed = base + flags
+        changed[changed.index(flag) + 1] = bad
+        out, err = invoke(install, pin, root, changed, 1)
+        q.require(not out and b"explicit original marker" in err,
+                  "native reconciliation invalid confirmation must refuse before runtime")
+        if product_route:
+            out, err = invoke_selected(install, pin, root, changed, 1)
+            q.require(not out and b"explicit original marker" in err,
+                      "product reconciliation invalid confirmation must refuse before runtime")
+    wrong_plan = base + flags
+    wrong_plan[wrong_plan.index("--confirm-plan-sha256") + 1] = "f" * 64
+    out, err = invoke(install, pin, root, wrong_plan, 1)
+    q.require(not out and b"execution confirmation differs" in err,
+              "native reconciliation wrong plan must refuse")
+    if product_route:
+        out, err = invoke_selected(install, pin, root, wrong_plan, 1)
+        q.require(not out and b"execution confirmation differs" in err,
+                  "product reconciliation wrong plan must refuse")
+    out, err = invoke(install, pin, root, base + flags, 1)
+    q.require(not out and b"missing APEXES_FUTURES_DEMO_DATABASE_URL" in err,
+              "native reconciliation must require dedicated runtime URL")
+    return True
+
+
 def qualify(binary):
     with tempfile.TemporaryDirectory(prefix="apexes-native-real-") as tmp:
         root = Path(tmp)
@@ -149,6 +200,7 @@ def qualify(binary):
             "--confirm-epoch", "1", "--confirm-session-id", "1c5e0000-0000-4000-8000-000000000001"], 1)
         q.require(not out and b"missing APEXES_FUTURES_DEMO_DATABASE_URL" in err,
                   "history audit must require dedicated runtime")
+        terminal_ok = qualify_terminal_admission(install, checksum, root, selected, product_route=True)
         incorrect = "0" * 64 if checksum != "0" * 64 else "1" * 64
         out, err = invoke_selected(install, incorrect, root, ["plan", str(config)], 1)
         q.require(not out and err, "selected product wrong native binary pin must refuse")
@@ -163,6 +215,7 @@ def qualify(binary):
             "native_audit_requires_selected_marker_and_runtime": True,
             "native_income_audit_requires_marker_and_runtime": True,
             "native_history_audit_requires_marker_and_runtime": True,
+            "native_terminal_reconciliation_requires_independent_confirmation": terminal_ok,
             "authenticated_demo_qualification_claimed": False,
         }
 
