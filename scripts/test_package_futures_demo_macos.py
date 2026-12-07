@@ -139,6 +139,42 @@ class MacArtifactTests(unittest.TestCase):
             command + ["verify"] + flags + ["--rehearsal", str(retained),
                                            "--rehearsal-sha256", sha(raw)]))
 
+    def test_installed_flat_readiness_verifies_two_pinned_observations(self):
+        from test_review_futures_demo_flat_readiness import flat_fixture
+        import review_futures_demo_flat_readiness as flat
+        import bundle_futures_demo_evidence as storage
+
+        self.pack()
+        self.install()
+        args, plan, local, first, repeat = flat_fixture()
+        inputs = {"plan": plan, "inspection": storage.encoded(local),
+                  "audit": storage.encoded(first),
+                  "repeat_inspection": storage.encoded(local),
+                  "repeat_audit": storage.encoded(repeat)}
+        flags = []
+        for name, raw in inputs.items():
+            path = self.root / (name + ".stdout")
+            path.write_bytes(raw)
+            path.chmod(0o600)
+            flag = name.replace("_", "-")
+            flags += ["--" + flag, str(path), "--" + flag + "-sha256", sha(raw)]
+            if name != "plan":
+                flags += ["--" + flag + "-exit-code", "0"]
+        for key in ("product", "owner_sha256", "runtime_database_sha256", "epoch", "session_id"):
+            flags += ["--" + key.replace("_", "-"), str(getattr(args, key))]
+        cmd = [sys.executable, "-B", str(self.output / "review_futures_demo_flat_readiness.py")]
+        reviewed = subprocess.check_output(cmd + ["review", *flags])
+        candidate = json.loads(reviewed)
+        self.assertEqual(candidate["disposition"], "flat_terminal_history_candidate")
+        for flag in flat.DENIED:
+            self.assertIs(candidate[flag], False)
+        retained = self.root / "candidate.stdout"
+        retained.write_bytes(reviewed)
+        retained.chmod(0o600)
+        checked = subprocess.check_output(cmd + ["verify", *flags,
+            "--readiness", str(retained), "--readiness-sha256", sha(reviewed)])
+        self.assertEqual(reviewed, checked)
+
     def test_deterministic_archive_bytes(self):
         first = self.pack()
         output = self.root / "second.tar"
