@@ -422,6 +422,81 @@ impl Local {
     }
 }
 
+/// Cross-language comparison with actual stdout, not synthesized receipts.
+fn independent_review(local: &Local, floor: &Output, prefix: &Output) {
+    let local_stdout = run(
+        &local.config_path,
+        &["--inspect-prefix", "--checkpoint-count", "3"],
+        None,
+    );
+    assert!(local_stdout.status.success());
+    let evidence = tempfile::tempdir().unwrap();
+    let checkpoint = &local.config["prefix_checkpoint"];
+    let count = checkpoint["count"].as_u64().unwrap().to_string();
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest.join("../../scripts/review_jetstream_inbox_audit.py");
+    let mut cmd = Command::new("python3");
+    cmd.arg("-B").arg(script);
+    // Copy the exact committed bytes into an isolated evidence directory;
+    // the offline reviewer never reads a live runtime journal.
+    for (role, bytes) in [
+        (
+            "snapshot",
+            fs::read(local.dir.join("consumer.json")).unwrap(),
+        ),
+        ("local", local_stdout.stdout.clone()),
+        ("ack", floor.stdout.clone()),
+        ("retained", prefix.stdout.clone()),
+    ] {
+        let path = evidence.path().join(role);
+        fs::write(&path, &bytes).unwrap();
+        cmd.arg(format!("--{role}"))
+            .arg(path)
+            .arg(format!("{:x}", Sha256::digest(&bytes)));
+    }
+    for (role, output) in [
+        ("local", &local_stdout),
+        ("ack", floor),
+        ("retained", prefix),
+    ] {
+        cmd.arg(format!("--{role}-exit"))
+            .arg(output.status.code().unwrap().to_string());
+    }
+    cmd.args([
+        "--network",
+        "testnet",
+        "--symbol",
+        "BTCUSDT",
+        "--stream",
+        STREAM,
+        "--producer",
+        PRODUCER,
+        "--durable",
+        DURABLE,
+        "--policy-sha256",
+        local.config["policy_sha256"].as_str().unwrap(),
+        "--checkpoint-count",
+        &count,
+        "--checkpoint-sha256",
+        checkpoint["sha256"].as_str().unwrap(),
+    ]);
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "offline review refused actual CLI evidence: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["version"], "apexes-inbox-audit-offline-review-v1");
+    assert_eq!(result["local_checkpoint_recomputed"], true);
+    assert_eq!(result["recorded_payload_hashes_match"], true);
+    assert_eq!(result["recorded_progress_agrees"], true);
+    assert_eq!(result["retained_floor_producer_sequence"], 2);
+    assert_eq!(result["retained_rows"].as_array().unwrap().len(), 3);
+    assert_eq!(result["resume_authorized"], false);
+    assert_eq!(result["independent_execution_verified"], false);
+}
+
 #[test]
 fn actual_audit_admission_refuses_missing_selections_before_connecting() {
     let mut local = Local::new();
@@ -474,10 +549,8 @@ async fn actual_audits_with_read_only_principals_preserve_stage_and_ack_progress
     let state = broker.state().await;
     assert_eq!(state["ack_stream"], 4);
     assert_eq!(state["ack_pending"], 1);
-    let floor = audit_receipt(
-        &broker_run(&local.config_path, ACK, &broker, AUDIT),
-        "apexes-inbox-ack-floor-observation-v1",
-    );
+    let floor_output = broker_run(&local.config_path, ACK, &broker, AUDIT);
+    let floor = audit_receipt(&floor_output, "apexes-inbox-ack-floor-observation-v1");
     assert_eq!(floor["policy_sha256"], local.config["policy_sha256"]);
     assert_eq!(floor["checkpoint"], local.config["prefix_checkpoint"]);
     assert_eq!(floor["retained_producer_sequence"], 2);
@@ -485,8 +558,9 @@ async fn actual_audits_with_read_only_principals_preserve_stage_and_ack_progress
     assert_eq!(floor["committed_high_water"], 3);
     assert_eq!(floor["staging_present"], true);
     assert_eq!(floor["floor_within_independent_checkpoint"], true);
+    let prefix_output = broker_run(&local.config_path, PREFIX, &broker, AUDIT);
     let prefix = audit_receipt(
-        &broker_run(&local.config_path, PREFIX, &broker, AUDIT),
+        &prefix_output,
         "apexes-inbox-retained-prefix-observation-v1",
     );
     assert_eq!(prefix["checkpoint"], local.config["prefix_checkpoint"]);
@@ -506,6 +580,7 @@ async fn actual_audits_with_read_only_principals_preserve_stage_and_ack_progress
         );
     }
     assert_eq!(prefix["rows"].as_array().unwrap().len(), 3);
+    independent_review(&local, &floor_output, &prefix_output);
     assert_eq!(local.bytes(), raw);
     assert_eq!(broker.state().await, state);
     // INFO-only credentials can observe the selected policy but cannot
