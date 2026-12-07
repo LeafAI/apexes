@@ -147,19 +147,29 @@ async fn sample(
         .execute(&mut *tx)
         .await
         .map_err(|_| Error::Storage)?;
-    let row = owner_row(&mut tx, owner).await?;
-    verify_oms_scope(&mut tx, owner, false).await?;
+    let evidence = sample_in(&mut tx, owner).await?;
+    tx.commit().await.map_err(|_| Error::Storage)?;
+    Ok(evidence)
+}
+
+/// Reconstruct the entire journal within an existing transaction snapshot.
+async fn sample_in(
+    conn: &mut PgConnection,
+    owner: &FuturesDemoOwner,
+) -> Result<RecoveryEvidence, Error> {
+    let row = owner_row(&mut *conn, owner).await?;
+    verify_oms_scope(&mut *conn, owner, false).await?;
     // Serial execution assigns a terminal sequence before the next order.
     // A pending order sorts last; duplicate/missing sequences are refused.
     let rows:Vec<(Uuid,Option<i64>)>=sqlx::query_as(
         "SELECT id,terminal_delivery_seq FROM orders ORDER BY terminal_delivery_seq NULLS LAST,id LIMIT $1")
-        .bind((MAX_ORDERS+1) as i64).fetch_all(&mut *tx).await.map_err(|_|Error::Recovery)?;
+        .bind((MAX_ORDERS+1) as i64).fetch_all(&mut *conn).await.map_err(|_|Error::Recovery)?;
     if rows.len() > MAX_ORDERS {
         return Err(Error::Recovery);
     }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM fills LIMIT $1) f")
         .bind((MAX_FILLS + 1) as i64)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await
         .map_err(|_| Error::Storage)?;
     if count > MAX_FILLS as i64 {
@@ -170,7 +180,7 @@ async fn sample(
     let mut fill_count = 0usize;
     for (id, sequence) in rows {
         let evidence = read_order_evidence_in(
-            &mut tx,
+            &mut *conn,
             OrderId(id),
             &owner.symbol,
             owner.leverage,
@@ -198,8 +208,7 @@ async fn sample(
         return Err(Error::Recovery);
     }
     let mut evidence = project(&row, orders)?;
-    evidence.startup_baseline = baseline::read(&mut tx, owner, &row).await?;
-    tx.commit().await.map_err(|_| Error::Storage)?;
+    evidence.startup_baseline = baseline::read(&mut *conn, owner, &row).await?;
     Ok(evidence)
 }
 
@@ -303,4 +312,303 @@ pub async fn inspect_futures_demo_recovery(
 ) -> Result<RecoveryEvidence, Error> {
     let guard = RecoveryAuditLock::acquire(url, expected, owner).await?;
     Ok(guard.evidence)
+}
+
+/// Exact account projection obtained by a fresh, authenticated history
+/// reconciliation. The caller is a trusted native gateway, not a JSON
+/// receipt loader. This is deliberately not deserializable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalRecoveryProjection {
+    pub signed_quantity: Decimal,
+    pub realized_pnl_usdt: Decimal,
+    pub fees_usdt: Decimal,
+    pub missing_fill_count: usize,
+    pub observed_wallet_usdt: Decimal,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalRecoveryReceipt {
+    pub before: RecoveryEvidence,
+    pub after: RecoveryEvidence,
+    pub newly_committed_fills: usize,
+}
+
+/// Refusal before COMMIT is distinct from an ambiguous commit or readback.
+/// Never automatically retry an uncertain outcome; inspect the original
+/// unresolved owner and its exact durable journal instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TerminalRecoveryError {
+    #[error("terminal recovery refused before commit: {0}")]
+    Refused(#[from] Error),
+    #[error("terminal recovery outcome uncertain; inspect original unresolved owner")]
+    OutcomeUncertain,
+}
+
+use super::execution::{
+    FuturesDemoCommitReceipt, FuturesDemoExecution, apply_execution_in, validate_execution,
+};
+use crate::store::futures_demo_order_evidence::FuturesDemoDurableFill;
+
+fn admit_terminal(
+    before: &RecoveryEvidence,
+    batch: &FuturesDemoExecution,
+    expected: &TerminalRecoveryProjection,
+) -> Result<(), Error> {
+    if before.phase != RecoveryPhase::ExecutionUnresolved
+        || before.epoch <= 0
+        || before.session_id.is_none_or(|id| id.is_nil())
+        || before.pending_order != Some(batch.order_id)
+        || !matches!(batch.status, OrderStatus::Filled | OrderStatus::Cancelled)
+    {
+        return Err(Error::Recovery);
+    }
+    let baseline = before.startup_baseline.as_ref().ok_or(Error::Recovery)?;
+    let pending = before.orders.last().ok_or(Error::Recovery)?;
+    if baseline.epoch != before.epoch
+        || Some(baseline.session_id) != before.session_id
+        || pending.order.id != batch.order_id
+        || matches!(
+            pending.order.status,
+            OrderStatus::Filled | OrderStatus::Cancelled
+        )
+        || before.orders.len() > 20
+        || expected.missing_fill_count != batch.new_trades.len()
+        || before
+            .orders
+            .iter()
+            .map(|order| order.fills.len())
+            .sum::<usize>()
+            .saturating_add(batch.new_trades.len())
+            >= 1000
+    {
+        return Err(Error::Recovery);
+    }
+    if before.orders.iter().any(|order| {
+        order.order.created_at.timestamp_millis() < baseline.observed_at_ms
+            || order
+                .fills
+                .iter()
+                .any(|fill| fill.fill.filled_at.timestamp_millis() < baseline.observed_at_ms)
+    }) {
+        return Err(Error::Recovery);
+    }
+    validate_execution(pending, batch)?;
+    let mut quantity = before.signed_quantity;
+    let mut pnl = before.realized_pnl_usdt;
+    let mut fees = before.fees_usdt;
+    let mut prior = before
+        .orders
+        .iter()
+        .flat_map(|order| order.fills.iter())
+        .next_back()
+        .map(|fill| {
+            (
+                fill.exchange_trade_id,
+                fill.fill.filled_at.timestamp_millis(),
+            )
+        });
+    for trade in &batch.new_trades {
+        if trade.time_ms < baseline.observed_at_ms
+            || prior.is_some_and(|(id, at)| trade.trade_id <= id || trade.time_ms < at)
+        {
+            return Err(Error::Recovery);
+        }
+        let signed = match pending.order.side {
+            Side::Buy => trade.quantity,
+            Side::Sell => -trade.quantity,
+        };
+        let opposite = (quantity > Decimal::ZERO && signed < Decimal::ZERO)
+            || (quantity < Decimal::ZERO && signed > Decimal::ZERO);
+        if (pending.order.reduce_only && (!opposite || trade.quantity > quantity.abs()))
+            || (!pending.order.reduce_only && opposite)
+        {
+            return Err(Error::Recovery);
+        }
+        quantity = quantity.checked_add(signed).ok_or(Error::Recovery)?;
+        pnl = pnl
+            .checked_add(trade.realized_pnl_usdt)
+            .ok_or(Error::Recovery)?;
+        fees = fees.checked_add(trade.fee_usdt).ok_or(Error::Recovery)?;
+        prior = Some((trade.trade_id, trade.time_ms));
+    }
+    let wallet = baseline
+        .wallet_usdt
+        .checked_add(pnl)
+        .and_then(|value| value.checked_sub(fees))
+        .ok_or(Error::Recovery)?;
+    if quantity != expected.signed_quantity
+        || pnl != expected.realized_pnl_usdt
+        || fees != expected.fees_usdt
+        || wallet < Decimal::ZERO
+        || wallet != expected.observed_wallet_usdt
+    {
+        return Err(Error::Recovery);
+    }
+    Ok(())
+}
+
+fn expected_after(
+    before: &RecoveryEvidence,
+    receipt: &FuturesDemoCommitReceipt,
+    expected: &TerminalRecoveryProjection,
+) -> Result<RecoveryEvidence, Error> {
+    let mut after = before.clone();
+    let pending = after.orders.last_mut().ok_or(Error::Recovery)?;
+    if pending.order.id != receipt.order.id
+        || receipt.trades.len() != receipt.new_fills.len()
+        || receipt.new_fills.len() != expected.missing_fill_count
+        || !matches!(
+            receipt.order.status,
+            OrderStatus::Filled | OrderStatus::Cancelled
+        )
+    {
+        return Err(Error::Recovery);
+    }
+    pending.order = receipt.order.clone();
+    pending.submission = SubmissionState::Accepted;
+    pending.fills.extend(
+        receipt
+            .new_fills
+            .iter()
+            .zip(&receipt.trades)
+            .map(|(fill, trade)| FuturesDemoDurableFill {
+                exchange_trade_id: trade.trade_id,
+                fill: fill.clone(),
+                realized_pnl_usdt: Some(trade.realized_pnl_usdt),
+            }),
+    );
+    after.signed_quantity = expected.signed_quantity;
+    after.realized_pnl_usdt = expected.realized_pnl_usdt;
+    after.fees_usdt = expected.fees_usdt;
+    after.pending_order = None;
+    Ok(after)
+}
+
+/// Explicit, single-use journal-only recovery boundary. Unlike an audit
+/// lock, this can commit one already observed terminal order suffix. It
+/// cannot create a new order, change the owner marker, or resume execution.
+/// The native gateway must perform a fresh authenticated bounded history
+/// audit on audit_guard() and pass its matching terminal batch/projection;
+/// never construct these inputs from retained offline reports.
+pub struct TerminalRecoveryLock {
+    audit: RecoveryAuditLock,
+    original: RecoveryEvidence,
+    selected_owner: FuturesDemoOwner,
+    selected_database: ConnectedDatabaseIdentity,
+}
+
+impl TerminalRecoveryLock {
+    pub async fn acquire(
+        url: &str,
+        database: &ConnectedDatabaseIdentity,
+        owner: &FuturesDemoOwner,
+        epoch: i64,
+        session: Uuid,
+    ) -> Result<Self, Error> {
+        if epoch <= 0 || session.is_nil() {
+            return Err(Error::Recovery);
+        }
+        let audit = RecoveryAuditLock::acquire(url, database, owner).await?;
+        let evidence = audit.evidence();
+        if evidence.phase != RecoveryPhase::ExecutionUnresolved
+            || evidence.epoch != epoch
+            || evidence.session_id != Some(session)
+            || evidence.pending_order.is_none()
+            || evidence.startup_baseline.is_none()
+            || evidence.orders.len() > 20
+            || evidence
+                .orders
+                .iter()
+                .map(|order| order.fills.len())
+                .sum::<usize>()
+                >= 1000
+        {
+            return Err(Error::Recovery);
+        }
+        Ok(Self {
+            original: evidence.clone(),
+            audit,
+            selected_owner: owner.clone(),
+            selected_database: database.clone(),
+        })
+    }
+
+    pub fn audit_guard(&mut self) -> &mut RecoveryAuditLock {
+        &mut self.audit
+    }
+
+    /// Commit only the missing suffix and terminal status of the original
+    /// pending order. Compare the entire journal before and after within one
+    /// SERIALIZABLE transaction. The owner remains execution_unresolved,
+    /// including after a flat projection or a zero-fill cancellation.
+    pub async fn commit_terminal(
+        mut self,
+        batch: &FuturesDemoExecution,
+        expected: &TerminalRecoveryProjection,
+    ) -> Result<TerminalRecoveryReceipt, TerminalRecoveryError> {
+        if self.audit.evidence() != &self.original
+            || self.audit.owner != self.selected_owner
+            || self.audit.expected != self.selected_database
+        {
+            return Err(Error::Recovery.into());
+        }
+        admit_terminal(&self.original, batch, expected)?;
+        self.audit.verify_unchanged().await?;
+        // A timeout during the commit or post-commit verification is
+        // conservatively uncertain. Consume the guard even on refusal.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let before = self.audit.evidence.clone();
+            let conn = &mut self.audit.conn;
+            let owner = &self.audit.owner;
+            let database = &self.audit.expected;
+            verify_context(conn, database, owner).await?;
+            let mut tx = conn.begin().await.map_err(|_| Error::Storage)?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| Error::Storage)?;
+            // Hold the original owner row throughout the write. No UPDATE
+            // or replacement claim, only a row lock on its existing marker.
+            let marker: i64 = sqlx::query_scalar(
+                "SELECT epoch FROM futures_demo_owner WHERE singleton FOR UPDATE",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| Error::Storage)?;
+            if marker != before.epoch || sample_in(&mut tx, owner).await? != before {
+                return Err(Error::Recovery.into());
+            }
+            verify_context(&mut tx, database, owner).await?;
+            let pending = before.orders.last().ok_or(Error::Recovery)?;
+            let receipt = apply_execution_in(&mut tx, owner, pending, batch).await?;
+            let after = expected_after(&before, &receipt, expected)?;
+            if sample_in(&mut tx, owner).await? != after {
+                return Err(Error::Recovery.into());
+            }
+            verify_context(&mut tx, database, owner).await?;
+            tx.commit()
+                .await
+                .map_err(|_| TerminalRecoveryError::OutcomeUncertain)?;
+            verify_context(conn, database, owner)
+                .await
+                .map_err(|_| TerminalRecoveryError::OutcomeUncertain)?;
+            if sample(conn, owner)
+                .await
+                .map_err(|_| TerminalRecoveryError::OutcomeUncertain)?
+                != after
+            {
+                return Err(TerminalRecoveryError::OutcomeUncertain);
+            }
+            verify_context(conn, database, owner)
+                .await
+                .map_err(|_| TerminalRecoveryError::OutcomeUncertain)?;
+            Ok(TerminalRecoveryReceipt {
+                before,
+                after,
+                newly_committed_fills: receipt.new_fills.len(),
+            })
+        })
+        .await
+        .map_err(|_| TerminalRecoveryError::OutcomeUncertain)?
+    }
 }

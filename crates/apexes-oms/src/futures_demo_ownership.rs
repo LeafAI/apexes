@@ -2286,4 +2286,285 @@ mod tests {
         assert_eq!(f.row().await.phase, "observing");
         f.cleanup().await;
     }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn terminal_recovery_commits_only_missing_suffix_and_retains_owner() {
+        use apexes_core::{OrderStatus, Side};
+        use recovery::{RecoveryPhase, TerminalRecoveryLock, TerminalRecoveryProjection};
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(250),
+                Decimal::from(250),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        let open = pending_order(Side::Buy, false, 2);
+        lease.prepare_oms_order(&open).await.unwrap();
+        let initial = lease
+            .read_oms_order_evidence(open.id)
+            .await
+            .unwrap()
+            .unwrap();
+        lease
+            .commit_oms_execution(
+                &initial,
+                &execution_batch(&open, 41, OrderStatus::Filled, 2, &[(1, 2, 0)]),
+            )
+            .await
+            .unwrap();
+        let mut close = pending_order(Side::Sell, true, 2);
+        close.created_at += chrono::Duration::seconds(2);
+        close.updated_at = close.created_at;
+        lease.prepare_oms_order(&close).await.unwrap();
+        let prepared = lease
+            .read_oms_order_evidence(close.id)
+            .await
+            .unwrap()
+            .unwrap();
+        lease
+            .commit_oms_execution(
+                &prepared,
+                &execution_batch(&close, 42, OrderStatus::PartiallyFilled, 1, &[(2, 1, 3)]),
+            )
+            .await
+            .unwrap();
+        drop(lease);
+        let mut lock = TerminalRecoveryLock::acquire(
+            &f.runtime_url,
+            &f.runtime_identity,
+            &f.owner,
+            epoch,
+            session,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(f.claim_writer().await, Err(Error::Busy)));
+        let before = lock.audit_guard().evidence().clone();
+        let batch = execution_batch(&close, 42, OrderStatus::Filled, 2, &[(3, 1, 4)]);
+        let expected = TerminalRecoveryProjection {
+            signed_quantity: Decimal::ZERO,
+            realized_pnl_usdt: Decimal::from(7),
+            fees_usdt: Decimal::new(3, 2),
+            missing_fill_count: 1,
+            observed_wallet_usdt: Decimal::new(25697, 2),
+        };
+        let receipt = lock.commit_terminal(&batch, &expected).await.unwrap();
+        assert_eq!(receipt.before, before);
+        assert_eq!(receipt.newly_committed_fills, 1);
+        assert_eq!(receipt.after.orders[0], before.orders[0]);
+        assert_eq!(receipt.after.orders[1].fills[0], before.orders[1].fills[0]);
+        assert_eq!(receipt.after.orders[1].fills[1].exchange_trade_id, 3);
+        assert_eq!(
+            receipt.after.orders[1].fills[1].realized_pnl_usdt,
+            Some(Decimal::from(4))
+        );
+        assert_eq!(receipt.after.orders[1].order.status, OrderStatus::Filled);
+        assert_eq!(receipt.after.phase, RecoveryPhase::ExecutionUnresolved);
+        assert_eq!(receipt.after.startup_baseline, before.startup_baseline);
+        assert_eq!(receipt.after.epoch, epoch);
+        assert_eq!(receipt.after.session_id, Some(session));
+        assert!(receipt.after.pending_order.is_none());
+        let readback =
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await
+                .unwrap();
+        assert_eq!(readback, receipt.after);
+        assert!(matches!(
+            TerminalRecoveryLock::acquire(
+                &f.runtime_url,
+                &f.runtime_identity,
+                &f.owner,
+                epoch,
+                session
+            )
+            .await,
+            Err(Error::Recovery)
+        ));
+        assert!(matches!(f.claim_writer().await, Err(Error::Recovery)));
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn terminal_recovery_zero_fill_cancellation_does_not_invent_trade() {
+        use apexes_core::{OrderStatus, Side};
+        use recovery::{TerminalRecoveryLock, TerminalRecoveryProjection};
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(250),
+                Decimal::from(250),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        let order = pending_order(Side::Buy, false, 1);
+        lease.prepare_oms_order(&order).await.unwrap();
+        drop(lease);
+        let lock = TerminalRecoveryLock::acquire(
+            &f.runtime_url,
+            &f.runtime_identity,
+            &f.owner,
+            epoch,
+            session,
+        )
+        .await
+        .unwrap();
+        let batch = execution_batch(&order, 41, OrderStatus::Cancelled, 0, &[]);
+        let projection = TerminalRecoveryProjection {
+            signed_quantity: Decimal::ZERO,
+            realized_pnl_usdt: Decimal::ZERO,
+            fees_usdt: Decimal::ZERO,
+            missing_fill_count: 0,
+            observed_wallet_usdt: Decimal::from(250),
+        };
+        let receipt = lock.commit_terminal(&batch, &projection).await.unwrap();
+        assert_eq!(receipt.newly_committed_fills, 0);
+        assert!(receipt.after.orders[0].fills.is_empty());
+        assert_eq!(receipt.after.orders[0].order.status, OrderStatus::Cancelled);
+        assert_eq!(
+            receipt.after.orders[0].order.exchange_order_id.as_deref(),
+            Some("41")
+        );
+        assert_eq!(
+            receipt.after.orders[0].submission,
+            crate::SubmissionState::Accepted
+        );
+        assert!(receipt.after.pending_order.is_none());
+        assert_eq!(f.row().await.phase, "execution_unresolved");
+        f.cleanup().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation"]
+    async fn terminal_recovery_refuses_wrong_projection_marker_and_nonterminal_batch() {
+        use apexes_core::{OrderStatus, Side};
+        use recovery::{TerminalRecoveryError, TerminalRecoveryLock, TerminalRecoveryProjection};
+        let mut f = Fixture::new().await;
+        f.provision_oms().await;
+        f.grant_writer().await;
+        let mut lease = f.claim_writer().await.unwrap();
+        lease
+            .arm_with_startup_baseline(
+                Decimal::from(250),
+                Decimal::from(250),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        let order = pending_order(Side::Buy, false, 2);
+        lease.prepare_oms_order(&order).await.unwrap();
+        drop(lease);
+        assert!(matches!(
+            TerminalRecoveryLock::acquire(
+                &f.runtime_url,
+                &f.runtime_identity,
+                &f.owner,
+                epoch + 1,
+                session
+            )
+            .await,
+            Err(Error::Recovery)
+        ));
+        assert!(matches!(
+            TerminalRecoveryLock::acquire(
+                &f.runtime_url,
+                &f.runtime_identity,
+                &f.owner,
+                epoch,
+                Uuid::new_v4()
+            )
+            .await,
+            Err(Error::Recovery)
+        ));
+        let original =
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await
+                .unwrap();
+        let projection = TerminalRecoveryProjection {
+            signed_quantity: Decimal::from(2),
+            realized_pnl_usdt: Decimal::ZERO,
+            fees_usdt: Decimal::new(1, 2),
+            missing_fill_count: 1,
+            observed_wallet_usdt: Decimal::new(24999, 2),
+        };
+        let good = execution_batch(&order, 41, OrderStatus::Filled, 2, &[(1, 2, 0)]);
+        let mut wrong = projection.clone();
+        wrong.observed_wallet_usdt = Decimal::from(250);
+        let partial = execution_batch(&order, 41, OrderStatus::PartiallyFilled, 1, &[(1, 1, 0)]);
+        for (batch, expected) in [(&good, &wrong), (&partial, &projection)] {
+            let lock = TerminalRecoveryLock::acquire(
+                &f.runtime_url,
+                &f.runtime_identity,
+                &f.owner,
+                epoch,
+                session,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                lock.commit_terminal(batch, expected).await,
+                Err(TerminalRecoveryError::Refused(Error::Recovery))
+            );
+            assert_eq!(
+                recovery::inspect_futures_demo_recovery(
+                    &f.runtime_url,
+                    &f.runtime_identity,
+                    &f.owner
+                )
+                .await
+                .unwrap(),
+                original
+            );
+        }
+        let mut lock = TerminalRecoveryLock::acquire(
+            &f.runtime_url,
+            &f.runtime_identity,
+            &f.owner,
+            epoch,
+            session,
+        )
+        .await
+        .unwrap();
+        lock.audit_guard().verify_unchanged().await.unwrap();
+        f.exec(format!(
+            "UPDATE {}.futures_demo_owner SET epoch=epoch+1",
+            f.schema
+        ))
+        .await;
+        assert_eq!(
+            lock.commit_terminal(&good, &projection).await,
+            Err(TerminalRecoveryError::Refused(Error::Recovery))
+        );
+        let after =
+            recovery::inspect_futures_demo_recovery(&f.runtime_url, &f.runtime_identity, &f.owner)
+                .await;
+        // The immutable baseline is bound to the prior epoch, so inspection
+        // itself now refuses. Direct fixture checks prove no new fill.
+        assert!(after.is_err());
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {}.fills",
+            f.schema
+        )))
+        .fetch_one(&mut f.admin)
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        f.cleanup().await;
+    }
 }

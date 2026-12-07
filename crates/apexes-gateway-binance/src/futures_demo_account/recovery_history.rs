@@ -10,7 +10,14 @@ use super::{
     },
 };
 use apexes_core::{OrderId, OrderStatus};
-use apexes_oms::futures_demo_ownership::recovery::{RecoveryAuditLock, RecoveryEvidence};
+use apexes_oms::futures_demo_ownership::{
+    FuturesDemoOwnershipError,
+    execution::{FuturesDemoExecution, FuturesDemoTrade},
+    recovery::{
+        RecoveryAuditLock, RecoveryEvidence, TerminalRecoveryError, TerminalRecoveryLock,
+        TerminalRecoveryProjection, TerminalRecoveryReceipt,
+    },
+};
 use rust_decimal::Decimal;
 use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
@@ -145,7 +152,113 @@ fn validate(
     Ok(result)
 }
 
+/// Journal reconciliation is a distinct explicit operation. It cannot
+/// release the owner, submit/cancel exchange orders, or restart a strategy.
+#[derive(Debug, thiserror::Error)]
+pub enum TerminalHistoryRecoveryError {
+    #[error("terminal recovery owner admission refused: {0}")]
+    Owner(#[from] FuturesDemoOwnershipError),
+    #[error("fresh terminal history audit refused: {0}")]
+    History(#[from] RecoveryHistoryError),
+    #[error("fresh history does not match the original pending journal")]
+    Projection,
+    #[error("{0}")]
+    Commit(#[from] TerminalRecoveryError),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalHistoryRecoveryReceipt {
+    pub authenticated_history: RecoveryHistoryReport,
+    pub journal: TerminalRecoveryReceipt,
+}
+
+fn terminal_batch(
+    local: &RecoveryEvidence,
+    history: &RecoveryHistoryReport,
+) -> Result<(FuturesDemoExecution, TerminalRecoveryProjection), TerminalHistoryRecoveryError> {
+    use TerminalHistoryRecoveryError::Projection;
+    let known = &history.income.known;
+    let pending = local.pending_order.ok_or(Projection)?;
+    if known.epoch != local.epoch
+        || Some(known.session_id) != local.session_id
+        || known.pending_client_order != Some(pending)
+        || known.resume_authorized
+        || !known.wallet_baseline_verified
+        || known.expected_wallet_usdt != Some(known.observed_account.wallet_usdt)
+        || known.observed_account.position_quantity != known.projection.signed_quantity
+        || known.orders.len() != local.orders.len()
+        || known.orders.len() != history.orders.len()
+    {
+        return Err(Projection);
+    }
+    let order = known.orders.last().ok_or(Projection)?;
+    let observed = history.orders.last().ok_or(Projection)?;
+    if order.order_id != pending
+        || observed.order_id != pending
+        || !matches!(order.status, OrderStatus::Filled | OrderStatus::Cancelled)
+        || observed.status != order.status
+        || observed.exchange_order_id != order.exchange_id
+        || observed.executed_quantity != order.executed_quantity
+        || observed.updated_ms != order.update_time_ms
+        || order.new_trades.len() != known.projection.missing_fill_count
+        || known.orders[..known.orders.len() - 1]
+            .iter()
+            .any(|order| !order.new_trades.is_empty())
+    {
+        return Err(Projection);
+    }
+    Ok((
+        FuturesDemoExecution {
+            order_id: order.order_id,
+            exchange_id: order.exchange_id,
+            status: order.status,
+            executed_quantity: order.executed_quantity,
+            update_time_ms: order.update_time_ms,
+            new_trades: order
+                .new_trades
+                .iter()
+                .map(|trade| FuturesDemoTrade {
+                    trade_id: trade.trade_id,
+                    quantity: trade.quantity,
+                    price: trade.price,
+                    fee_usdt: trade.fee,
+                    realized_pnl_usdt: trade.realized_pnl,
+                    time_ms: trade.time_ms,
+                })
+                .collect(),
+        },
+        TerminalRecoveryProjection {
+            signed_quantity: known.projection.signed_quantity,
+            realized_pnl_usdt: known.projection.realized_pnl_usdt,
+            fees_usdt: known.projection.fees_usdt,
+            missing_fill_count: known.projection.missing_fill_count,
+            observed_wallet_usdt: known.observed_account.wallet_usdt,
+        },
+    ))
+}
+
 impl BinanceFuturesDemoAccount {
+    /// Explicit library-only journal reconciliation under a single
+    /// original-owner lock. No CLI or automatic recovery invokes this.
+    /// The supplied lock must have been acquired for the independently
+    /// selected original epoch/session. Offline receipts are not inputs.
+    pub async fn reconcile_unresolved_terminal(
+        &self,
+        policy: &DemoStartupPolicy,
+        configuration_sha256: &str,
+        mut lock: TerminalRecoveryLock,
+    ) -> Result<TerminalHistoryRecoveryReceipt, TerminalHistoryRecoveryError> {
+        let history = self
+            .audit_unresolved_history(policy, configuration_sha256, lock.audit_guard())
+            .await?;
+        let (batch, projection) = terminal_batch(lock.audit_guard().evidence(), &history)?;
+        let journal = lock.commit_terminal(&batch, &projection).await?;
+        Ok(TerminalHistoryRecoveryReceipt {
+            authenticated_history: history,
+            journal,
+        })
+    }
+
     async fn history_observation(
         &self,
         policy: &DemoStartupPolicy,
@@ -452,5 +565,71 @@ mod tests {
             validate(&local, &known, rows(vec![row; LIMIT]), vec![], START, END),
             Err(RecoveryHistoryError::Bound)
         );
+    }
+
+    fn terminal_history_fixture() -> (RecoveryEvidence, RecoveryHistoryReport) {
+        use super::super::recovery_income::RecoveryIncomeEvidence;
+        let (local, known, wire) = fixture();
+        let orders = validate(&local, &known, rows(vec![wire]), vec![], START, END).unwrap();
+        (
+            local,
+            RecoveryHistoryReport {
+                income: AuthenticatedIncomeReport {
+                    known,
+                    income: RecoveryIncomeEvidence {
+                        start_ms: START,
+                        first_end_ms: END,
+                        second_end_ms: END,
+                        rows: vec![],
+                        commission_usdt: Decimal::ZERO,
+                        realized_pnl_usdt: Decimal::ZERO,
+                    },
+                },
+                start_ms: START,
+                first_end_ms: END,
+                second_end_ms: END,
+                orders,
+            },
+        )
+    }
+
+    #[test]
+    fn terminal_batch_preserves_exact_zero_fill_cancellation() {
+        let (local, history) = terminal_history_fixture();
+        let (batch, projection) = terminal_batch(&local, &history).unwrap();
+        assert_eq!(Some(batch.order_id), local.pending_order);
+        assert_eq!(batch.exchange_id, 42);
+        assert_eq!(batch.status, OrderStatus::Cancelled);
+        assert_eq!(batch.executed_quantity, Decimal::ZERO);
+        assert_eq!(batch.update_time_ms, START + 2);
+        assert!(batch.new_trades.is_empty());
+        assert_eq!(projection.signed_quantity, Decimal::ZERO);
+        assert_eq!(projection.observed_wallet_usdt, dec!(200));
+        assert_eq!(projection.missing_fill_count, 0);
+    }
+
+    #[test]
+    fn terminal_batch_refuses_changed_marker_scope_and_projection() {
+        let (local, history) = terminal_history_fixture();
+        for change in 0..9 {
+            let mut altered = history.clone();
+            let known = &mut altered.income.known;
+            match change {
+                0 => known.epoch += 1,
+                1 => known.session_id = Uuid::new_v4(),
+                2 => known.pending_client_order = None,
+                3 => known.resume_authorized = true,
+                4 => known.wallet_baseline_verified = false,
+                5 => known.expected_wallet_usdt = Some(dec!(201)),
+                6 => known.projection.missing_fill_count = 1,
+                7 => altered.orders[0].exchange_order_id = 43,
+                8 => altered.orders[0].updated_ms += 1,
+                _ => unreachable!(),
+            }
+            assert!(matches!(
+                terminal_batch(&local, &altered),
+                Err(TerminalHistoryRecoveryError::Projection)
+            ));
+        }
     }
 }

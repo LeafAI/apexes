@@ -134,6 +134,7 @@ pub struct FuturesDemoCommitReceipt {
 
 fn exact_db(value: Decimal) -> bool {
     value.normalize().scale() <= 10
+        && value.abs() < Decimal::from_i128_with_scale(10_i128.pow(28), 0)
 }
 fn ms(value: i64) -> Result<DateTime<Utc>, Error> {
     Utc.timestamp_millis_opt(value)
@@ -180,7 +181,7 @@ fn status_quantity(status: OrderStatus, executed: Decimal, quantity: Decimal) ->
     }
 }
 
-fn validate_execution(
+pub(super) fn validate_execution(
     local: &FuturesDemoOrderEvidence,
     batch: &FuturesDemoExecution,
 ) -> Result<DateTime<Utc>, Error> {
@@ -247,6 +248,145 @@ async fn signed_position(conn: &mut PgConnection) -> Result<Decimal, Error> {
     .fetch_one(conn)
     .await
     .map_err(|_| Error::Recovery)
+}
+
+/// Apply the shared journal mutation on the caller's existing transaction.
+/// Does not commit or acquire/release ownership; callers must qualify and
+/// serialize their transaction and compare its entire recovery state if needed.
+pub(super) async fn apply_execution_in(
+    conn: &mut PgConnection,
+    owner: &FuturesDemoOwner,
+    expected: &FuturesDemoOrderEvidence,
+    batch: &FuturesDemoExecution,
+) -> Result<FuturesDemoCommitReceipt, Error> {
+    if !valid_order(owner, &expected.order) {
+        return Err(Error::Recovery);
+    }
+    let updated = validate_execution(expected, batch)?;
+    let local = read_order_evidence_in(
+        &mut *conn,
+        batch.order_id,
+        &owner.symbol,
+        owner.leverage,
+        owner.margin_mode,
+    )
+    .await
+    .map_err(|_| Error::Recovery)?
+    .ok_or(Error::Recovery)?;
+    if &local != expected {
+        return Err(Error::Recovery);
+    }
+    // Every prior fill must have committed PnL; old legacy rows
+    // cannot be silently reinterpreted as zero-realized trades.
+    let missing: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM fills WHERE futures_realized_pnl_usdt IS NULL)",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|_| Error::Storage)?;
+    if missing {
+        return Err(Error::Recovery);
+    }
+    let collision: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM orders WHERE exchange_order_id=$1 AND id<>$2)",
+    )
+    .bind(batch.exchange_id.to_string())
+    .bind(batch.order_id.0)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|_| Error::Storage)?;
+    if collision {
+        return Err(Error::Recovery);
+    }
+    let max_trade: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(exchange_trade_id::bigint) FROM fills")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| Error::Recovery)?;
+    if batch
+        .new_trades
+        .first()
+        .is_some_and(|t| max_trade.is_some_and(|id| t.trade_id <= id))
+    {
+        return Err(Error::Recovery);
+    }
+    let mut position = signed_position(&mut *conn).await?;
+    let mut new_fills = Vec::new();
+    for trade in &batch.new_trades {
+        let collision:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM fills WHERE venue='Binance' AND symbol=$1 AND exchange_trade_id=$2)")
+            .bind(&local.order.symbol).bind(trade.trade_id.to_string()).fetch_one(&mut *conn).await.map_err(|_|Error::Storage)?;
+        if collision {
+            return Err(Error::Recovery);
+        }
+        let signed = if local.order.side == Side::Buy {
+            trade.quantity
+        } else {
+            -trade.quantity
+        };
+        let opposite = (position > Decimal::ZERO && signed < Decimal::ZERO)
+            || (position < Decimal::ZERO && signed > Decimal::ZERO);
+        if (local.order.reduce_only && (!opposite || trade.quantity > position.abs()))
+            || (!local.order.reduce_only && opposite)
+        {
+            return Err(Error::Recovery);
+        }
+        position = position.checked_add(signed).ok_or(Error::Recovery)?;
+        let fill = Fill {
+            id: FillId(Uuid::new_v4()),
+            order_id: local.order.id,
+            symbol: local.order.symbol.clone(),
+            venue: Venue::Binance,
+            side: local.order.side,
+            price: trade.price,
+            quantity: trade.quantity,
+            fee: trade.fee_usdt,
+            fee_currency: Some("USDT".into()),
+            filled_at: ms(trade.time_ms)?,
+            leverage: local.order.leverage,
+            margin_mode: local.order.margin_mode,
+        };
+        sqlx::query(
+            "INSERT INTO fills(id,order_id,exchange_trade_id,symbol,venue,side,price,quantity,fee,fee_currency,filled_at,futures_realized_pnl_usdt)
+             VALUES($1,$2,$3,$4,'Binance',$5,$6,$7,$8,'USDT',$9,$10)")
+            .bind(fill.id.0).bind(fill.order_id.0).bind(trade.trade_id.to_string()).bind(&fill.symbol)
+            .bind(format!("{:?}",fill.side)).bind(fill.price).bind(fill.quantity).bind(fill.fee)
+            .bind(fill.filled_at).bind(trade.realized_pnl_usdt).execute(&mut *conn).await.map_err(|_|Error::Storage)?;
+        new_fills.push(fill);
+    }
+    let total: Decimal =
+        sqlx::query_scalar("SELECT COALESCE(SUM(quantity),0) FROM fills WHERE order_id=$1")
+            .bind(local.order.id.0)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| Error::Storage)?;
+    if total != batch.executed_quantity {
+        return Err(Error::Recovery);
+    }
+    let mut order = local.order;
+    let terminal = matches!(batch.status, OrderStatus::Filled | OrderStatus::Cancelled);
+    let already_terminal = matches!(order.status, OrderStatus::Filled | OrderStatus::Cancelled);
+    if !already_terminal {
+        let changed=sqlx::query(
+            "UPDATE orders SET exchange_order_id=$2,status=$3,filled_quantity=$4,updated_at=$5,submission_state='Accepted',
+             terminal_delivery_seq=CASE WHEN $6 THEN nextval('oms_terminal_delivery_seq') ELSE terminal_delivery_seq END
+             WHERE id=$1 AND exchange_order_id IS NOT DISTINCT FROM $7 AND status=$8 AND filled_quantity=$9 AND updated_at=$10 AND submission_state=$11")
+            .bind(order.id.0).bind(batch.exchange_id.to_string()).bind(format!("{:?}",batch.status))
+            .bind(total).bind(updated).bind(terminal).bind(&order.exchange_order_id)
+            .bind(format!("{:?}",order.status)).bind(order.filled_quantity).bind(order.updated_at)
+            .bind(format!("{:?}",local.submission)).execute(&mut *conn).await.map_err(|_|Error::Storage)?;
+        if changed.rows_affected() != 1 {
+            return Err(Error::Recovery);
+        }
+        order.exchange_order_id = Some(batch.exchange_id.to_string());
+        order.status = batch.status;
+        order.filled_quantity = total;
+        order.updated_at = updated;
+    }
+    Ok(FuturesDemoCommitReceipt {
+        order,
+        new_fills,
+        trades: batch.new_trades.clone(),
+    })
 }
 
 impl FuturesDemoOwnershipLease {
@@ -319,74 +459,22 @@ impl FuturesDemoOwnershipLease {
         if !valid_order(&self.owner, &expected.order) {
             return Err(Error::Recovery);
         }
-        let updated = validate_execution(expected, batch)?;
+        validate_execution(expected, batch)?;
         self.poisoned = true;
-        let result=tokio::time::timeout(TIMEOUT,async{
+        let result = tokio::time::timeout(TIMEOUT, async {
             self.verify_inner().await?;
-            let mut tx=self.conn.begin().await.map_err(|_|Error::Storage)?;
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE").execute(&mut *tx).await.map_err(|_|Error::Storage)?;
-            let local=read_order_evidence_in(&mut tx,batch.order_id,&self.owner.symbol,self.owner.leverage,self.owner.margin_mode)
-                .await.map_err(|_|Error::Recovery)?.ok_or(Error::Recovery)?;
-            if &local!=expected{return Err(Error::Recovery);}
-            // Every prior fill must have committed PnL; old legacy rows
-            // cannot be silently reinterpreted as zero-realized trades.
-            let missing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM fills WHERE futures_realized_pnl_usdt IS NULL)")
-                .fetch_one(&mut *tx).await.map_err(|_|Error::Storage)?;
-            if missing{return Err(Error::Recovery);}
-            let collision:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM orders WHERE exchange_order_id=$1 AND id<>$2)")
-                .bind(batch.exchange_id.to_string()).bind(batch.order_id.0).fetch_one(&mut *tx).await.map_err(|_|Error::Storage)?;
-            if collision{return Err(Error::Recovery);}
-            let max_trade:Option<i64>=sqlx::query_scalar("SELECT MAX(exchange_trade_id::bigint) FROM fills")
-                .fetch_one(&mut *tx).await.map_err(|_|Error::Recovery)?;
-            if batch.new_trades.first().is_some_and(|t|max_trade.is_some_and(|id|t.trade_id<=id)){
-                return Err(Error::Recovery);
-            }
-            let mut position=signed_position(&mut tx).await?;
-            let mut new_fills=Vec::new();
-            for trade in &batch.new_trades{
-                let collision:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM fills WHERE venue='Binance' AND symbol=$1 AND exchange_trade_id=$2)")
-                    .bind(&local.order.symbol).bind(trade.trade_id.to_string()).fetch_one(&mut *tx).await.map_err(|_|Error::Storage)?;
-                if collision{return Err(Error::Recovery);}
-                let signed=if local.order.side==Side::Buy{trade.quantity}else{-trade.quantity};
-                let opposite=(position>Decimal::ZERO && signed<Decimal::ZERO)||(position<Decimal::ZERO && signed>Decimal::ZERO);
-                if (local.order.reduce_only && (!opposite || trade.quantity>position.abs()))
-                    || (!local.order.reduce_only && opposite){return Err(Error::Recovery);}
-                position=position.checked_add(signed).ok_or(Error::Recovery)?;
-                let fill=Fill{id:FillId(Uuid::new_v4()),order_id:local.order.id,symbol:local.order.symbol.clone(),
-                    venue:Venue::Binance,side:local.order.side,price:trade.price,quantity:trade.quantity,
-                    fee:trade.fee_usdt,fee_currency:Some("USDT".into()),filled_at:ms(trade.time_ms)?,
-                    leverage:local.order.leverage,margin_mode:local.order.margin_mode};
-                sqlx::query(
-                    "INSERT INTO fills(id,order_id,exchange_trade_id,symbol,venue,side,price,quantity,fee,fee_currency,filled_at,futures_realized_pnl_usdt)
-                     VALUES($1,$2,$3,$4,'Binance',$5,$6,$7,$8,'USDT',$9,$10)")
-                    .bind(fill.id.0).bind(fill.order_id.0).bind(trade.trade_id.to_string()).bind(&fill.symbol)
-                    .bind(format!("{:?}",fill.side)).bind(fill.price).bind(fill.quantity).bind(fill.fee)
-                    .bind(fill.filled_at).bind(trade.realized_pnl_usdt).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
-                new_fills.push(fill);
-            }
-            let total:Decimal=sqlx::query_scalar("SELECT COALESCE(SUM(quantity),0) FROM fills WHERE order_id=$1")
-                .bind(local.order.id.0).fetch_one(&mut *tx).await.map_err(|_|Error::Storage)?;
-            if total!=batch.executed_quantity{return Err(Error::Recovery);}
-            let mut order=local.order;
-            let terminal=matches!(batch.status,OrderStatus::Filled|OrderStatus::Cancelled);
-            let already_terminal=matches!(order.status,OrderStatus::Filled|OrderStatus::Cancelled);
-            if !already_terminal{
-                let changed=sqlx::query(
-                    "UPDATE orders SET exchange_order_id=$2,status=$3,filled_quantity=$4,updated_at=$5,submission_state='Accepted',
-                     terminal_delivery_seq=CASE WHEN $6 THEN nextval('oms_terminal_delivery_seq') ELSE terminal_delivery_seq END
-                     WHERE id=$1 AND exchange_order_id IS NOT DISTINCT FROM $7 AND status=$8 AND filled_quantity=$9 AND updated_at=$10 AND submission_state=$11")
-                    .bind(order.id.0).bind(batch.exchange_id.to_string()).bind(format!("{:?}",batch.status))
-                    .bind(total).bind(updated).bind(terminal).bind(&order.exchange_order_id)
-                    .bind(format!("{:?}",order.status)).bind(order.filled_quantity).bind(order.updated_at)
-                    .bind(format!("{:?}",local.submission)).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
-                if changed.rows_affected()!=1{return Err(Error::Recovery);}
-                order.exchange_order_id=Some(batch.exchange_id.to_string());
-                order.status=batch.status;order.filled_quantity=total;order.updated_at=updated;
-            }
-            tx.commit().await.map_err(|_|Error::Storage)?;
+            let mut tx = self.conn.begin().await.map_err(|_| Error::Storage)?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| Error::Storage)?;
+            let receipt = apply_execution_in(&mut tx, &self.owner, expected, batch).await?;
+            tx.commit().await.map_err(|_| Error::Storage)?;
             self.verify_inner().await?;
-            Ok(FuturesDemoCommitReceipt{order,new_fills,trades:batch.new_trades.clone()})
-        }).await.map_err(|_|Error::Lease)?;
+            Ok(receipt)
+        })
+        .await
+        .map_err(|_| Error::Lease)?;
         if result.is_ok() {
             self.poisoned = false;
         }
