@@ -16,8 +16,20 @@ pub(super) const MAX_RECEIPT_FILE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StrategyRecoveryError {
-    #[error("invalid recovery receipt file")]
+    #[error("invalid recovery receipt file or selected checkpoint metadata")]
     InvalidReceipt,
+    #[error("coherent recovery snapshot has no retained observation capture")]
+    MissingCapture,
+    #[error("coherent observation capture cannot be decoded")]
+    CaptureDecode,
+    #[error("coherent observation capture cursor differs from selected checkpoint boundary")]
+    CaptureCursor,
+    #[error("coherent OMS fill rows cannot be rehydrated exactly")]
+    FillRows,
+    #[error("coherent claim returned a different snapshot than the prepared read-only snapshot")]
+    SnapshotChanged,
+    #[error("retained risk evidence does not match the independently configured risk registration")]
+    RiskRegistration,
     #[error("acknowledged publication does not match the prepared capture")]
     PublicationMismatch,
     #[error("resolved inventory owner does not match the independently selected recovery receipt")]
@@ -40,6 +52,12 @@ pub enum StrategyRecoveryError {
     Store(#[from] CheckpointStoreError),
     #[error("strategy checkpoint restoration refused: {0}")]
     Restore(#[from] CheckpointError),
+    #[error("retained Spot ledger restoration refused: {0}")]
+    Ledger(#[from] crate::LedgerContinuityError),
+    #[error("retained observation evidence refused: {0}")]
+    Observation(#[from] apexes_backtest::observation_receipt::ObservationError),
+    #[error("retained risk state restoration refused: {0}")]
+    RiskState(#[from] apexes_risk::RiskStateError),
 }
 
 type Result<T> = std::result::Result<T, StrategyRecoveryError>;
@@ -450,6 +468,9 @@ pub(crate) struct RecoveredStrategyLifecycle {
     pub(crate) parent_callbacks: Vec<ParentCallbackCheckpoint>,
     pub(crate) last_intent: u64,
     pub(crate) run_scope: uuid::Uuid,
+    pub(crate) initial_ledger: Option<apexes_backtest::ledger::PortfolioLedger>,
+    pub(crate) risk_candidate: Option<apexes_risk::CompositeRiskChecker>,
+    pub(crate) market_condition_monitor: Option<apexes_risk::MarketConditionMonitor>,
 }
 
 pub enum StrategyStartup<S> {
@@ -521,7 +542,7 @@ impl<S: Strategy> StrategyStartup<S> {
                     .submission_gate()
                     .zip(config.kill_switch.as_ref())
                     .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(&a, b));
-                if !same_gate || !config.initial_positions.is_empty() {
+                if !same_gate {
                     return Err(StrategyRecoveryError::StartupConfig);
                 }
                 if !manager.matches_restored_spot_scope(&config.instruments) {
@@ -579,7 +600,7 @@ impl<S: Strategy> StrategyStartup<S> {
                     .submission_gate()
                     .zip(config.kill_switch.as_ref())
                     .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(&a, b));
-                if !same_gate || !config.initial_positions.is_empty() {
+                if !same_gate {
                     return Err(StrategyRecoveryError::StartupConfig);
                 }
                 if !manager.matches_restored_spot_scope(&config.instruments) {
@@ -621,19 +642,122 @@ impl<S: Strategy> StrategyStartup<S> {
                     &candidate,
                     &receipt.checkpoint.identity,
                 )?;
-                let snapshot = manager
-                    .claim_coherent_strategy_startup(
+                // Read and prepare every in-memory recovery component before
+                // consuming the one-time durable claim. The claim transaction
+                // below revalidates this exact selected snapshot.
+                let inspected = manager
+                    .inspect_coherent_strategy_startup(
                         predecessor.receipt(),
                         receipt,
                         predecessor.owner_fingerprint(),
                         &config.ems_postgres_url,
                     )
                     .await?;
-                let parent_callbacks = if let Some(ems) = snapshot.ems.as_ref() {
+                let capture_bytes = inspected
+                    .capture
+                    .as_deref()
+                    .ok_or(StrategyRecoveryError::MissingCapture)?;
+                let capture =
+                    apexes_backtest::observation_receipt::CapturedObservations::decode_durable(
+                        capture_bytes,
+                        predecessor.receipt().cursor,
+                        receipt.checkpoint.cursor,
+                    )
+                    .map_err(|error| match error {
+                        apexes_backtest::observation_receipt::ObservationError::Cursor => {
+                            StrategyRecoveryError::CaptureCursor
+                        }
+                        _ => StrategyRecoveryError::CaptureDecode,
+                    })?;
+                capture.validate_for_recovery()?;
+
+                // Reconstruct both stateful risk components in isolation. The
+                // selected capture must agree with independently configured
+                // pristine registrations before any live candidate is replaced.
+                let configured_risk = registry
+                    .try_one::<std::sync::Arc<apexes_risk::CompositeRiskChecker>>()
+                    .map_err(|_| StrategyRecoveryError::RiskRegistration)?;
+                let pristine_registered = configured_risk
+                    .as_ref()
+                    .map(|checker| checker.inspect_registered_state())
+                    .transpose()?;
+                let risk_candidate = match (
+                    capture.registered_risk.as_ref(),
+                    pristine_registered.as_ref(),
+                ) {
+                    (Some(retained), Some(pristine)) => Some(retained.restore_candidate(pristine)?),
+                    (None, None) => None,
+                    _ => return Err(StrategyRecoveryError::RiskRegistration),
+                };
+                let pristine_market = config
+                    .market_condition_config
+                    .as_ref()
+                    .map(|market_config| {
+                        apexes_risk::MarketConditionMonitor::new(market_config.clone())
+                            .inspect_checkpoint()
+                    })
+                    .transpose()?;
+                let market_condition_monitor =
+                    match (capture.market_monitor.as_ref(), pristine_market.as_ref()) {
+                        (Some(retained), Some(pristine)) => {
+                            Some(retained.restore_candidate(pristine)?)
+                        }
+                        (None, None) => None,
+                        _ => return Err(StrategyRecoveryError::RiskRegistration),
+                    };
+
+                let all_fills = inspected
+                    .fills
+                    .iter()
+                    .cloned()
+                    .map(apexes_core::Fill::try_from)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|_| StrategyRecoveryError::FillRows)?;
+                let fills = crate::recovery_ledger::select_capture_fills(&capture, &all_fills)?;
+                let initial_ledger = crate::recovery_ledger::restore_captured_ledger_candidate(
+                    &capture,
+                    &config.instruments,
+                    &fills,
+                )?;
+                let ledger_evidence = initial_ledger
+                    .inspect_evidence()
+                    .map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
+                let mut expected_scope = config
+                    .instruments
+                    .iter()
+                    .map(|instrument| (instrument.venue, instrument.symbol.clone()))
+                    .collect::<Vec<_>>();
+                expected_scope.sort_by(|left, right| left.1.cmp(&right.1));
+                let balances_match = initial_ledger.balances().iter().all(|(asset, amount)| {
+                    config
+                        .initial_balances
+                        .get(asset)
+                        .copied()
+                        .unwrap_or(Decimal::ZERO)
+                        == *amount
+                }) && config.initial_balances.iter().all(|(asset, amount)| {
+                    initial_ledger
+                        .balances()
+                        .get(asset)
+                        .copied()
+                        .unwrap_or(Decimal::ZERO)
+                        == *amount
+                });
+                if ledger_evidence.scope != expected_scope
+                    || !balances_match
+                    || initial_ledger.positions() != &config.initial_positions
+                {
+                    return Err(StrategyRecoveryError::StartupConfig);
+                }
+                if let Some(ems) = inspected.ems.as_ref() {
                     let lifecycle = ems.lifecycle()?;
-                    lifecycle.validate_orders(&snapshot.orders)?;
-                    lifecycle.child_execution_views(&snapshot.orders, &snapshot.fills)?;
-                    lifecycle
+                    lifecycle.validate_orders(&inspected.orders)?;
+                    lifecycle.child_execution_views(&inspected.orders, &inspected.fills)?;
+                } else if receipt.version == 2 {
+                    return Err(StrategyRecoveryError::InvalidReceipt);
+                }
+                let parent_callbacks = if let Some(ems) = inspected.ems.as_ref() {
+                    ems.lifecycle()?
                         .callbacks
                         .into_iter()
                         .map(|callback| {
@@ -650,18 +774,52 @@ impl<S: Strategy> StrategyStartup<S> {
                             })
                         })
                         .collect::<Result<Vec<_>>>()?
-                } else if receipt.version == 2 {
-                    return Err(StrategyRecoveryError::InvalidReceipt);
                 } else {
                     Vec::new()
                 };
                 restore(
                     &mut active,
                     candidate,
-                    &snapshot.envelope,
+                    &inspected.envelope,
                     &receipt.checkpoint.identity,
                     receipt.checkpoint.cursor,
                 )?;
+                if apexes_strategy::checkpoint::capture(
+                    &active,
+                    receipt.checkpoint.identity.clone(),
+                    receipt.checkpoint.cursor,
+                )? != inspected.envelope
+                {
+                    return Err(StrategyRecoveryError::InvalidReceipt);
+                }
+                let snapshot = manager
+                    .claim_coherent_strategy_startup(
+                        predecessor.receipt(),
+                        receipt,
+                        predecessor.owner_fingerprint(),
+                        &config.ems_postgres_url,
+                    )
+                    .await?;
+                let claimed_all_fills = snapshot
+                    .fills
+                    .iter()
+                    .cloned()
+                    .map(apexes_core::Fill::try_from)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|_| StrategyRecoveryError::FillRows)?;
+                let claimed_fills =
+                    crate::recovery_ledger::select_capture_fills(&capture, &claimed_all_fills)?;
+                if snapshot.envelope != inspected.envelope
+                    || snapshot.capture != inspected.capture
+                    || snapshot.orders != inspected.orders
+                    || claimed_fills != fills
+                    || snapshot.accepted_intents != inspected.accepted_intents
+                    || snapshot.fill_delivery_order != inspected.fill_delivery_order
+                    || snapshot.terminal_delivery_order != inspected.terminal_delivery_order
+                    || snapshot.ems != inspected.ems
+                {
+                    return Err(StrategyRecoveryError::SnapshotChanged);
+                }
                 Ok((
                     active,
                     Some(receipt.checkpoint.cursor.observed_at),
@@ -669,6 +827,9 @@ impl<S: Strategy> StrategyStartup<S> {
                         parent_callbacks,
                         last_intent: receipt.last_intent,
                         run_scope: receipt.run_scope,
+                        initial_ledger: Some(initial_ledger),
+                        risk_candidate,
+                        market_condition_monitor,
                     }),
                 ))
             }

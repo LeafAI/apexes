@@ -602,6 +602,7 @@ mod tests {
                 venue: Venue::Binance,
                 mark_price: price,
                 timestamp: Utc::now(),
+                funding: None,
             })
         };
         event_monitor

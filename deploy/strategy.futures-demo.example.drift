@@ -1,0 +1,52 @@
+// Binance USD-M Futures DEMO only. A one-attempt example, NOT a trading
+// recommendation or automatic recovery mechanism. Default: no orders.
+// Enable explicitly only with a reviewed demo plan and sufficient limits.
+// Choose exact contract terms and base quantity from verified venue rules.
+// No sizing defaults: a zero quantity keeps this example nontrading.
+let attempted = false;
+let closing = false;
+
+function on_market_event(event, ctx) {
+    if (event.type != "trade" || ctx.has_open_order(event.symbol)) {
+        return [];
+    }
+    let enabled = param("enabled", 0);
+    let quantity = param("quantity", 0);
+    let leverage = param("leverage", 0);
+    let cross = param("cross", 0);
+    let short = param("short", 0);
+    if (enabled != 1 || quantity <= 0 || leverage < 1 || leverage > 5 ||
+        (cross != 0 && cross != 1) || (short != 0 && short != 1)) {
+        return [];
+    }
+    let held = ctx.get_position(event.symbol).quantity;
+    let order = {
+        symbol: event.symbol,
+        venue: event.venue,
+        asset_class: "perpetual",
+        side: "buy",
+        order_type: "market",
+        quantity: quantity,
+        leverage: leverage,
+        margin_mode: "isolated",
+        reduce_only: false
+    };
+    if (cross == 1) { order.margin_mode = "cross"; }
+    if (held != 0) {
+        // Only reduce the actual settled exposure, never reverse it.
+        // Do not size a close from the opening request or a stale mark.
+        if (!attempted) { return []; }
+        order.reduce_only = true;
+        if (held > 0) { order.side = "sell"; order.quantity = held; }
+        else { order.side = "buy"; order.quantity = -held; }
+        // At most one explicit reduction request, even after refusal or
+        // a zero/partial terminal fill. Do not retry or chase a close.
+        if (closing) { return []; }
+        closing = true;
+        return [order];
+    }
+    if (attempted) { return []; }
+    attempted = true;
+    if (short == 1) { order.side = "sell"; }
+    return [order];
+}

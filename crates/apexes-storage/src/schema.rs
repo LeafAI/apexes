@@ -1,7 +1,8 @@
 use crate::conversion::{CkDecimal, decimal_to_fixed, fixed_to_decimal};
 use crate::error::StorageError;
 use apexes_core::{
-    Bar, BarInterval, DepthUpdate, MarkPriceUpdate, PriceLevel, Side, Tick, TradeEvent, Venue,
+    Bar, BarInterval, DepthUpdate, FundingRateObservation, MarkPriceUpdate, PriceLevel, Side, Tick,
+    TradeEvent, Venue,
 };
 use chrono::{DateTime, Utc};
 use clickhouse::Row;
@@ -83,12 +84,43 @@ CREATE TABLE IF NOT EXISTS mark_prices
     symbol      String,
     venue       String,
     mark_price  Decimal(38, 10),
-    timestamp   DateTime64(3, 'UTC')
+    timestamp   DateTime64(3, 'UTC'),
+    funding_rate Nullable(Decimal(38, 10)),
+    funding_next_funding_time_ms Nullable(Int64),
+    funding_source_id Nullable(String),
+    funding_source_payload_sha256 Nullable(String),
+    funding_source_payload Nullable(String),
+    funding_received_at_ms Nullable(Int64)
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMMDD(timestamp)
 ORDER BY (venue, symbol, timestamp)
 ";
+
+pub const MARK_PRICE_FUNDING_COLUMNS_MIGRATION: &str = "ALTER TABLE mark_prices ADD COLUMN IF NOT EXISTS funding_rate Nullable(Decimal(38, 10)), ADD COLUMN IF NOT EXISTS funding_next_funding_time_ms Nullable(Int64), ADD COLUMN IF NOT EXISTS funding_source_id Nullable(String), ADD COLUMN IF NOT EXISTS funding_source_payload_sha256 Nullable(String), ADD COLUMN IF NOT EXISTS funding_source_payload Nullable(String), ADD COLUMN IF NOT EXISTS funding_received_at_ms Nullable(Int64)";
+
+#[derive(Debug, Clone, Row, Serialize, Deserialize)]
+pub struct MarkPriceLegacyRow {
+    pub symbol: String,
+    pub venue: String,
+    pub mark_price: CkDecimal,
+    #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
+    pub timestamp: DateTime<Utc>,
+}
+
+impl TryFrom<MarkPriceLegacyRow> for MarkPriceUpdate {
+    type Error = StorageError;
+
+    fn try_from(row: MarkPriceLegacyRow) -> Result<Self, StorageError> {
+        Ok(MarkPriceUpdate {
+            symbol: row.symbol,
+            venue: parse_venue(&row.venue)?,
+            mark_price: fixed_to_decimal(row.mark_price),
+            timestamp: row.timestamp,
+            funding: None,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Row, Serialize, Deserialize)]
 pub struct MarkPriceRow {
@@ -97,17 +129,47 @@ pub struct MarkPriceRow {
     pub mark_price: CkDecimal,
     #[serde(with = "clickhouse::serde::chrono::datetime64::millis")]
     pub timestamp: DateTime<Utc>,
+    pub funding_rate: Option<CkDecimal>,
+    pub funding_next_funding_time_ms: Option<i64>,
+    pub funding_source_id: Option<String>,
+    pub funding_source_payload_sha256: Option<String>,
+    pub funding_source_payload: Option<String>,
+    pub funding_received_at_ms: Option<i64>,
 }
 
 impl TryFrom<&MarkPriceUpdate> for MarkPriceRow {
     type Error = StorageError;
 
     fn try_from(update: &MarkPriceUpdate) -> Result<Self, StorageError> {
+        let (
+            funding_rate,
+            funding_next_funding_time_ms,
+            funding_source_id,
+            funding_source_payload_sha256,
+            funding_source_payload,
+            funding_received_at_ms,
+        ) = match &update.funding {
+            Some(funding) => (
+                Some(decimal_to_fixed(funding.rate)?),
+                Some(funding.next_funding_time.timestamp_millis()),
+                Some(funding.source_id.clone()),
+                Some(funding.source_payload_sha256.clone()),
+                Some(funding.source_payload.clone()),
+                Some(funding.received_at.timestamp_millis()),
+            ),
+            None => (None, None, None, None, None, None),
+        };
         Ok(MarkPriceRow {
             symbol: update.symbol.clone(),
             venue: format!("{:?}", update.venue),
             mark_price: decimal_to_fixed(update.mark_price)?,
             timestamp: update.timestamp,
+            funding_rate,
+            funding_next_funding_time_ms,
+            funding_source_id,
+            funding_source_payload_sha256,
+            funding_source_payload,
+            funding_received_at_ms,
         })
     }
 }
@@ -116,11 +178,53 @@ impl TryFrom<MarkPriceRow> for MarkPriceUpdate {
     type Error = StorageError;
 
     fn try_from(row: MarkPriceRow) -> Result<Self, StorageError> {
+        let funding =
+            match (
+                row.funding_rate,
+                row.funding_next_funding_time_ms,
+                row.funding_source_id,
+                row.funding_source_payload_sha256,
+                row.funding_source_payload,
+                row.funding_received_at_ms,
+            ) {
+                (None, None, None, None, None, None) => None,
+                (
+                    Some(rate),
+                    Some(next_ms),
+                    Some(source_id),
+                    Some(digest),
+                    Some(payload),
+                    Some(received_ms),
+                ) => {
+                    let next_funding_time = DateTime::<Utc>::from_timestamp_millis(next_ms)
+                        .ok_or_else(|| StorageError::InvalidRow {
+                            reason: "invalid funding boundary timestamp".into(),
+                        })?;
+                    let received_at = DateTime::<Utc>::from_timestamp_millis(received_ms)
+                        .ok_or_else(|| StorageError::InvalidRow {
+                            reason: "invalid funding receive timestamp".into(),
+                        })?;
+                    Some(FundingRateObservation {
+                        rate: fixed_to_decimal(rate),
+                        next_funding_time,
+                        source_id,
+                        source_payload_sha256: digest,
+                        source_payload: payload,
+                        received_at,
+                    })
+                }
+                _ => {
+                    return Err(StorageError::InvalidRow {
+                        reason: "incomplete persisted funding-rate observation".into(),
+                    });
+                }
+            };
         Ok(MarkPriceUpdate {
             symbol: row.symbol,
             venue: parse_venue(&row.venue)?,
             mark_price: fixed_to_decimal(row.mark_price),
             timestamp: row.timestamp,
+            funding,
         })
     }
 }
@@ -550,16 +654,89 @@ mod tests {
     }
 
     #[test]
+    fn mark_price_schema_declares_nullable_funding_evidence_columns() {
+        for column in [
+            "funding_rate Nullable(Decimal(38, 10))",
+            "funding_next_funding_time_ms Nullable(Int64)",
+            "funding_source_id Nullable(String)",
+            "funding_source_payload_sha256 Nullable(String)",
+            "funding_source_payload Nullable(String)",
+            "funding_received_at_ms Nullable(Int64)",
+        ] {
+            assert!(MARK_PRICES_TABLE_DDL.contains(column));
+            assert!(MARK_PRICE_FUNDING_COLUMNS_MIGRATION.contains(column));
+        }
+    }
+
+    #[test]
+    fn legacy_mark_price_row_decodes_without_funding_evidence() {
+        let row = MarkPriceLegacyRow {
+            symbol: "BTCUSDT".into(),
+            venue: "Binance".into(),
+            mark_price: decimal_to_fixed(dec!(65012.34)).unwrap(),
+            timestamp: Utc::now(),
+        };
+        let update = MarkPriceUpdate::try_from(row).unwrap();
+        assert!(update.funding.is_none());
+        assert_eq!(update.symbol, "BTCUSDT");
+    }
+
+    #[test]
     fn mark_price_row_round_trips_through_try_from() {
         let update = MarkPriceUpdate {
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             mark_price: dec!(65012.34),
             timestamp: Utc::now(),
+            funding: None,
         };
         let row = MarkPriceRow::try_from(&update).unwrap();
         let round_tripped = MarkPriceUpdate::try_from(row).unwrap();
         assert_eq!(update, round_tripped);
+    }
+
+    #[test]
+    fn mark_price_row_retains_raw_funding_rate_source_evidence() {
+        let received_at =
+            DateTime::<Utc>::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
+        let update = MarkPriceUpdate {
+            symbol: "BTCUSDT".to_string(),
+            venue: Venue::Binance,
+            mark_price: dec!(65012.34),
+            timestamp: received_at,
+            funding: Some(FundingRateObservation {
+                rate: dec!(0.0001),
+                next_funding_time: received_at + chrono::TimeDelta::hours(8),
+                source_id: "binance-usdm-mark-price-1s".into(),
+                source_payload_sha256: "a".repeat(64),
+                source_payload: r#"{"data":{"e":"markPriceUpdate"}}"#.into(),
+                received_at,
+            }),
+        };
+        let row = MarkPriceRow::try_from(&update).unwrap();
+        let round_tripped = MarkPriceUpdate::try_from(row).unwrap();
+        assert_eq!(round_tripped, update);
+    }
+
+    #[test]
+    fn mark_price_row_rejects_partial_funding_evidence() {
+        let update = MarkPriceUpdate {
+            symbol: "BTCUSDT".to_string(),
+            venue: Venue::Binance,
+            mark_price: dec!(65012.34),
+            timestamp: Utc::now(),
+            funding: Some(FundingRateObservation {
+                rate: dec!(0.0001),
+                next_funding_time: Utc::now() + chrono::TimeDelta::hours(8),
+                source_id: "binance-usdm-mark-price-1s".into(),
+                source_payload_sha256: "b".repeat(64),
+                source_payload: "{}".into(),
+                received_at: Utc::now(),
+            }),
+        };
+        let mut row = MarkPriceRow::try_from(&update).unwrap();
+        row.funding_source_payload = None;
+        assert!(MarkPriceUpdate::try_from(row).is_err());
     }
 
     #[test]

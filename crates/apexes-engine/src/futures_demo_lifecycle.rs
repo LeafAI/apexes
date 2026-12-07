@@ -1406,6 +1406,133 @@ mod tests {
         assert_eq!(intents[0].margin_mode, Some(MarginMode::Isolated));
     }
 
+    #[tokio::test]
+    async fn verified_demo_plan_round_trip_preserves_reduce_only_after_partial_opening() {
+        use sha2::{Digest, Sha256};
+        let source = include_str!("../../../deploy/strategy.futures-demo.example.drift");
+        for (short, opening, closing, position) in [
+            ("0", Side::Buy, Side::Sell, dec!(0.015)),
+            ("1", Side::Sell, Side::Buy, dec!(-0.015)),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(directory.path().join("demo.drift"), source).unwrap();
+            let config = directory.path().join("demo.json");
+            std::fs::write(
+                &config,
+                serde_json::to_vec(&serde_json::json!({
+                    "product":"binance-usdm-demo",
+                    "strategy_path":"demo.drift",
+                    "source_sha256":format!("{:x}", Sha256::digest(source.as_bytes())),
+                    "parameters":{"enabled":"1","quantity":"0.02","leverage":"2","short":short},
+                    "symbol":"BTCUSDT","leverage":2,"margin_mode":"isolated",
+                    "minimum_available_usdt":"100","max_order_notional_usdt":"50",
+                    "max_position_notional_usdt":"100","fee_reserve_rate":"0.01",
+                    "credential_sha256":"a".repeat(64),"migration_database_sha256":"b".repeat(64),
+                    "runtime_database_sha256":"c".repeat(64)
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let plan = crate::futures_demo_plan::FuturesDemoPlan::load(&config)
+                .await
+                .unwrap();
+            assert!(!plan.summary.strategy_execution_enabled);
+            let mut strategy = plan.into_strategy();
+            // No runtime DB, venue, or real dispatch: the real compiled
+            // strategy is retained from the actual product-scoped plan.
+            tokio::task::spawn_blocking(move || {
+                let (instrument, event) = market_fixture();
+                let mut state = state();
+                let intents = settled_decision(
+                    &mut strategy,
+                    &instrument,
+                    &event,
+                    state.wallet,
+                    state.sdk_position().unwrap(),
+                    now(),
+                )
+                .unwrap();
+                let opening_intent = latch_market_decision(&mut state, intents, 1, now())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(opening_intent.intent().side, opening);
+                assert!(!opening_intent.intent().reduce_only);
+                let open_order = order(
+                    opening_intent.intent(),
+                    1,
+                    dec!(0.015),
+                    OrderStatus::Cancelled,
+                );
+                state
+                    .submitted(DemoDispatchOutcome::Acknowledged {
+                        order_id: open_order.id,
+                        exchange_id: 1,
+                    })
+                    .unwrap();
+                let opening_fill = fill(&open_order, 1, dec!(0.015), dec!(0.01), Decimal::ZERO);
+                let candidate = validate(
+                    &state,
+                    &open_order,
+                    &[opening_fill],
+                    &account(dec!(99.99), position),
+                )
+                .unwrap();
+                state.commit(open_order.id, candidate);
+                assert_eq!(state.position, position);
+
+                let intents = settled_decision(
+                    &mut strategy,
+                    &instrument,
+                    &event,
+                    state.wallet,
+                    state.sdk_position().unwrap(),
+                    now(),
+                )
+                .unwrap();
+                assert_eq!(intents.len(), 1);
+                assert!(intents[0].reduce_only);
+                assert_eq!(intents[0].side, closing);
+                assert_eq!(intents[0].quantity, position.abs());
+                let close = latch_market_decision(&mut state, intents, 2, now())
+                    .unwrap()
+                    .unwrap();
+                assert!(close.intent().reduce_only);
+                let close_order = order(close.intent(), 2, position.abs(), OrderStatus::Filled);
+                state
+                    .submitted(DemoDispatchOutcome::Acknowledged {
+                        order_id: close_order.id,
+                        exchange_id: 2,
+                    })
+                    .unwrap();
+                let close_fill = fill(&close_order, 2, position.abs(), dec!(0.01), Decimal::ZERO);
+                let candidate = validate(
+                    &state,
+                    &close_order,
+                    &[close_fill],
+                    &account(dec!(99.98), Decimal::ZERO),
+                )
+                .unwrap();
+                state.commit(close_order.id, candidate);
+                assert_eq!(state.wallet, dec!(99.98));
+                assert!(state.sdk_position().unwrap().is_none());
+                assert!(
+                    settled_decision(
+                        &mut strategy,
+                        &instrument,
+                        &event,
+                        state.wallet,
+                        state.sdk_position().unwrap(),
+                        now()
+                    )
+                    .unwrap()
+                    .is_empty()
+                );
+            })
+            .await
+            .unwrap();
+        }
+    }
+
     #[test]
     fn market_latch_preserves_one_intent_and_never_selects_from_multiple() {
         let mut state = state();
