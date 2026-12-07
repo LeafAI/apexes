@@ -71,7 +71,7 @@ extendedKeyUsage = clientAuth
                        "keyUsage=critical,digitalSignature\n"
                        f"extendedKeyUsage={usage}\n")
                 if name == "server":
-                    ext += "subjectAltName=DNS:apexes-control.local\n"
+                    ext += "subjectAltName=DNS:apexes-control.local,IP:127.0.0.1\n"
                 (root / "ext.cnf").write_text(ext)
                 openssl(root, "x509", "-req", "-in", f"{name}.csr",
                         "-CA", f"{ca}.crt", "-CAkey", f"{ca}.key",
