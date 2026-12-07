@@ -47,7 +47,8 @@ pub use store::{
     PostTradeExecutionWindowReport, PreTradeRiskRefusalEvidence, PreTradeRiskViolationEvidence,
     RecoveryTurnoverReceipt, ReservationBreachEvidence, RollbackBatchMember, SubmissionState,
     TerminalEvidence, WindowExecutionAmounts, WindowExecutionQuantity, WindowInstrumentSide,
-    export_execution_report,
+    WindowTradeEvidence, WindowTradeEvidenceExport, export_execution_report,
+    export_window_trade_evidence,
 };
 pub use store::{parse_runtime_role_setting, postgres_runtime_role_required};
 
