@@ -55,6 +55,8 @@ enum Action {
     InspectRecovery(PlanConfirmation),
     /// Explicit authenticated read-only audit of the selected unresolved owner.
     AuditRecovery(audit::AuditArgs),
+    /// Explicit bounded authenticated account-wide income audit of the original owner.
+    AuditRecoveryIncome(audit::AuditArgs),
     /// Validate exact plan and execution selection offline, without credentials or ownership.
     PrepareExecute(execute::ExecuteArgs),
     /// Inspect the selected runtime claim prerequisites without a durable claim or venue access.
@@ -298,7 +300,8 @@ async fn run(action: Action) -> Result<u8, String> {
             print(report)
         }
         Action::InspectRecovery(args) => return recovery::inspect(args).await,
-        Action::AuditRecovery(args) => return audit::run(args).await,
+        Action::AuditRecovery(args) => return audit::run(args, false).await,
+        Action::AuditRecoveryIncome(args) => return audit::run(args, true).await,
         Action::PrepareExecute(args) => return execute::prepare(args).await,
         Action::CheckRuntime(args) => return execute::check_runtime(args).await,
         Action::Execute(args) => return execute::run(args).await,

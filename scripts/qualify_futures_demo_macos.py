@@ -59,6 +59,13 @@ def run(binary, architecture, output, commit, run_id, attempt):
         q.require(not out and b"missing APEXES_FUTURES_DEMO_DATABASE_URL" in err,
                   "reinstalled audit must require selected runtime")
 
+        out, err = native.invoke(install, pin, root, ["audit-recovery-income", *selected[:9]], 2)
+        q.require(not out and err, "income audit must require original marker")
+        out, err = native.invoke(install, pin, root, ["audit-recovery-income", *selected[:9],
+            "--confirm-epoch", "1", "--confirm-session-id", "1c5e0000-0000-4000-8000-000000000001"], 1)
+        q.require(not out and b"missing APEXES_FUTURES_DEMO_DATABASE_URL" in err,
+                  "income audit must require dedicated runtime")
+
 
     result = {**receipt, **verified, "commit": commit, "run_id": run_id,
               "run_attempt": attempt, "macos_version": platform.mac_ver()[0],
@@ -68,6 +75,7 @@ def run(binary, architecture, output, commit, run_id, attempt):
               "reinstalled_execution_requires_confirmation": True,
               "reinstalled_recovery_requires_selected_runtime": True,
               "reinstalled_audit_requires_selected_marker_and_runtime": True,
+              "reinstalled_income_audit_requires_marker_and_runtime": True,
               "signed_release_claimed": False}
     stage.write_manifest(output / "receipt.json", result)
     return result
