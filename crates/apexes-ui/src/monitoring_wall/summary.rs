@@ -3,7 +3,7 @@ use super::WallSession;
 use crate::{
     metrics_monitor::{MetricsFreshness, MetricsSnapshot, UserStreamStatus},
     operator_monitoring::{Heartbeat, SnapshotFreshness},
-    session_overview::IdentityCoverage,
+    session_overview::{IdentityCoverage, valid_identity},
 };
 use std::{collections::BTreeMap, time::Instant};
 
@@ -137,7 +137,12 @@ pub(super) fn summarize(sessions: &[WallSession], now: Instant) -> Summary<'_> {
             if identities.current(&session.overview).is_none() {
                 // A known but unavailable observation is distinct from
                 // an unidentified console.
-                if session.overview.reported_engine_identity.is_some() {
+                if session
+                    .overview
+                    .reported_engine_identity
+                    .as_deref()
+                    .is_some_and(valid_identity)
+                {
                     Some(Exclusion::UnavailableObservation)
                 } else {
                     Some(Exclusion::MissingIdentity)

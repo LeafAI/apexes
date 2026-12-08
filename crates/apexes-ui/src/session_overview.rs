@@ -91,7 +91,7 @@ impl SessionOverview {
     }
 }
 
-fn valid_identity(id: &str) -> bool {
+pub(crate) fn valid_identity(id: &str) -> bool {
     !id.trim().is_empty() && !id.chars().any(char::is_control)
 }
 
