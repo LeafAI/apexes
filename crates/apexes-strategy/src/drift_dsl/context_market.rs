@@ -345,6 +345,78 @@ fn crossing_value(crossing: crate::ModeledCrossingContext) -> DriftValue {
     ])
 }
 
+fn modeled_depth_cost_value(context: &crate::ModeledDepthCostContext) -> DriftValue {
+    let snapshot = Arc::new(context.clone());
+    let estimate: drift_script::NativeFn = Arc::new(move |args| {
+        let snapshot = Arc::clone(&snapshot);
+        Box::pin(async move {
+            let [DriftValue::String(side), DriftValue::Number(quantity)] = args.as_slice() else {
+                return DriftValue::Undefined;
+            };
+            let side = match side.as_str() {
+                "buy" => apexes_core::Side::Buy,
+                "sell" => apexes_core::Side::Sell,
+                _ => return DriftValue::Undefined,
+            };
+            Decimal::try_from(*quantity)
+                .ok()
+                .and_then(|q| snapshot.estimate(side, q))
+                .map_or(DriftValue::Null, |result| {
+                    object([
+                        ("quantity", number(result.quantity)),
+                        ("levels_used", DriftValue::Number(result.levels_used as f64)),
+                        ("vwap", number(result.vwap)),
+                        ("midpoint", number(result.midpoint)),
+                        ("quote_notional", number(result.quote_notional)),
+                        (
+                            "midpoint_crossing_cost",
+                            number(result.midpoint_crossing_cost),
+                        ),
+                        ("slippage_bps", number(result.slippage_bps)),
+                        ("taker_fee", number(result.taker_fee)),
+                        ("combined_cost", number(result.combined_cost)),
+                    ])
+                })
+        })
+    });
+    let book = context.book();
+    object([
+        (
+            "source",
+            string("simulated_remaining_depth_and_frozen_taker_fee"),
+        ),
+        ("symbol", string(&book.symbol)),
+        ("venue", string(super::convert::venue_to_str(book.venue))),
+        ("quote_currency", string(context.quote_currency())),
+        ("observed_at", string(&book.observed_at.to_rfc3339())),
+        ("decision_at", string(&book.decision_at.to_rfc3339())),
+        (
+            "sequence",
+            book.sequence
+                .map_or(DriftValue::Null, |seq| string(&seq.to_string())),
+        ),
+        (
+            "integrity",
+            string(match book.integrity {
+                BookIntegrity::SnapshotOnly => "snapshot_only",
+                BookIntegrity::Contiguous => "contiguous",
+                BookIntegrity::VerifiedRanges => "verified_ranges",
+                BookIntegrity::TopOfBookQuote => "top_of_book_quote",
+            }),
+        ),
+        (
+            "bid_levels",
+            DriftValue::Number(context.bid_levels() as f64),
+        ),
+        (
+            "ask_levels",
+            DriftValue::Number(context.ask_levels() as f64),
+        ),
+        ("taker_fee_bps", number(context.taker_fee_bps())),
+        ("estimate", DriftValue::NativeFunction(estimate)),
+    ])
+}
+
 fn live_depth_cost_value(context: crate::LiveDepthCostContext) -> DriftValue {
     let snapshot = context.clone();
     let estimate: drift_script::NativeFn = Arc::new(move |args| {
@@ -896,6 +968,11 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
             "modeled_crossing".into(),
             crate::ModeledCrossingContext::for_event(event, context)
                 .map_or(DriftValue::Null, crossing_value),
+        );
+        fields.insert(
+            "modeled_depth_cost".into(),
+            crate::ModeledDepthCostContext::for_event(event, context)
+                .map_or(DriftValue::Null, modeled_depth_cost_value),
         );
         fields.insert(
             "live_depth_cost".into(),
@@ -1575,6 +1652,86 @@ mod tests {
         ));
         assert!(matches!(
             stale_fields.get("live_depth_cost"),
+            Some(DriftValue::Null)
+        ));
+    }
+
+    #[test]
+    fn modeled_depth_projection_has_distinct_source_and_null_refusal_semantics() {
+        use crate::modeled_depth_cost::tests::{at, book, costs, event, fixture, instrument};
+        let event = event();
+        let instrument = instrument();
+        let rules = HashMap::new();
+        let modeled = fixture(dec!(10));
+        let market =
+            InstrumentContext::for_event(&event, std::slice::from_ref(&instrument), &rules)
+                .unwrap()
+                .with_modeled_depth_cost(Some(&modeled), &event, at());
+        let mut context = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &HashMap::new(),
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now: at(),
+            market: Some(market),
+            book: Some(book()),
+            depth_book: None,
+            costs: Some(costs(dec!(10))),
+            capital: None,
+            health: None,
+        };
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &event, &context);
+        let DriftValue::Object(fields) = value else {
+            panic!("context object")
+        };
+        assert!(matches!(
+            fields.get("live_depth_cost"),
+            Some(DriftValue::Null)
+        ));
+        let Some(DriftValue::Object(depth)) = fields.get("modeled_depth_cost") else {
+            panic!("modeled depth context")
+        };
+        assert!(
+            matches!(depth.get("source"), Some(DriftValue::String(value))
+            if value.as_str() == "simulated_remaining_depth_and_frozen_taker_fee")
+        );
+        assert!(
+            matches!(depth.get("sequence"), Some(DriftValue::String(value)) if value.as_str() == "42")
+        );
+        let Some(DriftValue::NativeFunction(estimate)) = depth.get("estimate") else {
+            panic!("estimate function")
+        };
+        let result = futures::executor::block_on(estimate(vec![string("buy"), number(dec!(4))]));
+        let DriftValue::Object(result) = result else {
+            panic!("estimate object")
+        };
+        assert!(matches!(result.get("vwap"), Some(DriftValue::Number(v)) if *v == 102.0));
+        assert!(matches!(result.get("levels_used"), Some(DriftValue::Number(v)) if *v == 2.0));
+        assert!(
+            matches!(result.get("taker_fee"), Some(DriftValue::Number(v)) if (*v - 0.408).abs() < 1e-12)
+        );
+        assert!(matches!(
+            futures::executor::block_on(estimate(vec![string("sell"), number(dec!(6))])),
+            DriftValue::Null
+        ));
+        assert!(matches!(
+            futures::executor::block_on(estimate(vec![string("short"), number(dec!(1))])),
+            DriftValue::Undefined
+        ));
+        assert!(matches!(
+            futures::executor::block_on(estimate(vec![])),
+            DriftValue::Undefined
+        ));
+        context.costs = None;
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &event, &context);
+        let DriftValue::Object(fields) = value else {
+            panic!("context object")
+        };
+        assert!(matches!(
+            fields.get("modeled_depth_cost"),
             Some(DriftValue::Null)
         ));
     }

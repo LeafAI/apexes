@@ -170,6 +170,16 @@ impl OrderExecutor for MatchingEngineOrderExecutor {
         self.lock_engine().book_observation(event, now)
     }
 
+    fn modeled_depth_cost_observation(
+        &self,
+        event: &MarketEvent,
+        instrument: &apexes_core::Instrument,
+        now: DateTime<Utc>,
+    ) -> Option<apexes_strategy::ModeledDepthCostContext> {
+        self.lock_engine()
+            .modeled_depth_cost_observation(event, instrument, now)
+    }
+
     fn cost_observation(
         &self,
         instrument: &apexes_core::Instrument,
@@ -412,6 +422,243 @@ mod tests {
         assert!(matches!(error, ApexesError::OrderRejected { reason }
             if reason.contains("post-only LimitMaker orders are not modeled")));
         assert!(executor.open_orders().await.is_empty());
+    }
+
+    fn depth_fixture() -> (
+        MatchingEngineOrderExecutor,
+        apexes_core::Instrument,
+        DepthUpdate,
+    ) {
+        let instrument = apexes_core::Instrument::new(
+            "BTCUSDT",
+            apexes_core::MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let mut cost_model = CostModel {
+            fee_schedule: Box::new(FlatFeeSchedule {
+                maker_bps: dec!(5),
+                taker_bps: dec!(10),
+            }),
+            funding_rate_bps: None,
+        };
+        cost_model
+            .freeze_fees(std::slice::from_ref(&instrument))
+            .unwrap();
+        let engine = MatchingEngine::new(cost_model, Decimal::ZERO).with_depth_policy(Some(
+            crate::SimulatedDepthPolicy {
+                max_age_ms: 1_000,
+                sequence: crate::DepthSequence::Contiguous,
+            },
+        ));
+        let executor = MatchingEngineOrderExecutor::new(Arc::new(Mutex::new(engine)));
+        let depth = DepthUpdate {
+            source: None,
+            asset_class: Some(AssetClass::Spot),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            bids: vec![
+                PriceLevel {
+                    price: dec!(99),
+                    quantity: dec!(2),
+                },
+                PriceLevel {
+                    price: dec!(97),
+                    quantity: dec!(3),
+                },
+            ],
+            asks: vec![
+                PriceLevel {
+                    price: dec!(101),
+                    quantity: dec!(2),
+                },
+                PriceLevel {
+                    price: dec!(103),
+                    quantity: dec!(3),
+                },
+            ],
+            sequence: Some(1),
+            source_range: None,
+            is_snapshot: true,
+            timestamp: Utc::now(),
+        };
+        (executor, instrument, depth)
+    }
+
+    #[tokio::test]
+    async fn modeled_depth_estimate_tracks_actual_simulated_consumption_without_mutation() {
+        let (executor, instrument, depth) = depth_fixture();
+        let at = depth.timestamp;
+        let event = MarketEvent::Depth(depth.clone());
+        assert!(
+            executor
+                .modeled_depth_cost_observation(&event, &instrument, at)
+                .is_none()
+        );
+        executor.on_market_event(&event);
+        let before = executor
+            .modeled_depth_cost_observation(&event, &instrument, at)
+            .unwrap();
+        let expected = before.estimate(Side::Buy, dec!(4)).unwrap();
+        assert_eq!(expected.quote_notional, dec!(408));
+        assert_eq!(expected.taker_fee, dec!(0.408));
+        assert_eq!(
+            before,
+            executor
+                .modeled_depth_cost_observation(&event, &instrument, at)
+                .unwrap()
+        );
+        let mut intent = market_intent(OrderType::Market, None);
+        intent.quantity = dec!(4);
+        let (order, fills) = executor
+            .submit(&intent, &HashMap::new(), &HashMap::new(), at)
+            .await
+            .unwrap();
+        assert_eq!(order.filled_quantity, dec!(4));
+        assert_eq!(
+            fills.iter().map(|fill| fill.quantity).sum::<Decimal>(),
+            dec!(4)
+        );
+        assert_eq!(
+            fills
+                .iter()
+                .map(|fill| fill.price * fill.quantity)
+                .sum::<Decimal>(),
+            expected.quote_notional
+        );
+        assert_eq!(
+            fills.iter().map(|fill| fill.fee).sum::<Decimal>(),
+            expected.taker_fee
+        );
+        let after = executor
+            .modeled_depth_cost_observation(&event, &instrument, at)
+            .unwrap();
+        assert_eq!(after.ask_levels(), 1);
+        assert_eq!(after.book().best_ask.unwrap().quantity, dec!(1));
+        assert_eq!(
+            after.estimate(Side::Buy, dec!(1)).unwrap().quote_notional,
+            dec!(103)
+        );
+        assert!(after.estimate(Side::Buy, dec!(4)).is_none());
+        assert_eq!(before.estimate(Side::Buy, dec!(4)).unwrap(), expected);
+        let mut delta = depth;
+        delta.is_snapshot = false;
+        delta.sequence = Some(2);
+        delta.timestamp += chrono::TimeDelta::milliseconds(10);
+        delta.bids.clear();
+        delta.asks = vec![PriceLevel {
+            price: dec!(101),
+            quantity: dec!(1),
+        }];
+        let event = MarketEvent::Depth(delta.clone());
+        executor.on_market_event(&event);
+        let restored = executor
+            .modeled_depth_cost_observation(&event, &instrument, delta.timestamp)
+            .unwrap();
+        assert_eq!(
+            restored
+                .estimate(Side::Buy, dec!(2))
+                .unwrap()
+                .quote_notional,
+            dec!(204)
+        );
+    }
+
+    #[test]
+    fn modeled_depth_requires_strict_fresh_chain_and_explicit_product_compatibility() {
+        let (executor, instrument, mut depth) = depth_fixture();
+        let initial = MarketEvent::Depth(depth.clone());
+        executor.on_market_event(&initial);
+        let tick = |time| {
+            MarketEvent::Tick(apexes_core::Tick {
+                symbol: instrument.symbol.clone(),
+                venue: instrument.venue,
+                timestamp: time,
+                bid_price: dec!(99),
+                bid_size: dec!(2),
+                ask_price: dec!(101),
+                ask_size: dec!(2),
+            })
+        };
+        let boundary = depth.timestamp + chrono::TimeDelta::seconds(1);
+        assert!(
+            executor
+                .modeled_depth_cost_observation(&tick(boundary), &instrument, boundary)
+                .is_some()
+        );
+        assert!(
+            executor
+                .modeled_depth_cost_observation(
+                    &tick(boundary),
+                    &instrument,
+                    boundary + chrono::TimeDelta::nanoseconds(1)
+                )
+                .is_none()
+        );
+        assert!(
+            MatchingEngineOrderExecutor::new(engine_with_book())
+                .modeled_depth_cost_observation(&initial, &instrument, depth.timestamp)
+                .is_none()
+        );
+        depth.is_snapshot = false;
+        depth.sequence = Some(2);
+        depth.timestamp += chrono::TimeDelta::milliseconds(1);
+        depth.asset_class = Some(AssetClass::Perpetual);
+        executor.on_market_event(&MarketEvent::Depth(depth.clone()));
+        assert!(
+            executor
+                .modeled_depth_cost_observation(
+                    &tick(depth.timestamp),
+                    &instrument,
+                    depth.timestamp
+                )
+                .is_none()
+        );
+        depth.sequence = Some(3);
+        depth.timestamp += chrono::TimeDelta::milliseconds(1);
+        depth.asset_class = Some(AssetClass::Spot);
+        executor.on_market_event(&MarketEvent::Depth(depth.clone()));
+        assert!(
+            executor
+                .modeled_depth_cost_observation(
+                    &tick(depth.timestamp),
+                    &instrument,
+                    depth.timestamp
+                )
+                .is_none()
+        );
+        depth.is_snapshot = true;
+        depth.sequence = Some(4);
+        depth.timestamp += chrono::TimeDelta::milliseconds(1);
+        executor.on_market_event(&MarketEvent::Depth(depth.clone()));
+        assert!(
+            executor
+                .modeled_depth_cost_observation(
+                    &tick(depth.timestamp),
+                    &instrument,
+                    depth.timestamp
+                )
+                .is_some()
+        );
+        depth.is_snapshot = false;
+        depth.sequence = Some(6);
+        depth.timestamp += chrono::TimeDelta::milliseconds(1);
+        executor.on_market_event(&MarketEvent::Depth(depth.clone()));
+        assert!(
+            executor
+                .modeled_depth_cost_observation(
+                    &tick(depth.timestamp),
+                    &instrument,
+                    depth.timestamp
+                )
+                .is_none()
+        );
     }
 
     #[tokio::test]
