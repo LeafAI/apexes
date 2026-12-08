@@ -18,6 +18,7 @@ pub mod final_stop_staging;
 pub mod flatten;
 pub mod halt;
 mod live_fee_cache;
+mod live_wallet_cache;
 pub mod order_executor_adapter;
 pub mod periodic_batch;
 pub mod periodic_candidate_receipt;

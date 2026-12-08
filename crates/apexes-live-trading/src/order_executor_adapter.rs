@@ -11,6 +11,7 @@
 //! has zero behavioral impact on any existing code path today.
 
 use crate::live_fee_cache::LiveFeeCache;
+use crate::live_wallet_cache::LiveWalletCache;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -52,30 +53,6 @@ pub(crate) struct StopCheckpoint {
         std::sync::Mutex<Option<(crate::RecoverySelection, crate::OpeningRiskHandoff)>>,
 }
 
-struct WalletCache {
-    instruments: Vec<Instrument>,
-    snapshot: apexes_core::SpotWalletSnapshot,
-}
-
-impl WalletCache {
-    fn observation(
-        &self,
-        instrument: &Instrument,
-        decision: DateTime<Utc>,
-        wall_clock: DateTime<Utc>,
-    ) -> Option<apexes_core::SpotWalletObservation> {
-        if !self
-            .instruments
-            .iter()
-            .any(|selected| selected == instrument)
-        {
-            return None;
-        }
-        self.snapshot.observation(instrument, wall_clock)?;
-        self.snapshot.observation(instrument, decision)
-    }
-}
-
 type LiveDepthKey = (Venue, String, Option<AssetClass>);
 
 /// Adapts `OrderManager` (live trading's real, asynchronous order
@@ -93,8 +70,7 @@ pub struct OrderManagerExecutor {
     /// Served when the lock is busy, so the trading loop never stalls behind a
     /// slow exchange query (see [`OrderManagerExecutor::open_orders`]).
     last_open_orders: std::sync::Mutex<HashMap<OrderId, Order>>,
-    spot_wallet: std::sync::RwLock<Option<WalletCache>>,
-    wallet_refresh: tokio::sync::Mutex<()>,
+    spot_wallet: LiveWalletCache,
     live_costs: LiveFeeCache,
     live_depth_books: std::sync::Mutex<HashMap<LiveDepthKey, LiveDepthBook>>,
     live_funding: std::sync::Mutex<apexes_strategy::LiveFundingCache>,
@@ -171,8 +147,7 @@ impl OrderManagerExecutor {
             submission_gate,
             intent_scope: uuid::Uuid::new_v4(),
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
-            spot_wallet: std::sync::RwLock::new(None),
-            wallet_refresh: tokio::sync::Mutex::new(()),
+            spot_wallet: LiveWalletCache::default(),
             live_costs: LiveFeeCache::default(),
             live_depth_books: std::sync::Mutex::new(HashMap::new()),
             live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
@@ -186,14 +161,14 @@ impl OrderManagerExecutor {
     /// refresh. Any failed refresh removes the old observation. No callback
     /// waits for the network or obtains a manager lock to read the cache.
     pub async fn refresh_spot_wallet(&self, instruments: &[Instrument]) -> bool {
-        let Ok(_refresh) = self.wallet_refresh.try_lock() else {
+        let Some(refresh) = self.spot_wallet.begin(instruments, Utc::now()) else {
             return false;
         };
         let request = tokio::time::timeout(Duration::from_secs(2), async {
             self.order_manager
                 .lock()
                 .await
-                .spot_wallet_request(instruments)
+                .spot_wallet_request(refresh.scope())
         })
         .await
         .ok()
@@ -205,21 +180,7 @@ impl OrderManagerExecutor {
                 .and_then(Result::ok),
             None => None,
         };
-        if let Ok(mut cache) = self.spot_wallet.write() {
-            *cache = result
-                .filter(|snapshot| {
-                    instruments
-                        .iter()
-                        .any(|instrument| snapshot.observation(instrument, Utc::now()).is_some())
-                })
-                .map(|snapshot| WalletCache {
-                    instruments: instruments.to_vec(),
-                    snapshot,
-                });
-            cache.is_some()
-        } else {
-            false
-        }
+        refresh.finish(result, Utc::now())
     }
 
     /// Refresh the bounded live Spot/USD-M fee cache from authenticated gateway
@@ -329,8 +290,7 @@ impl OrderManagerExecutor {
             submission_gate,
             intent_scope: uuid::Uuid::new_v4(),
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
-            spot_wallet: std::sync::RwLock::new(None),
-            wallet_refresh: tokio::sync::Mutex::new(()),
+            spot_wallet: LiveWalletCache::default(),
             live_costs: LiveFeeCache::default(),
             live_depth_books: std::sync::Mutex::new(HashMap::new()),
             live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
@@ -566,11 +526,7 @@ impl OrderExecutor for OrderManagerExecutor {
         instrument: &Instrument,
         now: DateTime<Utc>,
     ) -> Option<apexes_core::SpotWalletObservation> {
-        self.spot_wallet
-            .try_read()
-            .ok()?
-            .as_ref()?
-            .observation(instrument, now, Utc::now())
+        self.spot_wallet.observation(instrument, now, Utc::now())
     }
 
     fn cost_observation(&self, instrument: &Instrument) -> Option<CostObservation> {
@@ -1173,10 +1129,13 @@ mod tests {
             ],
         )
         .unwrap();
-        let cache = WalletCache {
-            instruments: vec![pair.clone()],
-            snapshot,
-        };
+        let cache = LiveWalletCache::default();
+        assert!(
+            cache
+                .begin(std::slice::from_ref(&pair), at)
+                .unwrap()
+                .finish(Some(snapshot), at)
+        );
         let view = cache.observation(&pair, at, at).unwrap();
         assert_eq!(view.base.free, Decimal::ZERO);
         assert_eq!(view.base.locked, dec!(2));
