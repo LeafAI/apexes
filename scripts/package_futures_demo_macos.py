@@ -25,7 +25,7 @@ ORDER = sorted(MEMBERS - {MANIFEST}) + [MANIFEST]
 MAX_MANIFEST = 16 * 1024
 MAX_ARCHIVE = stage.MAX_BINARY_BYTES + 8 * 1024 * 1024
 CPUS = {"arm64": 0x0100000C, "x86_64": 0x01000007}
-VERSION = "apexes-futures-demo-macos-artifact-v3"
+VERSION = "apexes-futures-demo-macos-artifact-v4"
 CHUNK = 1024 * 1024
 
 

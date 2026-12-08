@@ -13,7 +13,7 @@ from pathlib import Path
 import stat
 import sys
 
-VERSION = "apexes-futures-demo-native-v3"
+VERSION = "apexes-futures-demo-native-v4"
 BIN = "futures-demo-operator"
 LAUNCHER = "run_futures_demo_native.py"
 SUPPORT = (
@@ -35,6 +35,7 @@ SUPPORT = (
     "grant_futures_demo_runtime.sql",
     "prepare_futures_demo_native_schema.py",
     "prepare_futures_demo_schema.sql",
+    "qualify_futures_demo_native_setup.py",
 )
 MAX_BINARY_BYTES = 512 * 1024 * 1024
 MAX_SCRIPT_BYTES = 256 * 1024

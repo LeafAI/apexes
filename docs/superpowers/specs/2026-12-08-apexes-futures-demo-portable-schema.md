@@ -74,7 +74,9 @@ reviewed connection configuration). Use the actual native
 `inspect-db migration` and `inspect-db runtime` actions, independently
 review their fingerprints, then create and review the exact plan.
 Explicitly provision and separately apply the initial runtime grants.
-Finally run read-only `check-runtime`. None of these steps runs
+Finally run read-only `check-runtime`, or use the
+[v4 portable setup check](2026-12-08-apexes-futures-demo-native-setup-check.md)
+to retain both role inspections and the exact preflight together. None of these steps runs
 automatically, and schema creation alone never authorizes exchange
 observation, ownership reservation, trading or restart. If any
 administrator action fails or is interrupted, inspect the original

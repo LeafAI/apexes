@@ -19,6 +19,7 @@ import time
 import uuid
 
 import qualify_futures_demo_binary_evidence as q
+import prepare_futures_demo_workspace as workspace
 import review_futures_demo_operator as reviewer
 import stage_futures_demo_native as native_stage
 
@@ -537,6 +538,80 @@ class Fixture:
                 "portable grants receipt flags")
         shutil.rmtree(install)
 
+    def qualify_portable_setup(self):
+        binary, directory, selected, env = self.real
+        plan, plan_raw, _ = self.portable
+        config = Path(selected[0])
+        original = reviewer.decode_artifact(config.read_bytes())
+        source = config.parent / original.pop("strategy_path")
+        source_pin = original.pop("source_sha256")
+        selection = {"plan": original, "execution": {
+            "duration_seconds": 10, "drain_seconds": 5, "max_orders": 1,
+            "max_market_events": 10, "market_source": "direct",
+            "drain_policy": "observe-only", "relay_port": None}}
+        selection_path = directory / "setup-selection.json"
+        selection_raw = workspace.encoded(selection)
+        selection_path.write_bytes(selection_raw)
+        install = directory / "setup-check-install"
+        binary_pin = reviewer.sha(binary.read_bytes())
+        native_stage.stage(binary, binary_pin, install, SCRIPT.parent)
+        selected_workspace = directory / "setup-check-workspace"
+        prepared = workspace.prepare(selection_path, reviewer.sha(selection_raw),
+                                     source, source_pin, install, binary_pin, selected_workspace)
+        require((selected_workspace / workspace.PLAN).read_bytes() == plan_raw,
+                "portable workspace changed reviewed plan")
+        base = [sys.executable, "-B", str(install / "qualify_futures_demo_native_setup.py")]
+        pins = ["--workspace-sha256", prepared["manifest_sha256"],
+                "--binary-sha256", binary_pin, "--selection-sha256", reviewer.sha(selection_raw),
+                "--source-sha256", source_pin, "--plan-sha256", reviewer.sha(plan_raw),
+                "--owner-sha256", plan["owner_sha256"],
+                "--migration-database-sha256", plan["migration_database_sha256"],
+                "--runtime-database-sha256", plan["runtime_database_sha256"]]
+
+        def invoke(action, extra, success=True, selected_env=None):
+            command = base + [action, *extra, *pins]
+            process = subprocess.run(command, env=selected_env or {}, capture_output=True,
+                                     timeout=100, check=False)
+            require((process.returncode == 0) == success, "portable setup check status")
+            if success:
+                require(not process.stderr, "portable setup check stderr")
+                return reviewer.decode_artifact(process.stdout)
+            require(not process.stdout, "portable setup failure published success")
+
+        def run(name, success=True, selected_env=None):
+            output = directory / name
+            before = self.acl(), self.state()
+            result = invoke("check", ["--workspace", str(selected_workspace),
+                            "--install", str(install), "--output", str(output),
+                            "--confirm", "read-only-initial-runtime-check"],
+                            success, selected_env if selected_env is not None else env)
+            require((self.acl(), self.state()) == before, "read-only setup mutated owner or ACL")
+            if not success:
+                require(not (output / "manifest.json").exists(), "failed setup completed bundle")
+            return output, result
+
+        # Swapped roles and excessive grants must stop without mutation.
+        swapped = {**env}
+        a, b = "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL", "APEXES_FUTURES_DEMO_DATABASE_URL"
+        swapped[a], swapped[b] = swapped[b], swapped[a]
+        run("setup-wrong-roles", False, swapped)
+        role = ident(self.runtime)
+        self.grant_sql(f"GRANT UPDATE ON TABLE {SCHEMA}.orders TO {role}")
+        run("setup-excessive-grants", False)
+        self.grant_sql(f"REVOKE UPDATE ON TABLE {SCHEMA}.orders FROM {role}")
+        self.apply()
+        output, result = run("setup-verified")
+        require(result["local_runtime_preflight_consistent"] is True
+                and result["observed_idle_epoch_as_reported"] == 0
+                and result["venue_contacted_by_check"] is False
+                and result["runtime_ownership_reserved"] is False
+                and result["authenticated_demo_qualification_claimed"] is False,
+                "portable setup check authority flags")
+        reread = invoke("verify", ["--bundle", str(output), "--manifest-sha256",
+                                    result["manifest_sha256"]])
+        require(reread == result, "offline portable setup verification mismatch")
+        shutil.rmtree(install)
+
     def grant_sql(self, command):
         self.psql(command)
 
@@ -690,10 +765,12 @@ def exercise(fixture, real=False):
         f.apply()
         f.check_runtime(True)
         require(f.state() == "0:idle:true", "runtime preflight changed owner")
+        f.qualify_portable_setup()
         f.exercise_recovery()
     return {"real_postgres_acl_matrix_verified": True,
             "compiled_operator_provision_and_preflight_verified": real,
             "packaged_portable_grants_verified": real,
+            "packaged_read_only_setup_check_verified": real,
             "role_catalog_route_pins_verified": True,
             "compiled_native_recovery_inspection_verified": real,
             "wrong_selection_and_unsafe_grants_refused": True,
