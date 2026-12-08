@@ -18,11 +18,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use apexes_core::{ApexesError, AssetClass, Fill, Instrument, MarketEvent, Order, OrderId, Venue};
+use apexes_core::{ApexesError, AssetClass, Fill, Instrument, MarketEvent, Order, OrderId};
 use apexes_oms::{ExchangeUpdate, OrderManager};
 use apexes_strategy::{
     BookObservation, CostObservation, DepthBookObservation, LiquidationPolicy, LiquidationReason,
-    LiveDepthBook, OrderExecutor, OrderIntent, ParentCallbackCheckpoint, Position,
+    LiveDepthCache, OrderExecutor, OrderIntent, ParentCallbackCheckpoint, Position,
     SupplementalFillSource,
 };
 use async_trait::async_trait;
@@ -53,8 +53,6 @@ pub(crate) struct StopCheckpoint {
         std::sync::Mutex<Option<(crate::RecoverySelection, crate::OpeningRiskHandoff)>>,
 }
 
-type LiveDepthKey = (Venue, String, Option<AssetClass>);
-
 /// Adapts `OrderManager` (live trading's real, asynchronous order
 /// submission/tracking backend) to `OrderExecutor`. Wraps the SAME
 /// `Arc<tokio::sync::Mutex<OrderManager>>` `run_live_trading` already
@@ -72,7 +70,7 @@ pub struct OrderManagerExecutor {
     last_open_orders: std::sync::Mutex<HashMap<OrderId, Order>>,
     spot_wallet: LiveWalletCache,
     live_costs: LiveFeeCache,
-    live_depth_books: std::sync::Mutex<HashMap<LiveDepthKey, LiveDepthBook>>,
+    live_depth_books: std::sync::Mutex<LiveDepthCache>,
     live_funding: std::sync::Mutex<apexes_strategy::LiveFundingCache>,
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
     recovered_parent_callbacks: Vec<ParentCallbackCheckpoint>,
@@ -149,7 +147,7 @@ impl OrderManagerExecutor {
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             spot_wallet: LiveWalletCache::default(),
             live_costs: LiveFeeCache::default(),
-            live_depth_books: std::sync::Mutex::new(HashMap::new()),
+            live_depth_books: std::sync::Mutex::new(LiveDepthCache::default()),
             live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
             stop_checkpoint: None,
             recovered_parent_callbacks: Vec::new(),
@@ -292,7 +290,7 @@ impl OrderManagerExecutor {
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             spot_wallet: LiveWalletCache::default(),
             live_costs: LiveFeeCache::default(),
-            live_depth_books: std::sync::Mutex::new(HashMap::new()),
+            live_depth_books: std::sync::Mutex::new(LiveDepthCache::default()),
             live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
             stop_checkpoint: None,
             recovered_parent_callbacks: Vec::new(),
@@ -337,6 +335,7 @@ where
 /// Live callbacks expose only the validated quote carried by the current
 /// live market-data Tick event. A ticker is not a synchronized depth book,
 /// so no depth levels or sequence guarantees are inferred from it.
+#[cfg(test)]
 fn live_book_observation(event: &MarketEvent, now: DateTime<Utc>) -> Option<BookObservation> {
     BookObservation::from_live_tick(event, now)
 }
@@ -547,7 +546,7 @@ impl OrderExecutor for OrderManagerExecutor {
     }
 
     fn book_observation(&self, event: &MarketEvent, now: DateTime<Utc>) -> Option<BookObservation> {
-        live_book_observation(event, now)
+        BookObservation::from_live_tick_with_wall_clock(event, now, Utc::now())
     }
 
     fn live_next_funding_observation(
@@ -566,37 +565,10 @@ impl OrderExecutor for OrderManagerExecutor {
         event: &MarketEvent,
         now: DateTime<Utc>,
     ) -> Option<DepthBookObservation> {
-        const MAX_SYMBOL_BOOKS: usize = 32;
-        let mut books = self.live_depth_books.lock().ok()?;
-        books.retain(|_, book| !book.is_stale_at(now));
-        if let MarketEvent::Depth(update) = event {
-            let key = (event.venue(), event.symbol().to_owned(), update.asset_class);
-            if !books.contains_key(&key)
-                && (update.is_invalidation()
-                    || !update.is_snapshot
-                    || books.len() >= MAX_SYMBOL_BOOKS)
-            {
-                return None;
-            }
-            let observed = books
-                .entry(key.clone())
-                .or_default()
-                .observe_selected(event, now);
-            if observed.is_none() {
-                books.remove(&key);
-            }
-            return observed;
-        }
-        // Non-depth events do not identify a product. Never guess when
-        // more than one scoped or legacy book is present for this symbol.
-        let mut candidates = books
-            .iter_mut()
-            .filter(|((venue, symbol, _), _)| *venue == event.venue() && symbol == event.symbol());
-        let (_, book) = candidates.next()?;
-        if candidates.next().is_some() {
-            return None;
-        }
-        book.observe_selected(event, now)
+        self.live_depth_books
+            .lock()
+            .ok()?
+            .observe(event, now, Utc::now())
     }
 
     async fn submit(
