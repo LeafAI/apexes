@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "status": "not-run",
+  "approval_issue": "#254",
+  "approval_comment_url": "",
+  "network": "BinanceNetwork::Testnet",
+  "endpoint": "https://testnet.binance.vision",
+  "mainnet_fail_closed": true,
+  "spot_behavior_unchanged": true,
+  "source": {
+    "apexes_commit": "",
+    "runbook_path": "docs/f04-04-testnet-lifecycle-drill.md"
+  },
+  "preconditions": {
+    "readonly_reconciliation_passed": false,
+    "spot_preflight_passed": false,
+    "postgres_schema": "",
+    "symbol": "BTCUSDT",
+    "baseline_open_orders_count": null
+  },
+  "invariants": {
+    "reconcile_never_infers_terminal_from_absence": true,
+    "credentials_redacted": true
+  },
+  "steps": {
+    "step_0_baseline": {
+      "captured_at_utc": "",
+      "exchange_open_orders_count": null,
+      "local_oms_orders_count": null,
+      "persisted_orders_count": null,
+      "persisted_fills_count": null
+    },
+    "step_1_create": {
+      "captured_at_utc": "",
+      "order_id": "",
+      "client_order_id": "",
+      "exchange_order_id": "",
+      "before": {
+        "local_oms_status": "",
+        "persisted_oms_status": ""
+      },
+      "after": {
+        "exchange_status": "",
+        "local_oms_status": "",
+        "persisted_oms_status": "",
+        "filled_quantity": ""
+      }
+    },
+    "step_2_restart_and_reconcile": {
+      "captured_at_utc": "",
+      "reconcile_generations": 2,
+      "before": {
+        "rehydrated_local_oms_status": "",
+        "persisted_oms_status": ""
+      },
+      "after": {
+        "exchange_status": "",
+        "local_oms_status": "",
+        "persisted_oms_status": "",
+        "synthetic_terminal_inferences": 0
+      }
+    },
+    "step_3_cancel": {
+      "captured_at_utc": "",
+      "before": {
+        "local_oms_status": "",
+        "persisted_oms_status": ""
+      },
+      "after": {
+        "exchange_status": "",
+        "local_oms_status": "",
+        "persisted_oms_status": "",
+        "filled_quantity": ""
+      }
+    },
+    "step_4_post_cancel_restart": {
+      "captured_at_utc": "",
+      "reconcile_generations": 2,
+      "before": {
+        "rehydrated_local_oms_status": "",
+        "persisted_oms_status": ""
+      },
+      "after": {
+        "exchange_open_orders_count": null,
+        "local_oms_status": "",
+        "persisted_oms_status": "",
+        "expected_terminal_state": "Cancelled"
+      }
+    }
+  },
+  "aborted": false,
+  "abort_reason": "",
+  "cleanup": {
+    "remaining_open_orders_checked": false,
+    "cancelled_order_ids": [],
+    "unexpected_fills": [],
+    "post_cleanup_open_orders_count": null,
+    "disposable_schema_dropped": false
+  }
+}
