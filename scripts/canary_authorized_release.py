@@ -33,17 +33,25 @@ def read_bundle(stack, args):
     }
 
 
-def build_intent(state, args):
+def request_intent(args):
+    """Parse only caller-selected inputs; rollback target is transaction-owned."""
+    policy.require(args.action in ("promote", "rollback"), "invalid authorization action")
+    intent = {"kind": args.action, "actor": args.actor, "reviewer": args.reviewer}
     if args.action == "promote":
         health = policy.read_document(args.health)
         policy.require(type(health) is dict and "transport" in health,
                        "approved promotion requires transport-bound authenticated health evidence")
-        return {"kind": "promote", "generation": state["generation"],
-                "actor": args.actor, "reviewer": args.reviewer, "health": health}
-    target = state["stable"] if state["candidate"] is not None else state["previous"]
-    policy.require(target is not None, "no rollback target")
-    return {"kind": "rollback", "generation": state["generation"],
-            "actor": args.actor, "reviewer": args.reviewer, "target": target}
+        intent["health"] = health
+    return intent
+
+
+def build_intent(state, args):
+    command = dict(request_intent(args), generation=state["generation"])
+    if args.action == "rollback":
+        target = state["stable"] if state["candidate"] is not None else state["previous"]
+        policy.require(target is not None, "no rollback target")
+        command["target"] = target
+    return command
 
 
 def authorization_callback(bundle, args, now):
@@ -70,17 +78,21 @@ def execute(args, now=None):
     # to report an input-path change after SQLite has already committed.
     with ExitStack() as stack:
         bundle = read_bundle(stack, args)
-    intent = build_intent(journal.read(), args)
+    intent = request_intent(args)
     callback = authorization_callback(bundle, args, now)
 
     def verify_artifacts(updated):
         selected = updated["stable"]
         return canary_artifacts.verify_release_root(args.artifact_root, selected)
 
+    def verify_historical(before, command, decision, committed_at):
+        # A historical retry proves the original decision, not current
+        # authorization. Recheck the actual signatures at the retained time.
+        return authorization_callback(bundle, args, committed_at)(before, command, decision)
+
     result = journal.apply_intent(
-        args.operation, {key: value for key, value in intent.items()
-                         if key not in ("generation", "target")},
-        now, precommit_check=verify_artifacts, authorization_check=callback)
+        args.operation, intent, now, precommit_check=verify_artifacts,
+        authorization_check=callback, historical_authorization_check=verify_historical)
     return {"deployment_authorized": False, "shadow_policy_only": True, **result}
 
 
