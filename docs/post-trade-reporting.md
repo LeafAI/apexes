@@ -746,3 +746,48 @@ window using disjoint subintervals and exact raw response digests.
 Legacy single-page capture remains the default. Unsplittable saturation,
 budget exhaustion or inconsistent observations refuse the capture;
 neither partition coverage nor a matching review proves venue completeness.
+
+### Exact-version retention for signed Spot trade reviews
+
+The offline review attestation can be retained with every selected
+preimage and all selected raw response pages, including schema-v2
+partitioned captures, using scripts/retain_spot_trade_review.py.
+Use only an explicitly authorized destination with Object Lock and
+versioning enabled and independently reviewed credentials and TLS trust.
+The combined decoded preimage budget is 70 MiB; the canonical archive
+limit is 96 MiB. Individual source and review bounds still apply.
+The archive uses its own content-addressed namespace and refuses missing,
+extra, altered or misnamed selected pages. It reconstructs the full
+comparison and verifies the detached Ed25519 signature before writing.
+
+Example invocation (all pins must be independently selected):
+
+    python3 scripts/retain_spot_trade_review.py \
+      --endpoint "$ENDPOINT" --region "$REGION" --bucket "$BUCKET" \
+      --namespace "$NAMESPACE" --retain-until "$UTC_DEADLINE" \
+      --credentials-file s3-credentials.json --receipt retained.json \
+      --selection-sha256 "$SELECTION_PIN" --report-sha256 "$REPORT_PIN" \
+      --trade-evidence-sha256 "$TRADE_PIN" --manifest-sha256 "$MANIFEST_PIN" \
+      --review-sha256 "$REVIEW_PIN" --signer-key-sha256 "$SIGNER_PIN" \
+      archive --selection selection.json --report report.json \
+      --trade-evidence trade-evidence.json --manifest manifest.json \
+      --review review.json --capture-dir captures \
+      --public-key reviewer.pem --signature signature.bin
+
+With the same independently selected pins, destination and minimum
+future retention deadline, a receiver can use a separate read-only
+credential identity and a fresh receipt path. Replace the archive
+subcommand and its arguments with:
+
+    retrieve --archive-sha256 "$ARCHIVE_PIN" --version-id "$VERSION"
+
+The receiver needs neither source files nor private key. It verifies
+the exact immutable version, COMPLIANCE retention, archive bytes,
+replayed comparison and signature again. Conditional creation does not
+overwrite an existing object; a collision succeeds only if the bytes
+and retention agree. A failed verification may leave a retained object,
+but issues no success receipt. Preserve the version ID and archive pin
+independently. These receipts preserve mismatches and OMS exception
+counts and are not external source authentication, independent custody,
+venue completeness, regulatory certification or production approval.
+No external destination was accessed during the qualification tests.
