@@ -13,7 +13,10 @@ mod scoped;
 use futures::StreamExt;
 use scoped::connection_fault;
 pub use scoped::{MarketEventScope, ScopedReceiver};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, watch};
+#[path = "bus/forwarding.rs"]
+mod forwarding;
+use forwarding::{Forwarding, Termination};
 
 /// Default `tokio::sync::broadcast` channel capacity used by
 /// `MarketEventBus::new` -- callers needing a different capacity (e.g.
@@ -38,6 +41,7 @@ enum BusState {
     Connected {
         instruments: Vec<Instrument>,
         sender: broadcast::WeakSender<MarketEvent>,
+        termination: watch::Receiver<Termination>,
     },
 }
 
@@ -86,6 +90,21 @@ impl MarketEventBus {
         &self,
         instruments: &[Instrument],
     ) -> Result<broadcast::Receiver<MarketEvent>, ApexesError> {
+        self.subscribe_raw(instruments)
+            .await
+            .map(|(receiver, _)| receiver)
+    }
+
+    async fn subscribe_raw(
+        &self,
+        instruments: &[Instrument],
+    ) -> Result<
+        (
+            broadcast::Receiver<MarketEvent>,
+            watch::Receiver<Termination>,
+        ),
+        ApexesError,
+    > {
         if !(1..=MAX_BROADCAST_CAPACITY).contains(&self.capacity) {
             return Err(connection_fault("market bus capacity outside bounds"));
         }
@@ -94,6 +113,7 @@ impl MarketEventBus {
             BusState::Connected {
                 instruments: connected_instruments,
                 sender,
+                termination,
             } => {
                 if Self::same_instrument_set(connected_instruments, instruments) {
                     let sender = sender.upgrade().ok_or_else(|| ApexesError::SubscriptionFailed {
@@ -102,7 +122,7 @@ impl MarketEventBus {
                         reason: "MarketEventBus upstream provider stream has ended; restart required".into(),
                         source_detail: None,
                     })?;
-                    Ok(sender.subscribe())
+                    Ok((sender.subscribe(), termination.clone()))
                 } else {
                     Err(ApexesError::SubscriptionFailed {
                         symbol: instruments
@@ -122,28 +142,17 @@ impl MarketEventBus {
                 }
             }
             BusState::NotConnected => {
-                let mut stream = self.provider.subscribe(instruments).await?;
+                let stream = self.provider.subscribe(instruments).await?;
                 let (sender, receiver) = broadcast::channel(self.capacity);
-                // Only the forwarding task owns a strong sender. When the
-                // provider ends, receivers must observe closure, not silence.
                 let weak_sender = sender.downgrade();
-                let forward_sender = sender;
-                tokio::spawn(async move {
-                    while let Some(event) = stream.next().await {
-                        // A `send` error here means every receiver has
-                        // been dropped -- nothing left to forward to,
-                        // not a failure worth logging.
-                        let _ = forward_sender.send(event);
-                    }
-                    tracing::info!(
-                        "MarketEventBus: upstream provider stream ended, forwarding task exiting"
-                    );
-                });
+                let (forwarding, termination) = Forwarding::new(sender);
+                tokio::spawn(forwarding.run(stream));
                 *state = BusState::Connected {
                     instruments: instruments.to_vec(),
                     sender: weak_sender,
+                    termination: termination.clone(),
                 };
-                Ok(receiver)
+                Ok((receiver, termination))
             }
         }
     }
@@ -155,9 +164,11 @@ impl MarketEventBus {
         instruments: &[Instrument],
     ) -> Result<ScopedReceiver, ApexesError> {
         let scope = MarketEventScope::new(instruments)?;
-        Ok(ScopedReceiver::new(
-            self.subscribe(instruments).await?,
+        let (receiver, termination) = self.subscribe_raw(instruments).await?;
+        Ok(ScopedReceiver::with_termination(
+            receiver,
             scope,
+            termination,
         ))
     }
 
@@ -592,3 +603,7 @@ mod tests {
 #[cfg(test)]
 #[path = "bus/scoped_tests.rs"]
 mod scoped_tests;
+
+#[cfg(test)]
+#[path = "bus/termination_tests.rs"]
+mod termination_tests;
