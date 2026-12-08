@@ -8,7 +8,7 @@
 #   scripts/run-testnet.sh --product binance-spot-testnet --check
 #   scripts/run-testnet.sh --product binance-usdm-demo --help
 #   scripts/run-testnet.sh --product binance-usdm-demo plan CONFIG.json
-#   scripts/run-testnet.sh --product binance-usdm-demo --native-install DIR --binary-sha256 SHA256 plan CONFIG.json
+#   scripts/run-testnet.sh --product binance-usdm-demo --native-install DIR --binary-sha256 SHA256 [--manifest-sha256 SHA256] plan CONFIG.json
 #
 # Every run rebuilds the release binaries from the current source first
 # (`cargo build --release`: a no-op of a second or two when nothing changed, a

@@ -83,6 +83,21 @@ class SelectionTests(unittest.TestCase):
                 select.parse(["--native-install", "install", "--binary-sha256",
                               wrong, "plan", "config"])
 
+    def test_manifest_pin_is_native_prefix_only(self):
+        s = select.parse(["--native-install", "install", "--binary-sha256", PIN,
+                          "--manifest-sha256", "b" * 64, "plan", "config"])
+        self.assertEqual(s.manifest_pin, "b" * 64)
+        self.assertEqual(s.arguments, ("plan", "config"))
+        for args in (
+            ["--source", "plan", "config", "--manifest-sha256", PIN],
+            ["--manifest-sha256", PIN, "plan", "config"],
+            ["--native-install", "install", "--binary-sha256", PIN, "--manifest-sha256", "bad", "plan", "config"],
+            ["--native-install", "install", "--binary-sha256", PIN, "plan", "config", "--manifest-sha256", PIN],
+            ["--native-install", "install", "--binary-sha256", PIN, "--manifest-sha256", PIN],
+        ):
+            with self.subTest(args=args), self.assertRaises(select.Refusal):
+                select.parse(args)
+
     def test_no_implicit_action_or_second_implementation_selection(self):
         cases = [
             [], ["--source"], ["execute"], ["plan", "config", "extra"],
@@ -123,7 +138,8 @@ class ProductLauncherTests(unittest.TestCase):
         self.scripts.mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for name in ("run-testnet.sh", "run_testnet_futures_demo.py", "run-futures-demo-operator.sh"):
+        for name in ("run-testnet.sh", "run_testnet_futures_demo.py", "run-futures-demo-operator.sh",
+                     "run_futures_demo_native.py"):
             shutil.copyfile(ROOT / "scripts" / name, self.scripts / name)
         self.caller = self.root / "caller directory"
         self.caller.mkdir()
@@ -316,6 +332,29 @@ class ProductLauncherTests(unittest.TestCase):
                 self.assertEqual(record["argv"], action_args)
                 self.assertEqual(record["cwd"], str(self.caller))
                 self.assert_environment(record, allowed)
+
+    def test_pinned_product_dispatch_uses_trusted_launcher_and_exact_environment(self):
+        # Stage a deliberately nonworking installed launcher from the
+        # synthetic trusted fixture. The pinned route must not execute it.
+        scripts = self.root / "stage-support"
+        scripts.mkdir()
+        for name in (stage.LAUNCHER, *stage.SUPPORT):
+            shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+        (scripts / stage.LAUNCHER).write_text("raise SystemExit(99)\n")
+        receipt = stage.stage(self.original, self.digest, self.install, scripts)
+        args = self.native_args("--manifest-sha256", receipt["manifest_sha256"],
+                                "inspect-db", "runtime")
+        result, record = self.run_launcher(*args, status=3)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(record["argv"], ["inspect-db", "runtime"])
+        self.assert_environment(record, {select.RUNTIME})
+        self.assertEqual(record["cwd"], str(self.caller))
+        self.assert_refused(*self.native_args("--manifest-sha256", "f" * 64, "plan", self.config.name))
+        loader = self.install / stage.LAUNCHER
+        loader.chmod(0o600)
+        loader.write_text("raise SystemExit(98)\n")
+        loader.chmod(0o400)
+        self.assert_refused(*args)
 
     def test_missing_wrong_or_incomplete_native_install_never_falls_back(self):
         self.assert_refused(*self.native_args("plan", self.config.name))

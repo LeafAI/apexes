@@ -39,6 +39,8 @@ def run(binary, architecture, output, commit, run_id, attempt):
         q.require(not err, "original plan stderr")
         installed, err = native.invoke(install, pin, root, ["plan", str(config)], 0)
         q.require(installed == original and not err, "reinstalled plan output drift")
+        integrity_ok = native.qualify_install_integrity(install, pin, receipt["manifest_sha256"],
+                                                        root, config, original)
         plan = review.decode_artifact(installed)
         review.validate_plan(plan)
         selected = q.flags(config, plan, q.sha(installed), "direct", "observe-only", None)
@@ -79,6 +81,7 @@ def run(binary, architecture, output, commit, run_id, attempt):
               "run_attempt": attempt, "macos_version": platform.mac_ver()[0],
               "build_profile": "dev-without-debug-info",
               "reinstalled_plan_and_preparation_match": True,
+              "reinstalled_independent_manifest_and_support_integrity_verified": integrity_ok,
               "reinstalled_rehearsal_workspace_verified": workspace_ok,
               "reinstalled_execution_requires_confirmation": True,
               "reinstalled_recovery_requires_selected_runtime": True,

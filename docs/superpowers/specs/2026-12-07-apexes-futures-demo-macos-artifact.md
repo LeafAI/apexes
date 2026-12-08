@@ -92,3 +92,7 @@ Earlier v1 artifacts require the original checkout-based procedure. Follow the n
 runtime-grants specifications before any authenticated observation or
 explicit order-capable action. Native offline qualification is not
 authenticated demo end-to-end qualification; mainnet remains unavailable.
+
+The [installation integrity workflow](2026-12-08-apexes-futures-demo-install-integrity.md)
+uses the independently selected manifest and binary digests from the CI
+receipt to verify and launch the complete installed package.

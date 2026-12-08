@@ -42,15 +42,17 @@ GENERIC = frozenset({
     "APEXES_BINANCE_CONFIG", "BINANCE_API_KEY", "BINANCE_API_SECRET",
     "BINANCE_SECRET_KEY", "BINANCE_BASE_URL", "BINANCE_TESTNET",
 })
-SELECTORS = frozenset({"--product", "--native-install", "--binary-sha256", "--source"})
+SELECTORS = frozenset({"--product", "--native-install", "--binary-sha256", "--manifest-sha256", "--source"})
 HEX = frozenset("0123456789abcdef")
 USAGE = """Usage:
   run-testnet.sh --product binance-usdm-demo [--source] ACTION [ARGUMENTS]
-  run-testnet.sh --product binance-usdm-demo --native-install DIR --binary-sha256 SHA256 ACTION [ARGUMENTS]
+  run-testnet.sh --product binance-usdm-demo --native-install DIR --binary-sha256 SHA256 [--manifest-sha256 SHA256] ACTION [ARGUMENTS]
 
 Start with plan CONFIG.json; prepare-execute is offline and execute requires
 the complete explicit native confirmations and execution limits. Source mode
 uses the existing Cargo wrapper; native mode uses the selected private install.
+With an independent manifest pin, the trusted checkout launcher verifies
+the complete selected installation without running its Python launcher.
 No automatic provisioning, observation, execution, retry or Spot fallback.
 See run-futures-demo-operator.sh --help for the source operator's action syntax.
 """
@@ -70,11 +72,12 @@ class Selection:
     install: Path | None
     pin: str | None
     arguments: tuple[str, ...]
+    manifest_pin: str | None = None
 
 
 def parse(arguments):
     args = tuple(arguments)
-    install = pin = None
+    install = pin = manifest_pin = None
     if args and args[0] == "--source":
         args = args[1:]
     elif args and args[0] == "--native-install":
@@ -86,6 +89,12 @@ def parse(arguments):
         require(len(pin) == 64 and all(c in HEX for c in pin),
                 "canonical independently selected binary SHA-256 required")
         args = args[4:]
+        if args and args[0] == "--manifest-sha256":
+            require(len(args) >= 3, "explicit manifest pin and action required")
+            manifest_pin = args[1]
+            require(len(manifest_pin) == 64 and all(c in HEX for c in manifest_pin),
+                    "canonical independently selected manifest SHA-256 required")
+            args = args[2:]
     require(args and args[0] in ACTION_ENV, "explicit supported Futures demo action required")
     require(not any(arg.split("=", 1)[0] in SELECTORS for arg in args[1:]),
             "product and implementation selectors are prefix-only and cannot be repeated")
@@ -97,7 +106,7 @@ def parse(arguments):
                 "explicit dedicated database role required")
     if args[0] == "plan":
         require(len(args) == 2, "plan takes exactly one configuration")
-    return Selection(install, pin, args)
+    return Selection(install, pin, args, manifest_pin)
 
 
 def child_environment(arguments, environ):
@@ -133,6 +142,12 @@ def command(selection, scripts):
     if selection.install is None:
         return ["/bin/bash", str(scripts / "run-futures-demo-operator.sh"),
                 *selection.arguments]
+    if selection.manifest_pin is not None:
+        # Run the separately trusted source launcher, not selected install
+        # Python code. It independently verifies all bytes before native exec.
+        return [sys.executable, "-I", "-B", str(scripts / "run_futures_demo_native.py"),
+                "--launch-install", str(selection.install), "--binary-sha256", selection.pin,
+                "--manifest-sha256", selection.manifest_pin, *selection.arguments]
     path = native_loader(selection.install)
     return [sys.executable, "-I", "-B", str(path), "--binary-sha256", selection.pin,
             *selection.arguments]

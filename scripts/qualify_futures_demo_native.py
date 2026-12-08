@@ -29,7 +29,7 @@ def invoke(install, pin, directory, args, expected):
     return process.stdout, process.stderr
 
 
-def invoke_selected(install, pin, directory, args, expected):
+def invoke_selected(install, pin, directory, args, expected, manifest_pin=None):
     """Exercise the same explicit product route an operator uses."""
     launcher = Path(__file__).resolve().parent / "run-testnet.sh"
     environment = {
@@ -44,9 +44,10 @@ def invoke_selected(install, pin, directory, args, expected):
         "APEXES_FUTURES_DEMO_API_KEY": "invalid-fixture",
         "APEXES_FUTURES_DEMO_DATABASE_URL": "invalid-fixture",
     }
+    pins = [] if manifest_pin is None else ["--manifest-sha256", manifest_pin]
     process = subprocess.run(
         ["/bin/bash", str(launcher), "--product", "binance-usdm-demo",
-         "--native-install", str(install), "--binary-sha256", pin, *args],
+         "--native-install", str(install), "--binary-sha256", pin, *pins, *args],
         cwd=directory, env=environment, stdin=subprocess.DEVNULL,
         capture_output=True, timeout=25, check=False,
     )
@@ -54,6 +55,59 @@ def invoke_selected(install, pin, directory, args, expected):
     q.require(len(process.stdout) <= q.MAX_OUTPUT and
               len(process.stderr) <= q.MAX_OUTPUT, "explicit product launcher output bounds")
     return process.stdout, process.stderr
+
+def qualify_install_integrity(install, pin, manifest_pin, root, config, original):
+    """Exercise trusted offline verification and actual pinned product launch."""
+    launcher = Path(__file__).resolve().parent / stage.LAUNCHER
+    command = [sys.executable, "-I", "-B", str(launcher), "--verify-install",
+               str(install), "--binary-sha256", pin, "--manifest-sha256", manifest_pin]
+    env = {"HOME": str(root), "PATH": "/nonexistent", "RUST_BACKTRACE": "0"}
+
+    def verify(expected):
+        proc = subprocess.run(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=30, check=False)
+        q.require(proc.returncode == expected, "trusted verification exit status")
+        q.require(len(proc.stdout) <= q.MAX_OUTPUT and len(proc.stderr) <= q.MAX_OUTPUT,
+                  "trusted verification output bounds")
+        if expected:
+            q.require(not proc.stdout and proc.stderr, "verification refusal output")
+            return None
+        q.require(not proc.stderr, "trusted verification stderr")
+        return review.decode_artifact(proc.stdout)
+
+    verified = verify(0)
+    q.require(verified["independent_manifest_pin_matched"] is True
+              and verified["local_installation_consistent"] is True
+              and verified["native_execution_authorized"] is False
+              and verified["support_code_provenance_attested"] is False
+              and verified["authenticated_demo_qualification_claimed"] is False
+              and verified["manifest_sha256"] == manifest_pin
+              and verified["binary_sha256"] == pin,
+              "trusted installation verification claims")
+    routed, err = invoke_selected(install, pin, root, ["plan", str(config)], 0, manifest_pin)
+    q.require(routed == original and not err, "manifest-pinned product plan drift")
+    wrong = "0" * 64 if manifest_pin != "0" * 64 else "1" * 64
+    out, err = invoke_selected(install, pin, root, ["plan", str(config)], 1, wrong)
+    q.require(not out and err, "wrong manifest pin must refuse")
+    # Modify a fixture-owned support file and restore its exact bytes.
+    # Neither native route may execute the actual binary while it is changed.
+    member = install / "grant_futures_demo_runtime.sql"
+    raw = member.read_bytes()
+    try:
+        member.chmod(0o600)
+        member.write_bytes(raw + b"\n-- qualification mutation\n")
+        member.chmod(0o400)
+        verify(1)
+        for selected_pin in (None, manifest_pin):
+            out, err = invoke_selected(install, pin, root, ["plan", str(config)], 1, selected_pin)
+            q.require(not out and err, "modified support file must refuse")
+    finally:
+        member.chmod(0o600)
+        member.write_bytes(raw)
+        member.chmod(0o400)
+    q.require(verify(0) == verified, "restored exact installation receipt drift")
+    return True
+
 
 def qualify_workspace(install, pin, root, config, plan_bytes, prepare_bytes):
     # The fixture has an invented credential and database identities. Invoke
@@ -161,6 +215,8 @@ def qualify(binary):
         q.require(staged == before and not err, "staged plan output drift")
         routed, err = invoke_selected(install, checksum, root, ["plan", str(config)], 0)
         q.require(routed == before and not err, "selected product plan output drift")
+        integrity_ok = qualify_install_integrity(install, checksum, receipt["manifest_sha256"],
+                                                 root, config, before)
         plan = review.decode_artifact(staged)
         review.validate_plan(plan)
         selected = q.flags(config, plan, q.sha(staged), "direct", "observe-only", None)
@@ -211,6 +267,7 @@ def qualify(binary):
             "native_rehearsal_workspace_verified": workspace_ok,
             "native_execution_requires_confirmation": True,
             "native_binary_pin_enforced": True,
+            "native_independent_manifest_and_support_integrity_verified": integrity_ok,
             "native_recovery_requires_selected_runtime": True,
             "native_audit_requires_selected_marker_and_runtime": True,
             "native_income_audit_requires_marker_and_runtime": True,
