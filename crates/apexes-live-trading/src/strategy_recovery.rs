@@ -36,6 +36,8 @@ pub enum StrategyRecoveryError {
     InventoryOwnerMismatch,
     #[error("live recovery policy does not match the independently selected receipt")]
     LaunchPolicyMismatch,
+    #[error("reviewed warm-up receipt does not match launch scope, policy, or provenance")]
+    WarmupReviewMismatch,
     #[error("connected database identity is missing or does not match the selected receipt")]
     DatabaseIdentityMismatch,
     #[error("recovery receipt file I/O failed")]
@@ -235,7 +237,7 @@ impl RecoverySelection {
         Ok(())
     }
 
-    fn encode(&self) -> Result<Vec<u8>> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let bytes = serde_json::to_vec(self).map_err(|_| StrategyRecoveryError::InvalidReceipt)?;
         if bytes.len() > MAX_RECEIPT_FILE_BYTES {
@@ -496,6 +498,15 @@ pub enum StrategyStartup<S> {
         candidate: S,
         selection: Box<RecoverySelection>,
     },
+    /// Restore from a selected recovery receipt paired with an independently
+    /// reviewed offline warm-up receipt. Scope, policy, and provenance are
+    /// verified against launch inputs before the one-time durable claim.
+    RestoreWithWarmupReview {
+        active: S,
+        candidate: S,
+        selection: Box<RecoverySelection>,
+        warmup_review: Box<crate::warmup_review::WarmupReviewReceipt>,
+    },
     /// Restore from a selected coherent OMS/EMS execution boundary. The
     /// manager must already have reconciled exchange state and reconstructed
     /// exact fill/terminal delivery baselines before this one-use claim.
@@ -511,9 +522,71 @@ impl<S: Strategy> StrategyStartup<S> {
         &self,
     ) -> Result<Option<apexes_oms::ConnectedDatabaseIdentity>> {
         match self {
-            Self::Restore { selection, .. } => selection.expected_database(),
+            Self::Restore { selection, .. } | Self::RestoreWithWarmupReview { selection, .. } => {
+                selection.expected_database()
+            }
             Self::RestoreCoherent { selection, .. } => selection.predecessor().expected_database(),
             Self::Legacy(_) => Ok(None),
+        }
+    }
+
+    fn verify_restore_with_warmup_review(
+        active: &S,
+        candidate: &S,
+        selection: &RecoverySelection,
+        warmup_review: &crate::warmup_review::WarmupReviewReceipt,
+        instruments: &[apexes_core::Instrument],
+        registry: &apexes_core::registry::Registry,
+    ) -> Result<()> {
+        if active.timer_capacity().is_some() || candidate.timer_capacity().is_some() {
+            return Err(StrategyRecoveryError::UnsupportedTimers);
+        }
+        selection.validate()?;
+        if selection.launch_policy_sha256.is_none() {
+            return Err(StrategyRecoveryError::LaunchPolicyMismatch);
+        }
+        let evidence = registry
+            .try_one::<IndependentLaunchPolicy>()
+            .map_err(|_| StrategyRecoveryError::LaunchPolicyMismatch)?
+            .ok_or(StrategyRecoveryError::LaunchPolicyMismatch)?;
+        selection.verify_launch_policy(&evidence.0)?;
+        warmup_review
+            .verify_matches_launch(selection, instruments)
+            .map_err(|_| StrategyRecoveryError::WarmupReviewMismatch)?;
+        let expected_source = warmup_review.source_sha256.as_str();
+        if active.checkpoint_source_sha256() != Some(expected_source)
+            || candidate.checkpoint_source_sha256() != Some(expected_source)
+        {
+            return Err(CheckpointError::Identity.into());
+        }
+        let receipt = selection.receipt();
+        apexes_strategy::checkpoint::verify_strategy_config(active, &receipt.identity)?;
+        apexes_strategy::checkpoint::verify_strategy_config(candidate, &receipt.identity)?;
+        Ok(())
+    }
+
+    /// Offline pre-claim verification of scope, policy, and provenance for
+    /// reviewed warm-up startup before any durable claim or database mutation.
+    pub fn verify_pre_claim_inputs(
+        &self,
+        instruments: &[apexes_core::Instrument],
+        registry: &apexes_core::registry::Registry,
+    ) -> Result<()> {
+        match self {
+            Self::RestoreWithWarmupReview {
+                active,
+                candidate,
+                selection,
+                warmup_review,
+            } => Self::verify_restore_with_warmup_review(
+                active,
+                candidate,
+                selection,
+                warmup_review,
+                instruments,
+                registry,
+            ),
+            Self::Restore { .. } | Self::RestoreCoherent { .. } | Self::Legacy(_) => Ok(()),
         }
     }
 
@@ -588,6 +661,54 @@ impl<S: Strategy> StrategyStartup<S> {
                 }
                 apexes_strategy::checkpoint::verify_strategy_config(&active, &receipt.identity)?;
                 apexes_strategy::checkpoint::verify_strategy_config(&candidate, &receipt.identity)?;
+                let bytes = manager
+                    .claim_strategy_startup(
+                        receipt,
+                        &selection.inventory_owner_sha256,
+                        &config.ems_postgres_url,
+                    )
+                    .await?;
+                restore(
+                    &mut active,
+                    candidate,
+                    &bytes,
+                    &receipt.identity,
+                    receipt.cursor,
+                )?;
+                Ok((active, Some(receipt.cursor.observed_at), None))
+            }
+            Self::RestoreWithWarmupReview {
+                mut active,
+                candidate,
+                selection,
+                warmup_review,
+            } => {
+                let same_gate = manager
+                    .submission_gate()
+                    .zip(config.kill_switch.as_ref())
+                    .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(&a, b));
+                if !same_gate {
+                    return Err(StrategyRecoveryError::StartupConfig);
+                }
+                if !manager.matches_restored_spot_scope(&config.instruments) {
+                    return Err(StrategyRecoveryError::StartupScope);
+                }
+                Self::verify_restore_with_warmup_review(
+                    &active,
+                    &candidate,
+                    &selection,
+                    &warmup_review,
+                    &config.instruments,
+                    registry,
+                )?;
+                if selection.connected_database_sha256.is_some() {
+                    let expected = selection.connected_database_identity()?;
+                    manager
+                        .verify_connected_database(&expected)
+                        .await
+                        .map_err(|_| StrategyRecoveryError::DatabaseIdentityMismatch)?;
+                }
+                let receipt = selection.receipt();
                 let bytes = manager
                     .claim_strategy_startup(
                         receipt,
