@@ -3363,4 +3363,374 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn load_startup_strategy_with_v2_coherent_selection_and_warmup_review() {
+        use apexes_backtest::observation_receipt::{
+            CompletedObservation, ObservationClock, ObservationReceipt,
+        };
+        use apexes_core::{MarketEvent, TradeEvent};
+        use apexes_gateway_binance::BinanceNetwork;
+        use apexes_live_trading::warmup_review::{
+            SelectedFile, SelectedWarmup, encode_instruments, review_selected_warmup,
+        };
+        use apexes_live_trading::{
+            CoherentRecoverySelection, OpeningObservationEvidence, RecoverySelection,
+            StrategyStartup,
+        };
+        use apexes_oms::CoherentCheckpointReceipt;
+        use apexes_strategy::StrategyContext;
+        use apexes_strategy::checkpoint::{StateCursor, StateIdentity, capture, verify_checkpoint};
+        use sha2::{Digest, Sha256};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _enter = runtime.enter();
+
+        let dir = std::env::temp_dir().join(format!(
+            "apexes-engine-v2-coherent-warmup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("strategy.drift");
+        std::fs::write(
+            &script,
+            "const hot = param(\"hot\", 1);\nexport let warm_count = 0;\nfunction on_market_event(event, ctx) {\n    warm_count = warm_count + 1;\n    ctx.state_set(\"p\", event.price * hot);\n    return [];\n}\nfunction on_warmup_event(event, ctx) {\n    warm_count = warm_count + 1;\n    ctx.state_set(\"p\", event.price * hot);\n    return [];\n}\n",
+        )
+        .unwrap();
+        let mut config = sample_launch_config(SessionMode::Live {
+            network: BinanceNetwork::Testnet,
+            risk_limits: apexes_engine::LiveRiskLimits {
+                max_order_notional: dec!(100),
+                max_order_quantity: dec!(1),
+                max_position_per_symbol: dec!(2),
+                max_daily_trade_count: 10,
+                min_account_equity: None,
+                max_daily_volume: None,
+            },
+            credentials_ref: "unused-test".into(),
+            auto_derisk_live: false,
+            reconcile_interval: std::time::Duration::from_secs(15),
+            ems_postgres_url:
+                "postgres://fixture@127.0.0.1:1/apexes?sslmode=disable&options[search_path]=fixture"
+                    .into(),
+            stale_data_timeout_secs: None,
+        });
+        config.strategy_ref = apexes_engine::StrategyRef::DriftScript {
+            path: script.clone(),
+        };
+        config.instruments = vec![sample_instrument("BTCUSDT", Venue::Binance)];
+
+        let params = HashMap::from([("hot".into(), dec!(7))]);
+        let mut strategy =
+            apexes_strategy::drift_dsl::DriftScriptStrategy::from_file_with_scoped_global_checkpoints(
+                &script,
+                params.clone(),
+                &config.instruments,
+            )
+            .unwrap();
+        let observed_at = chrono::DateTime::from_timestamp(1_800_000_001, 0).unwrap();
+        let cursor = StateCursor {
+            ordinal: 2,
+            observed_at,
+        };
+        let next_cursor = StateCursor {
+            ordinal: 3,
+            observed_at: observed_at + chrono::TimeDelta::seconds(1),
+        };
+        let predecessor = StateCursor {
+            ordinal: 1,
+            observed_at: observed_at - chrono::TimeDelta::seconds(1),
+        };
+        let event = MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: dec!(100),
+            quantity: dec!(1),
+            side: None,
+            trade_id: Some("t1".into()),
+            timestamp: observed_at,
+        });
+        let ctx = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &HashMap::new(),
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now: observed_at,
+            market: None,
+            book: None,
+            depth_book: None,
+            costs: None,
+            capital: None,
+            health: None,
+        };
+        assert!(strategy.on_market_event(&event, &ctx).is_empty());
+
+        let identity = StateIdentity {
+            strategy: "v2_coherent_engine_test".into(),
+            revision: "1".into(),
+            config_sha256: strategy.scoped_config_sha256().unwrap().into(),
+            scope: "test".into(),
+            payload_version: 2,
+        };
+        let bytes = capture(&strategy, identity.clone(), cursor).unwrap();
+        let receipt = verify_checkpoint(&bytes, &identity, cursor).unwrap();
+        let source_sha256 = strategy.scoped_source_sha256().unwrap().to_string();
+        let policy_sha256 = config.live_recovery_policy_sha256().unwrap();
+        let database = apexes_oms::ConnectedDatabaseIdentity::from_sha256("c".repeat(64)).unwrap();
+
+        let gateway = apexes_gateway_binance::BinanceExecutionGateway::for_network(
+            BinanceNetwork::Testnet,
+            "fixture-key".into(),
+            "fixture-secret".into(),
+        );
+        let owner = gateway
+            .spot_inventory_owner(
+                &serde_json::to_value(&config.strategy_ref).unwrap(),
+                &config.instruments,
+            )
+            .unwrap();
+        let owner_sha256 = format!("{:x}", Sha256::digest(owner.as_bytes()));
+        let selection = RecoverySelection::new_database_pinned(
+            owner_sha256.clone(),
+            receipt.clone(),
+            params,
+            source_sha256,
+            policy_sha256,
+            &database,
+        )
+        .unwrap();
+        let selection_path = dir.join("selection.json");
+        selection.write_new(&selection_path).unwrap();
+
+        let boundary = CoherentCheckpointReceipt {
+            version: 1,
+            run_scope: uuid::Uuid::new_v4(),
+            checkpoint: apexes_strategy::checkpoint::CheckpointReceipt {
+                identity,
+                cursor: next_cursor,
+                envelope_sha256: receipt.envelope_sha256.clone(),
+            },
+            journal_sha256: "a".repeat(64),
+            capture_sha256: None,
+            order_count: 0,
+            fill_count: 0,
+            fill_sequence: 0,
+            terminal_sequence: 0,
+            last_intent: 0,
+            ems: None,
+        };
+        let coherent = CoherentRecoverySelection::new(selection.clone(), boundary).unwrap();
+        let coherent_path = dir.join("coherent-selection.json");
+        coherent.write_new(&coherent_path).unwrap();
+
+        let scope = config
+            .instruments
+            .iter()
+            .map(|i| (i.venue, i.symbol.clone()))
+            .collect::<Vec<_>>();
+        let records = vec![CompletedObservation { cursor, event }];
+        let obs_receipt = ObservationReceipt::build(
+            predecessor,
+            cursor,
+            ObservationClock::ConsumerUtc,
+            &scope,
+            &records,
+        )
+        .unwrap();
+        let opening =
+            OpeningObservationEvidence::new(owner_sha256.clone(), receipt.clone(), obs_receipt)
+                .unwrap();
+        let opening_path = dir.join("opening.json");
+        let obs_path = dir.join("observations.json");
+        let obs_sha = opening
+            .retain_selected_timing_export(&obs_path, &owner_sha256, &receipt, &scope, &records)
+            .unwrap();
+        let open_sha = opening.retain_selected_envelope(&opening_path).unwrap();
+        let inst_path = dir.join("instruments.json");
+        std::fs::write(&inst_path, encode_instruments(&config.instruments).unwrap()).unwrap();
+
+        let sha = |p: &std::path::Path| format!("{:x}", Sha256::digest(std::fs::read(p).unwrap()));
+        let sel_sha = sha(&selection_path);
+        let inst_sha = sha(&inst_path);
+        let review = review_selected_warmup(SelectedWarmup {
+            recovery: SelectedFile {
+                path: &selection_path,
+                sha256: &sel_sha,
+            },
+            opening: SelectedFile {
+                path: &opening_path,
+                sha256: &open_sha,
+            },
+            instruments: SelectedFile {
+                path: &inst_path,
+                sha256: &inst_sha,
+            },
+            observations: SelectedFile {
+                path: &obs_path,
+                sha256: &obs_sha,
+            },
+            script: &script,
+        })
+        .unwrap();
+        let review_path = dir.join("warmup-review.json");
+        std::fs::write(&review_path, serde_json::to_vec(&review).unwrap()).unwrap();
+
+        // V2 coherent requires warmup review receipt; omitting it refuses
+        assert!(matches!(
+            load_startup_strategy_with_options(&config, None, Some(&coherent_path), None),
+            Err(EngineError::StrategyRecoveryFingerprint)
+        ));
+        let startup = load_startup_strategy_with_options(
+            &config,
+            None,
+            Some(&coherent_path),
+            Some(&review_path),
+        )
+        .unwrap();
+        assert!(matches!(
+            startup,
+            StrategyStartup::RestoreCoherentWithWarmupReview { .. }
+        ));
+
+        // Promoted V2 coherent requires warmup review and constructs RestoreCoherentWithWarmupReview
+        let script_source = std::fs::read_to_string(&script).unwrap();
+        let expected_source = strategy.scoped_source_sha256().unwrap().to_string();
+        let version_params = Some(selection.initial_params());
+        assert!(matches!(
+            build_promoted_startup_with_options(
+                &config,
+                None,
+                Some(&coherent_path),
+                None,
+                &expected_source,
+                version_params.clone(),
+                &script_source,
+            ),
+            Err(EngineError::StrategyRecoveryFingerprint)
+        ));
+        assert!(matches!(
+            build_promoted_startup_with_options(
+                &config,
+                None,
+                Some(&coherent_path),
+                Some(&review_path),
+                &expected_source,
+                version_params,
+                &script_source,
+            ),
+            Ok(StrategyStartup::RestoreCoherentWithWarmupReview { .. })
+        ));
+
+        // Live preflight refuses missing credentials, wrong owner, and changed policy before DB/network
+        for case in 0..4 {
+            let missing = case == 1;
+            let policy_changed = case == 2;
+            let route_changed = case == 3;
+            let mut live_config = config.clone();
+            if policy_changed {
+                let SessionMode::Live { risk_limits, .. } = &mut live_config.mode else {
+                    unreachable!()
+                };
+                risk_limits.max_order_notional *= dec!(2);
+            }
+            if route_changed {
+                let SessionMode::Live {
+                    ems_postgres_url, ..
+                } = &mut live_config.mode
+                else {
+                    unreachable!()
+                };
+                *ems_postgres_url =
+                    "postgres://fixture@127.0.0.1:1/other?sslmode=disable&options[search_path]=fixture"
+                        .into();
+            }
+            let registry = Registry::new();
+            let gate = Arc::new(apexes_oms::KillSwitch::managed());
+            let ready = ReadyMarker::new("refused-v2-coherent-test", 0);
+            let written = ready.written.clone();
+            let (control, _, _) = build_control_handle(std::time::Duration::from_secs(1));
+            let (_stop, stop_rx) = tokio::sync::oneshot::channel();
+            let refused = load_startup_strategy_with_options(
+                &config,
+                None,
+                Some(&coherent_path),
+                Some(&review_path),
+            )
+            .unwrap();
+            let result = runtime
+                .block_on(tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    run_live_mode(
+                        &live_config,
+                        &registry,
+                        refused,
+                        control,
+                        LiveModeParams {
+                            ready,
+                            kill_switch: gate.clone(),
+                            stop_timing: None,
+                        },
+                        stop_rx,
+                        |name| {
+                            if missing {
+                                return Err(std::env::VarError::NotPresent);
+                            }
+                            if name.ends_with("_API_KEY") {
+                                Ok(if policy_changed || route_changed {
+                                    "fixture-key"
+                                } else {
+                                    "wrong-fixture-key"
+                                }
+                                .into())
+                            } else if name.ends_with("_API_SECRET") {
+                                Ok("fixture-secret".into())
+                            } else {
+                                Err(std::env::VarError::NotPresent)
+                            }
+                        },
+                    ),
+                ))
+                .expect("preflight must refuse without network waits");
+            if missing {
+                assert!(matches!(result, Err(EngineError::Credentials(_))));
+            } else if policy_changed || route_changed {
+                assert!(matches!(
+                    result,
+                    Err(EngineError::StrategyRecovery(
+                        apexes_live_trading::StrategyRecoveryError::LaunchPolicyMismatch
+                    ))
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(EngineError::StrategyRecovery(
+                        apexes_live_trading::StrategyRecoveryError::InventoryOwnerMismatch
+                    ))
+                ));
+            }
+            assert!(gate.is_engaged());
+            gate.startup_ready();
+            assert!(gate.blocks_submissions());
+            assert!(!written.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(
+                registry
+                    .try_one::<Arc<apexes_risk::CompositeRiskChecker>>()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                registry
+                    .try_one::<Arc<dyn ExecutionGateway>>()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(registry.get::<Arc<MarketEventBus>, Venue>().is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
