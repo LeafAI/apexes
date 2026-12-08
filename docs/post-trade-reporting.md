@@ -737,3 +737,12 @@ The [exact-version S3 refusal retention workflow](superpowers/specs/2026-12-08-a
 retains the independently selected signed preimages through conditional
 COMPLIANCE creation and verifies an independently pinned immutable version
 on retrieval. Provider-reported retention is not independent custody attestation.
+
+For busy Spot symbols, the capture configuration can explicitly set
+`"partition_saturated_pages": true` to enable
+[bounded partitioned capture](superpowers/specs/2026-12-08-apexes-spot-partitioned-capture.md).
+The independently pinned schema-v2 manifest covers the same exact OMS
+window using disjoint subintervals and exact raw response digests.
+Legacy single-page capture remains the default. Unsplittable saturation,
+budget exhaustion or inconsistent observations refuse the capture;
+neither partition coverage nor a matching review proves venue completeness.

@@ -64,7 +64,7 @@ def read_statement(stack, args):
     receipt = read(args.review, MAX_RECEIPT, args.review_sha256)
 
     def load(symbol, pin):
-        return read(args.capture_dir / (aggregate.asset(symbol) + ".json"),
+        return read(args.capture_dir / aggregate.capture_filename(symbol),
                     aggregate.MAX_PAGE_BYTES, pin)
     return statement(selected, report, evidence, manifest, receipt, load)
 
