@@ -124,7 +124,7 @@ impl CoherentRecoverySelection {
         &self.boundary
     }
 
-    pub(crate) fn predecessor(&self) -> &RecoverySelection {
+    pub fn predecessor(&self) -> &RecoverySelection {
         &self.predecessor
     }
 

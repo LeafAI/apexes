@@ -136,11 +136,14 @@ No live venue or database is contacted by the new tests.
 
 ## Wiring the reviewed receipt into runtime startup
 
-`apexes-engine` accepts `--warmup-review-receipt <PATH>` alongside
-`--strategy-recovery-receipt <PATH>` (supporting V1 scoped and V2
-exported-global checkpoints for standard live Drift launches, and V1
-scoped checkpoints for promoted releases), constructing
-`StrategyStartup::RestoreWithWarmupReview`.
+`apexes-engine` accepts `--warmup-review-receipt <PATH>` alongside either
+`--strategy-recovery-receipt <PATH>` (constructing
+`StrategyStartup::RestoreWithWarmupReview`) or
+`--coherent-recovery-selection <PATH>` (constructing
+`StrategyStartup::RestoreCoherentWithWarmupReview`, or
+`StrategyStartup::RestoreCoherent` when `--warmup-review-receipt` is
+omitted), supporting V1 scoped and V2 exported-global checkpoints for
+standard live Drift launches and promoted releases.
 
 Before consuming the one-time durable recovery claim, runtime startup
 verifies:
