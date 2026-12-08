@@ -78,6 +78,43 @@ def verify_report_entry(root, entry, manifest, exporter, output, env, code):
     return value
 
 
+def verify_partition_replay(root, manifest, exporter, output, env, code):
+    path = root / "manifest.json"
+    result = command("replay_execution_partition.py", [
+        "--manifest", path, "--manifest-sha256", file_pin(path)["sha256"],
+        "--signer-key-sha256", manifest["signer_key_sha256"],
+        "--database-identity-sha256", manifest["database_identity_sha256"],
+        "--journal-sha256", manifest["journal_sha256"],
+        "--exporter", exporter, "--exporter-sha256", file_pin(exporter)["sha256"],
+        "--output", output,
+    ], code, env)
+    if code == 1:
+        require(not output.exists(), "refused partition replay published a receipt")
+        return None
+    entries = [manifest["complete"], *manifest["windows"]]
+    require(result == audit.parse(output.read_bytes(), attest.MAX_REPORT)
+            and result["database_replayed"]
+            and result["all_exact_report_bytes_matched"]
+            and result["replayed_export_count"] == len(entries)
+            and result["journal_sha256"] == manifest["journal_sha256"]
+            and result["database_identity_sha256"] == manifest["database_identity_sha256"]
+            and result["manifest_sha256"] == file_pin(path)["sha256"]
+            and result["snapshot_reconciled"] == (code == 0)
+            and not result["single_shared_database_transaction"]
+            and not result["exchange_reconciliation_verified"]
+            and not result["regulatory_certification"],
+            "native partition replay receipt does not match selected snapshot")
+    for index, (entry, row) in enumerate(zip(entries, result["exports"], strict=True)):
+        require(row["index"] == index
+                and row["reported_exit_code"] == code
+                and row["typed_report_matched"]
+                and row["report_sha256"] == row["replayed_report_sha256"] == entry["report"]["sha256"]
+                and row["selection_sha256"] == entry["selection"]["sha256"]
+                and row["signature_sha256"] == entry["signature"]["sha256"],
+                "native partition replay member differs")
+    return result
+
+
 def signed_entry(root, name, selected, exporter, key, env, code):
     selection = root / (name + ".selection.json")
     report = root / (name + ".report.json")
@@ -212,6 +249,7 @@ def capture(args, env):
             and partition["snapshot_reconciled"] == (code == 0),
             "native partition result differs from fixture")
     inspect_partitions(root, entries[1:], args.order_id, args.fill_id)
+    verify_partition_replay(root, manifest, exporter, root / "partition-replay.json", env, code)
     receipts = [verify_report_entry(root, entry, manifest, exporter,
                                    root / f"replay-{index}.json", env, code)
                 for index, entry in enumerate(entries)]
@@ -244,6 +282,8 @@ def refuse(args, env):
     for index, entry in enumerate(entries):
         verify_report_entry(root, entry, manifest, root / "native-exporter",
                             root / f"refused-{args.label}-{index}.json", env, 1)
+    verify_partition_replay(root, manifest, root / "native-exporter",
+                            root / f"refused-partition-{args.label}.json", env, 1)
     return {"kind": FIXTURE_KIND, "refusal": args.label, "refused_exports": len(entries)}
 
 
