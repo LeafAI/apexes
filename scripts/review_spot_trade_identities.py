@@ -125,14 +125,15 @@ def local_rows(evidence_raw, report_raw, selected, statement):
 def venue_rows(selected, capture_loader):
     retained = {}
     captures = []
-    for capture in sorted(selected["captures"], key=lambda row: row["symbol"]):
+    budget = aggregate.CaptureBudget()
+    for capture in aggregate.ordered_captures(selected):
         symbol = capture["symbol"]
-        raw = capture_loader(symbol, capture["response_sha256"])
+        raw = capture_loader(aggregate.capture_key(selected, capture), capture["response_sha256"])
         require(attestation.sha(raw) == capture["response_sha256"],
                 "venue response digest mismatch")
         # Reuse the strict aggregate wire/query validation. No second,
         # looser admission path is permitted for identity reconciliation.
-        count = aggregate.venue_page(raw, capture, {}, {})
+        count = budget.admit(raw, capture, {}, {})
         for row in audit.parse(raw, aggregate.MAX_PAGE_BYTES):
             fee = aggregate.quantity(row["commission"])
             key = (symbol, str(row["id"]))
@@ -145,8 +146,7 @@ def venue_rows(selected, capture_loader):
                 "fee": fee, "fee_asset": fee_asset(row["commissionAsset"], fee),
                 "time_ms": row["time"],
             }
-        captures.append({"symbol": symbol, "response_sha256": capture["response_sha256"],
-                         "retained_rows": count})
+        captures.append(aggregate.coverage_row(selected, capture, count))
     return retained, captures
 
 
@@ -234,7 +234,7 @@ def run(args):
         manifest = read(args.manifest, aggregate.MAX_MANIFEST_BYTES, args.manifest_sha256)
 
         def load(symbol, pin):
-            return read(args.capture_dir / (aggregate.asset(symbol) + ".json"),
+            return read(args.capture_dir / aggregate.capture_filename(symbol),
                         aggregate.MAX_PAGE_BYTES, pin)
         receipt = compare(selection, report, evidence, manifest, load)
     audit.write_exclusive(args.output, audit.canonical(receipt))
