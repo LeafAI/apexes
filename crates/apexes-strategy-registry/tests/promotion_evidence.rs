@@ -453,3 +453,55 @@ fn real_walk_forward_receipt_binds_exact_release_and_refuses_changes() {
         .is_err()
     );
 }
+
+#[test]
+fn rejected_walk_forward_receipt_is_refused_for_promotion() {
+    use apexes_strategy_registry::{VersionRecord, promotion::VerifiedRelease};
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    let mut validation = validation_plan(&fixture);
+    validation.acceptance.min_net_pnl = dec!(1_000_000);
+    let script = fixture.root.join("promotion.drift");
+    let result = validation
+        .run(&fixture.store, |input| replay(input, &script))
+        .unwrap();
+    let (receipt, _) = ValidationReceipt::load(&fixture.store, &result).unwrap();
+    assert_ne!(receipt.verdict, Verdict::Accepted);
+
+    let strategy = fixture
+        .store
+        .get(validation.template.base.strategy())
+        .unwrap();
+    let config = fixture
+        .store
+        .get(validation.template.base.configuration())
+        .unwrap();
+    let script_source = String::from_utf8(strategy.content().to_vec()).unwrap();
+    let version = VersionRecord {
+        strategy_name: strategy.name().into(),
+        version: 1,
+        script_source: script_source.clone(),
+        content_hash: format!("{:x}", Sha256::digest(script_source.as_bytes())),
+        params: Some(
+            receipt
+                .final_selection
+                .parameters
+                .unwrap()
+                .into_iter()
+                .collect(),
+        ),
+        description: None,
+        created_at: Utc::now(),
+    };
+    assert!(
+        VerifiedRelease::load(
+            &fixture.store,
+            &version,
+            config.content(),
+            "fixture-v1",
+            &result
+        )
+        .is_err()
+    );
+}
