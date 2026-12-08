@@ -47,6 +47,11 @@ const AVAILABLE_INTERVALS: [BarInterval; 4] = [
 /// need to display at once.
 const MAX_RETAINED_BARS_PER_SYMBOL_INTERVAL: usize = 2000;
 
+// Versioned IDs deliberately migrate the first-launch expanded state away
+// from the legacy `ui.collapsing` IDs, which may have persisted as closed.
+const DEPTH_HEADER_ID: &str = "market-dashboard-level2-depth-v1";
+const HEATMAP_HEADER_ID: &str = "market-dashboard-trade-heatmap-v1";
+
 fn interval_label(interval: BarInterval) -> &'static str {
     match interval {
         BarInterval::OneSecond => "1s",
@@ -152,11 +157,14 @@ impl DashboardApp {
                 drained.push(event);
             }
             for event in &drained {
-                self.feed_health.observe(event, Instant::now());
+                let depth_valid = if let MarketEvent::Depth(update) = event {
+                    Some(self.depth_view.observe(update))
+                } else {
+                    None
+                };
+                self.feed_health
+                    .observe_with_depth_validity(event, Instant::now(), depth_valid);
                 self.app_state.apply_event(event);
-                if let MarketEvent::Depth(update) = event {
-                    self.depth_view.observe(update);
-                }
                 let newly_closed = self.chart_state.apply_event(event);
                 if let MarketEvent::Trade(trade) = event {
                     self.trade_heatmap.observe(trade);
@@ -359,6 +367,7 @@ impl DashboardApp {
         });
 
         egui::CollapsingHeader::new("Level-2 depth observations")
+            .id_salt(DEPTH_HEADER_ID)
             .default_open(true)
             .show(ui, |ui| {
                 self.depth_view.show(
@@ -370,6 +379,7 @@ impl DashboardApp {
                 );
             });
         egui::CollapsingHeader::new("Tick-by-tick trade heatmap")
+            .id_salt(HEATMAP_HEADER_ID)
             .default_open(true)
             .show(ui, |ui| {
                 self.trade_heatmap
@@ -445,6 +455,38 @@ mod tests {
             is_snapshot: true,
             timestamp: Utc::now(),
         })
+    }
+
+    #[test]
+    fn first_launch_expands_market_panels_without_inheriting_legacy_collapsed_state() {
+        let ctx = egui::Context::default();
+        let mut visible_bodies = Vec::new();
+        for _ in 0..2 {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                // Simulate a previous release having persisted both legacy
+                // label-derived IDs as collapsed.
+                ui.collapsing("Level-2 depth observations", |_| {});
+                ui.collapsing("Tick-by-tick trade heatmap", |_| {});
+
+                let depth = egui::CollapsingHeader::new("Level-2 depth observations")
+                    .id_salt(DEPTH_HEADER_ID)
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.label("depth body");
+                    });
+                let heatmap = egui::CollapsingHeader::new("Tick-by-tick trade heatmap")
+                    .id_salt(HEATMAP_HEADER_ID)
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.label("heatmap body");
+                    });
+                visible_bodies.push((
+                    depth.body_response.is_some(),
+                    heatmap.body_response.is_some(),
+                ));
+            });
+        }
+        assert_eq!(visible_bodies, [(true, true), (true, true)]);
     }
 
     #[test]
@@ -606,6 +648,113 @@ mod feed_health_integration_tests {
     use super::*;
     use apexes_core::{MarketEvent, TradeEvent, Venue};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn depth_health_tracks_only_a_synchronized_and_non_crossed_local_book() {
+        use apexes_core::{DepthSourceRange, DepthUpdate, PriceLevel};
+        use rust_decimal::Decimal;
+
+        let symbols = vec!["BTCUSDT".to_owned()];
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (_status_tx, status_rx) = watch::channel(ConnectionStatus::Connected);
+        let mut app = DashboardApp::new(&symbols, event_rx, status_rx);
+        let make_update = |snapshot: bool, sequence: u64, first: u64, bid: Decimal| {
+            MarketEvent::Depth(DepthUpdate {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                bids: vec![PriceLevel {
+                    price: bid,
+                    quantity: dec!(2),
+                }],
+                asks: vec![PriceLevel {
+                    price: dec!(101),
+                    quantity: dec!(3),
+                }],
+                sequence: Some(sequence),
+                source_range: (!snapshot).then_some(DepthSourceRange {
+                    first,
+                    last: sequence,
+                    previous_final: None,
+                }),
+                is_snapshot: snapshot,
+                timestamp: chrono::Utc::now(),
+            })
+        };
+
+        // An incremental event arriving before the snapshot cannot make depth
+        // fresh or seed a partial book.
+        event_tx
+            .send(make_update(false, 11, 11, dec!(100)))
+            .unwrap();
+        app.drain_updates();
+        assert_eq!(
+            app.depth_view.observation("BTCUSDT").unwrap().status,
+            crate::depth_view::DepthStatus::Invalid
+        );
+        assert_eq!(
+            app.feed_health
+                .stream("BTCUSDT", StreamKind::Depth, true, Instant::now())
+                .freshness,
+            Freshness::Waiting
+        );
+
+        event_tx.send(make_update(true, 10, 10, dec!(99))).unwrap();
+        app.drain_updates();
+        assert_eq!(
+            app.depth_view.observation("BTCUSDT").unwrap().status,
+            crate::depth_view::DepthStatus::Snapshot
+        );
+        assert_eq!(
+            app.feed_health
+                .stream("BTCUSDT", StreamKind::Depth, true, Instant::now())
+                .freshness,
+            Freshness::Fresh
+        );
+
+        event_tx
+            .send(make_update(false, 12, 11, dec!(100)))
+            .unwrap();
+        app.drain_updates();
+        assert_eq!(
+            app.depth_view.observation("BTCUSDT").unwrap().status,
+            crate::depth_view::DepthStatus::Synchronized
+        );
+        assert_eq!(
+            app.depth_view.observation("BTCUSDT").unwrap().bids[0].price,
+            dec!(100)
+        );
+
+        // This contiguous delta moves the best bid through the current ask.
+        // The projection clears the book and the freshness indicator together.
+        event_tx
+            .send(make_update(false, 13, 13, dec!(102)))
+            .unwrap();
+        app.drain_updates();
+        assert_eq!(
+            app.depth_view.observation("BTCUSDT").unwrap().status,
+            crate::depth_view::DepthStatus::Invalid
+        );
+        assert!(app.depth_view.bars("BTCUSDT").is_empty());
+        assert_eq!(
+            app.feed_health
+                .stream("BTCUSDT", StreamKind::Depth, true, Instant::now())
+                .freshness,
+            Freshness::Waiting
+        );
+
+        event_tx.send(make_update(true, 20, 20, dec!(99))).unwrap();
+        app.drain_updates();
+        assert_eq!(
+            app.depth_view.observation("BTCUSDT").unwrap().status,
+            crate::depth_view::DepthStatus::Snapshot
+        );
+        assert_eq!(
+            app.feed_health
+                .stream("BTCUSDT", StreamKind::Depth, true, Instant::now())
+                .freshness,
+            Freshness::Fresh
+        );
+    }
 
     #[test]
     fn reconnect_requires_fresh_trade_receipts_before_the_heatmap_is_current() {

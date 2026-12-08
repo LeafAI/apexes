@@ -1,5 +1,5 @@
-//! Read-only bounded depth observation display. Incremental observations
-//! are never silently represented as a complete reconstructed book.
+//! Bounded synchronized depth projection. A provider snapshot anchors the
+//! local book; only source-contiguous deltas may update it.
 use crate::feed_health::StreamHealth;
 use apexes_core::{DepthUpdate, PriceLevel, Venue};
 use chrono::{DateTime, Utc};
@@ -7,7 +7,9 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::{BTreeMap, BTreeSet};
 const MAX_INPUT_LEVELS: usize = 20_000;
+const MAX_BOOK_LEVELS_PER_SIDE: usize = 20_000;
 const DISPLAY_LEVELS: usize = 20;
+const REMOVAL_LEVELS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DepthStatus {
@@ -16,7 +18,7 @@ pub enum DepthStatus {
     Invalid,
     CrossedSnapshot,
     Snapshot,
-    Incremental,
+    Synchronized,
 }
 #[derive(Debug, Clone)]
 pub struct Observation {
@@ -26,6 +28,9 @@ pub struct Observation {
     pub bids: Vec<PriceLevel>,
     pub asks: Vec<PriceLevel>,
     pub observed_levels: usize,
+    pub update_levels: usize,
+    pub removed_bids: Vec<PriceLevel>,
+    pub removed_asks: Vec<PriceLevel>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +58,9 @@ impl Observation {
             bids: Vec::new(),
             asks: Vec::new(),
             observed_levels: 0,
+            update_levels: 0,
+            removed_bids: Vec::new(),
+            removed_asks: Vec::new(),
         }
     }
     pub fn current(&self, connected: bool, now: DateTime<Utc>) -> bool {
@@ -63,8 +71,17 @@ impl Observation {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct DepthBook {
+    bids: BTreeMap<Decimal, Decimal>,
+    asks: BTreeMap<Decimal, Decimal>,
+    sequence: Option<u64>,
+    timestamp: Option<DateTime<Utc>>,
+}
+
 pub struct DepthView {
     observations: BTreeMap<String, Observation>,
+    books: BTreeMap<String, DepthBook>,
 }
 impl DepthView {
     pub fn new(symbols: &[String]) -> Self {
@@ -73,15 +90,20 @@ impl DepthView {
                 .iter()
                 .map(|s| (s.clone(), Observation::empty(DepthStatus::Waiting)))
                 .collect(),
+            books: symbols
+                .iter()
+                .cloned()
+                .map(|s| (s, DepthBook::default()))
+                .collect(),
         }
     }
     pub fn observation(&self, symbol: &str) -> Option<&Observation> {
         self.observations.get(symbol)
     }
 
-    /// Return the displayed bid/ask levels with a shared, per-observation
-    /// quantity scale. Incremental zero-quantity rows remain visible as
-    /// removals, but never contribute to the scale.
+    /// Return active displayed bid/ask levels with a shared, per-book
+    /// quantity scale. Removed levels are retained separately on the
+    /// observation and never contribute to available-liquidity bars.
     pub fn bars(&self, symbol: &str) -> Vec<DepthLevelBar> {
         let Some(observation) = self.observation(symbol) else {
             return Vec::new();
@@ -112,65 +134,118 @@ impl DepthView {
             })
             .collect()
     }
-    pub fn observe(&mut self, update: &DepthUpdate) {
+    /// Apply one provider-qualified depth event to a bounded local projection.
+    /// A snapshot is the only event that can establish a book. Subsequent
+    /// deltas must advance the sequence and bridge the previous update ID; a
+    /// gap, malformed event, or crossed result clears the projection.
+    pub fn observe(&mut self, update: &DepthUpdate) -> bool {
         if update.venue != Venue::Binance {
-            return;
+            return false;
         }
-        let Some(previous) = self.observations.get_mut(&update.symbol) else {
-            return;
+        let Some(observation) = self.observations.get_mut(&update.symbol) else {
+            return false;
+        };
+        let Some(book) = self.books.get_mut(&update.symbol) else {
+            return false;
         };
         if update.is_invalidation() {
-            *previous = Observation::empty(DepthStatus::Invalidated);
-            return;
+            *book = DepthBook::default();
+            *observation = Observation::empty(DepthStatus::Invalidated);
+            return false;
         }
+
         let count = update.bids.len().saturating_add(update.asks.len());
-        let valid_side = |levels: &[PriceLevel]| {
+        let valid_side = |levels: &[PriceLevel], snapshot: bool| {
             let mut prices = BTreeSet::new();
-            levels.iter().all(|l| {
-                l.price > Decimal::ZERO && l.quantity >= Decimal::ZERO && prices.insert(l.price)
+            levels.iter().all(|level| {
+                level.price > Decimal::ZERO
+                    && level.quantity >= Decimal::ZERO
+                    && (!snapshot || level.quantity > Decimal::ZERO)
+                    && prices.insert(level.price)
             })
         };
-        if count > MAX_INPUT_LEVELS
+        let source_link_valid = if update.is_snapshot {
+            update.sequence.is_some() && update.source_range.is_none()
+        } else {
+            match (book.sequence, update.sequence, update.source_range) {
+                (Some(previous), Some(next), Some(range))
+                    if next > previous && update.validate_source_range().is_ok() =>
+                {
+                    if let Some(previous_final) = range.previous_final {
+                        previous_final == previous
+                    } else {
+                        previous.checked_add(1).is_some_and(|required| {
+                            range.first <= required && required <= range.last
+                        })
+                    }
+                }
+                _ => false,
+            }
+        };
+        let malformed = count > MAX_INPUT_LEVELS
             || update.validate_source_range().is_err()
-            || !valid_side(&update.bids)
-            || !valid_side(&update.asks)
-            || (!update.is_snapshot
-                && previous
-                    .sequence
-                    .zip(update.sequence)
-                    .is_some_and(|(a, b)| b <= a))
-            || (!update.is_snapshot
-                && update.source_range.is_some_and(|range| {
-                    previous.sequence.is_some_and(|sequence| {
-                        range
-                            .previous_final
-                            .is_some_and(|previous_final| previous_final != sequence)
-                    })
-                }))
-        {
-            *previous = Observation::empty(DepthStatus::Invalid);
-            return;
+            || !valid_side(&update.bids, update.is_snapshot)
+            || !valid_side(&update.asks, update.is_snapshot)
+            || !source_link_valid
+            || book
+                .timestamp
+                .is_some_and(|previous| update.timestamp < previous);
+        if malformed {
+            *book = DepthBook::default();
+            *observation = Observation::empty(DepthStatus::Invalid);
+            return false;
         }
-        // A crossed snapshot is not a coherent two-sided observation. Keep it
-        // distinct from malformed individual levels so the operator can tell
-        // why the display was withheld. Incremental updates are deliberately
-        // exempt: they are partial observations and must not be mistaken for
-        // a synchronized book.
-        if update.is_snapshot
-            && update
-                .bids
-                .iter()
-                .any(|bid| update.asks.iter().any(|ask| bid.price >= ask.price))
-        {
-            *previous = Observation::empty(DepthStatus::CrossedSnapshot);
-            return;
+
+        if update.is_snapshot {
+            book.bids.clear();
+            book.asks.clear();
         }
-        let selected = |levels: &[PriceLevel], bids: bool| {
-            let mut levels: Vec<_> = levels
-                .iter()
-                .copied()
-                .filter(|l| !update.is_snapshot || l.quantity > Decimal::ZERO)
-                .collect();
+        let mut removed_bids = Vec::new();
+        let mut removed_asks = Vec::new();
+        for (side, levels, removals) in [
+            (&mut book.bids, &update.bids, &mut removed_bids),
+            (&mut book.asks, &update.asks, &mut removed_asks),
+        ] {
+            for level in levels {
+                if level.quantity.is_zero() {
+                    side.remove(&level.price);
+                    removals.push(*level);
+                } else {
+                    side.insert(level.price, level.quantity);
+                }
+            }
+        }
+        let best_bid = book.bids.last_key_value().map(|(price, _)| *price);
+        let best_ask = book.asks.first_key_value().map(|(price, _)| *price);
+        if book.bids.len() > MAX_BOOK_LEVELS_PER_SIDE
+            || book.asks.len() > MAX_BOOK_LEVELS_PER_SIDE
+            || best_bid.zip(best_ask).is_none_or(|(bid, ask)| bid >= ask)
+        {
+            *book = DepthBook::default();
+            *observation = Observation::empty(if update.is_snapshot {
+                DepthStatus::CrossedSnapshot
+            } else {
+                DepthStatus::Invalid
+            });
+            return false;
+        }
+
+        book.sequence = update.sequence;
+        book.timestamp = Some(update.timestamp);
+        let select = |levels: &BTreeMap<Decimal, Decimal>, bids: bool| {
+            let iter: Box<dyn Iterator<Item = (&Decimal, &Decimal)> + '_> = if bids {
+                Box::new(levels.iter().rev())
+            } else {
+                Box::new(levels.iter())
+            };
+            iter.take(DISPLAY_LEVELS)
+                .map(|(price, quantity)| PriceLevel {
+                    price: *price,
+                    quantity: *quantity,
+                })
+                .collect::<Vec<_>>()
+        };
+        let sort_removals = |levels: &mut Vec<PriceLevel>, bids: bool| {
             levels.sort_unstable_by(|a, b| {
                 if bids {
                     b.price.cmp(&a.price)
@@ -178,21 +253,26 @@ impl DepthView {
                     a.price.cmp(&b.price)
                 }
             });
-            levels.truncate(DISPLAY_LEVELS);
-            levels
+            levels.truncate(REMOVAL_LEVELS);
         };
-        *previous = Observation {
+        sort_removals(&mut removed_bids, true);
+        sort_removals(&mut removed_asks, false);
+        *observation = Observation {
             status: if update.is_snapshot {
                 DepthStatus::Snapshot
             } else {
-                DepthStatus::Incremental
+                DepthStatus::Synchronized
             },
-            sequence: update.sequence,
-            timestamp: Some(update.timestamp),
-            bids: selected(&update.bids, true),
-            asks: selected(&update.asks, false),
-            observed_levels: count,
+            sequence: book.sequence,
+            timestamp: book.timestamp,
+            bids: select(&book.bids, true),
+            asks: select(&book.asks, false),
+            observed_levels: book.bids.len() + book.asks.len(),
+            update_levels: count,
+            removed_bids,
+            removed_asks,
         };
+        true
     }
     pub fn show(
         &self,
@@ -219,11 +299,11 @@ impl DepthView {
             DepthStatus::CrossedSnapshot => {
                 ui.label("Crossed snapshot refused — best bid must be below best ask");
             }
-            DepthStatus::Snapshot | DepthStatus::Incremental => {
+            DepthStatus::Snapshot | DepthStatus::Synchronized => {
                 ui.label(if o.status == DepthStatus::Snapshot {
-                    "Observed snapshot (display subset)"
+                    "Synchronized provider snapshot (bounded depth)"
                 } else {
-                    "Incremental observation — not a complete order book"
+                    "Synchronized local book (snapshot + source-contiguous updates)"
                 });
                 if !o.current(connected, now) || !feed_health.is_fresh() {
                     ui.label(format!(
@@ -232,10 +312,11 @@ impl DepthView {
                     ));
                 }
                 ui.label(format!(
-                    "Sequence: {} • observed levels: {} • timestamp: {}",
+                    "Sequence: {} • book levels: {} • update levels: {} • timestamp: {}",
                     o.sequence
                         .map_or_else(|| "unknown".into(), |s| s.to_string()),
                     o.observed_levels,
+                    o.update_levels,
                     o.timestamp
                         .map_or_else(|| "unknown".into(), |t| t.to_string())
                 ));
@@ -272,7 +353,17 @@ impl DepthView {
                         }
                     }
                 });
-                ui.label("Bars compare observed native quantities within this update; they are not cumulative liquidity. At most 20 levels per side. Zero incremental quantity denotes removal, not available liquidity.");
+                if !o.removed_bids.is_empty() || !o.removed_asks.is_empty() {
+                    let removals = o
+                        .removed_bids
+                        .iter()
+                        .chain(&o.removed_asks)
+                        .map(|level| level.price.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.label(format!("Recent zero-quantity removals: {removals}"));
+                }
+                ui.label("Bounded local projection from a provider snapshot and source-contiguous updates; the exchange snapshot is depth-limited, not the complete exchange book. At most 20 levels per side are displayed. Bars compare native quantities, not cumulative liquidity.");
             }
         }
     }
@@ -316,7 +407,17 @@ mod tests {
                 },
             ],
             sequence,
-            source_range: None,
+            source_range: if snapshot {
+                None
+            } else {
+                sequence.and_then(|last| last.checked_sub(1)).map(|first| {
+                    apexes_core::DepthSourceRange {
+                        first,
+                        last: sequence.unwrap(),
+                        previous_final: None,
+                    }
+                })
+            },
             is_snapshot: snapshot,
             timestamp: Utc::now(),
         }
@@ -350,9 +451,19 @@ mod tests {
         depth.bids[0].quantity = Decimal::ZERO;
         view.observe(&depth);
         let o = view.observation("ETHUSDT").unwrap();
-        assert_eq!(o.status, DepthStatus::Incremental);
-        assert_eq!(o.bids.len(), 2);
-        assert_eq!(o.bids[1].quantity, Decimal::ZERO);
+        assert_eq!(o.status, DepthStatus::Synchronized);
+        assert_eq!(o.bids.len(), DISPLAY_LEVELS);
+        assert_eq!(o.bids[0].price, dec!(100));
+        assert_eq!(o.bids[1].price, dec!(98));
+        assert_eq!(o.observed_levels, 101);
+        assert_eq!(o.update_levels, 4);
+        assert_eq!(
+            o.removed_bids,
+            vec![PriceLevel {
+                price: dec!(99),
+                quantity: Decimal::ZERO
+            }]
+        );
         let mut harness = egui_kittest::Harness::builder().build_ui(|ui| {
             view.show(
                 ui,
@@ -389,7 +500,7 @@ mod tests {
         view.observe(&update(false, Some(12)));
         assert_eq!(
             view.observation("ETHUSDT").unwrap().status,
-            DepthStatus::Incremental
+            DepthStatus::Invalid
         );
     }
 
@@ -400,35 +511,48 @@ mod tests {
         snapshot.bids[0].quantity = dec!(2);
         snapshot.bids[1].quantity = dec!(4);
         snapshot.asks[0].quantity = dec!(8);
-        snapshot.asks[1].quantity = dec!(0);
+        snapshot.asks[1].quantity = dec!(2);
         view.observe(&snapshot);
 
         let bars = view.bars("ETHUSDT");
-        assert_eq!(bars.len(), 3, "zero snapshot quantities are not liquidity");
+        assert_eq!(bars.len(), 4, "snapshot levels seed the synchronized book");
         let bid_99 = bars.iter().find(|bar| bar.price == dec!(99)).unwrap();
         let bid_100 = bars.iter().find(|bar| bar.price == dec!(100)).unwrap();
         let ask_102 = bars.iter().find(|bar| bar.price == dec!(102)).unwrap();
+        let ask_101 = bars.iter().find(|bar| bar.price == dec!(101)).unwrap();
         assert_eq!(bid_99.side, DepthSide::Bid);
         assert_eq!(bid_99.relative_size, 0.25);
         assert_eq!(bid_100.relative_size, 0.5);
         assert_eq!(ask_102.side, DepthSide::Ask);
         assert_eq!(ask_102.relative_size, 1.0);
+        assert_eq!(ask_101.relative_size, 0.25);
 
         let mut delta = update(false, Some(2));
         delta.bids[0].quantity = Decimal::ZERO;
         delta.bids[1].quantity = dec!(4);
         delta.asks[0].quantity = dec!(8);
         delta.asks[1].quantity = Decimal::ZERO;
-        view.observe(&delta);
+        assert!(view.observe(&delta));
         let bars = view.bars("ETHUSDT");
-        assert_eq!(bars.len(), 4);
-        let removed_bid = bars.iter().find(|bar| bar.price == dec!(99)).unwrap();
-        let removed_ask = bars.iter().find(|bar| bar.price == dec!(101)).unwrap();
-        let active_ask = bars.iter().find(|bar| bar.price == dec!(102)).unwrap();
-        assert_eq!(removed_bid.relative_size, 0.0);
-        assert_eq!(removed_bid.quantity, Decimal::ZERO);
-        assert_eq!(removed_ask.relative_size, 0.0);
-        assert_eq!(active_ask.relative_size, 1.0);
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].price, dec!(100));
+        assert_eq!(bars[1].price, dec!(102));
+        let observation = view.observation("ETHUSDT").unwrap();
+        assert_eq!(
+            observation.removed_bids,
+            vec![PriceLevel {
+                price: dec!(99),
+                quantity: Decimal::ZERO
+            }]
+        );
+        assert_eq!(
+            observation.removed_asks,
+            vec![PriceLevel {
+                price: dec!(101),
+                quantity: Decimal::ZERO
+            }]
+        );
+        assert_eq!(bars[1].relative_size, 1.0);
     }
 
     #[test]
@@ -441,6 +565,9 @@ mod tests {
             bids: Vec::new(),
             asks: Vec::new(),
             observed_levels: 0,
+            update_levels: 0,
+            removed_bids: Vec::new(),
+            removed_asks: Vec::new(),
         };
         assert!(observation.current(true, now));
         assert!(observation.current(true, now + chrono::Duration::seconds(5)));
@@ -511,12 +638,12 @@ mod tests {
         delta.bids[0].price = dec!(102);
         delta.asks[0].price = dec!(101);
         delta.asks[1].price = dec!(103);
-        view.observe(&delta);
+        assert!(!view.observe(&delta));
         assert_eq!(
             view.observation("ETHUSDT").unwrap().status,
-            DepthStatus::Incremental
+            DepthStatus::Invalid
         );
-        assert_eq!(view.bars("ETHUSDT").len(), 4);
+        assert!(view.bars("ETHUSDT").is_empty());
     }
 
     #[test]
@@ -525,15 +652,79 @@ mod tests {
         view.observe(&update(true, Some(10)));
         let mut gap = update(false, Some(12));
         gap.source_range = Some(apexes_core::DepthSourceRange {
-            first: 11,
+            first: 12,
             last: 12,
-            previous_final: Some(9),
+            previous_final: None,
         });
         view.observe(&gap);
         let observation = view.observation("ETHUSDT").unwrap();
         assert_eq!(observation.status, DepthStatus::Invalid);
         assert!(observation.bids.is_empty());
         assert!(observation.asks.is_empty());
+    }
+
+    #[test]
+    fn zero_quantity_snapshot_level_is_refused_and_requires_recovery_snapshot() {
+        let mut view = DepthView::new(&["ETHUSDT".into()]);
+        let mut malformed = update(true, Some(1));
+        malformed.bids[0].quantity = Decimal::ZERO;
+        assert!(!view.observe(&malformed));
+        assert_eq!(
+            view.observation("ETHUSDT").unwrap().status,
+            DepthStatus::Invalid
+        );
+        assert!(view.bars("ETHUSDT").is_empty());
+
+        assert!(view.observe(&update(true, Some(2))));
+        assert_eq!(
+            view.observation("ETHUSDT").unwrap().status,
+            DepthStatus::Snapshot
+        );
+    }
+
+    #[test]
+    fn backwards_delta_timestamp_invalidates_the_book() {
+        let mut view = DepthView::new(&["ETHUSDT".into()]);
+        let snapshot = update(true, Some(10));
+        assert!(view.observe(&snapshot));
+        let mut older = update(false, Some(11));
+        older.timestamp = snapshot.timestamp - chrono::Duration::milliseconds(1);
+        assert!(!view.observe(&older));
+        assert_eq!(
+            view.observation("ETHUSDT").unwrap().status,
+            DepthStatus::Invalid
+        );
+        assert!(view.bars("ETHUSDT").is_empty());
+    }
+
+    #[test]
+    fn per_side_book_capacity_overflow_invalidates_without_truncating() {
+        let mut view = DepthView::new(&["ETHUSDT".into()]);
+        let mut snapshot = update(true, Some(1));
+        snapshot.bids = vec![PriceLevel {
+            price: dec!(0.5),
+            quantity: dec!(1),
+        }];
+        snapshot.asks = vec![PriceLevel {
+            price: dec!(20002),
+            quantity: dec!(1),
+        }];
+        assert!(view.observe(&snapshot));
+
+        let mut delta = update(false, Some(2));
+        delta.bids = (1..=MAX_BOOK_LEVELS_PER_SIDE)
+            .map(|price| PriceLevel {
+                price: Decimal::from(price),
+                quantity: Decimal::ONE,
+            })
+            .collect();
+        delta.asks.clear();
+        assert!(!view.observe(&delta));
+        let observation = view.observation("ETHUSDT").unwrap();
+        assert_eq!(observation.status, DepthStatus::Invalid);
+        assert!(observation.bids.is_empty());
+        assert!(observation.asks.is_empty());
+        assert!(view.bars("ETHUSDT").is_empty());
     }
 
     #[test]
