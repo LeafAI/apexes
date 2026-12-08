@@ -721,3 +721,11 @@ baseline. It preserves a private durable outbox with immutable
 idempotency keys, does not poll or command engines, and does not
 export financial receipt preimages. HTTP acceptance is not downstream
 notification or recovery attestation.
+
+#### Shared signed incident acknowledgements
+
+The [shared acknowledgement journal](superpowers/specs/2026-12-08-apexes-fleet-incident-ack.md)
+records an independently signed observation-specific operator acknowledgement.
+Separate health and snapshot occurrences do not inherit acknowledgements after
+a state change or observation gap; the workflow cannot suppress delivery,
+resolve an incident or grant trading authority.
