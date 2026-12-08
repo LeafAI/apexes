@@ -6,7 +6,7 @@ exchange completeness, external custody, or regulatory certification.
 """
 import argparse
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from decimal import Decimal, localcontext
 from pathlib import Path
 import re
@@ -281,7 +281,13 @@ def read_pin(stack, root, pin, maximum):
     return data
 
 
-def review(args):
+@contextmanager
+def admitted_partition(args):
+    """Keep every pinned input open until the caller finishes verification.
+
+    No receipt is published here. In particular, a replay caller must finish
+    the entire admitted partition and exit the descriptor scope first.
+    """
     root = args.manifest.absolute().parent
     with ExitStack() as stack:
         raw, _ = stack.enter_context(audit.pinned_regular(args.manifest, MAX_MANIFEST, args.manifest_sha256))
@@ -291,7 +297,7 @@ def review(args):
                   for pin in entry.values())}, "manifest aliases evidence")
         key = read_pin(stack, root, selected["public_key"], audit.MAX_PUBLIC_KEY)
         total_bytes = 0
-        values, receipts = [], []
+        values, receipts, inputs = [], [], []
         for index, entry in enumerate([selected["complete"], *selected["windows"]]):
             selection_bytes = read_pin(stack, root, entry["selection"], attest.MAX_SELECTION)
             report_bytes = read_pin(stack, root, entry["report"], min(attest.MAX_REPORT,
@@ -309,6 +315,7 @@ def review(args):
                     "incorrect export kind in inventory")
             verified = audit.verify_signature(attest.message(statement), key, signature,
                                               selected["signer_key_sha256"])
+            inputs.append((selection_bytes, report_bytes, statement))
             values.append(audit.parse(report_bytes, attest.MAX_REPORT)["report"]["value"])
             receipts.append({"report_sha256": statement["report_sha256"],
                              "selection_sha256": statement["selection_sha256"],
@@ -330,6 +337,12 @@ def review(args):
             "exchange_reconciliation_verified": False,
             "regulatory_certification": False,
         }
+        yield receipt, inputs
+
+
+def review(args):
+    with admitted_partition(args) as (receipt, _):
+        pass
     audit.write_exclusive(args.output, audit.canonical(receipt))
     return receipt
 
