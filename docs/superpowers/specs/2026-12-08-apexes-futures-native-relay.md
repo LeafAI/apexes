@@ -92,3 +92,7 @@ macOS architectures; the macOS artifact is reinstalled and checked.
 No exchange access, authenticated session, real upstream connection or
 trade is claimed by these offline tests. Actual authenticated venue
 qualification remains outstanding.
+
+For a separate exact-scope, bearer-protected observation after launch,
+use the [native readiness command](2026-12-08-apexes-futures-relay-readiness.md).
+A ready report does not authorize execution.

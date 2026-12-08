@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Verify or explicitly launch the separately packaged public Futures demo relay.
+"""Verify, launch or query readiness of the packaged public Futures demo relay.
 
 No exchange credentials, database connections, trading, fallback, or automatic
 process supervision. Use trusted source and an owner-controlled installation.
 """
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
@@ -54,9 +55,53 @@ def launch(directory, binary_pin, manifest_pin, port, instruments, environ=None)
     native["exec_selected"](directory, binary_pin, args, env, manifest_pin, profile=PROFILE)
 
 
+READINESS_PATH = "/futures-demo/readiness"
+READINESS_VERSION = "apexes-futures-demo-relay-readiness-v1"
+
+
+def readiness(directory, binary_pin, manifest_pin, port, instruments, environ=None):
+    """One direct authenticated loopback observation, never a launch or retry."""
+    args = selection(port, instruments)
+    env = relay_environment(os.environ if environ is None else environ)
+    verified = verify(directory, binary_pin, manifest_pin)
+    identity = {"x-apexes-network": "futures-demo",
+                "x-apexes-product": "binance-usdm-perpetual-v1",
+                "x-apexes-symbol-scope": args[-1]}
+    # HTTPConnection uses the selected literal loopback IP directly. There
+    # is no redirect handler, proxy discovery, configurable URL or fallback.
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request("GET", READINESS_PATH, headers={
+            **identity, "Authorization": "Bearer " + env[TOKEN],
+            "Connection": "close", "Cache-Control": "no-store"})
+        response = connection.getresponse()
+        require(response.status in (200, 503), "relay readiness status refused")
+        for name, value in {**identity, "Cache-Control": "no-store"}.items():
+            require(response.headers.get_all(name) == [value],
+                    "relay readiness response identity refused")
+        # The protocol is deliberately bodyless. Refuse an ambiguous or
+        # chunked body without consuming attacker-selected response bytes.
+        require(response.headers.get_all("Transfer-Encoding") is None
+                and response.headers.get_all("Content-Length") == ["0"],
+                "relay readiness response must be empty")
+        ready = response.status == 200
+        return {"version": READINESS_VERSION, "network": identity["x-apexes-network"],
+                "product": identity["x-apexes-product"], "symbols": args[-1].split(","),
+                "loopback_port": port, "relay_reported_ready": ready,
+                "http_status": response.status, "binary_sha256": verified["binary_sha256"],
+                "manifest_sha256": verified["manifest_sha256"],
+                "local_installation_verified": True, "stream_coverage_verified": False,
+                "running_binary_identity_verified": False, "execution_authorized": False,
+                "authenticated_demo_qualification_claimed": False}
+    except (OSError, http.client.HTTPException):
+        raise Refusal("relay readiness query failed") from None
+    finally:
+        connection.close()
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    p.add_argument("action", choices=("verify", "launch"))
+    p.add_argument("action", choices=("verify", "launch", "readiness"))
     p.add_argument("--install", type=Path)
     p.add_argument("--binary-sha256", required=True)
     p.add_argument("--manifest-sha256", required=True)
@@ -75,6 +120,11 @@ def main():
             print(json.dumps(verify(directory, args.binary_sha256, args.manifest_sha256),
                              sort_keys=True, indent=2))
             return 0
+        if args.action == "readiness":
+            report = readiness(directory, args.binary_sha256, args.manifest_sha256,
+                               args.port, args.instruments)
+            print(json.dumps(report, sort_keys=True, indent=2))
+            return 0 if report["relay_reported_ready"] else 3
         launch(directory, args.binary_sha256, args.manifest_sha256, args.port, args.instruments)
     except (Refusal, OSError, ValueError, TypeError, RecursionError):
         # Never print the token or arbitrary selected path/arguments.

@@ -26,6 +26,7 @@ use futures::{StreamExt, stream::BoxStream};
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 
+const READINESS_PATH: &str = "/futures-demo/readiness";
 const RING_CAPACITY: usize = 1024;
 const MAX_CLIENTS: usize = 16;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -110,6 +111,7 @@ impl FuturesDemoRelay {
         Router::new()
             .route(PATH, get(upgrade))
             .route("/futures-demo/healthz", get(health))
+            .route(READINESS_PATH, get(readiness))
             .with_state(self)
             .route_layer(axum::middleware::from_fn_with_state(
                 token,
@@ -124,6 +126,47 @@ async fn health(State(relay): State<Arc<FuturesDemoRelay>>) -> StatusCode {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     }
+}
+
+fn scoped_response(scope: &DemoRelayScope, mut response: Response) -> Response {
+    let scope = scope.header();
+    for (name, value) in [
+        (NETWORK_HEADER, NETWORK),
+        (PRODUCT_HEADER, PRODUCT),
+        (SCOPE_HEADER, scope.as_str()),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, value.parse().expect("validated relay identity"));
+    }
+    response
+}
+
+/// Read-only phase report for exactly the authenticated selected scope.
+/// This is not a stream subscription or an execution-admission decision.
+async fn readiness(
+    State(relay): State<Arc<FuturesDemoRelay>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if uri.query().is_some() || !relay.scope.matches_headers(&headers) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let status = if relay.phase() == RelayPhase::Ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let mut response = scoped_response(&relay.scope, status.into_response());
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_LENGTH,
+        axum::http::HeaderValue::from_static("0"),
+    );
+    response
 }
 
 async fn upgrade(
@@ -143,24 +186,14 @@ async fn upgrade(
     let Ok(permit) = relay.clients.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let scope = relay.scope.header();
-    let mut response = ws
+    let response = ws
         .max_frame_size(MAX_FRAME)
         .max_message_size(MAX_FRAME)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
             forward(socket, receiver, phase).await;
         });
-    for (name, value) in [
-        (NETWORK_HEADER, NETWORK),
-        (PRODUCT_HEADER, PRODUCT),
-        (SCOPE_HEADER, scope.as_str()),
-    ] {
-        response
-            .headers_mut()
-            .insert(name, value.parse().expect("validated relay identity"));
-    }
-    response
+    scoped_response(&relay.scope, response)
 }
 
 async fn forward(
@@ -416,6 +449,80 @@ mod tests {
         drop(tx);
         assert!(pump.await.unwrap().is_err());
         refused(valid(), 503).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scoped_readiness_reports_only_matching_authenticated_scope() {
+        let relay = relay();
+        let (port, server) = serve(relay.clone()).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let request = || {
+            client
+                .get(format!("http://127.0.0.1:{port}{READINESS_PATH}"))
+                .bearer_auth(TOKEN)
+                .header(NETWORK_HEADER, NETWORK)
+                .header(PRODUCT_HEADER, PRODUCT)
+                .header(SCOPE_HEADER, "BTCUSDT")
+        };
+        async fn assert_report(response: reqwest::Response, status: u16) {
+            assert_eq!(response.status().as_u16(), status);
+            for (name, value) in [
+                (NETWORK_HEADER, NETWORK),
+                (PRODUCT_HEADER, PRODUCT),
+                (SCOPE_HEADER, "BTCUSDT"),
+                ("cache-control", "no-store"),
+                ("content-length", "0"),
+            ] {
+                let mut values = response.headers().get_all(name).iter();
+                assert_eq!(values.next().unwrap(), value);
+                assert!(values.next().is_none());
+            }
+            assert!(response.bytes().await.unwrap().is_empty());
+        }
+        assert_report(request().send().await.unwrap(), 503).await;
+        let (tx, pump) = pump(relay.clone());
+        let [trade, tick, mark] = observations(1);
+        tx.send(trade).await.unwrap();
+        tx.send(tick).await.unwrap();
+        assert_report(request().send().await.unwrap(), 503).await;
+        tx.send(mark).await.unwrap();
+        ready(&relay).await;
+        assert_report(request().send().await.unwrap(), 200).await;
+
+        for bad in [
+            request().header(SCOPE_HEADER, "BTCUSDT"),
+            request().header(PRODUCT_HEADER, "spot"),
+            request().query(&[("scope", "BTCUSDT")]),
+            client
+                .get(format!("http://127.0.0.1:{port}{READINESS_PATH}"))
+                .bearer_auth(TOKEN),
+            client
+                .get(format!("http://127.0.0.1:{port}{READINESS_PATH}"))
+                .bearer_auth(TOKEN)
+                .header(NETWORK_HEADER, NETWORK)
+                .header(PRODUCT_HEADER, PRODUCT)
+                .header(SCOPE_HEADER, "ETHUSDT"),
+        ] {
+            let response = bad.send().await.unwrap();
+            assert_eq!(response.status().as_u16(), 400);
+            assert!(!response.headers().contains_key(SCOPE_HEADER));
+        }
+        let response = client
+            .get(format!("http://127.0.0.1:{port}{READINESS_PATH}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 401);
+        assert!(!response.headers().contains_key(SCOPE_HEADER));
+        drop(tx);
+        assert!(pump.await.unwrap().is_err());
+        assert_report(request().send().await.unwrap(), 503).await;
         server.abort();
     }
 
