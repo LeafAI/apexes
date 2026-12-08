@@ -429,6 +429,8 @@ function on_timer_market(event, ctx) {
         QuietBar,
         QuietOnly,
         StaleBar,
+        InvalidBar,
+        DuplicateBar,
         ForeignProduct,
         Malformed,
         Disconnect,
@@ -437,11 +439,14 @@ function on_timer_market(event, ctx) {
         MissingNetwork,
     }
     fn closed_bar(symbol: &str, stale: bool) -> MarketEvent {
-        let close = Utc::now()
+        // The actual gateway emits exact UTC-aligned buckets. A one-second
+        // fixture fits the deliberately narrow five-second freshness budget
+        // regardless of where the test runs within a minute.
+        let close = chrono::DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap()
             - if stale {
                 TimeDelta::minutes(2)
             } else {
-                TimeDelta::milliseconds(100)
+                TimeDelta::zero()
             };
         MarketEvent::Bar(Bar {
             symbol: symbol.into(),
@@ -451,8 +456,8 @@ function on_timer_market(event, ctx) {
             low: Decimal::from(41),
             close: Decimal::from(42),
             volume: Decimal::ONE,
-            interval: BarInterval::OneMinute,
-            open_time: close - TimeDelta::minutes(1),
+            interval: BarInterval::OneSecond,
+            open_time: close - TimeDelta::seconds(1),
             close_time: close,
         })
     }
@@ -528,6 +533,29 @@ function on_timer_market(event, ctx) {
                             ))
                             .await
                             .unwrap();
+                    }
+                    Reply::InvalidBar => {
+                        let MarketEvent::Bar(mut bar) = closed_bar("BTCUSDT", false) else {
+                            unreachable!()
+                        };
+                        bar.close_time -= TimeDelta::milliseconds(1);
+                        socket
+                            .send(Message::Text(
+                                serde_json::to_string(&MarketEvent::Bar(bar))
+                                    .unwrap()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                    Reply::DuplicateBar => {
+                        let event = closed_bar("BTCUSDT", false);
+                        for _ in 0..2 {
+                            socket
+                                .send(Message::Text(serde_json::to_string(&event).unwrap().into()))
+                                .await
+                                .unwrap();
+                        }
                     }
                     Reply::ForeignProduct => {
                         let event = MarketEvent::MarkPrice(apexes_core::MarkPriceUpdate {
@@ -630,6 +658,8 @@ function on_timer_market(event, ctx) {
     fn terminal_wire_and_network_failures_publish_nothing() {
         for reply in [
             Reply::StaleBar,
+            Reply::InvalidBar,
+            Reply::DuplicateBar,
             Reply::ForeignProduct,
             Reply::Malformed,
             Reply::Disconnect,

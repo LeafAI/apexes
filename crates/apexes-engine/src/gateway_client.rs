@@ -32,6 +32,10 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
+#[path = "gateway_client/closed_bars.rs"]
+mod closed_bars;
+use closed_bars::ClosedBarAdmission;
+
 const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -114,22 +118,42 @@ pub struct GatewayMarketDataProvider {
     live_guard: Option<LiveGuard>,
 }
 
-/// Keeps only events for a set of symbols. `None`: keep everything.
+/// Keeps only events for a set of venue/symbol identities. `None`: keep everything.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SymbolFilter(Option<std::collections::HashSet<String>>);
+pub struct SymbolFilter(
+    Option<std::collections::HashMap<Venue, std::collections::HashSet<String>>>,
+);
 
 impl SymbolFilter {
     pub fn for_instruments(instruments: &[Instrument]) -> Self {
         if instruments.is_empty() {
             return Self(None);
         }
-        Self(Some(instruments.iter().map(|i| i.symbol.clone()).collect()))
+        let mut scope =
+            std::collections::HashMap::<Venue, std::collections::HashSet<String>>::new();
+        for instrument in instruments {
+            scope
+                .entry(instrument.venue)
+                .or_default()
+                .insert(instrument.symbol.clone());
+        }
+        Self(Some(scope))
     }
 
     pub fn allows(&self, event: &MarketEvent) -> bool {
+        self.0.as_ref().is_none_or(|scope| {
+            scope
+                .get(&event.venue())
+                .is_some_and(|symbols| symbols.contains(event.symbol()))
+        })
+    }
+
+    // Terminal capture must refuse, not silently discard, a foreign venue
+    // using the selected native symbol. Other symbols are still filtered.
+    fn allows_symbol(&self, symbol: &str) -> bool {
         self.0
             .as_ref()
-            .is_none_or(|symbols| symbols.contains(event.symbol()))
+            .is_none_or(|scope| scope.values().any(|symbols| symbols.contains(symbol)))
     }
 }
 
@@ -247,6 +271,7 @@ impl GatewayMarketDataProvider {
         let state = TerminalConnection {
             socket,
             filter: SymbolFilter::for_instruments(instruments),
+            closed_bars: ClosedBarAdmission::default(),
             max_event_age,
             heartbeat,
             deadline: tokio::time::Instant::now() + HEARTBEAT_TIMEOUT,
@@ -316,6 +341,7 @@ fn terminal_error(reason: &'static str) -> ApexesError {
 struct TerminalConnection {
     socket: GatewaySocket,
     filter: SymbolFilter,
+    closed_bars: ClosedBarAdmission,
     max_event_age: Duration,
     heartbeat: tokio::time::Interval,
     deadline: tokio::time::Instant,
@@ -338,11 +364,13 @@ async fn terminal_next(
                         state.deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
                         let event: MarketEvent = serde_json::from_str(&text)
                             .map_err(|_| terminal_error("terminal gateway malformed event"))?;
-                        if !state.filter.allows(&event) { continue; }
+                        if !state.filter.allows_symbol(event.symbol()) { continue; }
                         if event.venue() != Venue::Binance || matches!(&event, MarketEvent::MarkPrice(_)) || !event_fresh(&event, state.max_event_age)
                             || matches!(&event, MarketEvent::Depth(depth) if depth.is_invalidation()) {
                             return Err(terminal_error("terminal gateway scope, freshness or depth refused"));
                         }
+                        state.closed_bars.observe(&event, chrono::Utc::now())
+                            .map_err(|error| terminal_error(error.reason()))?;
                         return Ok(Some((event, state)));
                     }
                     Some(Ok(Message::Pong(_))) => {
@@ -430,6 +458,8 @@ async fn run_connection_loop(
     tx: mpsc::Sender<MarketEvent>,
 ) {
     let mut backoff = BackoffState::new();
+    // Retain cursor across transport reconnects, never reset on a gap.
+    let mut closed_bars = ClosedBarAdmission::default();
     loop {
         if tx.is_closed() {
             return;
@@ -470,6 +500,7 @@ async fn run_connection_loop(
                     live_guard.as_ref(),
                     &tx,
                     &mut backoff,
+                    &mut closed_bars,
                 )
                 .await;
                 if tx.is_closed() {
@@ -503,6 +534,7 @@ async fn receive_connection(
     guard: Option<&LiveGuard>,
     tx: &mpsc::Sender<MarketEvent>,
     backoff: &mut BackoffState,
+    closed_bars: &mut ClosedBarAdmission,
 ) -> &'static str {
     let mut heartbeat = tokio::time::interval_at(
         tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
@@ -530,6 +562,7 @@ async fn receive_connection(
                         if !filter.allows(&event) { continue; }
                         if let Some(guard) = guard {
                             if !guard.fresh(&event) { return "market data gateway sent stale event"; }
+                            if let Err(error) = closed_bars.observe(&event, chrono::Utc::now()) { return error.reason(); }
                             if matches!(&event, MarketEvent::Depth(depth) if depth.is_invalidation()) {
                                 guard.halt("market data order book invalidated");
                             }
@@ -749,6 +782,7 @@ mod tests {
                 None,
                 &tx,
                 &mut BackoffState::new(),
+                &mut ClosedBarAdmission::default(),
             ),
         )
         .await
@@ -763,7 +797,15 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         let filter = SymbolFilter::for_instruments(&[]);
         let mut backoff = BackoffState::new();
-        let receive = receive_connection(&mut client, &filter, None, &tx, &mut backoff);
+        let mut closed_bars = ClosedBarAdmission::default();
+        let receive = receive_connection(
+            &mut client,
+            &filter,
+            None,
+            &tx,
+            &mut backoff,
+            &mut closed_bars,
+        );
         tokio::pin!(receive);
         // Poll once to establish the deadline, then explicitly advance
         // virtual time: the real loopback socket can keep Tokio's I/O
