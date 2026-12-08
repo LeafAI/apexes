@@ -94,10 +94,24 @@ impl Broker {
         // where the server parser expects them; quoted ACL subjects remain
         // literal and the only supplied secrets are synthetic.
         fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        let (server, client) = Self::launch(executable, &path, &url).await;
+        Self {
+            _server: server,
+            _root: root,
+            client,
+            url,
+        }
+    }
+
+    async fn launch(
+        executable: std::ffi::OsString,
+        path: &Path,
+        url: &str,
+    ) -> (Server, async_nats::Client) {
         let mut server = Server(
             Command::new(executable)
                 .arg("-c")
-                .arg(&path)
+                .arg(path)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -116,7 +130,7 @@ impl Broker {
                 .connection_timeout(Duration::from_millis(300))
                 .max_reconnects(1)
                 .ignore_discovered_servers()
-                .connect(url.as_str())
+                .connect(url)
                 .await
                 {
                     Ok(client) => break client,
@@ -126,12 +140,55 @@ impl Broker {
         })
         .await
         .expect("isolated broker ready");
-        Self {
-            _server: server,
-            _root: root,
-            client,
-            url,
-        }
+        (server, client)
+    }
+
+    async fn restart(&mut self) {
+        // Terminate only the explicitly spawned disposable fixture process.
+        // SIGTERM allows the server to flush its file-backed state. This
+        // is controlled restart qualification, not abrupt-crash survival.
+        let status = Command::new("kill")
+            .arg("-TERM")
+            .arg(self._server.0.id().to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(status) = self._server.0.try_wait().unwrap() {
+                    assert!(status.success(), "controlled broker shutdown: {status}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("controlled broker shutdown timed out");
+        let executable = std::env::var_os("APEXES_TEST_NATS_SERVER").unwrap();
+        let (server, client) = Self::launch(
+            executable,
+            &self._root.path().join("server.conf"),
+            &self.url,
+        )
+        .await;
+        self._server = server;
+        self.client = client;
+        // No stream/consumer creation on restart: the original file store
+        // must expose the originally selected stream and durable.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(stream) = async_nats::jetstream::new(self.client.clone())
+                    .get_stream(STREAM)
+                    .await
+                    && stream.get_consumer::<pull::Config>(DURABLE).await.is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("original stream and durable not recovered");
     }
 
     async fn stream(&self) -> Stream {
@@ -422,6 +479,135 @@ impl Local {
     }
 }
 
+fn append_selected_args(cmd: &mut Command, local: &Local) {
+    let checkpoint = &local.config["prefix_checkpoint"];
+    let count = checkpoint["count"].as_u64().unwrap().to_string();
+    cmd.args([
+        "--network",
+        "testnet",
+        "--symbol",
+        "BTCUSDT",
+        "--stream",
+        STREAM,
+        "--producer",
+        PRODUCER,
+        "--durable",
+        DURABLE,
+        "--policy-sha256",
+        local.config["policy_sha256"].as_str().unwrap(),
+        "--checkpoint-count",
+        &count,
+        "--checkpoint-sha256",
+        checkpoint["sha256"].as_str().unwrap(),
+    ]);
+}
+
+fn offline_command(name: &str) -> Command {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut cmd = Command::new("python3");
+    cmd.arg("-B").arg(manifest.join("../../scripts").join(name));
+    // Preserve PATH for the interpreter, but never let broker credentials
+    // enter the offline subprocess environment.
+    for key in [
+        "APEXES_INBOX_NATS_URL",
+        "APEXES_INBOX_NATS_USER",
+        "APEXES_INBOX_NATS_PASSWORD",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+fn offline_result(cmd: &mut Command) -> Value {
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "offline process refused: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(PASSWORD));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn capture_bundle(local: &Local, broker: &Broker, parent: &Path, name: &str) -> (PathBuf, String) {
+    let original = local.bytes();
+    let local_output = run(
+        &local.config_path,
+        &["--inspect-prefix", "--checkpoint-count", "3"],
+        None,
+    );
+    let floor = broker_run(&local.config_path, ACK, broker, AUDIT);
+    let prefix = broker_run(&local.config_path, PREFIX, broker, AUDIT);
+    receipt(&local_output, "apexes-inbox-prefix-observation-v1");
+    let floor_observation = audit_receipt(&floor, "apexes-inbox-ack-floor-observation-v1");
+    let prefix_observation = audit_receipt(&prefix, "apexes-inbox-retained-prefix-observation-v1");
+    assert_eq!(floor_observation["retained_producer_sequence"], 3);
+    assert_eq!(prefix_observation["ack_floor_mapped_producer_sequence"], 3);
+    assert_eq!(prefix_observation["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(local.bytes(), original);
+
+    let source = parent.join(format!("{name}-source"));
+    fs::create_dir(&source).unwrap();
+    let destination = parent.join(name);
+    let mut cmd = offline_command("jetstream_inbox_audit_bundle.py");
+    cmd.arg("publish").arg("--destination").arg(&destination);
+    for (role, bytes) in [
+        ("snapshot", original.0.clone()),
+        ("local", local_output.stdout.clone()),
+        ("ack", floor.stdout.clone()),
+        ("retained", prefix.stdout.clone()),
+    ] {
+        let path = source.join(role);
+        fs::write(&path, &bytes).unwrap();
+        cmd.arg(format!("--{role}"))
+            .arg(&path)
+            .arg(format!("{:x}", Sha256::digest(&bytes)));
+    }
+    for (role, output) in [
+        ("local", &local_output),
+        ("ack", &floor),
+        ("retained", &prefix),
+    ] {
+        cmd.arg(format!("--{role}-exit"))
+            .arg(output.status.code().unwrap().to_string());
+    }
+    append_selected_args(&mut cmd, local);
+    let result = offline_result(&mut cmd);
+    assert_eq!(result["recorded_review_recomputed"], true);
+    assert_eq!(result["review"]["recorded_progress_agrees"], true);
+    assert_eq!(result["review"]["retained_floor_producer_sequence"], 3);
+    assert_eq!(result["physical_multi_host_qualified"], false);
+    assert_eq!(result["resume_authorized"], false);
+    let pin = result["manifest_sha256"].as_str().unwrap().to_owned();
+    let mut verify = offline_command("jetstream_inbox_audit_bundle.py");
+    verify
+        .arg("review")
+        .arg("--bundle")
+        .arg(&destination)
+        .arg("--manifest-sha256")
+        .arg(&pin);
+    append_selected_args(&mut verify, local);
+    assert_eq!(offline_result(&mut verify), result);
+    assert_eq!(local.bytes(), original);
+    (destination, pin)
+}
+
+fn compare_bundles(
+    local: &Local,
+    before: &(PathBuf, String),
+    after: &(PathBuf, String),
+) -> Command {
+    let mut cmd = offline_command("compare_jetstream_inbox_quiescent.py");
+    cmd.arg("--before")
+        .arg(&before.0)
+        .arg(&before.1)
+        .arg("--after")
+        .arg(&after.0)
+        .arg(&after.1);
+    append_selected_args(&mut cmd, local);
+    cmd
+}
+
 /// Cross-language comparison with actual stdout, not synthesized receipts.
 fn independent_review(local: &Local, floor: &Output, prefix: &Output) {
     let local_stdout = run(
@@ -690,4 +876,73 @@ async fn actual_audits_refuse_missing_or_changed_history_without_repair() {
     );
     assert_eq!(local.bytes(), raw);
     assert_eq!(broker.state().await, after);
+}
+
+#[tokio::test]
+#[ignore = "requires pinned isolated NATS; scripts/check_jetstream.sh --rust"]
+async fn actual_quiescent_audit_bundles_match_after_controlled_broker_restart() {
+    let mut broker = Broker::start().await;
+    let _stream = broker.stream().await;
+    let mut local = Local::new();
+    local.seed(&broker, true).await;
+    let original = local.bytes();
+    let state = broker.state().await;
+    assert_eq!(state["messages"], 6);
+    assert_eq!(state["ack_stream"], 6);
+    assert_eq!(state["ack_pending"], 0);
+    assert_eq!(state["pending"], 0);
+    let evidence = tempfile::tempdir().unwrap();
+    let before = capture_bundle(&local, &broker, evidence.path(), "before");
+    assert_eq!(broker.state().await, state);
+
+    broker.restart().await;
+    assert_eq!(broker.state().await, state);
+    let after = capture_bundle(&local, &broker, evidence.path(), "after");
+    assert_eq!(broker.state().await, state);
+    assert_eq!(local.bytes(), original);
+
+    let result = offline_result(&mut compare_bundles(&local, &before, &after));
+    assert_eq!(result["version"], "apexes-inbox-quiescent-comparison-v1");
+    assert_eq!(result["recorded_quiescent_prefix_agrees"], true);
+    assert_eq!(result["recorded_progress"]["ack_floor_stream_sequence"], 6);
+    assert_eq!(result["retained_rows"].as_array().unwrap().len(), 3);
+    assert_eq!(result["staging_present"], true);
+    for flag in [
+        "restart_occurred_verified",
+        "durable_ack_survival_verified",
+        "physical_multi_host_qualified",
+        "resume_authorized",
+        "cleanup_authorized",
+    ] {
+        assert_eq!(result[flag], false, "{flag}");
+    }
+
+    // The same retained bytes still support independent review after the
+    // broker is changed, but cannot be mistaken for a fresh observation.
+    let stream = async_nats::jetstream::new(broker.client.clone())
+        .get_stream(STREAM)
+        .await
+        .unwrap();
+    assert!(stream.delete_message(2).await.unwrap());
+    let changed_state = broker.state().await;
+    assert_eq!(changed_state["ack_stream"], 6);
+    audit_receipt(
+        &broker_run(&local.config_path, ACK, &broker, AUDIT),
+        "apexes-inbox-ack-floor-observation-v1",
+    );
+    refused(
+        &broker_run(&local.config_path, PREFIX, &broker, AUDIT),
+        Some("retained prefix producer sequence or exact local bytes differ"),
+    );
+    assert_eq!(broker.state().await, changed_state);
+    assert_eq!(local.bytes(), original);
+    // A corrupted transferred member cannot be laundered by the old pin.
+    let changed = after.0.join("retained.json");
+    let mut bytes = fs::read(&changed).unwrap();
+    bytes.push(b' ');
+    fs::write(changed, bytes).unwrap();
+    refused(
+        &compare_bundles(&local, &before, &after).output().unwrap(),
+        Some("quiescent inbox comparison refused"),
+    );
 }
