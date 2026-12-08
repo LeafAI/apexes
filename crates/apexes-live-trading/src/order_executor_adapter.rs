@@ -99,6 +99,7 @@ pub struct OrderManagerExecutor {
     wallet_refresh: tokio::sync::Mutex<()>,
     live_costs: Arc<std::sync::RwLock<HashMap<String, CostObservation>>>,
     live_depth_books: std::sync::Mutex<HashMap<(Venue, String), LiveDepthBook>>,
+    live_funding: std::sync::Mutex<apexes_strategy::LiveFundingCache>,
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
     recovered_parent_callbacks: Vec<ParentCallbackCheckpoint>,
     recovered_last_intent: u64,
@@ -176,6 +177,7 @@ impl OrderManagerExecutor {
             wallet_refresh: tokio::sync::Mutex::new(()),
             live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
             live_depth_books: std::sync::Mutex::new(HashMap::new()),
+            live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
             stop_checkpoint: None,
             recovered_parent_callbacks: Vec::new(),
             recovered_last_intent: 0,
@@ -369,6 +371,7 @@ impl OrderManagerExecutor {
             wallet_refresh: tokio::sync::Mutex::new(()),
             live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
             live_depth_books: std::sync::Mutex::new(HashMap::new()),
+            live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
             stop_checkpoint: None,
             recovered_parent_callbacks: Vec::new(),
             recovered_last_intent: 0,
@@ -635,6 +638,20 @@ impl OrderExecutor for OrderManagerExecutor {
 
     fn book_observation(&self, event: &MarketEvent, now: DateTime<Utc>) -> Option<BookObservation> {
         live_book_observation(event, now)
+    }
+
+    fn live_next_funding_observation(
+        &self,
+        event: &MarketEvent,
+        instrument: &Instrument,
+        now: DateTime<Utc>,
+    ) -> Option<Option<apexes_strategy::NextFundingContext>> {
+        Some(
+            self.live_funding
+                .lock()
+                .ok()
+                .and_then(|mut cache| cache.observe(event, instrument, now)),
+        )
     }
 
     fn depth_book_observation(

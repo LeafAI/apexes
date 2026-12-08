@@ -46,7 +46,9 @@ pub use depth_book_context::{
 
 pub mod funding_context;
 pub use funding_context::ObservedFundingContext;
+mod live_funding_cache;
 pub mod next_funding_context;
+pub use live_funding_cache::LiveFundingCache;
 pub use next_funding_context::NextFundingContext;
 
 pub mod cost_context;
