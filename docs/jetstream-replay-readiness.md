@@ -167,3 +167,42 @@ The existing CI JetStream drill includes this suite. Local qualification
 on NATS 2.15.3 used disposable brokers and local journals only; physical
 multi-host performance and production reconnect/retention policy
 qualification remain open.
+
+### Interrupted guarded operations
+
+A guarded handle now also permanently refuses reuse when an admitted pull,
+explicit ACK or multi-read audit is interrupted before a complete outcome.
+This includes cancellation of a polled future, transport errors, deadline
+expiry, malformed deliveries, and incomplete read-only audit observations.
+An interruption between successful INFO checks is still an interruption.
+The existing refusal on a failed or cancelled INFO check is unchanged.
+
+A completed valid delivery, completed empty batch, successful explicit ACK
+or successful audit does not introduce a new refusal. Dropping a delivery
+without starting its ACK is still an intentional non-acknowledgment;
+its exact redelivery remains supported. Merely constructing and dropping
+an unpolled future does not start an operation. Legacy unguarded consumers
+retain their previous retry behavior.
+
+A cancelled local pull may still be waiting at the broker. Before explicitly
+rebinding, ensure the old caller has stopped, check the selected consumer
+and wait for any outstanding request to expire. Reconcile the exact retained
+local prefix, producer and stream coordinates, ACK floor and selected
+policy identity. A fresh bind does not cancel broker requests, establish
+exclusive ownership or confer authority to trade. Pinned callers must
+rebind to their independently retained original policy selection rather
+than silently learning a replacement.
+
+An ACK may have been applied even if its confirmation never reached the
+application. Do not roll back a durable local commit or automatically issue
+a compensating ACK; the existing typed ambiguous ACK outcome is preserved.
+The local refusal is not itself a persisted checkpoint or broker-atomic
+fence. It only prevents additional operations through the interrupted handle.
+
+The isolated NATS suite covers the real outstanding pull, intentional
+non-ACK/redelivery, poison refusal without cursor advancement, unpolled
+futures, legacy compatibility, and ACK confirmation loss after actual broker
+application. A loopback-only test proxy suppresses confirmation bytes after
+forwarding the selected ACK; an independent direct admin connection verifies
+the actual ACK floor. No physical multi-host, production custody or live
+trading qualification is claimed.
