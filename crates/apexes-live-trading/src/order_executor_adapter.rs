@@ -634,8 +634,14 @@ impl OrderExecutor for OrderManagerExecutor {
         instrument: &Instrument,
         now: DateTime<Utc>,
     ) -> Option<Option<apexes_strategy::NextFundingContext>> {
-        Some(self.live_funding.lock().ok().and_then(|mut cache| {
-            cache.observe_with_wall_clock(event, instrument, now, Utc::now())
+        Some(self.live_funding.try_lock().ok().and_then(|mut cache| {
+            cache.observe_with_clocks(
+                event,
+                instrument,
+                now,
+                Utc::now(),
+                std::time::Instant::now(),
+            )
         }))
     }
 
