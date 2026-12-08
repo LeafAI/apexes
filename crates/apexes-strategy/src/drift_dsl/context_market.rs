@@ -762,6 +762,18 @@ fn margin_capital_value(capital: crate::MarginCapitalObservation) -> DriftValue 
         ("source", string("local_ledger_margin_allocation")),
         ("quote_currency", string(&capital.quote_currency)),
         (
+            "allocation_scope",
+            string("configured_ledger_quote_currency"),
+        ),
+        (
+            "scoped_positions",
+            DriftValue::Number(capital.scoped_positions as f64),
+        ),
+        (
+            "other_quote_positions",
+            DriftValue::Number(capital.other_quote_positions as f64),
+        ),
+        (
             "ledger_balance",
             capital.ledger_balance.map_or(DriftValue::Null, number),
         ),
@@ -1675,6 +1687,8 @@ mod tests {
             quote_currency: "USDT".into(),
             ledger_balance: Some(dec!(10000)),
             total_allocated_margin: dec!(6200),
+            scoped_positions: 2,
+            other_quote_positions: 1,
             event_allocated_margin: dec!(5000),
             unallocated_quote: Some(dec!(3800)),
             allocation_shortfall: Some(Decimal::ZERO),
@@ -1704,10 +1718,25 @@ mod tests {
             Some(DriftValue::Number(v)) if *v == 0.0
         ));
 
+        assert!(matches!(
+            fields.get("allocation_scope"),
+            Some(DriftValue::String(s)) if s.as_str() == "configured_ledger_quote_currency"
+        ));
+        assert!(matches!(
+            fields.get("scoped_positions"),
+            Some(DriftValue::Number(v)) if *v == 2.0
+        ));
+        assert!(matches!(
+            fields.get("other_quote_positions"),
+            Some(DriftValue::Number(v)) if *v == 1.0
+        ));
+
         let missing = crate::MarginCapitalObservation {
             quote_currency: "USDT".into(),
             ledger_balance: None,
             total_allocated_margin: dec!(1000),
+            scoped_positions: 1,
+            other_quote_positions: 0,
             event_allocated_margin: dec!(1000),
             unallocated_quote: None,
             allocation_shortfall: None,

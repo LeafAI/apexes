@@ -2,14 +2,15 @@ function on_market_event(event, ctx) {
     let mc = ctx.margin_capital;
     if (mc == null || mc.source != "local_ledger_margin_allocation" ||
         mc.quote_currency != "USDT" || mc.ledger_balance == null ||
+        mc.allocation_scope != "configured_ledger_quote_currency" || mc.other_quote_positions != 0 ||
         mc.unallocated_quote == null || mc.allocation_shortfall != 0) {
         return [];
     }
-    if (mc.total_allocated_margin == 0 && mc.event_allocated_margin == 0 &&
+    if (mc.scoped_positions == 0 && mc.total_allocated_margin == 0 && mc.event_allocated_margin == 0 &&
         mc.unallocated_quote == mc.ledger_balance) {
         return [{symbol: event.symbol, venue: event.venue, asset_class: "perpetual", side: "buy", order_type: "market", quantity: 1}];
     }
-    if (mc.total_allocated_margin == 10 && mc.event_allocated_margin == 10 &&
+    if (mc.scoped_positions == 1 && mc.total_allocated_margin == 10 && mc.event_allocated_margin == 10 &&
         mc.unallocated_quote == mc.ledger_balance - 10) {
         return [{symbol: event.symbol, venue: event.venue, asset_class: "perpetual", side: "buy", order_type: "market", quantity: 2}];
     }

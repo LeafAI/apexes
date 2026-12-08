@@ -43,6 +43,7 @@ impl HistoricalRuleContext {
 #[derive(Debug, Clone, Copy)]
 pub struct InstrumentContext<'a> {
     instrument: &'a Instrument,
+    instruments: &'a [Instrument],
     rules: Option<&'a SymbolRules>,
     rules_source: Option<RuleContextSource>,
     historical_rules: Option<&'a HistoricalRuleContext>,
@@ -72,6 +73,7 @@ impl<'a> InstrumentContext<'a> {
         }
         Some(Self {
             instrument,
+            instruments,
             historical_rules: None,
             margin_input_coverage: None,
             observed_funding: None,
@@ -87,6 +89,14 @@ impl<'a> InstrumentContext<'a> {
 
     pub fn instrument(self) -> &'a Instrument {
         self.instrument
+    }
+
+    /// Resolve the symbol-keyed ledger against the same configured universe
+    /// as the event. An ambiguous symbol is never an allocation identity.
+    pub(crate) fn ledger_instrument(self, symbol: &str) -> Option<&'a Instrument> {
+        let mut candidates = self.instruments.iter().filter(|i| i.symbol == symbol);
+        let instrument = candidates.next()?;
+        candidates.next().is_none().then_some(instrument)
     }
 
     /// Session-supplied rules, not a claim of current exchange validity.
@@ -301,6 +311,7 @@ mod tests {
         };
         let base = InstrumentContext {
             instrument: &instrument,
+            instruments: std::slice::from_ref(&instrument),
             rules: Some(&rules),
             rules_source: Some(RuleContextSource::SimulatedBoundedSpotIoc),
             historical_rules: None,

@@ -1,7 +1,7 @@
 //! F04.03 — Read-only local ledger margin context for a unique event instrument.
 //! Not an exchange balance, available capital calculation or admission decision.
-use crate::StrategyContext;
-use apexes_core::{AssetClass, MarginMode, MarketEvent};
+use crate::{InstrumentContext, Position, StrategyContext};
+use apexes_core::{AssetClass, Instrument, MarginMode, MarketEvent};
 use rust_decimal::Decimal;
 
 /// Coverage of local maintenance inputs, not verification of account equity,
@@ -39,11 +39,85 @@ pub struct MarginObservation {
 pub struct MarginCapitalObservation {
     pub quote_currency: String,
     pub ledger_balance: Option<Decimal>,
+    /// Sum of managed allocations in the selected quote currency only.
     pub total_allocated_margin: Decimal,
+    /// Number of active managed positions in the selected quote.
+    pub scoped_positions: usize,
+    /// Active managed positions denominated in other known quotes.
+    pub other_quote_positions: usize,
     pub event_allocated_margin: Decimal,
     pub unallocated_quote: Option<Decimal>,
     pub allocation_shortfall: Option<Decimal>,
     pub input_coverage: Option<MarginInputCoverage>,
+}
+
+fn quote(instrument: &Instrument) -> Option<&str> {
+    instrument.quote_currency.as_deref().filter(|currency| {
+        !currency.is_empty()
+            && currency.len() <= 32
+            && currency
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    })
+}
+
+/// No inference from a ticker suffix, leverage default or other position.
+/// Flat zero-allocation rows do not consume capital. A live unmanaged
+/// perpetual or malformed allocation makes the aggregate unavailable.
+fn allocation_instrument<'a>(
+    market: InstrumentContext<'a>,
+    key: &str,
+    position: &Position,
+) -> Option<Option<&'a Instrument>> {
+    if position.symbol != key || position.allocated_margin < Decimal::ZERO {
+        return None;
+    }
+    if position.quantity.is_zero() {
+        return position.allocated_margin.is_zero().then_some(None);
+    }
+    let instrument = market.ledger_instrument(key)?;
+    if instrument.asset_class != AssetClass::Perpetual {
+        return (position.leverage.is_none()
+            && position.margin_mode.is_none()
+            && position.allocated_margin.is_zero())
+        .then_some(None);
+    }
+    if position
+        .leverage
+        .is_none_or(|leverage| leverage <= Decimal::ZERO)
+        || position.margin_mode.is_none()
+        || instrument.multiplier <= Decimal::ZERO
+    {
+        return None;
+    }
+    quote(instrument)?;
+    Some(Some(instrument))
+}
+
+/// The legacy cross ratio is derived from the whole local ledger's equity
+/// and all cross maintenance requirements. Do not project it as meaningful
+/// when the currency basis of either side is mixed or unresolved.
+fn cross_ratio_scope_is_consistent(
+    ctx: &StrategyContext<'_>,
+    market: InstrumentContext<'_>,
+    currency: &str,
+) -> bool {
+    if ctx
+        .balances
+        .iter()
+        .any(|(asset, balance)| asset != currency && !balance.is_zero())
+    {
+        return false;
+    }
+    ctx.positions.iter().all(
+        |(key, position)| match allocation_instrument(market, key, position) {
+            Some(Some(instrument)) if position.margin_mode == Some(MarginMode::Cross) => {
+                quote(instrument) == Some(currency)
+            }
+            Some(_) => true,
+            None => false,
+        },
+    )
 }
 
 impl StrategyContext<'_> {
@@ -57,6 +131,8 @@ impl StrategyContext<'_> {
         }
         let position = self.positions.get(&instrument.symbol)?;
         let status = self.margin_status.get(&instrument.symbol)?;
+        let currency = quote(instrument)?;
+        allocation_instrument(market, &instrument.symbol, position)??;
         let mode = position.margin_mode?;
         let leverage = position.leverage?;
         if position.symbol != instrument.symbol
@@ -66,12 +142,22 @@ impl StrategyContext<'_> {
         {
             return None;
         }
+        let ratio_scope_valid =
+            mode == MarginMode::Isolated || cross_ratio_scope_is_consistent(self, market, currency);
         Some(MarginObservation {
             mode,
             leverage,
             allocated_margin: position.allocated_margin,
-            input_coverage: market.margin_input_coverage(),
-            margin_ratio: status.margin_ratio,
+            input_coverage: if ratio_scope_valid {
+                market.margin_input_coverage()
+            } else {
+                None
+            },
+            margin_ratio: if ratio_scope_valid {
+                status.margin_ratio
+            } else {
+                None
+            },
             liquidation_price: if mode == MarginMode::Isolated {
                 status.liquidation_price
             } else {
@@ -89,24 +175,26 @@ impl StrategyContext<'_> {
         if instrument.asset_class != AssetClass::Perpetual {
             return None;
         }
-        let quote_currency = instrument
-            .quote_currency
-            .as_deref()
-            .filter(|s| !s.is_empty())?;
+        let quote_currency = quote(instrument)?;
         let mut total_allocated_margin = Decimal::ZERO;
-        for position in self.positions.values() {
-            if position.allocated_margin < Decimal::ZERO {
-                return None;
-            }
-            if position.leverage.is_some() || !position.allocated_margin.is_zero() {
+        let mut event_allocated_margin = Decimal::ZERO;
+        let mut scoped_positions = 0usize;
+        let mut other_quote_positions = 0usize;
+        for (key, position) in self.positions {
+            let Some(scoped) = allocation_instrument(market, key, position)? else {
+                continue;
+            };
+            if quote(scoped)? == quote_currency {
                 total_allocated_margin =
                     total_allocated_margin.checked_add(position.allocated_margin)?;
+                scoped_positions += 1;
+                if key == &instrument.symbol {
+                    event_allocated_margin = position.allocated_margin;
+                }
+            } else {
+                other_quote_positions += 1;
             }
         }
-        let event_allocated_margin = self
-            .positions
-            .get(&instrument.symbol)
-            .map_or(Decimal::ZERO, |p| p.allocated_margin);
         let ledger_balance = match self.balances.get(quote_currency).copied() {
             Some(bal) if bal < Decimal::ZERO => return None,
             other => other,
@@ -122,10 +210,21 @@ impl StrategyContext<'_> {
             quote_currency: quote_currency.to_owned(),
             ledger_balance,
             total_allocated_margin,
+            scoped_positions,
+            other_quote_positions,
             event_allocated_margin,
             unallocated_quote,
             allocation_shortfall,
-            input_coverage: market.margin_input_coverage(),
+            input_coverage: if self
+                .positions
+                .get(&instrument.symbol)
+                .is_some_and(|position| position.margin_mode == Some(MarginMode::Cross))
+                && !cross_ratio_scope_is_consistent(self, market, quote_currency)
+            {
+                None
+            } else {
+                market.margin_input_coverage()
+            },
         })
     }
 }
@@ -133,7 +232,6 @@ impl StrategyContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{InstrumentContext, Position};
     use apexes_core::{AssetClass, Instrument, MarketType, TradeEvent, Venue};
     use rust_decimal_macros::dec;
     use std::collections::HashMap;
@@ -163,6 +261,283 @@ mod tests {
             trade_id: None,
             timestamp: now,
         })
+    }
+
+    fn managed(symbol: &str, amount: Decimal, mode: MarginMode) -> Position {
+        Position {
+            symbol: symbol.into(),
+            quantity: dec!(1),
+            average_entry_price: dec!(100),
+            leverage: Some(dec!(5)),
+            margin_mode: Some(mode),
+            allocated_margin: amount,
+        }
+    }
+
+    fn spot_position(symbol: &str) -> Position {
+        Position {
+            symbol: symbol.into(),
+            quantity: dec!(2),
+            average_entry_price: dec!(100),
+            leverage: None,
+            margin_mode: None,
+            allocated_margin: Decimal::ZERO,
+        }
+    }
+
+    /// Test admission through the real StrategyContext, not just the
+    /// aggregation helper. Each callback resolves its instrument afresh.
+    struct Fixture {
+        instruments: Vec<Instrument>,
+        positions: HashMap<String, Position>,
+        balances: HashMap<String, Decimal>,
+        statuses: HashMap<String, crate::PositionMarginStatus>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let mut usdc = perp("ETHUSDC");
+            usdc.base_currency = Some("ETH".into());
+            usdc.quote_currency = Some("USDC".into());
+            let mut sol = perp("SOLUSDT");
+            sol.base_currency = Some("SOL".into());
+            let mut spot = perp("LINKUSDT");
+            spot.asset_class = AssetClass::Spot;
+            spot.base_currency = Some("LINK".into());
+            let positions = [
+                managed("BTCUSDT", dec!(50), MarginMode::Cross),
+                managed("SOLUSDT", dec!(30), MarginMode::Isolated),
+                managed("ETHUSDC", dec!(900), MarginMode::Cross),
+                spot_position("LINKUSDT"),
+            ]
+            .into_iter()
+            .map(|p| (p.symbol.clone(), p))
+            .collect();
+            let statuses = ["BTCUSDT", "SOLUSDT", "ETHUSDC"]
+                .into_iter()
+                .map(|symbol| {
+                    (
+                        symbol.into(),
+                        crate::PositionMarginStatus {
+                            margin_ratio: Some(dec!(3)),
+                            liquidation_price: Some(dec!(90)),
+                        },
+                    )
+                })
+                .collect();
+            Self {
+                instruments: vec![perp("BTCUSDT"), sol, usdc, spot],
+                positions,
+                balances: HashMap::from([("USDT".into(), dec!(100)), ("USDC".into(), dec!(1000))]),
+                statuses,
+            }
+        }
+
+        fn observe(
+            &self,
+            symbol: &str,
+        ) -> (Option<MarginCapitalObservation>, Option<MarginObservation>) {
+            let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+            let event = trade(symbol, now);
+            let rules = HashMap::new();
+            let open_orders = HashMap::new();
+            let open_parent_orders = HashMap::new();
+            let ctx = StrategyContext {
+                positions: &self.positions,
+                balances: &self.balances,
+                open_orders: &open_orders,
+                open_parent_orders: &open_parent_orders,
+                margin_status: &self.statuses,
+                now,
+                market: InstrumentContext::for_event(&event, &self.instruments, &rules).map(
+                    |market| {
+                        market.with_margin_input_coverage(Some(MarginInputCoverage {
+                            scoped_positions: 2,
+                            maintenance_requirements_known: 2,
+                            positive_marks_present: 2,
+                        }))
+                    },
+                ),
+                book: None,
+                depth_book: None,
+                costs: None,
+                capital: None,
+                health: None,
+            };
+            (ctx.margin_capital(&event), ctx.event_margin(&event))
+        }
+    }
+
+    #[test]
+    fn allocations_do_not_cross_quote_currency_even_for_same_venue() {
+        let f = Fixture::new();
+        let (btc, margin) = f.observe("BTCUSDT");
+        let btc = btc.unwrap();
+        assert_eq!(btc.quote_currency, "USDT");
+        assert_eq!(btc.total_allocated_margin, dec!(80));
+        assert_eq!(btc.event_allocated_margin, dec!(50));
+        assert_eq!(btc.ledger_balance, Some(dec!(100)));
+        assert_eq!(btc.unallocated_quote, Some(dec!(20)));
+        assert_eq!(btc.allocation_shortfall, Some(dec!(0)));
+        assert_eq!(btc.scoped_positions, 2);
+        assert_eq!(btc.other_quote_positions, 1);
+        assert_eq!(btc.input_coverage, None);
+        let margin = margin.unwrap();
+        assert_eq!(margin.mode, MarginMode::Cross);
+        assert_eq!(margin.allocated_margin, dec!(50));
+        assert_eq!(margin.margin_ratio, None);
+        assert_eq!(margin.input_coverage, None);
+        let (eth, margin) = f.observe("ETHUSDC");
+        let eth = eth.unwrap();
+        assert_eq!(eth.quote_currency, "USDC");
+        assert_eq!(eth.total_allocated_margin, dec!(900));
+        assert_eq!(eth.event_allocated_margin, dec!(900));
+        assert_eq!(eth.scoped_positions, 1);
+        assert_eq!(eth.other_quote_positions, 2);
+        assert_eq!(eth.unallocated_quote, Some(dec!(100)));
+        assert_eq!(margin.unwrap().margin_ratio, None);
+        let (sol, margin) = f.observe("SOLUSDT");
+        assert_eq!(sol.unwrap().event_allocated_margin, dec!(30));
+        let margin = margin.unwrap();
+        assert_eq!(margin.margin_ratio, Some(dec!(3)));
+        assert_eq!(margin.liquidation_price, Some(dec!(90)));
+        assert!(margin.input_coverage.unwrap().maintenance_complete());
+    }
+
+    #[test]
+    fn same_quote_is_shared_in_local_ledger_even_across_venues() {
+        let mut f = Fixture::new();
+        f.instruments[1].venue = Venue::Okx;
+        let capital = f.observe("BTCUSDT").0.unwrap();
+        assert_eq!(capital.total_allocated_margin, dec!(80));
+        assert_eq!(capital.scoped_positions, 2);
+        // This is a currency-keyed ledger pool, not a venue/account balance.
+        assert_eq!(capital.ledger_balance, Some(dec!(100)));
+    }
+
+    #[test]
+    fn quote_scope_does_not_infer_from_native_symbol_or_other_balance() {
+        let mut f = Fixture::new();
+        f.instruments[2].quote_currency = Some("USDT".into());
+        // Explicit configuration is the only denominator identity.
+        let capital = f.observe("BTCUSDT").0.unwrap();
+        assert_eq!(capital.total_allocated_margin, dec!(980));
+        assert_eq!(capital.allocation_shortfall, Some(dec!(880)));
+        assert_eq!(capital.other_quote_positions, 0);
+        assert_eq!(capital.scoped_positions, 3);
+        f.instruments[2].quote_currency = None;
+        assert!(f.observe("BTCUSDT").0.is_none());
+        f.instruments[2].quote_currency = Some("usdc".into());
+        assert!(f.observe("BTCUSDT").0.is_none());
+        f.instruments[2].quote_currency = Some(" USDC".into());
+        assert!(f.observe("BTCUSDT").0.is_none());
+    }
+
+    #[test]
+    fn unresolved_duplicate_or_wrong_key_position_refuses_aggregate() {
+        let mut f = Fixture::new();
+        let original = f.instruments.clone();
+        f.instruments.retain(|i| i.symbol != "ETHUSDC");
+        assert!(f.observe("BTCUSDT").0.is_none());
+        f.instruments = original.clone();
+        let mut duplicate = f.instruments[2].clone();
+        duplicate.venue = Venue::Okx;
+        f.instruments.push(duplicate);
+        assert!(f.observe("BTCUSDT").0.is_none());
+        assert!(f.observe("ETHUSDC").0.is_none());
+        f.instruments = original;
+        f.positions.get_mut("ETHUSDC").unwrap().symbol = "OTHER".into();
+        assert!(f.observe("BTCUSDT").0.is_none());
+        assert!(f.observe("ETHUSDC").1.is_none());
+    }
+
+    #[test]
+    fn unmanaged_perpetual_and_non_perpetual_margin_are_not_zero() {
+        let mut f = Fixture::new();
+        let saved = f.positions["ETHUSDC"].clone();
+        let mut unmanaged = spot_position("ETHUSDC");
+        f.positions.insert("ETHUSDC".into(), unmanaged.clone());
+        assert!(f.observe("BTCUSDT").0.is_none());
+        assert_eq!(f.observe("BTCUSDT").1.unwrap().margin_ratio, None);
+        unmanaged.leverage = Some(dec!(2));
+        f.positions.insert("ETHUSDC".into(), unmanaged);
+        assert!(f.observe("BTCUSDT").0.is_none());
+        f.positions.insert("ETHUSDC".into(), saved);
+        let spot = f.positions.get_mut("LINKUSDT").unwrap();
+        spot.allocated_margin = dec!(1);
+        assert!(f.observe("BTCUSDT").0.is_none());
+        f.positions.get_mut("LINKUSDT").unwrap().allocated_margin = dec!(0);
+        assert!(f.observe("BTCUSDT").0.is_some());
+    }
+
+    #[test]
+    fn flat_position_does_not_count_but_orphaned_margin_refuses() {
+        let mut f = Fixture::new();
+        let flat = f.positions.get_mut("ETHUSDC").unwrap();
+        flat.quantity = dec!(0);
+        flat.allocated_margin = dec!(0);
+        let capital = f.observe("BTCUSDT").0.unwrap();
+        assert_eq!(capital.total_allocated_margin, dec!(80));
+        assert_eq!(capital.other_quote_positions, 0);
+        assert_eq!(capital.scoped_positions, 2);
+        assert!(f.observe("ETHUSDC").1.is_none());
+        f.positions.get_mut("ETHUSDC").unwrap().allocated_margin = dec!(10);
+        assert!(f.observe("BTCUSDT").0.is_none());
+    }
+
+    #[test]
+    fn missing_selected_balance_and_shortfall_stay_distinct_from_other_currency() {
+        let mut f = Fixture::new();
+        f.balances.remove("USDT");
+        let capital = f.observe("BTCUSDT").0.unwrap();
+        assert_eq!(capital.ledger_balance, None);
+        assert_eq!(capital.total_allocated_margin, dec!(80));
+        assert_eq!(capital.unallocated_quote, None);
+        assert_eq!(capital.allocation_shortfall, None);
+        f.balances.insert("USDT".into(), dec!(0));
+        let capital = f.observe("BTCUSDT").0.unwrap();
+        assert_eq!(capital.ledger_balance, Some(dec!(0)));
+        assert_eq!(capital.unallocated_quote, Some(dec!(0)));
+        assert_eq!(capital.allocation_shortfall, Some(dec!(80)));
+        f.balances.insert("USDT".into(), dec!(-1));
+        assert!(f.observe("BTCUSDT").0.is_none());
+    }
+
+    #[test]
+    fn overflow_is_refused_within_scope_and_not_summed_across_quotes() {
+        let mut f = Fixture::new();
+        f.positions.get_mut("BTCUSDT").unwrap().allocated_margin = Decimal::MAX;
+        assert!(f.observe("BTCUSDT").0.is_none());
+        let eth = f.observe("ETHUSDC").0.unwrap();
+        assert_eq!(eth.total_allocated_margin, dec!(900));
+        f.positions.get_mut("SOLUSDT").unwrap().allocated_margin = dec!(0);
+        let btc = f.observe("BTCUSDT").0.unwrap();
+        assert_eq!(btc.total_allocated_margin, Decimal::MAX);
+    }
+
+    #[test]
+    fn cross_ratio_requires_consistent_maintenance_and_equity_scope() {
+        let mut f = Fixture::new();
+        f.positions.remove("ETHUSDC");
+        f.balances.remove("USDC");
+        let margin = f.observe("BTCUSDT").1.unwrap();
+        assert_eq!(margin.margin_ratio, Some(dec!(3)));
+        assert!(margin.input_coverage.unwrap().marks_complete());
+        f.balances.insert("USDC".into(), dec!(0));
+        assert_eq!(f.observe("BTCUSDT").1.unwrap().margin_ratio, Some(dec!(3)));
+        f.balances.insert("USDC".into(), dec!(1));
+        let margin = f.observe("BTCUSDT").1.unwrap();
+        assert_eq!(margin.margin_ratio, None);
+        assert_eq!(margin.input_coverage, None);
+        assert_eq!(f.observe("SOLUSDT").1.unwrap().margin_ratio, Some(dec!(3)));
+        f.balances.remove("USDC");
+        f.positions.insert(
+            "ETHUSDC".into(),
+            managed("ETHUSDC", dec!(900), MarginMode::Cross),
+        );
+        assert_eq!(f.observe("BTCUSDT").1.unwrap().margin_ratio, None);
+        f.positions.get_mut("ETHUSDC").unwrap().margin_mode = Some(MarginMode::Isolated);
+        assert_eq!(f.observe("BTCUSDT").1.unwrap().margin_ratio, Some(dec!(3)));
     }
 
     #[test]

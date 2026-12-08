@@ -2449,6 +2449,8 @@ fn margin_capital_observation_matches_actual_leveraged_ledger() {
                         .expect("flat perpetual margin_capital");
                     assert_eq!(mc.quote_currency, "USDT");
                     assert_eq!(mc.total_allocated_margin, Decimal::ZERO);
+                    assert_eq!(mc.scoped_positions, 0);
+                    assert_eq!(mc.other_quote_positions, 0);
                     assert_eq!(mc.event_allocated_margin, Decimal::ZERO);
                     assert_eq!(mc.unallocated_quote, mc.ledger_balance);
                     assert_eq!(mc.allocation_shortfall, Some(Decimal::ZERO));
@@ -2465,6 +2467,8 @@ fn margin_capital_observation_matches_actual_leveraged_ledger() {
                     assert_eq!(mc.quote_currency, "USDT");
                     assert_eq!(mc.total_allocated_margin, position.allocated_margin);
                     assert_eq!(mc.event_allocated_margin, dec!(10));
+                    assert_eq!(mc.scoped_positions, 1);
+                    assert_eq!(mc.other_quote_positions, 0);
                     assert_eq!(
                         mc.unallocated_quote,
                         mc.ledger_balance.map(|b| b - dec!(10))
