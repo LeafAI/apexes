@@ -1,5 +1,6 @@
 //! Bounded, descriptive display of observed Binance Spot trades. No book or
 //! execution authority; receipt order is not exchange completeness evidence.
+use crate::feed_health::{Freshness, StreamHealth};
 use apexes_core::{Side, TradeEvent, Venue};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use std::collections::{BTreeMap, VecDeque};
@@ -109,12 +110,15 @@ impl TradeHeatmap {
             .collect()
     }
 
-    pub fn show(&self, ui: &mut egui::Ui, symbol: &str, connected: bool) {
+    pub fn show(&self, ui: &mut egui::Ui, symbol: &str, health: &StreamHealth) {
         ui.label(
             "Recent observed Binance Spot trades — receipt order, not a complete exchange tape",
         );
-        if !connected {
-            ui.label("Disconnected: retained observations only");
+        if health.freshness != Freshness::Fresh {
+            ui.label(format!(
+                "Trade stream {} — retained observations only",
+                health.label()
+            ));
         }
         let Some(tape) = self.trades(symbol).filter(|t| !t.is_empty()) else {
             ui.label("No observed trades for this symbol");
@@ -181,8 +185,17 @@ impl TradeHeatmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feed_health::{Freshness, StreamHealth};
     use chrono::{TimeZone, Utc};
     use rust_decimal_macros::dec;
+
+    fn health(freshness: Freshness) -> StreamHealth {
+        StreamHealth {
+            freshness,
+            age: None,
+            exchange_timestamp: None,
+        }
+    }
 
     fn trade(
         symbol: &str,
@@ -269,7 +282,7 @@ mod tests {
         for theme in [egui::Theme::Dark, egui::Theme::Light] {
             let mut harness = egui_kittest::Harness::builder()
                 .with_theme(theme)
-                .build_ui(|ui| map.show(ui, "ETHUSDT", false));
+                .build_ui(|ui| map.show(ui, "ETHUSDT", &health(Freshness::Disconnected)));
             harness.run();
         }
         assert!(map.cells("ETHUSDT").is_empty());
@@ -309,8 +322,8 @@ mod tests {
                 }
             ]
         );
-        let mut harness =
-            egui_kittest::Harness::builder().build_ui(|ui| map.show(ui, "ETHUSDT", false));
+        let mut harness = egui_kittest::Harness::builder()
+            .build_ui(|ui| map.show(ui, "ETHUSDT", &health(Freshness::Disconnected)));
         harness.run();
     }
 }

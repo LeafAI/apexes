@@ -1,0 +1,493 @@
+//! Per-symbol market-stream freshness, measured from local receipt time.
+//!
+//! A live WebSocket connection is not proof that market data is arriving.
+//! This projection keeps transport state separate from trade, ticker and
+//! depth activity so a stalled-but-open socket cannot make an old heatmap
+//! look current. Receipt age uses `Instant` (monotonic); exchange timestamps
+//! are retained for diagnostics but never drive the freshness decision.
+
+use apexes_core::{MarketEvent, Venue};
+use chrono::{DateTime, Utc};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+pub const TRADE_STALE_AFTER: Duration = Duration::from_secs(15);
+pub const TICK_STALE_AFTER: Duration = Duration::from_secs(5);
+pub const DEPTH_STALE_AFTER: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamKind {
+    Trade,
+    Tick,
+    Depth,
+}
+
+impl StreamKind {
+    pub const fn stale_after(self) -> Duration {
+        match self {
+            Self::Trade => TRADE_STALE_AFTER,
+            Self::Tick => TICK_STALE_AFTER,
+            Self::Depth => DEPTH_STALE_AFTER,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Trade => "trade",
+            Self::Tick => "ticker",
+            Self::Depth => "depth",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    /// No event has arrived in the current connection epoch.
+    Waiting,
+    /// At least one event arrived within this stream's freshness window.
+    Fresh,
+    /// The last locally received event exceeded the freshness window.
+    Stale,
+    /// The transport is not currently connected.
+    Disconnected,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Observation {
+    received_at: Option<Instant>,
+    exchange_timestamp: Option<DateTime<Utc>>,
+    valid_for_epoch: bool,
+}
+
+impl Observation {
+    fn record(&mut self, received_at: Instant, exchange_timestamp: DateTime<Utc>) {
+        self.received_at = Some(received_at);
+        self.exchange_timestamp = Some(exchange_timestamp);
+        self.valid_for_epoch = true;
+    }
+
+    fn invalidate(&mut self) {
+        self.valid_for_epoch = false;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SymbolHealth {
+    trade: Observation,
+    tick: Observation,
+    depth: Observation,
+}
+
+/// Immutable status snapshot for one stream. `age` is based on local receipt
+/// time; `exchange_timestamp` is informational and may be skewed or delayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamHealth {
+    pub freshness: Freshness,
+    pub age: Option<Duration>,
+    pub exchange_timestamp: Option<DateTime<Utc>>,
+}
+
+impl StreamHealth {
+    pub const fn is_fresh(&self) -> bool {
+        matches!(self.freshness, Freshness::Fresh)
+    }
+
+    pub fn label(&self) -> String {
+        match self.freshness {
+            Freshness::Waiting => match self.age {
+                Some(age) => format!("waiting for fresh data (last receipt {})", format_age(age)),
+                None => "waiting for data".to_owned(),
+            },
+            Freshness::Fresh => format!(
+                "fresh ({})",
+                self.age.map_or_else(|| "now".into(), format_age)
+            ),
+            Freshness::Stale => format!(
+                "stale ({})",
+                self.age.map_or_else(|| "unknown age".into(), format_age)
+            ),
+            Freshness::Disconnected => format!(
+                "disconnected ({})",
+                self.age
+                    .map_or_else(|| "no prior receipt".into(), format_age)
+            ),
+        }
+    }
+}
+
+fn format_age(age: Duration) -> String {
+    if age < Duration::from_secs(1) {
+        format!("{}ms", age.as_millis())
+    } else if age < Duration::from_secs(60) {
+        format!("{}s", age.as_secs())
+    } else if age < Duration::from_secs(3600) {
+        format!("{}m {}s", age.as_secs() / 60, age.as_secs() % 60)
+    } else {
+        format!("{}h {}m", age.as_secs() / 3600, (age.as_secs() % 3600) / 60)
+    }
+}
+
+/// Tracks independent trade, ticker and depth activity for configured symbols.
+#[derive(Debug, Clone, Default)]
+pub struct FeedHealth {
+    symbols: BTreeMap<String, SymbolHealth>,
+}
+
+impl FeedHealth {
+    pub fn new(symbols: &[String]) -> Self {
+        Self {
+            symbols: symbols
+                .iter()
+                .cloned()
+                .map(|symbol| (symbol, SymbolHealth::default()))
+                .collect(),
+        }
+    }
+
+    /// Record a market event at the instant the UI drains it from the client
+    /// queue. Unknown symbols and non-Binance events are intentionally ignored.
+    pub fn observe(&mut self, event: &MarketEvent, received_at: Instant) {
+        match event {
+            MarketEvent::Trade(trade) if trade.venue == Venue::Binance => {
+                if let Some(symbol) = self.symbols.get_mut(&trade.symbol) {
+                    symbol.trade.record(received_at, trade.timestamp);
+                }
+            }
+            MarketEvent::Tick(tick) if tick.venue == Venue::Binance => {
+                if let Some(symbol) = self.symbols.get_mut(&tick.symbol) {
+                    symbol.tick.record(received_at, tick.timestamp);
+                }
+            }
+            MarketEvent::Depth(update) if update.venue == Venue::Binance => {
+                if let Some(symbol) = self.symbols.get_mut(&update.symbol) {
+                    if update.is_invalidation() {
+                        symbol.depth.received_at = Some(received_at);
+                        symbol.depth.exchange_timestamp = Some(update.timestamp);
+                        symbol.depth.invalidate();
+                    } else {
+                        symbol.depth.record(received_at, update.timestamp);
+                    }
+                }
+            }
+            MarketEvent::Trade(_)
+            | MarketEvent::Tick(_)
+            | MarketEvent::Depth(_)
+            | MarketEvent::Bar(_)
+            | MarketEvent::MarkPrice(_) => {}
+        }
+    }
+
+    /// A reconnect starts a new observation epoch. Retain the last receipt
+    /// age/timestamp for operator context, but require new events before any
+    /// stream can be labelled fresh again.
+    pub fn invalidate_connection_epoch(&mut self) {
+        for symbol in self.symbols.values_mut() {
+            symbol.trade.invalidate();
+            symbol.tick.invalidate();
+            symbol.depth.invalidate();
+        }
+    }
+
+    pub fn stream(
+        &self,
+        symbol: &str,
+        stream: StreamKind,
+        connected: bool,
+        now: Instant,
+    ) -> StreamHealth {
+        let observation = self.symbols.get(symbol).map(|health| match stream {
+            StreamKind::Trade => &health.trade,
+            StreamKind::Tick => &health.tick,
+            StreamKind::Depth => &health.depth,
+        });
+        let Some(observation) = observation else {
+            return StreamHealth {
+                freshness: Freshness::Waiting,
+                age: None,
+                exchange_timestamp: None,
+            };
+        };
+        let age = observation
+            .received_at
+            .map(|received_at| now.saturating_duration_since(received_at));
+        let freshness = if !connected {
+            Freshness::Disconnected
+        } else if !observation.valid_for_epoch || age.is_none() {
+            Freshness::Waiting
+        } else if age.is_some_and(|age| age > stream.stale_after()) {
+            Freshness::Stale
+        } else {
+            Freshness::Fresh
+        };
+        StreamHealth {
+            freshness,
+            age,
+            exchange_timestamp: observation.exchange_timestamp,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexes_core::{DepthUpdate, PriceLevel, Tick, TradeEvent};
+    use chrono::{Duration as ChronoDuration, TimeZone};
+    use rust_decimal_macros::dec;
+
+    fn symbols() -> Vec<String> {
+        vec!["BTCUSDT".into(), "ETHUSDT".into()]
+    }
+
+    fn trade(symbol: &str, timestamp: DateTime<Utc>) -> MarketEvent {
+        MarketEvent::Trade(TradeEvent {
+            symbol: symbol.into(),
+            venue: Venue::Binance,
+            price: dec!(65000),
+            quantity: dec!(1),
+            side: None,
+            trade_id: None,
+            timestamp,
+        })
+    }
+
+    fn tick(symbol: &str, timestamp: DateTime<Utc>) -> MarketEvent {
+        MarketEvent::Tick(Tick {
+            symbol: symbol.into(),
+            venue: Venue::Binance,
+            bid_price: dec!(64999),
+            bid_size: dec!(1),
+            ask_price: dec!(65001),
+            ask_size: dec!(1),
+            timestamp,
+        })
+    }
+
+    fn depth(symbol: &str, timestamp: DateTime<Utc>, invalidation: bool) -> MarketEvent {
+        let mut update = DepthUpdate {
+            symbol: symbol.into(),
+            venue: Venue::Binance,
+            bids: vec![PriceLevel {
+                price: dec!(99),
+                quantity: dec!(1),
+            }],
+            asks: vec![PriceLevel {
+                price: dec!(101),
+                quantity: dec!(1),
+            }],
+            sequence: Some(1),
+            source_range: None,
+            is_snapshot: true,
+            timestamp,
+        };
+        if invalidation {
+            update.bids.clear();
+            update.asks.clear();
+            update.sequence = None;
+            update.is_snapshot = true;
+        }
+        MarketEvent::Depth(update)
+    }
+
+    #[test]
+    fn streams_start_waiting_and_are_isolated_by_symbol_and_kind() {
+        let health = FeedHealth::new(&symbols());
+        let now = Instant::now();
+        for kind in [StreamKind::Trade, StreamKind::Tick, StreamKind::Depth] {
+            assert_eq!(
+                health.stream("BTCUSDT", kind, true, now).freshness,
+                Freshness::Waiting
+            );
+            assert_eq!(
+                health.stream("ETHUSDT", kind, true, now).freshness,
+                Freshness::Waiting
+            );
+        }
+    }
+
+    #[test]
+    fn trade_receipt_is_fresh_then_stale_at_its_local_age_boundary() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        let exchange = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        health.observe(&trade("BTCUSDT", exchange), received);
+        assert_eq!(
+            health
+                .stream(
+                    "BTCUSDT",
+                    StreamKind::Trade,
+                    true,
+                    received + TRADE_STALE_AFTER
+                )
+                .freshness,
+            Freshness::Fresh
+        );
+        assert_eq!(
+            health
+                .stream(
+                    "BTCUSDT",
+                    StreamKind::Trade,
+                    true,
+                    received + TRADE_STALE_AFTER + Duration::from_millis(1)
+                )
+                .freshness,
+            Freshness::Stale
+        );
+        assert_eq!(
+            health
+                .stream("ETHUSDT", StreamKind::Trade, true, received)
+                .freshness,
+            Freshness::Waiting
+        );
+    }
+
+    #[test]
+    fn exchange_clock_skew_does_not_make_a_recent_local_receipt_stale() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        let exchange = Utc::now() - ChronoDuration::hours(3);
+        health.observe(&trade("BTCUSDT", exchange), received);
+        let status = health.stream(
+            "BTCUSDT",
+            StreamKind::Trade,
+            true,
+            received + Duration::from_secs(1),
+        );
+        assert_eq!(status.freshness, Freshness::Fresh);
+        assert_eq!(status.exchange_timestamp, Some(exchange));
+    }
+
+    #[test]
+    fn ticker_and_depth_use_their_own_freshness_windows() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        let exchange = Utc::now();
+        health.observe(&tick("BTCUSDT", exchange), received);
+        health.observe(&depth("BTCUSDT", exchange, false), received);
+        let at_boundary = received + TICK_STALE_AFTER;
+        assert_eq!(
+            health
+                .stream("BTCUSDT", StreamKind::Tick, true, at_boundary)
+                .freshness,
+            Freshness::Fresh
+        );
+        assert_eq!(
+            health
+                .stream("BTCUSDT", StreamKind::Depth, true, at_boundary)
+                .freshness,
+            Freshness::Fresh
+        );
+        let after = at_boundary + Duration::from_nanos(1);
+        assert_eq!(
+            health
+                .stream("BTCUSDT", StreamKind::Tick, true, after)
+                .freshness,
+            Freshness::Stale
+        );
+        assert_eq!(
+            health
+                .stream("BTCUSDT", StreamKind::Depth, true, after)
+                .freshness,
+            Freshness::Stale
+        );
+    }
+
+    #[test]
+    fn depth_invalidation_requires_a_new_depth_observation_only() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        let exchange = Utc::now();
+        health.observe(&trade("BTCUSDT", exchange), received);
+        health.observe(&tick("BTCUSDT", exchange), received);
+        health.observe(&depth("BTCUSDT", exchange, false), received);
+        health.observe(
+            &depth("BTCUSDT", exchange + ChronoDuration::seconds(1), true),
+            received + Duration::from_secs(1),
+        );
+        let now = received + Duration::from_secs(2);
+        assert_eq!(
+            health
+                .stream("BTCUSDT", StreamKind::Depth, true, now)
+                .freshness,
+            Freshness::Waiting
+        );
+        assert_eq!(
+            health
+                .stream("BTCUSDT", StreamKind::Trade, true, now)
+                .freshness,
+            Freshness::Fresh
+        );
+        assert_eq!(
+            health
+                .stream("BTCUSDT", StreamKind::Tick, true, now)
+                .freshness,
+            Freshness::Fresh
+        );
+    }
+
+    #[test]
+    fn a_new_connection_epoch_keeps_context_but_requires_new_events() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        let exchange = Utc::now();
+        health.observe(&trade("BTCUSDT", exchange), received);
+        health.observe(&tick("BTCUSDT", exchange), received);
+        health.observe(&depth("BTCUSDT", exchange, false), received);
+        health.invalidate_connection_epoch();
+        let now = received + Duration::from_secs(1);
+        for kind in [StreamKind::Trade, StreamKind::Tick, StreamKind::Depth] {
+            let status = health.stream("BTCUSDT", kind, true, now);
+            assert_eq!(status.freshness, Freshness::Waiting);
+            assert_eq!(status.exchange_timestamp, Some(exchange));
+            assert_eq!(status.age, Some(Duration::from_secs(1)));
+        }
+    }
+
+    #[test]
+    fn disconnected_state_retains_last_receipt_age_for_diagnostics() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        health.observe(&trade("BTCUSDT", Utc::now()), received);
+        let status = health.stream(
+            "BTCUSDT",
+            StreamKind::Trade,
+            false,
+            received + Duration::from_secs(7),
+        );
+        assert_eq!(status.freshness, Freshness::Disconnected);
+        assert_eq!(status.age, Some(Duration::from_secs(7)));
+        assert!(status.label().contains("disconnected"));
+    }
+
+    #[test]
+    fn unknown_symbols_and_other_venues_do_not_pollute_health() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        health.observe(&trade("DOGEUSDT", Utc::now()), received);
+        let mut other = match trade("BTCUSDT", Utc::now()) {
+            MarketEvent::Trade(trade) => trade,
+            _ => unreachable!(),
+        };
+        other.venue = Venue::Okx;
+        health.observe(&MarketEvent::Trade(other), received);
+        assert_eq!(
+            health
+                .stream("BTCUSDT", StreamKind::Trade, true, received)
+                .freshness,
+            Freshness::Waiting
+        );
+        assert_eq!(
+            health
+                .stream("DOGEUSDT", StreamKind::Trade, true, received)
+                .freshness,
+            Freshness::Waiting
+        );
+    }
+
+    #[test]
+    fn age_formatting_is_compact_across_units() {
+        assert_eq!(format_age(Duration::from_millis(250)), "250ms");
+        assert_eq!(format_age(Duration::from_secs(12)), "12s");
+        assert_eq!(format_age(Duration::from_secs(125)), "2m 5s");
+        assert_eq!(format_age(Duration::from_secs(3_725)), "1h 2m");
+    }
+}

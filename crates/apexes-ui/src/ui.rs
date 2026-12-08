@@ -13,13 +13,14 @@ use crate::app_state::AppState;
 use crate::chart_state::ChartState;
 use crate::chrome::Chrome;
 use crate::client::ConnectionStatus;
+use crate::feed_health::{FeedHealth, Freshness, StreamKind};
 use crate::theme::palette_of;
 use apexes_chart::candlestick::CandlestickChart;
 use apexes_chart::tick_line::TickLineChart;
 use apexes_chart::view_state::ViewState;
 use apexes_core::{Bar, BarInterval, MarketEvent};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 /// How often the app requests a repaint while idle, so newly-arrived
@@ -62,6 +63,7 @@ pub struct DashboardApp {
     chart_state: ChartState,
     trade_heatmap: crate::trade_heatmap::TradeHeatmap,
     depth_view: crate::depth_view::DepthView,
+    feed_health: FeedHealth,
     /// Per-(symbol, interval) accumulated CLOSED bar history --
     /// `ChartState`/`BarAggregator` only ever hand back bars that
     /// close AT THE MOMENT they close (`on_trade`'s return value),
@@ -99,6 +101,7 @@ impl DashboardApp {
             chart_state: ChartState::new(symbols),
             trade_heatmap: crate::trade_heatmap::TradeHeatmap::new(symbols),
             depth_view: crate::depth_view::DepthView::new(symbols),
+            feed_health: FeedHealth::new(symbols),
             closed_bars: HashMap::new(),
             connection_status: ConnectionStatus::default(),
             event_rx: Some(event_rx),
@@ -127,6 +130,7 @@ impl DashboardApp {
             chart_state: ChartState::new(&[]),
             trade_heatmap: crate::trade_heatmap::TradeHeatmap::new(&[]),
             depth_view: crate::depth_view::DepthView::new(&[]),
+            feed_health: FeedHealth::default(),
             closed_bars: HashMap::new(),
             connection_status,
             event_rx: None,
@@ -148,6 +152,7 @@ impl DashboardApp {
                 drained.push(event);
             }
             for event in &drained {
+                self.feed_health.observe(event, Instant::now());
                 self.app_state.apply_event(event);
                 if let MarketEvent::Depth(update) = event {
                     self.depth_view.observe(update);
@@ -184,7 +189,16 @@ impl DashboardApp {
             }
         }
         if let Some(status_rx) = self.status_rx.as_mut() {
-            self.connection_status = *status_rx.borrow();
+            let next_status = *status_rx.borrow();
+            if next_status != self.connection_status
+                && matches!(
+                    next_status,
+                    ConnectionStatus::Reconnecting | ConnectionStatus::Disconnected
+                )
+            {
+                self.feed_health.invalidate_connection_epoch();
+            }
+            self.connection_status = next_status;
         }
     }
 
@@ -245,6 +259,8 @@ impl DashboardApp {
                 self.chrome.selector(ui);
             });
         });
+
+        let connected = self.connection_status == ConnectionStatus::Connected;
 
         ui.separator();
 
@@ -307,20 +323,53 @@ impl DashboardApp {
                 });
         });
 
+        let observed_at = Instant::now();
+        let trade_health = self.feed_health.stream(
+            &self.selected_symbol,
+            StreamKind::Trade,
+            connected,
+            observed_at,
+        );
+        let tick_health = self.feed_health.stream(
+            &self.selected_symbol,
+            StreamKind::Tick,
+            connected,
+            observed_at,
+        );
+        let depth_health = self.feed_health.stream(
+            &self.selected_symbol,
+            StreamKind::Depth,
+            connected,
+            observed_at,
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{} data:", self.selected_symbol));
+            for (kind, health) in [
+                (StreamKind::Trade, &trade_health),
+                (StreamKind::Tick, &tick_health),
+                (StreamKind::Depth, &depth_health),
+            ] {
+                let color = match health.freshness {
+                    Freshness::Fresh => palette.good,
+                    Freshness::Waiting | Freshness::Stale => palette.warn,
+                    Freshness::Disconnected => palette.danger,
+                };
+                ui.colored_label(color, format!("{} {}", kind.label(), health.label()));
+            }
+        });
+
         ui.collapsing("Level-2 depth observations", |ui| {
             self.depth_view.show(
                 ui,
                 &self.selected_symbol,
-                self.connection_status == ConnectionStatus::Connected,
+                connected,
                 chrono::Utc::now(),
+                &depth_health,
             );
         });
         ui.collapsing("Tick-by-tick trade heatmap", |ui| {
-            self.trade_heatmap.show(
-                ui,
-                &self.selected_symbol,
-                self.connection_status == ConnectionStatus::Connected,
-            );
+            self.trade_heatmap
+                .show(ui, &self.selected_symbol, &trade_health);
         });
 
         let bars = self.bars_for_chart(&self.selected_symbol, self.selected_interval);
@@ -545,5 +594,60 @@ mod tests {
         // contract.
         assert_eq!(bars.len(), 1);
         assert_eq!(bars[0].close, dec!(65000));
+    }
+}
+
+#[cfg(test)]
+mod feed_health_integration_tests {
+    use super::*;
+    use apexes_core::{MarketEvent, TradeEvent, Venue};
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn reconnect_requires_fresh_trade_receipts_before_the_heatmap_is_current() {
+        let symbols = vec!["BTCUSDT".to_owned()];
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (status_tx, status_rx) = watch::channel(ConnectionStatus::Connected);
+        let mut app = DashboardApp::new(&symbols, event_rx, status_rx);
+        let make_trade = || {
+            MarketEvent::Trade(TradeEvent {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                price: dec!(65000),
+                quantity: dec!(1),
+                side: None,
+                trade_id: None,
+                timestamp: chrono::Utc::now(),
+            })
+        };
+
+        event_tx.send(make_trade()).unwrap();
+        app.drain_updates();
+        assert_eq!(
+            app.feed_health
+                .stream("BTCUSDT", StreamKind::Trade, true, Instant::now())
+                .freshness,
+            Freshness::Fresh
+        );
+
+        status_tx.send(ConnectionStatus::Reconnecting).unwrap();
+        app.drain_updates();
+        status_tx.send(ConnectionStatus::Connected).unwrap();
+        app.drain_updates();
+        assert_eq!(
+            app.feed_health
+                .stream("BTCUSDT", StreamKind::Trade, true, Instant::now())
+                .freshness,
+            Freshness::Waiting
+        );
+
+        event_tx.send(make_trade()).unwrap();
+        app.drain_updates();
+        assert_eq!(
+            app.feed_health
+                .stream("BTCUSDT", StreamKind::Trade, true, Instant::now())
+                .freshness,
+            Freshness::Fresh
+        );
     }
 }
