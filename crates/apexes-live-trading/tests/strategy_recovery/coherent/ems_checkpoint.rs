@@ -1696,3 +1696,98 @@ async fn coherent_warmup_review_with_ems_enforces_pre_claim_gates_and_one_time_c
     std::fs::remove_dir_all(dir).unwrap();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn ems_checkpoint_refuses_pending_dispatch_repair_and_preserves_head() {
+    use apexes_ems::PostgresEms;
+    use apexes_ems::postgres::OrderManagerChildOrderSink;
+    use apexes_strategy::{ParentCallbackCheckpoint, PriceAndFeeScorer};
+
+    let fixture = Fixture::new().await;
+    let selection = fixture.seed().await;
+    let registry = registry();
+    let (mut manager, config, health) = fixture.manager(&registry).await;
+    let scope = uuid::Uuid::new_v4();
+    let parent = apexes_strategy::ParentOrderId(uuid::Uuid::new_v4());
+    let pending_dispatch_id = uuid::Uuid::new_v4();
+    manager
+        .claim_strategy_startup(selection.receipt(), OWNER_SHA256, &config.ems_postgres_url)
+        .await
+        .unwrap();
+    let manager = Arc::new(tokio::sync::Mutex::new(manager));
+    let sink = Arc::new(OrderManagerChildOrderSink::new(manager.clone()));
+    let ems = PostgresEms::new(
+        &config.ems_postgres_url,
+        sink.clone(),
+        Arc::new(PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    {
+        let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+        sqlx::query(
+            "INSERT INTO parent_orders
+             (id,symbol,venue,side,total_quantity,filled_quantity,algo_spec,routing,status,
+              failure_reason,dispatch_pending,pending_dispatch_id,pending_dispatch_quantity,
+              created_at,updated_at,intent_scope,intent_ordinal)
+             VALUES ($1,'BTCUSDT','Binance','Buy',1,0,
+                     '{\"kind\":\"Twap\",\"duration_secs\":1,\"slices\":1}'::jsonb,
+                     '{\"kind\":\"Fixed\"}'::jsonb,'Failed','fixture failure',
+                     TRUE,$3,0.5,now(),now(),$2,1)",
+        )
+        .bind(parent.0)
+        .bind(scope)
+        .bind(pending_dispatch_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO spot_parent_allocations
+             (id,symbol,side,total_quantity,allocated_quantity,budget,allocated_amount,
+              spend_asset,receipt_asset,commission_rate,commission_at,reference_price,
+              discount_budget,allocated_discount_amount,release_requested)
+             VALUES ($1,'BTCUSDT','Buy',1,0,1,0,'USDT','BTC',0.01,now(),100,0,0,TRUE)",
+        )
+        .bind(parent.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+    health.startup_ready();
+    let next = apexes_strategy::checkpoint::StateCursor {
+        ordinal: cursor().ordinal + 1,
+        observed_at: cursor().observed_at + chrono::TimeDelta::seconds(1),
+    };
+    let envelope = capture(&Probe::new(43), identity(), next).unwrap();
+    let refused = manager
+        .lock()
+        .await
+        .publish_coherent_strategy_checkpoint_with_parent_callbacks(
+            selection.receipt(),
+            next,
+            scope,
+            1,
+            &envelope,
+            &[ParentCallbackCheckpoint {
+                parent_id: parent,
+                intent_id: IntentId(1),
+                phase: ParentPhase::Failed,
+            }],
+        )
+        .await;
+    assert!(matches!(
+        refused,
+        Err(apexes_oms::CheckpointStoreError::Boundary)
+    ));
+    assert!(health.is_engaged());
+    assert_eq!(fixture.claim_count().await, 1);
+    drop(ems);
+    drop(sink);
+    drop(manager);
+    assert_old_head(&fixture, &selection).await;
+    fixture.cleanup().await;
+}
