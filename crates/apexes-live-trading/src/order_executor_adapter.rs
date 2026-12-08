@@ -140,6 +140,18 @@ impl OrderManagerExecutor {
     // Sample the clock only after acquiring the cache lock. A clock provider
     // also lets the adapter contract test exercise exact boundaries without
     // relying on real time advancing by a particular number of milliseconds.
+    fn depth_book_with_clocks(
+        &self,
+        event: &MarketEvent,
+        now: DateTime<Utc>,
+        clock: impl FnOnce() -> (DateTime<Utc>, std::time::Instant),
+    ) -> Option<DepthBookObservation> {
+        let mut cache = self.live_depth_books.try_lock().ok()?;
+        let (wall, mono) = clock();
+        cache.observe_with_clocks(event, now, wall, mono)
+    }
+
+    #[cfg(test)]
     fn depth_book_with_clock(
         &self,
         event: &MarketEvent,
@@ -630,7 +642,7 @@ impl OrderExecutor for OrderManagerExecutor {
         event: &MarketEvent,
         now: DateTime<Utc>,
     ) -> Option<DepthBookObservation> {
-        self.depth_book_with_clock(event, now, Utc::now)
+        self.depth_book_with_clocks(event, now, || (Utc::now(), std::time::Instant::now()))
     }
 
     async fn submit(
@@ -1951,6 +1963,88 @@ mod tests {
                 )
                 .is_none()
         );
+        // Exercise the same nonblocking dual-clock entry point used by the
+        // production trait, with an isolated executor and synthetic clocks.
+        let elapsed = OrderManagerExecutor::new(manager.clone());
+        let mono = std::time::Instant::now();
+        let delayed_decision = at + chrono::TimeDelta::milliseconds(100);
+        assert!(
+            elapsed
+                .depth_book_with_clocks(&snapshot, delayed_decision, || (delayed_decision, mono))
+                .is_some()
+        );
+        {
+            let _locked = elapsed.live_depth_books.lock().unwrap();
+            assert!(
+                elapsed
+                    .depth_book_with_clocks(&snapshot, delayed_decision, || {
+                        panic!("must not sample clock with contended cache")
+                    })
+                    .is_none()
+            );
+        }
+        let event = live_tick(delayed_decision);
+        let bound = mono + Duration::from_millis(900);
+        let book = elapsed
+            .depth_book_with_clocks(&event, delayed_decision, || (delayed_decision, bound))
+            .expect("inclusive age boundary");
+        assert_eq!(book.observed_at, at);
+        assert!(
+            elapsed
+                .depth_book_with_clocks(&event, delayed_decision, || {
+                    (delayed_decision, bound + Duration::from_nanos(1))
+                })
+                .is_none()
+        );
+        assert!(
+            elapsed
+                .depth_book_with_clocks(&snapshot, delayed_decision, || {
+                    (delayed_decision, bound + Duration::from_nanos(2))
+                })
+                .is_none()
+        );
+        let recovery = at + chrono::TimeDelta::milliseconds(1001);
+        let MarketEvent::Depth(mut fresh) = snapshot.clone() else {
+            unreachable!()
+        };
+        fresh.timestamp = recovery;
+        fresh.sequence = Some(20);
+        let fresh = MarketEvent::Depth(fresh);
+        assert!(
+            elapsed
+                .depth_book_with_clocks(&fresh, recovery, || {
+                    (recovery, bound + Duration::from_millis(1))
+                })
+                .is_some()
+        );
+        assert!(
+            elapsed
+                .depth_book_with_clocks(&live_tick(at), at, || {
+                    (at, bound + Duration::from_millis(2))
+                })
+                .is_none()
+        );
+        assert!(
+            elapsed
+                .depth_book_with_clocks(&fresh, recovery, || {
+                    (recovery, bound + Duration::from_millis(3))
+                })
+                .is_none()
+        );
+        let recovered_at = recovery + chrono::TimeDelta::milliseconds(1);
+        let MarketEvent::Depth(mut recovered) = fresh else {
+            unreachable!()
+        };
+        recovered.timestamp = recovered_at;
+        recovered.sequence = Some(21);
+        assert!(
+            elapsed
+                .depth_book_with_clocks(&MarketEvent::Depth(recovered), recovered_at, || {
+                    (recovered_at, bound + Duration::from_millis(4))
+                })
+                .is_some()
+        );
+
         // Production trait dispatch must sample actual wall time rather than
         // reuse the callback's deliberately delayed decision clock.
         let live = OrderManagerExecutor::new(manager);
