@@ -797,17 +797,17 @@ recovery/rollback drills are implemented and qualified.
 ### Following approved stable-policy changes (schema v3)
 
 Schema v1 remains the fixed-role service. Schema v2 with
-\`follow_policy=false\` retains fixed-role behavior; v2 with
-\`follow_policy=true\` now refuses before launching a workload. Migrate
+`follow_policy=false` retains fixed-role behavior; v2 with
+`follow_policy=true` now refuses before launching a workload. Migrate
 policy-following stable services to schema v3, which requires an explicit
 independent approval selection. Candidate-following mode remains refused.
 Provision the namespace and canonical registry SHA-256 from the separately
 trusted registry, not from a journal receipt or a newly supplied approval.
 For example (substitute the independently selected registry digest):
 
-\`\`\`json
+```json
 {"approval_selection":{"namespace":"shadow-eu","registry_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"artifact_root":"/var/lib/apexes/releases","database":"/var/lib/apexes-canary/policy.db","follow_policy":true,"genesis_release":"/etc/apexes-canary/genesis.json","lock_root":"/run/apexes-canary/locks","poll_interval_ms":500,"role":"stable","schema_version":3,"state_root":"/var/lib/apexes-canary/state","work_root":"/var/lib/apexes-canary/work","workload_id":"shadow-engine-a"}
-\`\`\`
+```
 
 The wrapper reads the policy journal in a read-only consistent snapshot.
 Every promotion and rollback in the retained chain, including a candidate
