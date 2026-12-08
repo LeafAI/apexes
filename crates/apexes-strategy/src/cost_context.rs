@@ -21,6 +21,7 @@ pub enum CostSource {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CostObservation {
+    live_instrument: Option<Instrument>,
     symbol: String,
     venue: Venue,
     asset_class: AssetClass,
@@ -75,6 +76,7 @@ impl CostObservation {
             maker_fee_bps,
             taker_fee_bps,
             funding_rate_bps: None,
+            live_instrument: None,
             source: CostSource::FrozenSimulated,
             observed_at: None,
             discounted_maker_fee_bps: None,
@@ -99,9 +101,9 @@ impl CostObservation {
             .base_currency
             .as_ref()
             .filter(|b| !b.is_empty() && *b != quote)?;
-        if instrument.venue != Venue::Binance
-            || instrument.asset_class != AssetClass::Spot
-            || instrument.multiplier != Decimal::ONE
+        if apexes_core::spot_wallet::wallet_pair(instrument).is_none()
+            || instrument.tick_size <= Decimal::ZERO
+            || instrument.lot_size <= Decimal::ZERO
             || schedule.symbol != instrument.symbol
             || !schedule.valid()
         {
@@ -128,6 +130,7 @@ impl CostObservation {
             maker_fee_bps,
             taker_fee_bps,
             funding_rate_bps: None,
+            live_instrument: Some(instrument.clone()),
             source: CostSource::LiveBinanceAccountCommission,
             observed_at: Some(schedule.observed_at),
             discounted_maker_fee_bps,
@@ -143,6 +146,8 @@ impl CostObservation {
         schedule: &FuturesFeeSchedule,
     ) -> Option<Self> {
         if !FuturesFeeSchedule::supports(instrument)
+            || instrument.tick_size <= Decimal::ZERO
+            || instrument.lot_size <= Decimal::ZERO
             || schedule.symbol != instrument.symbol
             || !schedule.valid()
         {
@@ -157,6 +162,7 @@ impl CostObservation {
             maker_fee_bps: schedule.maker_rate.checked_mul(Decimal::from(10_000))?,
             taker_fee_bps: schedule.taker_rate.checked_mul(Decimal::from(10_000))?,
             funding_rate_bps: None,
+            live_instrument: Some(instrument.clone()),
             source: CostSource::LiveBinanceUsdmCommission,
             observed_at: Some(schedule.observed_at),
             discounted_maker_fee_bps: None,
@@ -169,10 +175,14 @@ impl CostObservation {
         self.symbol == event.symbol()
             && self.venue == event.venue()
             && self.matches_instrument(instrument)
+            && !matches!(event, MarketEvent::Depth(update) if update.asset_class.is_some_and(|class| class != instrument.asset_class))
     }
 
     pub fn matches_instrument(&self, instrument: &Instrument) -> bool {
-        self.symbol == instrument.symbol
+        self.live_instrument
+            .as_ref()
+            .is_none_or(|selected| selected == instrument)
+            && self.symbol == instrument.symbol
             && self.venue == instrument.venue
             && instrument.quote_currency.as_deref() == Some(self.quote_currency.as_str())
             && instrument.asset_class == self.asset_class
@@ -579,5 +589,115 @@ mod tests {
                 CostObservation::from_live_futures_fee_schedule(&instrument, &invalid).is_none()
             );
         }
+    }
+    #[test]
+    fn detached_live_cost_matches_exact_selected_instrument_in_both_products() {
+        let (perp, futures) = usdm_fixture();
+        let spot = instrument();
+        let time = futures.observed_at;
+        let spot_cost =
+            CostObservation::from_live_spot_fee_schedule(&spot, &live_schedule(time)).unwrap();
+        let perp_cost = CostObservation::from_live_futures_fee_schedule(&perp, &futures).unwrap();
+        for (selected, cost) in [(&spot, spot_cost), (&perp, perp_cost)] {
+            assert!(cost.matches_instrument(selected));
+            for modified in [
+                Instrument {
+                    tick_size: dec!(0.02),
+                    ..selected.clone()
+                },
+                Instrument {
+                    lot_size: dec!(0.002),
+                    ..selected.clone()
+                },
+                Instrument {
+                    market_type: MarketType::UsEquity,
+                    ..selected.clone()
+                },
+                Instrument {
+                    base_currency: Some("ETH".into()),
+                    ..selected.clone()
+                },
+                Instrument {
+                    quote_currency: Some("USDC".into()),
+                    ..selected.clone()
+                },
+            ] {
+                assert!(!cost.matches_instrument(&modified));
+            }
+            let mut update = apexes_core::DepthUpdate {
+                symbol: selected.symbol.clone(),
+                venue: selected.venue,
+                asset_class: Some(if selected.asset_class == AssetClass::Spot {
+                    AssetClass::Perpetual
+                } else {
+                    AssetClass::Spot
+                }),
+                timestamp: time,
+                source: None,
+                source_range: None,
+                sequence: Some(1),
+                is_snapshot: true,
+                bids: Vec::new(),
+                asks: Vec::new(),
+            };
+            assert!(!cost.matches_at(&MarketEvent::Depth(update.clone()), selected, time));
+            update.asset_class = Some(selected.asset_class);
+            assert!(cost.matches_at(&MarketEvent::Depth(update), selected, time));
+        }
+    }
+
+    #[test]
+    fn live_constructor_refuses_invalid_contract_metadata_and_ambiguous_pair() {
+        let i = instrument();
+        let schedule = live_schedule(Utc::now());
+        for modified in [
+            Instrument {
+                tick_size: Decimal::ZERO,
+                ..i.clone()
+            },
+            Instrument {
+                lot_size: dec!(-1),
+                ..i.clone()
+            },
+            Instrument {
+                market_type: MarketType::UsEquity,
+                ..i.clone()
+            },
+            Instrument {
+                base_currency: Some("ETH".into()),
+                ..i.clone()
+            },
+        ] {
+            assert!(CostObservation::from_live_spot_fee_schedule(&modified, &schedule).is_none());
+        }
+        let (i, schedule) = usdm_fixture();
+        for modified in [
+            Instrument {
+                tick_size: Decimal::ZERO,
+                ..i.clone()
+            },
+            Instrument {
+                lot_size: dec!(-1),
+                ..i.clone()
+            },
+        ] {
+            assert!(
+                CostObservation::from_live_futures_fee_schedule(&modified, &schedule).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_session_cost_retains_existing_rule_update_semantics() {
+        let i = instrument();
+        let cost = CostObservation::from_frozen_rates(&i, dec!(1), dec!(2)).unwrap();
+        let changed = Instrument {
+            tick_size: dec!(0.02),
+            lot_size: dec!(0.002),
+            ..i.clone()
+        };
+        assert!(cost.matches_instrument(&changed));
+        assert_eq!(cost.source(), CostSource::FrozenSimulated);
+        assert!(cost.is_fresh_at(Utc::now()));
     }
 }
