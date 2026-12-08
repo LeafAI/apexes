@@ -50,7 +50,7 @@ EXTRANEOUS = {name: "synthetic-" + name for name in (
     "APEXES_TESTNET_API_KEY", "APEXES_GATEWAY_TOKEN", "OTHER_APP_TOKEN",
     "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "SSH_AUTH_SOCK", "CARGO_HOME",
     "RUSTFLAGS", "PYTHONSTARTUP", "PYTHONPATH", "LD_LIBRARY_PATH",
-    "DYLD_INSERT_LIBRARIES", "BASH_ENV", "RUST_LOG")}
+    "DYLD_INSERT_LIBRARIES", "BASH_ENV", "RUST_LOG", "__CF_USER_TEXT_ENCODING")}
 CONTEXT = {"HOME": "/synthetic/home", "PATH": "/synthetic/path",
            "LANG": "C", "TZ": "UTC", "TMPDIR": "/synthetic/temp"}
 TLS = {"SSL_CERT_FILE": "/synthetic/ca", "SSL_CERT_DIR": "/synthetic/certs"}
@@ -189,9 +189,21 @@ class ProcessTests(unittest.TestCase):
         self.incoming = {
             "HOME": str(self.root), "PATH": os.path.dirname(sys.executable) + os.pathsep + os.defpath,
             "LC_ALL": "C", "TZ": "UTC", **TLS, **PROXY, **CREDENTIALS,
-            **{k: v for k, v in EXTRANEOUS.items() if not k.startswith(("LD_", "DYLD_", "PYTHON", "BASH_"))},
+            **{k: v for k, v in EXTRANEOUS.items() if not k.startswith(("LD_", "DYLD_", "PYTHON", "BASH_", "__CF_"))},
             "RUST_BACKTRACE": "full",
         }
+
+        self.darwin_python_context = {}
+        if sys.platform == "darwin":
+            baseline = subprocess.run(
+                [sys.executable, "-I", "-B", "-c",
+                 "import os,json; print(json.dumps(os.environ.get('__CF_USER_TEXT_ENCODING')))"],
+                env={k: self.incoming[k] for k in ("HOME", "PATH", "LC_ALL", "TZ")},
+                cwd=self.root, capture_output=True, text=True, timeout=10, check=True)
+            value = json.loads(baseline.stdout)
+            if value is not None:
+                self.assertRegex(value, r"^0x[0-9a-fA-F]+:0x[0-9a-fA-F]+:0x[0-9a-fA-F]+$")
+                self.darwin_python_context["__CF_USER_TEXT_ENCODING"] = value
 
     def run_route(self, route, args, extra=None):
         self.record.unlink(missing_ok=True)
@@ -227,6 +239,13 @@ class ProcessTests(unittest.TestCase):
             expected.update(TLS)
         if native.KEY in allowed:
             expected.update(PROXY)
+        # CPython on Darwin adds a CoreFoundation encoding setting during
+        # interpreter initialization, even with a clean exec environment.
+        # Compare that single platform-generated value to a fresh independent
+        # interpreter baseline, never to an arbitrary inherited caller value.
+        if sys.platform == "darwin":
+            generated = self.darwin_python_context
+            expected.update(generated)
         self.assertEqual(record["env"], expected)
 
     def test_actual_installed_child_all_actions_and_roles(self):
