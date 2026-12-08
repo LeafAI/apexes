@@ -381,3 +381,74 @@ fn cli_reads_versioned_synthetic_fixture_and_outputs_same_report() {
     assert_eq!(actual["selected_factor"], "0.5");
     assert_eq!(actual["evidence"], "synthetic");
 }
+
+#[test]
+fn calibrated_factor_with_depth_policy_refuses_stale_depth_and_preserves_fifo() {
+    use apexes_backtest::{DepthSequence, SimulatedDepthPolicy};
+
+    let input = fixture();
+    let report = calibrate_queue(&input).unwrap();
+    assert_eq!(report.selected_factor, dec!(0.5));
+
+    let obs = &input.observations[0];
+    let policy = SimulatedDepthPolicy {
+        max_age_ms: 100,
+        sequence: DepthSequence::Contiguous,
+    };
+    let mut engine = MatchingEngine::new(
+        CostModel {
+            fee_schedule: Box::new(FlatFeeSchedule {
+                maker_bps: Decimal::ZERO,
+                taker_bps: Decimal::ZERO,
+            }),
+            funding_rate_bps: None,
+        },
+        report.selected_factor,
+    )
+    .with_depth_policy(Some(policy));
+    engine.on_depth_update(&obs.snapshot);
+
+    let intent = OrderIntent {
+        reduce_only: false,
+        symbol: obs.snapshot.symbol.clone(),
+        venue: obs.snapshot.venue,
+        asset_class: AssetClass::Spot,
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        quantity: dec!(2),
+        price: Some(obs.limit_price),
+        stop_price: None,
+        execution_algo: None,
+        routing: OrderRouting::Fixed,
+        leverage: None,
+        margin_mode: None,
+    };
+    let first = engine.submit_limit_order(&intent, obs.accepted_at).unwrap();
+    let second = engine
+        .submit_limit_order(&intent, obs.accepted_at + TimeDelta::milliseconds(10))
+        .unwrap();
+
+    // Queue ahead for `first` = 8 * 0.5 = 4; trade of 5 within max_age_ms fills 1 of `first` and 0 of `second`.
+    let mut fresh_trade = obs.trades[0].clone();
+    fresh_trade.quantity = dec!(5);
+    fresh_trade.timestamp = obs.accepted_at + TimeDelta::milliseconds(20);
+    let fills: Vec<_> = engine
+        .on_trade_event(&fresh_trade, fresh_trade.timestamp)
+        .into_iter()
+        .collect();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].0, first.id);
+    assert_eq!(fills[0].1[0].quantity, dec!(1));
+    assert_ne!(first.id, second.id);
+
+    // Once depth ages past max_age_ms (100ms), new limit submission is refused.
+    let stale_at = obs.snapshot.timestamp + TimeDelta::milliseconds(200);
+    assert!(engine.submit_limit_order(&intent, stale_at).is_err());
+
+    // A trade arriving while depth is stale cannot fill either resting order.
+    let mut stale_trade = obs.trades[0].clone();
+    stale_trade.quantity = dec!(10);
+    stale_trade.trade_id = Some("stale-trade".into());
+    stale_trade.timestamp = stale_at;
+    assert!(engine.on_trade_event(&stale_trade, stale_at).is_empty());
+}
