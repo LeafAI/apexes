@@ -26,6 +26,13 @@ authorization to execute an action:
 Migration uses APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL; runtime uses
 APEXES_FUTURES_DEMO_DATABASE_URL. Venue actions use only
 APEXES_FUTURES_DEMO_API_KEY and APEXES_FUTURES_DEMO_API_SECRET.
+An additional APEXES_FUTURES_DEMO_RELAY_TOKEN is permitted only for
+execute with an explicit loopback-relay market source and valid relay
+port. The same scoped selection applies to the source product route.
+Direct execution, offline preparation and runtime preflight do not
+receive the token, even if they select relay in the offline contract.
+Missing, malformed or repeated selection options cannot expand the
+relay credential permission; native CLI admission remains mandatory.
 The launcher does not infer missing values, substitute other role
 credentials, use generic DATABASE_URL or Spot credentials, or contact
 an exchange itself. The native CLI still checks the explicit
@@ -99,5 +106,8 @@ operator with both dedicated URLs in the caller, confirms actual
 independently selected role identities through each route, refuses
 missing role URLs without generic fallback, refuses ambient defaults,
 and verifies unchanged owner state and ACLs. Offline plan bytes must
-remain identical even under ambient database settings. No actual
+remain identical even under ambient database settings. The actual compiled CLI also verifies missing/invalid relay-token refusal
+and valid-token progression to the missing-runtime-URL guard through
+each native entrypoint and after macOS artifact reinstall. This does
+not connect to the relay, database or venue. No actual
 venue access or authenticated demo qualification is claimed.

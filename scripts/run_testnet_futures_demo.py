@@ -83,10 +83,7 @@ def parse(arguments):
 
 
 def child_environment(arguments, environ):
-    action = arguments[0]
-    allowed = ACTION_ENV[action]
-    if action == "inspect-db":
-        allowed = frozenset({MIGRATION if arguments[1] == "migration" else RUNTIME})
+    allowed = _POLICY["action_permissions"](arguments)
     return {
         name: value
         for name, value in environ.items()

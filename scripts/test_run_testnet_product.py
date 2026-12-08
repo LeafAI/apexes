@@ -23,6 +23,7 @@ PIN = "a" * 64
 FIXTURE = {
     select.KEY: "fixture-demo-api-key",
     select.SECRET: "fixture-demo-api-secret",
+    native.RELAY_TOKEN: "fixture-demo-relay-token",
     select.RUNTIME: "fixture-runtime-url",
     select.MIGRATION: "fixture-migration-url",
     "APEXES_FUTURES_DEMO_UNKNOWN": "fixture-unknown-demo",
@@ -263,6 +264,21 @@ class ProductLauncherTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(record["argv"][7:], ["inspect-db", role])
             self.assert_environment(record, allowed)
+
+    def test_source_explicit_relay_execution_only_inherits_relay_token(self):
+        flags = self.confirm + ["--duration-seconds", "10", "--drain-seconds", "5",
+                                "--max-orders", "1", "--max-market-events", "10",
+                                "--market-source", "loopback-relay", "--relay-port", "1234",
+                                "--drain-policy", "observe-only"]
+        for action, allowed in (
+            ("execute", {select.RUNTIME, select.KEY, select.SECRET, native.RELAY_TOKEN}),
+            ("prepare-execute", set()), ("check-runtime", {select.RUNTIME}),
+        ):
+            with self.subTest(action=action):
+                result, record = self.run_launcher(*PREFIX, action, self.config.name, *flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(record["argv"][7:], [action, str(self.config), *flags])
+                self.assert_environment(record, allowed)
 
     def test_source_reconciliation_requires_all_distinct_confirmations(self):
         extra = ["--confirm-epoch", "1", "--confirm-session-id", "session",

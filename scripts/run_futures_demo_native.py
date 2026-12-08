@@ -37,6 +37,7 @@ KEY = "APEXES_FUTURES_DEMO_API_KEY"
 SECRET = "APEXES_FUTURES_DEMO_API_SECRET"
 RUNTIME = "APEXES_FUTURES_DEMO_DATABASE_URL"
 MIGRATION = "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL"
+RELAY_TOKEN = "APEXES_FUTURES_DEMO_RELAY_TOKEN"
 
 # These are environment *permissions*, not action admission. The existing
 # source wrapper and native CLI still validate all confirmations, config,
@@ -103,6 +104,30 @@ def require(condition, message):
         raise Refusal(message)
 
 
+def explicit_loopback_relay(arguments):
+    # Scope the token to the existing explicit execute contract. This is
+    # not action admission: the native CLI still parses and validates the
+    # entire contract. Ambiguous or incomplete selections get no token.
+    if len(arguments) < 2 or arguments[0] != "execute" or not arguments[1] or arguments[1].startswith("-"):
+        return False
+    options = {}
+    rest = iter(arguments[2:])
+    for argument in rest:
+        if not argument.startswith("--") or argument == "--":
+            return False
+        name, separator, value = argument.partition("=")
+        if not separator:
+            value = next(rest, "")
+        if not value or value.startswith("--") or name in options:
+            return False
+        options[name] = value
+    port = options.get("--relay-port", "")
+    significant = port.lstrip("0")
+    return (options.get("--market-source") == "loopback-relay"
+            and port.isascii() and port.isdecimal() and 0 < len(significant) <= 5
+            and 1 <= int(significant) <= 65535)
+
+
 def action_permissions(arguments):
     require(arguments and arguments[0] in ACTION_ENV, "explicit supported action required")
     action = arguments[0]
@@ -110,7 +135,10 @@ def action_permissions(arguments):
         require(len(arguments) == 2 and arguments[1] in {"migration", "runtime"},
                 "explicit dedicated database role required")
         return frozenset({MIGRATION if arguments[1] == "migration" else RUNTIME})
-    return ACTION_ENV[action]
+    allowed = ACTION_ENV[action]
+    if explicit_loopback_relay(arguments):
+        allowed |= {RELAY_TOKEN}
+    return allowed
 
 
 def native_environment(arguments, environ):

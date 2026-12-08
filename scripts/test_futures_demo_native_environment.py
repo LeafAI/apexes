@@ -32,9 +32,17 @@ CASES = [
       for action in VENUE_MIGRATION],
     (("inspect-db", "migration"), {native.MIGRATION}),
     (("inspect-db", "runtime"), {native.RUNTIME}),
+    (("execute", "selected.json", "--market-source", "loopback-relay", "--relay-port", "1234"),
+     {native.RUNTIME, native.KEY, native.SECRET, native.RELAY_TOKEN}),
+    (("execute", "selected.json", "--relay-port=65535", "--market-source=loopback-relay"),
+     {native.RUNTIME, native.KEY, native.SECRET, native.RELAY_TOKEN}),
+    (("execute", "selected.json", "--market-source", "direct"),
+     {native.RUNTIME, native.KEY, native.SECRET}),
+    (("prepare-execute", "selected.json", "--market-source", "loopback-relay", "--relay-port", "1234"), set()),
+    (("check-runtime", "selected.json", "--market-source", "loopback-relay", "--relay-port", "1234"), {native.RUNTIME}),
 ]
 CREDENTIALS = {name: "synthetic-" + name for name in
-               (native.KEY, native.SECRET, native.RUNTIME, native.MIGRATION)}
+               (native.KEY, native.SECRET, native.RUNTIME, native.MIGRATION, native.RELAY_TOKEN)}
 EXTRANEOUS = {name: "synthetic-" + name for name in (
     "DATABASE_URL", "API_KEY", "API_SECRET", "KEY_PAIR", "BINANCE_API_KEY",
     "BINANCE_API_SECRET", "APEXES_BINANCE_CONFIG", "APEXES_NETWORK",
@@ -104,6 +112,44 @@ class PolicyTests(unittest.TestCase):
         for args, _ in CASES:
             env = native.native_environment(args, {**EXTRANEOUS, "HOME": "/home"})
             self.assertEqual(env, {"HOME": "/home", "RUST_BACKTRACE": "0"})
+
+    def test_ambiguous_or_nonrelay_selections_never_forward_relay_token(self):
+        for flags in (
+            (), ("--market-source", "direct"), ("--market-source", "loopback-relay"),
+            ("--relay-port", "1234"), ("--market-source", "direct", "--relay-port", "1234"),
+            ("--market-source", "loopback-relay", "--relay-port", "0"),
+            ("--market-source", "loopback-relay", "--relay-port", "65536"),
+            ("--market-source", "loopback-relay", "--relay-port", "１２３４"),
+            ("--market-source", "loopback-relay", "--relay-port", "-1"),
+            ("--market-source", "loopback-relay", "--relay-port", "999999999999"),
+            ("--market-source", "direct", "--market-source=loopback-relay", "--relay-port", "1234"),
+            ("--market-source", "loopback-relay", "--relay-port=1234", "--relay-port", "1234"),
+            ("--market-source", "loopback-relay", "--relay-port=1234", "--"),
+            ("--confirm-product", "--market-source", "loopback-relay", "--relay-port", "1234"),
+            ("--market-source", "loopback-relay", "--relay-port", "--confirm-product"),
+            ("--other=--market-source", "loopback-relay", "--relay-port", "1234"),
+            ("--market-source", "loopback-relay", "--relay-port", "1234", "extra"),
+        ):
+            args = ("execute", "selected.json", *flags)
+            with self.subTest(args=args):
+                self.assertNotIn(native.RELAY_TOKEN, native.native_environment(args, CREDENTIALS))
+                self.assertNotIn(native.RELAY_TOKEN, selector.child_environment(args, CREDENTIALS))
+
+    def test_explicit_relay_selection_is_order_independent_and_source_scoped(self):
+        for flags in (
+            ("--market-source", "loopback-relay", "--relay-port", "1"),
+            ("--relay-port=65535", "--market-source=loopback-relay"),
+            ("--confirm-product", "binance-usdm-demo", "--relay-port", "0001234",
+             "--market-source", "loopback-relay", "--max-orders=1"),
+        ):
+            for action in ("execute", "prepare-execute", "check-runtime", "observe"):
+                args = (action, "selected.json", *flags)
+                with self.subTest(args=args):
+                    for filter_env in (native.native_environment, selector.child_environment):
+                        selected = filter_env(args, CREDENTIALS)
+                        self.assertEqual(native.RELAY_TOKEN in selected, action == "execute")
+                        if action == "execute":
+                            self.assertEqual(selected[native.RELAY_TOKEN], CREDENTIALS[native.RELAY_TOKEN])
 
     def test_source_selector_retains_legacy_build_context(self):
         env = {**CREDENTIALS, "CARGO_HOME": "/selected/cargo", "RUSTFLAGS": "-C opt-level=2"}
