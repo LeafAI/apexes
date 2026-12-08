@@ -281,3 +281,10 @@ full inclusive plot-range samples, not chart reductions. It also counts
 all fills at the inclusive UTC boundaries and links exact indices to the
 sample inspector. Separate primary/comparison caches retain only one
 selected range per receipt.
+
+The operator workspace uses a [bounded report-only verification worker](superpowers/specs/2026-12-08-apexes-report-request-fence.md).
+Changing the selection or discarding a pending report invalidates its
+display request; a previous completion cannot reappear as the new result.
+A failed reload does not leave earlier evidence visible. Discarding a
+pending load does not interrupt filesystem verification; the single
+worker slot remains occupied until the completion is consumed.

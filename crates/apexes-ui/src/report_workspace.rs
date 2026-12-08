@@ -4,14 +4,14 @@
 //! never blocks session controls or the UI event loop.
 
 use crate::backtest_report::ReportApp;
-use crate::shell::{Worker, WorkerJob};
+use crate::report_worker::{ReportCompletion, ReportRequest, ReportSelection, ReportWorker};
 
 #[derive(Default)]
 pub struct ReportWorkspace {
     store_path: String,
     primary_id: String,
     comparison_id: String,
-    loading: bool,
+    pending: Option<ReportRequest>,
     notice: Option<String>,
     report: Option<ReportApp>,
 }
@@ -23,13 +23,27 @@ impl ReportWorkspace {
         primary_id: impl Into<String>,
         comparison_id: impl Into<String>,
     ) {
+        let previous = self.selection();
         self.store_path = store_path.into();
         self.primary_id = primary_id.into();
         self.comparison_id = comparison_id.into();
+        if self.selection() != previous {
+            self.invalidate("Selection changed; load the exact retained result.");
+        }
+    }
+
+    fn selection(&self) -> Result<ReportSelection, &'static str> {
+        ReportSelection::new(&self.store_path, &self.primary_id, &self.comparison_id)
+    }
+
+    fn invalidate(&mut self, notice: &str) {
+        self.pending = None;
+        self.report = None;
+        self.notice = Some(notice.into());
     }
 
     pub fn is_loading(&self) -> bool {
-        self.loading
+        self.pending.is_some()
     }
 
     pub fn has_report(&self) -> bool {
@@ -40,52 +54,74 @@ impl ReportWorkspace {
         self.notice.as_deref()
     }
 
-    pub fn loaded(&mut self, report: ReportApp) {
-        self.loading = false;
-        self.report = Some(report);
-        self.notice = Some("Loaded exact retained result evidence (read-only).".into());
+    pub fn complete(&mut self, completion: ReportCompletion) {
+        if self.pending.as_ref() != Some(&completion.request)
+            || self.selection().as_ref() != Ok(&completion.request.selection)
+        {
+            return;
+        }
+        self.pending = None;
+        match completion.result {
+            Ok(report)
+                if report.result_ids()
+                    == (
+                        completion.request.selection.primary(),
+                        completion.request.selection.comparison(),
+                    ) =>
+            {
+                self.report = Some(report);
+                self.notice = Some("Loaded exact retained result evidence (read-only).".into());
+            }
+            Ok(_) => self.invalidate("Verified report identities differ from the selection."),
+            Err(message) => self.invalidate(&message),
+        }
     }
 
-    pub fn failed(&mut self, message: String) {
-        self.loading = false;
-        self.notice = Some(message);
-    }
-
-    pub fn show(&mut self, ui: &mut egui::Ui, worker: &Worker) {
+    pub fn show(&mut self, ui: &mut egui::Ui, worker: &ReportWorker) {
         ui.heading("Interactive backtest reports");
         ui.label("Read-only research evidence. Loading a report never runs a strategy or connects to an exchange.");
         ui.group(|ui| {
             ui.strong("Select immutable result evidence");
+            let previous = self.selection();
             ui.label("Existing research store directory");
-            ui.add_enabled(
-                !self.loading,
+            ui.add(
                 egui::TextEdit::singleline(&mut self.store_path)
                     .desired_width(f32::INFINITY)
                     .hint_text("/path/to/research-artifacts"),
             );
             ui.label("Primary result ID (exact immutable receipt)");
-            ui.add_enabled(
-                !self.loading,
+            ui.add(
                 egui::TextEdit::singleline(&mut self.primary_id)
                     .desired_width(f32::INFINITY)
                     .hint_text("64-character result artifact ID"),
             );
             ui.label("Optional comparison result ID");
-            ui.add_enabled(
-                !self.loading,
+            ui.add(
                 egui::TextEdit::singleline(&mut self.comparison_id)
                     .desired_width(f32::INFINITY)
                     .hint_text("leave blank for a single report"),
             );
-            let load = ui.add_enabled(!self.loading, egui::Button::new("Load retained report"));
+            if self.selection() != previous {
+                self.invalidate("Selection changed; load the exact retained result.");
+            }
+            let load = ui.add_enabled(!worker.busy(), egui::Button::new("Load retained report"));
             if load.clicked() {
                 self.submit_load(worker);
             }
         });
-        if self.loading {
+        if worker.busy() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Verifying selected receipt and loading report…");
+                if self.is_loading() {
+                    ui.label("Verifying selected receipt and loading report…");
+                    if ui.button("Discard pending report").clicked() {
+                        self.invalidate(
+                            "Pending report discarded; verification may still be finishing.",
+                        );
+                    }
+                } else {
+                    ui.label("Previous verification finishing; its result will be discarded.");
+                }
             });
         }
         if let Some(notice) = &self.notice {
@@ -93,8 +129,7 @@ impl ReportWorkspace {
         }
         if self.report.is_some() {
             if ui.button("Clear loaded report").clicked() {
-                self.report = None;
-                self.notice = Some("Report cleared.".into());
+                self.invalidate("Report cleared.");
             }
             ui.separator();
             if let Some(report) = &mut self.report {
@@ -103,30 +138,22 @@ impl ReportWorkspace {
         }
     }
 
-    fn submit_load(&mut self, worker: &Worker) {
-        let store_path = self.store_path.trim();
-        let primary_id = self.primary_id.trim();
-        let comparison_id = self.comparison_id.trim();
-        if store_path.is_empty() || primary_id.is_empty() {
-            self.notice =
-                Some("Choose an existing research store and an exact primary result ID.".into());
+    fn submit_load(&mut self, worker: &ReportWorker) {
+        if worker.busy() {
             return;
         }
-        if !comparison_id.is_empty() && comparison_id == primary_id {
-            self.notice = Some("Primary and comparison result IDs must be distinct.".into());
-            return;
-        }
-        let job = WorkerJob::LoadBacktestReport {
-            store_path: store_path.to_owned(),
-            result_id: primary_id.to_owned(),
-            comparison_id: (!comparison_id.is_empty()).then(|| comparison_id.to_owned()),
+        self.invalidate("Verifying immutable result evidence…");
+        let selection = match self.selection() {
+            Ok(selection) => selection,
+            Err(message) => {
+                self.notice = Some(message.into());
+                return;
+            }
         };
-        if worker.submit(job) {
-            self.loading = true;
-            self.notice = Some("Verifying immutable result evidence…".into());
-        } else {
-            self.loading = false;
-            self.notice = Some("The report worker has stopped; restart the application.".into());
+        let request = ReportRequest::new(selection);
+        match worker.submit(request.clone()) {
+            Ok(()) => self.pending = Some(request),
+            Err(message) => self.notice = Some(message.into()),
         }
     }
 }
@@ -135,7 +162,6 @@ impl ReportWorkspace {
 mod tests {
     use super::*;
     use crate::backtest_report::ReportModel;
-    use crate::shell::{Worker, WorkerResult};
     use apexes_backtest::{
         BacktestConfig, CostModel, FlatFeeSchedule, InMemoryMarketDataSource, OrderIntent,
         ReplaySpeed, Strategy, StrategyContext, run_backtest,
@@ -224,9 +250,7 @@ mod tests {
     fn selection_requires_existing_store_and_distinct_exact_ids() {
         let mut workspace = ReportWorkspace::default();
         workspace.set_selection("  ", "primary", "");
-        let worker = Worker::spawn(apexes_supervisor::Supervisor::new(
-            std::env::temp_dir().join(format!("apexes-report-worker-{}", Uuid::new_v4())),
-        ));
+        let worker = ReportWorker::spawn();
         workspace.submit_load(&worker);
         assert!(!workspace.is_loading());
         assert!(
@@ -246,66 +270,63 @@ mod tests {
         let fixture = Fixture::new();
         let primary = fixture.result("primary", "dataset");
         let comparison = fixture.result("comparison", "dataset");
-        let supervisor = apexes_supervisor::Supervisor::new(
-            std::env::temp_dir().join(format!("apexes-report-worker-{}", Uuid::new_v4())),
-        );
-        let worker = Worker::spawn(supervisor);
-        assert!(worker.submit(WorkerJob::LoadBacktestReport {
-            store_path: fixture.root.display().to_string(),
-            result_id: primary.clone(),
-            comparison_id: Some(comparison),
-        }));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let result = loop {
-            if let Some(result) = worker.try_results().into_iter().next() {
-                break result;
-            }
-            assert!(Instant::now() < deadline, "report worker timed out");
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert!(matches!(result, WorkerResult::BacktestReportLoaded { .. }));
+        let worker = ReportWorker::spawn();
+        let mut workspace = ReportWorkspace::default();
+        workspace.set_selection(fixture.root.display().to_string(), &primary, comparison);
+        workspace.submit_load(&worker);
+        workspace.complete(wait(&worker));
+        assert!(workspace.has_report());
 
         let incompatible = fixture.result("other", "different-dataset");
-        assert!(worker.submit(WorkerJob::LoadBacktestReport {
-            store_path: fixture.root.display().to_string(),
-            result_id: primary.clone(),
-            comparison_id: Some(incompatible),
-        }));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let result = loop {
-            if let Some(result) = worker.try_results().into_iter().next() {
-                break result;
-            }
-            assert!(Instant::now() < deadline, "report worker timed out");
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        workspace.set_selection(fixture.root.display().to_string(), &primary, incompatible);
+        assert!(!workspace.has_report());
+        workspace.submit_load(&worker);
+        workspace.complete(wait(&worker));
+        assert!(!workspace.has_report());
         assert!(
-            matches!(result, WorkerResult::BacktestReportFailed(message) if message.contains("cannot be displayed together"))
+            workspace
+                .notice()
+                .unwrap()
+                .contains("cannot be displayed together")
         );
 
         let missing_store = fixture.root.join("missing-store");
-        assert!(worker.submit(WorkerJob::LoadBacktestReport {
-            store_path: missing_store.display().to_string(),
-            result_id: primary,
-            comparison_id: None,
-        }));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let result = loop {
-            if let Some(result) = worker.try_results().into_iter().next() {
-                break result;
-            }
-            assert!(Instant::now() < deadline, "report worker timed out");
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert!(matches!(result, WorkerResult::BacktestReportFailed(_)));
+        workspace.set_selection(missing_store.display().to_string(), primary, "");
+        workspace.submit_load(&worker);
+        workspace.complete(wait(&worker));
+        assert!(!workspace.has_report());
         assert!(
             !missing_store.exists(),
             "opening a report must not create a store"
         );
     }
+
+    fn wait(worker: &ReportWorker) -> ReportCompletion {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(result) = worker.poll() {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "report worker timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn loaded_workspace(fixture: &Fixture, id: &str, report: ReportApp) -> ReportWorkspace {
+        let mut workspace = ReportWorkspace::default();
+        workspace.set_selection(fixture.root.display().to_string(), id, "");
+        let request = ReportRequest::new(workspace.selection().unwrap());
+        workspace.pending = Some(request.clone());
+        workspace.complete(ReportCompletion {
+            request,
+            result: Ok(report),
+        });
+        assert!(workspace.has_report());
+        workspace
+    }
     struct ReportHarnessApp {
         workspace: ReportWorkspace,
-        worker: Worker,
+        worker: ReportWorker,
     }
 
     impl eframe::App for ReportHarnessApp {
@@ -319,11 +340,8 @@ mod tests {
         let fixture = Fixture::new();
         let id = fixture.result("embedded", "dataset");
         let model = ReportModel::load(&fixture.store, &id).unwrap();
-        let mut workspace = ReportWorkspace::default();
-        workspace.loaded(ReportApp::new(model, None).unwrap());
-        let worker = Worker::spawn(apexes_supervisor::Supervisor::new(
-            std::env::temp_dir().join(format!("apexes-report-worker-{}", Uuid::new_v4())),
-        ));
+        let workspace = loaded_workspace(&fixture, &id, ReportApp::new(model, None).unwrap());
+        let worker = ReportWorker::spawn();
         let mut harness =
             Harness::builder().build_eframe(move |_cc| ReportHarnessApp { workspace, worker });
         harness.step();
@@ -460,11 +478,9 @@ mod tests {
         assert_eq!(model.trades().len(), 1);
         assert!(!model.equity().is_empty());
 
-        let mut workspace = ReportWorkspace::default();
-        workspace.loaded(ReportApp::new(model, None).unwrap());
-        let worker = Worker::spawn(apexes_supervisor::Supervisor::new(
-            std::env::temp_dir().join(format!("apexes-report-worker-{}", Uuid::new_v4())),
-        ));
+        let workspace =
+            loaded_workspace(&fixture, &result_id, ReportApp::new(model, None).unwrap());
+        let worker = ReportWorker::spawn();
         let mut harness =
             Harness::builder().build_eframe(move |_cc| ReportHarnessApp { workspace, worker });
         harness.step();
@@ -480,5 +496,8 @@ mod tests {
                 .next()
                 .is_some()
         );
+    }
+    mod request_tests {
+        include!("report_workspace/request_tests.rs");
     }
 }
