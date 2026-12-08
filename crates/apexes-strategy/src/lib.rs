@@ -58,7 +58,9 @@ pub mod live_depth_cost;
 pub use live_depth_cost::{LiveDepthCostContext, LiveDepthCostEstimate};
 
 pub mod crossing_context;
+pub mod modeled_depth_cost;
 pub use crossing_context::{ModeledCrossingContext, ModeledCrossingEstimate};
+pub use modeled_depth_cost::{ModeledDepthCostContext, ModeledDepthCostEstimate};
 
 pub mod demo_account_context;
 pub use demo_account_context::{DemoAccountAmounts, DemoAccountObservation, DemoAccountSource};

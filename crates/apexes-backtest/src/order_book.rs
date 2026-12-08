@@ -24,6 +24,10 @@ pub struct ReplayOrderBook {
     consumed_asks: HashMap<Decimal, Decimal>,
     strict_watermark: Option<DateTime<Utc>>,
     strict_ready: bool,
+    // Context-only guard: explicit non-Spot depth must not be projected as
+    // a Spot estimate on a later tick. Legacy unscoped simulation remains
+    // a model, not independent evidence of historical product identity.
+    modeled_spot_compatible: bool,
     bid_queue_revision: u64,
     ask_queue_revision: u64,
 }
@@ -148,6 +152,14 @@ impl ReplayOrderBook {
             return true;
         }
         self.apply(update);
+        let compatible = update
+            .asset_class
+            .is_none_or(|product| product == apexes_core::AssetClass::Spot);
+        if update.is_snapshot {
+            self.modeled_spot_compatible = compatible;
+        } else {
+            self.modeled_spot_compatible &= compatible;
+        }
         self.strict_watermark = Some(update.timestamp);
         self.strict_ready = true;
         // Inspect raw depth, not the consumption overlay.
@@ -201,6 +213,7 @@ impl ReplayOrderBook {
         self.consumed_bids.clear();
         self.consumed_asks.clear();
         self.strict_ready = false;
+        self.modeled_spot_compatible = false;
         self.strict_watermark = Some(at);
     }
 
@@ -252,6 +265,27 @@ impl ReplayOrderBook {
                 .filter_map(|l| available(l, &self.consumed_asks))
                 .min_by_key(|l| l.price),
         })
+    }
+
+    /// Bound materialization without allocating the entire replay book.
+    /// Refuse rather than truncate if either remaining side exceeds capacity.
+    pub(crate) fn bounded_remaining_levels(&self) -> Option<(Vec<PriceLevel>, Vec<PriceLevel>)> {
+        if !self.strict_ready || !self.modeled_spot_compatible {
+            return None;
+        }
+        let limit = apexes_strategy::modeled_depth_cost::MAX_MODELED_DEPTH_LEVELS;
+        let collect = |levels: &[Level], consumed: &HashMap<Decimal, Decimal>| {
+            let selected: Vec<_> = levels
+                .iter()
+                .filter_map(|level| available(level, consumed))
+                .take(limit + 1)
+                .collect();
+            (selected.len() <= limit).then_some(selected)
+        };
+        Some((
+            collect(self.inner.bids().levels(), &self.consumed_bids)?,
+            collect(self.inner.asks().levels(), &self.consumed_asks)?,
+        ))
     }
 
     /// Current bids, sorted best (highest price) first.

@@ -48,6 +48,7 @@ pub struct InstrumentContext<'a> {
     rules_source: Option<RuleContextSource>,
     historical_rules: Option<&'a HistoricalRuleContext>,
     margin_input_coverage: Option<crate::MarginInputCoverage>,
+    modeled_depth_cost: Option<&'a crate::ModeledDepthCostContext>,
     observed_funding: Option<&'a crate::ObservedFundingContext>,
     live_next_funding: Option<Option<&'a crate::NextFundingContext>>,
     spot_wallet: Option<apexes_core::SpotWalletObservation>,
@@ -76,6 +77,7 @@ impl<'a> InstrumentContext<'a> {
             instruments,
             historical_rules: None,
             margin_input_coverage: None,
+            modeled_depth_cost: None,
             observed_funding: None,
             live_next_funding: None,
             spot_wallet: None,
@@ -162,6 +164,22 @@ impl<'a> InstrumentContext<'a> {
 
     pub fn margin_input_coverage(self) -> Option<crate::MarginInputCoverage> {
         self.margin_input_coverage
+    }
+
+    /// Attach a bounded strict-simulator estimate. Native consumers also
+    /// check the callback's top-of-book and frozen fee observations.
+    pub fn with_modeled_depth_cost(
+        mut self,
+        observation: Option<&'a crate::ModeledDepthCostContext>,
+        event: &MarketEvent,
+        now: DateTime<Utc>,
+    ) -> Self {
+        self.modeled_depth_cost = observation.filter(|o| o.matches_at(self.instrument, event, now));
+        self
+    }
+
+    pub fn modeled_depth_cost(self) -> Option<&'a crate::ModeledDepthCostContext> {
+        self.modeled_depth_cost
     }
 
     /// Attach only a final historical rate for this exact callback boundary.
@@ -316,6 +334,7 @@ mod tests {
             rules_source: Some(RuleContextSource::SimulatedBoundedSpotIoc),
             historical_rules: None,
             margin_input_coverage: None,
+            modeled_depth_cost: None,
             observed_funding: None,
             live_next_funding: None,
             spot_wallet: None,

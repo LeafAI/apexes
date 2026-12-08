@@ -192,6 +192,16 @@ pub trait OrderExecutor: Send + Sync {
         None
     }
 
+    /// Strict simulator-only multi-level remaining depth plus frozen fees.
+    fn modeled_depth_cost_observation(
+        &self,
+        _event: &MarketEvent,
+        _instrument: &apexes_core::Instrument,
+        _now: DateTime<Utc>,
+    ) -> Option<crate::ModeledDepthCostContext> {
+        None
+    }
+
     /// Read-only synchronized live L2 depth. Simulated executors and live
     /// sources without validated depth continuity return unavailable.
     fn depth_book_observation(
