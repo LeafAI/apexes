@@ -3,8 +3,10 @@
 //! callers cannot supply paths, database addresses, runtime identity or actors.
 use std::{
     collections::BTreeSet,
+    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use crate::{LaunchConfig, SessionMode, StrategyRef};
@@ -18,7 +20,7 @@ use apexes_strategy_registry::{
 };
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -28,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const MAX_REQUEST_BYTES: usize = 4096;
+const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -233,16 +236,21 @@ async fn authenticate(
 }
 
 fn app(access: PromotionAccess, backend: Arc<dyn Backend>) -> Router {
+    app_with_admission(access, backend, Arc::new(tokio::sync::Semaphore::new(1)))
+}
+
+fn app_with_admission(
+    access: PromotionAccess,
+    backend: Arc<dyn Backend>,
+    admission: Arc<tokio::sync::Semaphore>,
+) -> Router {
     Router::new()
         .route("/promotion/selection", get(selection))
         .route("/promotion/approve", post(approve))
         .route("/promotion/activate", post(activate))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .route_layer(middleware::from_fn_with_state(access, authenticate))
-        .with_state(App {
-            backend,
-            admission: Arc::new(tokio::sync::Semaphore::new(1)),
-        })
+        .with_state(App { backend, admission })
 }
 
 fn failure(status: StatusCode) -> Response {
@@ -255,11 +263,52 @@ fn ok<T: Serialize>(value: T) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }
 
+impl App {
+    /// Admission is before body extraction and never queues. A slow
+    /// authenticated upload occupies at most one bounded body reader.
+    fn admit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, StatusCode> {
+        self.admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    }
+}
+
+async fn read_body<T: serde::de::DeserializeOwned>(
+    request: Request,
+    app: &App,
+) -> Result<T, StatusCode> {
+    match tokio::time::timeout(REQUEST_BODY_TIMEOUT, Json::<T>::from_request(request, app)).await {
+        Ok(Ok(Json(value))) => Ok(value),
+        // Preserve the extractor's status, not its potentially sensitive
+        // representation of the submitted data.
+        Ok(Err(error)) => Err(error.status()),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+    }
+}
+
+/// After complete authentication, admission and parsing, the operation
+/// owns its permit until it actually terminates. Cancellation of the
+/// HTTP waiter must not release a still-running blocking verification
+/// or ambiguous journal mutation. Journal IDs retain existing semantics.
+async fn run_admitted<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    operation: impl Future<Output = Result<T, IngressError>> + Send + 'static,
+) -> Result<T, IngressError> {
+    tokio::spawn(async move {
+        let _permit = permit;
+        operation.await
+    })
+    .await
+    .map_err(|_| IngressError::Unavailable)?
+}
+
 async fn selection(State(app): State<App>) -> Response {
-    let Ok(_permit) = app.admission.try_acquire() else {
-        return failure(StatusCode::SERVICE_UNAVAILABLE);
+    let permit = match app.admit() {
+        Ok(permit) => permit,
+        Err(status) => return failure(status),
     };
-    match app.backend.selection().await {
+    match run_admitted(permit, async move { app.backend.selection().await }).await {
         Ok(value) => ok(value),
         Err(error) => failure(error.status()),
     }
@@ -268,15 +317,24 @@ async fn selection(State(app): State<App>) -> Response {
 async fn approve(
     State(app): State<App>,
     Extension(identity): Extension<Identity>,
-    Json(request): Json<ApproveRequest>,
+    request: Request,
 ) -> Response {
+    let permit = match app.admit() {
+        Ok(permit) => permit,
+        Err(status) => return failure(status),
+    };
+    let request = match read_body::<ApproveRequest>(request, &app).await {
+        Ok(request) => request,
+        Err(status) => return failure(status),
+    };
     if !request.valid() {
         return failure(StatusCode::BAD_REQUEST);
     }
-    let Ok(_permit) = app.admission.try_acquire() else {
-        return failure(StatusCode::SERVICE_UNAVAILABLE);
-    };
-    match app.backend.approve(&identity.name, request).await {
+    match run_admitted(permit, async move {
+        app.backend.approve(&identity.name, request).await
+    })
+    .await
+    {
         Ok(decision) => ok(serde_json::json!({"journal_decision": decision})),
         Err(error) => failure(error.status()),
     }
@@ -285,15 +343,24 @@ async fn approve(
 async fn activate(
     State(app): State<App>,
     Extension(identity): Extension<Identity>,
-    Json(request): Json<ActivateRequest>,
+    request: Request,
 ) -> Response {
+    let permit = match app.admit() {
+        Ok(permit) => permit,
+        Err(status) => return failure(status),
+    };
+    let request = match read_body::<ActivateRequest>(request, &app).await {
+        Ok(request) => request,
+        Err(status) => return failure(status),
+    };
     if !request.valid() {
         return failure(StatusCode::BAD_REQUEST);
     }
-    let Ok(_permit) = app.admission.try_acquire() else {
-        return failure(StatusCode::SERVICE_UNAVAILABLE);
-    };
-    match app.backend.activate(&identity.name, request).await {
+    match run_admitted(permit, async move {
+        app.backend.activate(&identity.name, request).await
+    })
+    .await
+    {
         Ok(decision) => ok(serde_json::json!({"journal_decision": decision})),
         Err(error) => failure(error.status()),
     }
@@ -922,5 +989,8 @@ mod tests {
         assert_eq!(executable_identity(&file).unwrap(), expected);
         std::fs::write(&file, b"other engine").unwrap();
         assert_ne!(executable_identity(&file).unwrap(), expected);
+    }
+    mod admission_tests {
+        include!("promotion_ingress/admission_tests.rs");
     }
 }
