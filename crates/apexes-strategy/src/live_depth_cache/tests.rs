@@ -784,3 +784,305 @@ fn new_legacy_scope_cannot_guess_product_during_global_overflow_horizon() {
     assert!(observe(&mut cache, &snapshot("UNKNOWNUSDT", None, 1900), 1900, 1900).is_none());
     assert!(observe(&mut cache, &snapshot("UNKNOWNUSDT", None, 1901), 1901, 1901).is_some());
 }
+
+mod elapsed {
+    use super::*;
+    use std::time::Duration;
+
+    fn depth(
+        cache: &mut LiveDepthCache,
+        update: &DepthUpdate,
+        decision: i64,
+        wall: i64,
+        mono: Instant,
+    ) -> Option<DepthBookObservation> {
+        cache.observe_with_clocks(
+            &MarketEvent::Depth(update.clone()),
+            at(decision),
+            at(wall),
+            mono,
+        )
+    }
+
+    fn callback(
+        cache: &mut LiveDepthCache,
+        symbol: &str,
+        decision: i64,
+        wall: i64,
+        mono: Instant,
+    ) -> Option<DepthBookObservation> {
+        cache.observe_with_clocks(&tick(symbol, decision), at(decision), at(wall), mono)
+    }
+
+    #[test]
+    fn elapsed_age_boundary_includes_source_lag_and_drops_depth() {
+        let mut cache = LiveDepthCache::default();
+        let start = Instant::now();
+        let book = depth(&mut cache, &native(0), 100, 100, start).unwrap();
+        assert_eq!(book.observed_at, at(0));
+        let boundary = start + Duration::from_millis(900);
+        let retained = callback(&mut cache, "BTCUSDT", 100, 100, boundary).unwrap();
+        assert_eq!(retained.observed_at, book.observed_at);
+        assert_eq!(retained.sequence, book.sequence);
+        assert!(
+            callback(
+                &mut cache,
+                "BTCUSDT",
+                100,
+                100,
+                boundary + Duration::from_nanos(1)
+            )
+            .is_none()
+        );
+        assert_eq!(cache.slots.len(), 1);
+        assert!(cache.slots.values().all(|slot| !slot.active));
+        assert!(
+            depth(
+                &mut cache,
+                &native(0),
+                100,
+                100,
+                boundary + Duration::from_millis(1)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn new_frame_cannot_reset_elapsed_clock_after_expiry() {
+        let mut cache = LiveDepthCache::default();
+        let start = Instant::now();
+        assert!(depth(&mut cache, &native(0), 0, 0, start).is_some());
+        let late = start + Duration::from_millis(1100);
+        assert!(depth(&mut cache, &delta(1, 11, 11, 10), 1, 1, late).is_none());
+        assert!(depth(&mut cache, &native(2), 2, 2, late).is_none());
+        assert!(callback(&mut cache, "BTCUSDT", 2, 2, late).is_none());
+        assert!(
+            depth(
+                &mut cache,
+                &native(1101),
+                1101,
+                1101,
+                late + Duration::from_millis(1)
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn same_timestamp_delta_advances_sequence_but_not_elapsed_age() {
+        let mut cache = LiveDepthCache::default();
+        let start = Instant::now();
+        assert!(depth(&mut cache, &native(0), 0, 0, start).is_some());
+        let first = depth(
+            &mut cache,
+            &delta(0, 11, 11, 10),
+            0,
+            0,
+            start + Duration::from_millis(900),
+        )
+        .unwrap();
+        assert_eq!(first.sequence, 11);
+        let boundary = start + Duration::from_millis(1000);
+        assert!(depth(&mut cache, &delta(0, 12, 12, 11), 0, 0, boundary).is_some());
+        assert!(
+            depth(
+                &mut cache,
+                &delta(0, 13, 13, 12),
+                0,
+                0,
+                boundary + Duration::from_nanos(1)
+            )
+            .is_none()
+        );
+        assert!(
+            callback(
+                &mut cache,
+                "BTCUSDT",
+                0,
+                0,
+                boundary + Duration::from_nanos(2)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn wall_forward_jump_is_retained_by_elapsed_projection() {
+        let mut cache = LiveDepthCache::default();
+        let start = Instant::now();
+        assert!(depth(&mut cache, &native(0), 0, 0, start).is_some());
+        assert!(
+            depth(
+                &mut cache,
+                &delta(500, 11, 11, 10),
+                500,
+                500,
+                start + Duration::from_millis(1)
+            )
+            .is_some()
+        );
+        let limit = start + Duration::from_millis(1001);
+        assert!(callback(&mut cache, "BTCUSDT", 500, 500, limit).is_some());
+        assert!(
+            callback(
+                &mut cache,
+                "BTCUSDT",
+                500,
+                500,
+                limit + Duration::from_nanos(1)
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn elapsed_expiry_cannot_seed_unseen_product_with_delayed_frame() {
+        let mut cache = LiveDepthCache::default();
+        let start = Instant::now();
+        assert!(depth(&mut cache, &native(0), 0, 0, start).is_some());
+        let late = start + Duration::from_millis(1200);
+        let other = snapshot("ETHUSDT", Some(AssetClass::Perpetual), 10);
+        assert!(depth(&mut cache, &other, 10, 10, late).is_none());
+        assert!(callback(&mut cache, "BTCUSDT", 10, 10, late).is_none());
+        let fresh = snapshot("ETHUSDT", Some(AssetClass::Perpetual), 1201);
+        assert!(
+            depth(
+                &mut cache,
+                &fresh,
+                1201,
+                1201,
+                late + Duration::from_millis(1)
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn rollback_revokes_known_and_fences_unseen_scopes_at_effective_watermark() {
+        let mut cache = LiveDepthCache::default();
+        let start = Instant::now();
+        assert!(depth(&mut cache, &native(0), 0, 0, start).is_some());
+        let other = snapshot("ETHUSDT", Some(AssetClass::Perpetual), 0);
+        assert!(depth(&mut cache, &other, 0, 0, start).is_some());
+        assert!(
+            callback(
+                &mut cache,
+                "BTCUSDT",
+                100,
+                100,
+                start + Duration::from_millis(500)
+            )
+            .is_some()
+        );
+        assert!(
+            callback(
+                &mut cache,
+                "BTCUSDT",
+                99,
+                99,
+                start + Duration::from_millis(501)
+            )
+            .is_none()
+        );
+        assert_eq!(cache.recovery_after, Some(at(500)));
+        assert!(cache.slots.values().all(|slot| !slot.active));
+        let next = start + Duration::from_millis(502);
+        assert!(depth(&mut cache, &native(500), 500, 500, next).is_none());
+        let unseen = snapshot("SOLUSDT", Some(AssetClass::Spot), 500);
+        assert!(depth(&mut cache, &unseen, 500, 500, next).is_none());
+        let recovered = snapshot("SOLUSDT", Some(AssetClass::Spot), 501);
+        assert!(depth(&mut cache, &recovered, 501, 501, next).is_some());
+        assert!(callback(&mut cache, "ETHUSDT", 501, 501, next).is_none());
+    }
+
+    #[test]
+    fn monotonic_regression_fences_even_when_wall_increases() {
+        let mut cache = LiveDepthCache::default();
+        let start = Instant::now();
+        let first = start + Duration::from_millis(10);
+        assert!(depth(&mut cache, &native(0), 0, 0, first).is_some());
+        assert!(callback(&mut cache, "BTCUSDT", 1, 1, start).is_none());
+        assert!(depth(&mut cache, &native(0), 1, 1, first).is_none());
+        assert!(depth(&mut cache, &native(1), 1, 1, first).is_some());
+    }
+
+    #[test]
+    fn elapsed_expiry_keeps_recent_product_identity_and_ambiguity() {
+        let mut cache = LiveDepthCache::default();
+        let start = Instant::now();
+        assert!(depth(&mut cache, &native(0), 0, 0, start).is_some());
+        assert!(
+            depth(
+                &mut cache,
+                &snapshot("BTCUSDT", Some(AssetClass::Perpetual), 0),
+                0,
+                0,
+                start
+            )
+            .is_some()
+        );
+        let late = start + Duration::from_millis(1001);
+        assert!(callback(&mut cache, "BTCUSDT", 0, 0, late).is_none());
+        assert_eq!(cache.slots.len(), 2);
+        assert!(cache.slots.values().all(|slot| !slot.active));
+        // A fresh source can recover its explicitly selected product,
+        // but a product-less callback must not choose between live receipts.
+        assert!(depth(&mut cache, &native(500), 500, 500, late).is_some());
+        assert!(callback(&mut cache, "BTCUSDT", 500, 500, late).is_none());
+        assert!(callback(&mut cache, "BTCUSDT", 1001, 1001, late).is_some());
+    }
+
+    #[test]
+    fn elapsed_expired_slots_keep_bound_and_fence_unknown_product() {
+        let mut cache = LiveDepthCache::default();
+        let start = Instant::now();
+        assert!(depth(&mut cache, &native(0), 0, 0, start).is_some());
+        for n in 1..MAX_SCOPES {
+            let other = snapshot(&format!("TOKEN{n}USDT"), Some(AssetClass::Spot), 0);
+            assert!(depth(&mut cache, &other, 0, 0, start).is_some());
+        }
+        let late = start + Duration::from_millis(1100);
+        let overflow = snapshot("BTCUSDT", Some(AssetClass::Perpetual), 500);
+        assert!(depth(&mut cache, &overflow, 500, 500, late).is_none());
+        assert_eq!(cache.slots.len(), MAX_SCOPES);
+        assert!(cache.slots.values().all(|slot| !slot.active));
+        assert_eq!(cache.new_scope_after, Some(at(1100)));
+        // An existing chain may recover without allowing the unknown
+        // product to seed after the wall-based capacity becomes available.
+        assert!(depth(&mut cache, &native(600), 600, 600, late).is_some());
+        assert!(callback(&mut cache, "BTCUSDT", 1001, 1001, late).is_none());
+        let old = snapshot("BTCUSDT", Some(AssetClass::Perpetual), 1100);
+        assert!(depth(&mut cache, &old, 1100, 1100, late).is_none());
+        let fresh = snapshot("BTCUSDT", Some(AssetClass::Perpetual), 1101);
+        assert!(depth(&mut cache, &fresh, 1101, 1101, late).is_some());
+        assert!(callback(&mut cache, "BTCUSDT", 1101, 1101, late).is_none());
+    }
+
+    #[test]
+    fn future_decision_fence_uses_elapsed_boundary_not_future_callback() {
+        let mut cache = LiveDepthCache::default();
+        let start = Instant::now();
+        assert!(depth(&mut cache, &native(0), 0, 0, start).is_some());
+        let late = start + Duration::from_millis(500);
+        assert!(callback(&mut cache, "BTCUSDT", 10000, 100, late).is_none());
+        assert_eq!(cache.new_scope_after, Some(at(500)));
+        let other = snapshot("ETHUSDT", Some(AssetClass::Spot), 500);
+        assert!(depth(&mut cache, &other, 500, 500, late).is_none());
+        let fresh = snapshot("ETHUSDT", Some(AssetClass::Spot), 501);
+        assert!(depth(&mut cache, &fresh, 501, 501, late).is_some());
+        assert!(callback(&mut cache, "BTCUSDT", 501, 501, late).is_none());
+    }
+
+    #[test]
+    fn invalidation_after_elapsed_expiry_never_recovers_from_delta() {
+        let mut cache = LiveDepthCache::default();
+        let start = Instant::now();
+        assert!(depth(&mut cache, &native(0), 0, 0, start).is_some());
+        let late = start + Duration::from_millis(1001);
+        assert!(depth(&mut cache, &invalidate(native(100), 100), 100, 100, late).is_none());
+        assert!(depth(&mut cache, &delta(101, 11, 11, 10), 101, 101, late).is_none());
+        assert!(depth(&mut cache, &native(102), 102, 102, late).is_some());
+        assert!(depth(&mut cache, &delta(103, 11, 11, 10), 103, 103, late).is_some());
+    }
+}

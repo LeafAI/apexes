@@ -5,6 +5,7 @@ use crate::{DepthBookObservation, LiveDepthBook};
 use apexes_core::{AssetClass, MarketEvent, Venue};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::collections::HashMap;
+use std::time::Instant;
 
 const MAX_SCOPES: usize = 32;
 type Key = (Venue, String, Option<AssetClass>);
@@ -42,8 +43,8 @@ impl Slot {
         self.untracked_at.is_some_and(|at| fresh_at(at, wall))
     }
 
-    fn retain_at(&mut self, wall: DateTime<Utc>) -> bool {
-        if !fresh_at(self.last_update, wall) {
+    fn retain_at(&mut self, wall: DateTime<Utc>, effective: DateTime<Utc>) -> bool {
+        if !fresh_at(self.last_update, effective) {
             self.clear_book();
         }
         fresh_at(self.last_seen, wall) || self.ambiguous_at(wall)
@@ -54,9 +55,13 @@ impl Slot {
 pub struct LiveDepthCache {
     slots: HashMap<Key, Slot>,
     wall_watermark: Option<DateTime<Utc>>,
+    mono_watermark: Option<Instant>,
+    effective_wall: Option<DateTime<Utc>>,
+    recovery_after: Option<DateTime<Utc>>,
     // If an untracked update cannot be remembered at capacity, fence new
     // scopes through that wall time. Existing slots need no eviction.
     new_scope_after: Option<DateTime<Utc>>,
+    new_scope_fence_seen: Option<DateTime<Utc>>,
 }
 
 fn fresh_at(observed: DateTime<Utc>, now: DateTime<Utc>) -> bool {
@@ -78,17 +83,61 @@ impl LiveDepthCache {
         decision: DateTime<Utc>,
         wall: DateTime<Utc>,
     ) -> Option<DepthBookObservation> {
-        if let Some(previous) = self.wall_watermark
-            && wall < previous
+        let mono = self.mono_watermark.unwrap_or_else(Instant::now);
+        self.observe_with_clocks(event, decision, wall, mono)
+    }
+
+    /// Live callers sample both clocks under the cache lock. Controlled
+    /// replay callers may use the wall-only entry point above.
+    pub fn observe_with_clocks(
+        &mut self,
+        event: &MarketEvent,
+        decision: DateTime<Utc>,
+        wall: DateTime<Utc>,
+        mono: Instant,
+    ) -> Option<DepthBookObservation> {
+        if self.wall_watermark.is_some_and(|previous| wall < previous)
+            || self.mono_watermark.is_some_and(|previous| mono < previous)
         {
+            let boundary = self.effective_wall.or(self.wall_watermark)?;
+            let receipt = self.wall_watermark?;
             for slot in self.slots.values_mut() {
-                slot.revoke(previous, previous);
+                slot.revoke(boundary, receipt);
             }
-            self.new_scope_after = Some(previous);
+            self.recovery_after = Some(boundary);
+            self.new_scope_fence_seen = Some(receipt);
+            self.new_scope_after = Some(
+                self.new_scope_after
+                    .map_or(boundary, |prior| prior.max(boundary)),
+            );
             return None;
         }
+        // Project elapsed time from the previous conservative watermark,
+        // not from the latest frame: a stalled wall clock cannot reset
+        // source age when a new delta or snapshot arrives.
+        let effective = match (self.effective_wall, self.mono_watermark) {
+            (Some(previous), Some(start)) => {
+                let projected = mono
+                    .checked_duration_since(start)
+                    .and_then(|elapsed| TimeDelta::from_std(elapsed).ok())
+                    .and_then(|elapsed| previous.checked_add_signed(elapsed));
+                let Some(projected) = projected else {
+                    for slot in self.slots.values_mut() {
+                        slot.revoke(previous, wall);
+                    }
+                    self.recovery_after = Some(previous);
+                    return None;
+                };
+                wall.max(projected)
+            }
+            _ => wall,
+        };
         self.wall_watermark = Some(wall);
-        self.slots.retain(|_, slot| slot.retain_at(wall));
+        self.mono_watermark = Some(mono);
+        self.effective_wall = Some(effective);
+        // Elapsed expiry drops levels, but the wall-based receipt horizon
+        // preserves product ambiguity and timestamp tombstones.
+        self.slots.retain(|_, slot| slot.retain_at(wall, effective));
         if decision > wall {
             // A future callback cannot consume or retain selected evidence.
             for ((venue, symbol, _), slot) in &mut self.slots {
@@ -96,7 +145,11 @@ impl LiveDepthCache {
                     slot.revoke(wall, wall);
                 }
             }
-            self.new_scope_after = Some(wall);
+            self.new_scope_fence_seen = Some(wall);
+            self.new_scope_after = Some(
+                self.new_scope_after
+                    .map_or(effective, |prior| prior.max(effective)),
+            );
             return None;
         }
 
@@ -154,7 +207,7 @@ impl LiveDepthCache {
             // symbol-local marker. Newly created slots inherit the recent
             // global fence, but existing unrelated chains stay available.
             let inherited_fence = self
-                .new_scope_after
+                .new_scope_fence_seen
                 .filter(|at| is_new && fresh_at(*at, wall));
             let legacy_conflict = update.asset_class.is_none()
                 && (inherited_fence.is_some()
@@ -165,7 +218,11 @@ impl LiveDepthCache {
                     }));
             if is_new {
                 if self.slots.len() >= MAX_SCOPES {
-                    self.new_scope_after = Some(wall);
+                    self.new_scope_fence_seen = Some(wall);
+                    self.new_scope_after = Some(
+                        self.new_scope_after
+                            .map_or(effective, |prior| prior.max(effective)),
+                    );
                     self.fence_untracked(&key, wall);
                     return None;
                 }
@@ -192,7 +249,8 @@ impl LiveDepthCache {
             slot.retired_legacy = false;
             if update.is_invalidation()
                 || !fresh_at(update.timestamp, decision)
-                || !fresh_at(update.timestamp, wall)
+                || !fresh_at(update.timestamp, effective)
+                || self.recovery_after.is_some_and(|at| update.timestamp <= at)
                 || decision < slot.last_decision
                 || legacy_conflict
                 || (slot.active && update.is_snapshot && !slot.book.snapshot_advances(update))
