@@ -205,17 +205,42 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class Transport:
-    def __init__(self, source_token, destination_token):
-        if source_token == destination_token:
-            raise Refused("source and webhook credentials must differ")
-        self.source_token = source_token
+class WebhookTransport:
+    """Dedicated HTTPS delivery transport; no source credential or source calls."""
+    def __init__(self, destination_token):
         self.destination_token = destination_token
-        # Default HTTPS handler verifies the certificate and hostname.
-        # Neither proxies from the environment nor redirects are admitted.
+        # Default HTTPS verifies certificate and hostname. No ambient
+        # proxy configuration or redirect is admitted.
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), NoRedirect()
         )
+
+    def send(self, url, key, payload):
+        request = urllib.request.Request(url, data=payload.encode(), headers={
+            "Authorization": "Bearer " + self.destination_token,
+            "Content-Type": "application/json",
+            "Idempotency-Key": key,
+        }, method="POST")
+        try:
+            with self.opener.open(request, timeout=TIMEOUT) as response:
+                # No response body, receipt or asynchronous delivery claim
+                # is inferred. Only a 2xx acceptance is persisted.
+                if not 200 <= response.status < 300:
+                    raise Refused("webhook response refused")
+        except urllib.error.HTTPError as error:
+            error.close()
+            raise Refused("webhook HTTP failure") from None
+        except (OSError, urllib.error.URLError, ValueError):
+            raise Refused("webhook connection failed") from None
+
+
+
+class Transport(WebhookTransport):
+    def __init__(self, source_token, destination_token):
+        if source_token == destination_token:
+            raise Refused("source and webhook credentials must differ")
+        super().__init__(destination_token)
+        self.source_token = source_token
 
     def fetch(self, url):
         request = urllib.request.Request(url, headers={
@@ -237,25 +262,6 @@ class Transport:
         if len(data) > MAX_RESPONSE:
             raise Refused("source response exceeds capacity")
         return data
-
-    def send(self, url, key, payload):
-        request = urllib.request.Request(url, data=payload.encode(), headers={
-            "Authorization": "Bearer " + self.destination_token,
-            "Content-Type": "application/json",
-            "Idempotency-Key": key,
-        }, method="POST")
-        try:
-            with self.opener.open(request, timeout=TIMEOUT) as response:
-                # No response body, receipt or asynchronous delivery claim
-                # is inferred. Only a 2xx acceptance is persisted.
-                if not 200 <= response.status < 300:
-                    raise Refused("webhook response refused")
-        except urllib.error.HTTPError as error:
-            error.close()
-            raise Refused("webhook HTTP failure") from None
-        except (OSError, urllib.error.URLError, ValueError):
-            raise Refused("webhook connection failed") from None
-
 
 def private_file(path):
     flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
