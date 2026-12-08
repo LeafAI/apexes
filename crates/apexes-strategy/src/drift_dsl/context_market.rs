@@ -733,6 +733,41 @@ fn margin_value(margin: crate::MarginObservation) -> DriftValue {
     ])
 }
 
+fn margin_capital_value(capital: crate::MarginCapitalObservation) -> DriftValue {
+    object([
+        ("source", string("local_ledger_margin_allocation")),
+        ("quote_currency", string(&capital.quote_currency)),
+        (
+            "ledger_balance",
+            capital.ledger_balance.map_or(DriftValue::Null, number),
+        ),
+        (
+            "total_allocated_margin",
+            number(capital.total_allocated_margin),
+        ),
+        (
+            "event_allocated_margin",
+            number(capital.event_allocated_margin),
+        ),
+        (
+            "unallocated_quote",
+            capital.unallocated_quote.map_or(DriftValue::Null, number),
+        ),
+        (
+            "allocation_shortfall",
+            capital
+                .allocation_shortfall
+                .map_or(DriftValue::Null, number),
+        ),
+        (
+            "input_coverage",
+            capital
+                .input_coverage
+                .map_or(DriftValue::Null, margin_coverage_value),
+        ),
+    ])
+}
+
 fn health_value(health: &crate::HealthObservation) -> DriftValue {
     use crate::HealthPhase;
     let phase = health.phase.map_or(DriftValue::Null, |phase| {
@@ -791,6 +826,12 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
             context
                 .event_margin(event)
                 .map_or(DriftValue::Null, margin_value),
+        );
+        fields.insert(
+            "margin_capital".into(),
+            context
+                .margin_capital(event)
+                .map_or(DriftValue::Null, margin_capital_value),
         );
         fields.insert(
             "market".into(),
@@ -1462,5 +1503,66 @@ mod tests {
             Some(DriftValue::String(integrity)) if integrity.as_str() == "top_of_book_quote"
         ));
         assert!(matches!(fields.get("sequence"), Some(DriftValue::Null)));
+    }
+
+    #[test]
+    fn margin_capital_value_exposes_allocation_shortfall_and_missing_balance() {
+        let obs = crate::MarginCapitalObservation {
+            quote_currency: "USDT".into(),
+            ledger_balance: Some(dec!(10000)),
+            total_allocated_margin: dec!(6200),
+            event_allocated_margin: dec!(5000),
+            unallocated_quote: Some(dec!(3800)),
+            allocation_shortfall: Some(Decimal::ZERO),
+            input_coverage: Some(crate::MarginInputCoverage {
+                scoped_positions: 1,
+                maintenance_requirements_known: 1,
+                positive_marks_present: 1,
+            }),
+        };
+        let DriftValue::Object(fields) = margin_capital_value(obs) else {
+            panic!("margin_capital context must be an object");
+        };
+        assert!(matches!(
+            fields.get("source"),
+            Some(DriftValue::String(s)) if s.as_str() == "local_ledger_margin_allocation"
+        ));
+        assert!(matches!(
+            fields.get("quote_currency"),
+            Some(DriftValue::String(s)) if s.as_str() == "USDT"
+        ));
+        assert!(matches!(
+            fields.get("unallocated_quote"),
+            Some(DriftValue::Number(v)) if *v == 3800.0
+        ));
+        assert!(matches!(
+            fields.get("allocation_shortfall"),
+            Some(DriftValue::Number(v)) if *v == 0.0
+        ));
+
+        let missing = crate::MarginCapitalObservation {
+            quote_currency: "USDT".into(),
+            ledger_balance: None,
+            total_allocated_margin: dec!(1000),
+            event_allocated_margin: dec!(1000),
+            unallocated_quote: None,
+            allocation_shortfall: None,
+            input_coverage: None,
+        };
+        let DriftValue::Object(missing_fields) = margin_capital_value(missing) else {
+            panic!("margin_capital context must be an object");
+        };
+        assert!(matches!(
+            missing_fields.get("ledger_balance"),
+            Some(DriftValue::Null)
+        ));
+        assert!(matches!(
+            missing_fields.get("unallocated_quote"),
+            Some(DriftValue::Null)
+        ));
+        assert!(matches!(
+            missing_fields.get("allocation_shortfall"),
+            Some(DriftValue::Null)
+        ));
     }
 }
