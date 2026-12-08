@@ -556,12 +556,9 @@ impl OrderExecutor for OrderManagerExecutor {
         instrument: &Instrument,
         now: DateTime<Utc>,
     ) -> Option<Option<apexes_strategy::NextFundingContext>> {
-        Some(
-            self.live_funding
-                .lock()
-                .ok()
-                .and_then(|mut cache| cache.observe(event, instrument, now)),
-        )
+        Some(self.live_funding.lock().ok().and_then(|mut cache| {
+            cache.observe_with_wall_clock(event, instrument, now, Utc::now())
+        }))
     }
 
     fn depth_book_observation(

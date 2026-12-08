@@ -37,8 +37,7 @@ struct WireMark {
 /// The raw digest binds locally retained bytes, not an exchange signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NextFundingContext {
-    symbol: String,
-    quote_currency: String,
+    instrument: Instrument,
     event_at: DateTime<Utc>,
     received_at: DateTime<Utc>,
     decision_at: DateTime<Utc>,
@@ -67,15 +66,20 @@ impl NextFundingContext {
         let MarketEvent::MarkPrice(update) = event else {
             return None;
         };
-        Self::from_mark(update, instrument.quote_currency.as_deref()?, context.now)
+        Self::from_mark(update, instrument, context.now)
     }
 
     pub fn matches_at(&self, instrument: &Instrument, now: DateTime<Utc>) -> bool {
         FuturesFeeSchedule::supports(instrument)
-            && self.symbol == instrument.symbol
-            && instrument.quote_currency.as_deref() == Some(self.quote_currency.as_str())
+            && &self.instrument == instrument
             && self.decision_at == now
-            && self.event_at <= self.received_at
+            && self.fresh_at(now)
+    }
+
+    /// Independent observation age and settlement fence. Does not alter
+    /// the decision timestamp or claim a new observation.
+    pub(crate) fn fresh_at(&self, now: DateTime<Utc>) -> bool {
+        self.event_at <= self.received_at
             && self.received_at <= now
             && now - self.event_at <= MAX_AGE
             && now < self.next_boundary
@@ -99,12 +103,18 @@ impl NextFundingContext {
         if !FuturesFeeSchedule::supports(instrument) || update.symbol != instrument.symbol {
             return None;
         }
-        Self::from_mark(update, instrument.quote_currency.as_deref()?, now)
+        Self::from_mark(update, instrument, now)
     }
 
-    fn from_mark(update: &MarkPriceUpdate, quote: &str, now: DateTime<Utc>) -> Option<Self> {
+    fn from_mark(
+        update: &MarkPriceUpdate,
+        instrument: &Instrument,
+        now: DateTime<Utc>,
+    ) -> Option<Self> {
         let funding = update.funding.as_ref()?;
-        if update.venue != Venue::Binance
+        if !FuturesFeeSchedule::supports(instrument)
+            || update.venue != Venue::Binance
+            || update.symbol != instrument.symbol
             || update.symbol.is_empty()
             || update.symbol.len() > 128
             || !update
@@ -140,8 +150,7 @@ impl NextFundingContext {
             return None;
         }
         Some(Self {
-            symbol: update.symbol.clone(),
-            quote_currency: quote.to_owned(),
+            instrument: instrument.clone(),
             event_at: update.timestamp,
             received_at: funding.received_at,
             decision_at: now,
@@ -160,10 +169,13 @@ impl NextFundingContext {
     }
 
     pub fn symbol(&self) -> &str {
-        &self.symbol
+        &self.instrument.symbol
     }
     pub fn quote_currency(&self) -> &str {
-        &self.quote_currency
+        self.instrument
+            .quote_currency
+            .as_deref()
+            .unwrap_or_default()
     }
     pub fn source_id(&self) -> &'static str {
         SOURCE
