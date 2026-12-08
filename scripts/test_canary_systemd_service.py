@@ -713,7 +713,7 @@ class CanarySystemdServiceTests(unittest.TestCase):
         unit = Path(__file__).parents[1] / "deploy/systemd/apexes-canary-shadow@.service"
         receipt = canary_sandbox.verify_unit(canary_sandbox.read_unit(unit))
         self.assertTrue(receipt["static_contract_verified"])
-        self.assertTrue(receipt["network_namespace_isolated"])
+        self.assertTrue(receipt["private_network_configured"])
         self.assertEqual(receipt["permitted_address_families"], ["AF_UNIX"])
         self.assertEqual(receipt["cpu_quota"], "200%")
         self.assertEqual(receipt["memory_max"], "2G")
@@ -783,6 +783,11 @@ class CanarySystemdServiceTests(unittest.TestCase):
         os.link(source, hardlink)
         with self.assertRaisesRegex(ValueError, "singly-linked"):
             canary_sandbox.read_unit(hardlink)
+        writable = self.root / "writable.service"
+        writable.write_bytes(source.read_bytes())
+        writable.chmod(0o666)
+        with self.assertRaisesRegex(ValueError, "owner-controlled"):
+            canary_sandbox.read_unit(writable)
         oversized = self.root / "oversized.service"
         oversized.write_bytes(b"x" * (canary_sandbox.MAX_UNIT_BYTES + 1))
         with self.assertRaisesRegex(ValueError, "size"):

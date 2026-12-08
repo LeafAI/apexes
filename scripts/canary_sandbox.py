@@ -85,8 +85,11 @@ def read_unit(path):
     try:
         before = os.fstat(descriptor)
         require(
-            stat.S_ISREG(before.st_mode) and before.st_nlink == 1,
-            "systemd unit must be a singly-linked regular file",
+            stat.S_ISREG(before.st_mode)
+            and before.st_nlink == 1
+            and before.st_uid in (0, os.getuid())
+            and before.st_mode & 0o022 == 0,
+            "systemd unit must be an owner-controlled singly-linked regular file",
         )
         require(0 < before.st_size <= MAX_UNIT_BYTES, "systemd unit size is invalid")
         data = bytearray()
@@ -164,7 +167,7 @@ def verify_unit(data):
     return {
         "schema_version": 1,
         "static_contract_verified": True,
-        "network_namespace_isolated": True,
+        "private_network_configured": True,
         "permitted_address_families": address_families,
         "cpu_quota": service["CPUQuota"],
         "memory_max": service["MemoryMax"],
