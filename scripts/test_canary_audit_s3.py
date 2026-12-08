@@ -274,6 +274,10 @@ class S3Fixture:
                 parsed = urlsplit(self.path)
                 if parsed.path != fixture.object_path or fixture.object_body is None:
                     return self._send(404)
+                query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+                if "versionId" in query and query["versionId"] != fixture.version_id:
+                    return self._send(404)
+                fixture.head_queries.append(query)
                 headers = fixture.object_headers()
                 if fixture.omit_version_id:
                     headers.pop("x-amz-version-id", None)
@@ -286,6 +290,7 @@ class S3Fixture:
                 return
 
         self.authorization_headers = []
+        self.head_queries = []
         self.lock_enabled = True
         self.versioning_enabled = True
         self.accept_object_lock = True

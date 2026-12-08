@@ -546,6 +546,35 @@ class S3Client:
         )
         return version_id, retain_until
 
+    def read_locked_version(self, bucket, key, version_id, expected_sha256, minimum_retention):
+        """Read one independently pinned immutable version, not the current object."""
+        require(type(version_id) is str and version_id and version_id != "null"
+                and len(version_id.encode("utf-8")) <= MAX_VERSION_ID_BYTES
+                and not any(ord(c) < 32 or ord(c) == 127 for c in version_id),
+                "invalid selected S3 version")
+        audit.sha(expected_sha256)
+        path = self._object_path(bucket, key)
+        query = (("versionId", version_id),)
+        status, headers, _ = self._request("HEAD", path, query=query)
+        require(status == 200 and headers.get("x-amz-version-id") == version_id,
+                "S3 HEAD did not return selected version")
+        require(headers.get("x-amz-object-lock-mode") == "COMPLIANCE",
+                "S3 selected version is not retained in COMPLIANCE mode")
+        retained = _retention_time(headers.get("x-amz-object-lock-retain-until-date"))
+        require(retained >= minimum_retention, "S3 retention shorter than selected deadline")
+        require(headers.get("x-amz-meta-apexes-sha256") == expected_sha256,
+                "S3 selected version metadata digest differs")
+        length = headers.get("Content-Length")
+        require(type(length) is str and length.isascii() and length.isdecimal()
+                and len(length) <= 10 and 0 < int(length) <= MAX_ARCHIVE_BYTES,
+                "invalid selected version length")
+        status, headers, raw = self._request(
+            "GET", path, query=query, maximum=int(length))
+        require(status == 200 and headers.get("x-amz-version-id") == version_id
+                and len(raw) == int(length) and hashlib.sha256(raw).hexdigest() == expected_sha256,
+                "S3 selected version readback differs")
+        return raw, retained
+
 
 def _base64(value):
     return base64.b64encode(value).decode("ascii")
