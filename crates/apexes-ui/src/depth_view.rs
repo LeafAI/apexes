@@ -14,6 +14,7 @@ pub enum DepthStatus {
     Waiting,
     Invalidated,
     Invalid,
+    CrossedSnapshot,
     Snapshot,
     Incremental,
 }
@@ -138,8 +139,30 @@ impl DepthView {
                     .sequence
                     .zip(update.sequence)
                     .is_some_and(|(a, b)| b <= a))
+            || (!update.is_snapshot
+                && update.source_range.is_some_and(|range| {
+                    previous.sequence.is_some_and(|sequence| {
+                        range
+                            .previous_final
+                            .is_some_and(|previous_final| previous_final != sequence)
+                    })
+                }))
         {
             *previous = Observation::empty(DepthStatus::Invalid);
+            return;
+        }
+        // A crossed snapshot is not a coherent two-sided observation. Keep it
+        // distinct from malformed individual levels so the operator can tell
+        // why the display was withheld. Incremental updates are deliberately
+        // exempt: they are partial observations and must not be mistaken for
+        // a synchronized book.
+        if update.is_snapshot
+            && update
+                .bids
+                .iter()
+                .any(|bid| update.asks.iter().any(|ask| bid.price >= ask.price))
+        {
+            *previous = Observation::empty(DepthStatus::CrossedSnapshot);
             return;
         }
         let selected = |levels: &[PriceLevel], bids: bool| {
@@ -192,6 +215,9 @@ impl DepthView {
             }
             DepthStatus::Invalid => {
                 ui.label("Invalid depth observation refused");
+            }
+            DepthStatus::CrossedSnapshot => {
+                ui.label("Crossed snapshot refused — best bid must be below best ask");
             }
             DepthStatus::Snapshot | DepthStatus::Incremental => {
                 ui.label(if o.status == DepthStatus::Snapshot {
@@ -462,6 +488,52 @@ mod tests {
             bars.iter()
                 .all(|bar| (0.0..=1.0).contains(&bar.relative_size))
         );
+    }
+
+    #[test]
+    fn crossed_snapshots_are_refused_without_rejecting_partial_incremental_observations() {
+        let mut view = DepthView::new(&["ETHUSDT".into()]);
+        let mut crossed = update(true, Some(1));
+        crossed.bids[0].price = dec!(102);
+        crossed.asks[0].price = dec!(101);
+        crossed.asks[1].price = dec!(103);
+        view.observe(&crossed);
+        let observation = view.observation("ETHUSDT").unwrap();
+        assert_eq!(observation.status, DepthStatus::CrossedSnapshot);
+        assert!(observation.bids.is_empty());
+        assert!(observation.asks.is_empty());
+        assert!(view.bars("ETHUSDT").is_empty());
+
+        // An incremental update is only a set of changed levels, not a complete
+        // book. Even if its observed bid/ask prices overlap, do not infer that
+        // the underlying book is crossed from this partial sample.
+        let mut delta = update(false, Some(2));
+        delta.bids[0].price = dec!(102);
+        delta.asks[0].price = dec!(101);
+        delta.asks[1].price = dec!(103);
+        view.observe(&delta);
+        assert_eq!(
+            view.observation("ETHUSDT").unwrap().status,
+            DepthStatus::Incremental
+        );
+        assert_eq!(view.bars("ETHUSDT").len(), 4);
+    }
+
+    #[test]
+    fn source_range_must_continue_the_previous_observed_sequence() {
+        let mut view = DepthView::new(&["ETHUSDT".into()]);
+        view.observe(&update(true, Some(10)));
+        let mut gap = update(false, Some(12));
+        gap.source_range = Some(apexes_core::DepthSourceRange {
+            first: 11,
+            last: 12,
+            previous_final: Some(9),
+        });
+        view.observe(&gap);
+        let observation = view.observation("ETHUSDT").unwrap();
+        assert_eq!(observation.status, DepthStatus::Invalid);
+        assert!(observation.bids.is_empty());
+        assert!(observation.asks.is_empty());
     }
 
     #[test]
