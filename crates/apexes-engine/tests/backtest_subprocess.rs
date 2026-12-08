@@ -270,3 +270,144 @@ async fn dex_archive_cli_runs_and_refuses_incomplete_prefix() {
         String::from_utf8_lossy(&succeeded.stderr)
     );
 }
+
+#[test]
+#[ignore]
+fn timer_evidence_storage_binary_round_trips_selected_receipt() {
+    use apexes_backtest::timer_observations::{
+        CapturedPendingTimers, CapturedTimerTurns, PendingTimerReceipt, TimerReceipt, TimerTurn,
+    };
+    use apexes_strategy::timer::TimerSchedule;
+    use chrono::DateTime;
+    use sha2::{Digest, Sha256};
+
+    // No live strategy or network outside the explicitly selected local
+    // ClickHouse service. A unique archive key never overwrites another test.
+    let directory = tempfile::tempdir().unwrap();
+    let session = format!("timer-export-{}", uuid::Uuid::new_v4());
+    let scope = vec![(Venue::Binance, "BTCUSDT".to_owned())];
+    let at = |s| DateTime::from_timestamp(s, 0).unwrap();
+    let mut schedule = TimerSchedule::new(at(0), 4).unwrap();
+    schedule.schedule(at(2)).unwrap();
+    let turns = vec![TimerTurn {
+        ordinal: 1,
+        observed_at: at(3),
+        due: schedule.advance(at(3)).unwrap(),
+        market: None,
+    }];
+    schedule.schedule(at(8)).unwrap();
+    let pending = schedule.snapshot().unwrap();
+    let receipt = TimerReceipt::build(at(0), 4, &scope, &turns).unwrap();
+    let selected = PendingTimerReceipt::build(&receipt, &scope, &turns, &pending).unwrap();
+    let evidence = CapturedPendingTimers {
+        version: 1,
+        capture: CapturedTimerTurns { receipt, turns },
+        pending,
+        receipt: selected,
+    };
+    let raw = evidence.encode_durable(&scope).unwrap();
+    let receipt_raw = serde_json::to_vec(&evidence.receipt).unwrap();
+    let pin = format!("{:x}", Sha256::digest(&receipt_raw));
+    let capture = directory.path().join("capture.json");
+    let receipt = directory.path().join("receipt.json");
+    let scope_path = directory.path().join("scope.json");
+    let output = directory.path().join("output.json");
+    std::fs::write(&capture, &raw).unwrap();
+    std::fs::write(&receipt, &receipt_raw).unwrap();
+    std::fs::write(&scope_path, serde_json::to_vec(&scope).unwrap()).unwrap();
+
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_apexes-timer-storage"));
+        command
+            .args([
+                "--clickhouse-url",
+                "http://127.0.0.1:8123",
+                "--database",
+                "default",
+                "--user",
+                "default",
+            ])
+            .env("APEXES_TIMER_ARCHIVE_PASSWORD", "");
+        command
+    };
+    let select = |command: &mut Command, receipt_pin: &str| {
+        command
+            .args(["--kind", "pending", "--session", &session, "--receipt"])
+            .arg(&receipt)
+            .args(["--receipt-sha256", receipt_pin, "--scope"])
+            .arg(&scope_path);
+    };
+    let provision = command()
+        .args(["provision", "--confirm", "provision-timer-evidence-archive"])
+        .output()
+        .unwrap();
+    assert!(
+        provision.status.success(),
+        "{}",
+        String::from_utf8_lossy(&provision.stderr)
+    );
+    let publish = || {
+        let mut cli = command();
+        cli.arg("publish");
+        select(&mut cli, &pin);
+        cli.arg("--capture")
+            .arg(&capture)
+            .args(["--confirm", "publish-selected-timer-evidence"])
+            .output()
+            .unwrap()
+    };
+    for outcome in ["inserted", "already_present"] {
+        let result = publish();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["outcome"], outcome);
+        assert_eq!(report["session_id"], session);
+        assert_eq!(report["receipt_sha256"], evidence.receipt.sha256);
+        assert_eq!(report["recovery_authorized"], false);
+        assert_eq!(report["trading_authorized"], false);
+    }
+
+    let export = |receipt_pin: &str| {
+        let mut cli = command();
+        cli.arg("export");
+        select(&mut cli, receipt_pin);
+        cli.arg("--output").arg(&output).output().unwrap()
+    };
+    assert!(!export(&"f".repeat(64)).status.success());
+    assert!(!output.exists());
+    let mut foreign = evidence.receipt.clone();
+    foreign.sha256 = "e".repeat(64);
+    let foreign_raw = serde_json::to_vec(&foreign).unwrap();
+    std::fs::write(&receipt, &foreign_raw).unwrap();
+    assert!(
+        !export(&format!("{:x}", Sha256::digest(&foreign_raw)))
+            .status
+            .success()
+    );
+    assert!(!output.exists());
+    std::fs::write(&receipt, &receipt_raw).unwrap();
+
+    std::fs::write(
+        &scope_path,
+        serde_json::to_vec(&[(Venue::Binance, "ETHUSDT")]).unwrap(),
+    )
+    .unwrap();
+    assert!(!export(&pin).status.success());
+    assert!(!output.exists());
+    std::fs::write(&scope_path, serde_json::to_vec(&scope).unwrap()).unwrap();
+    let result = export(&pin);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["outcome"], "exported");
+    assert_eq!(std::fs::read(&output).unwrap(), raw);
+    assert!(!export(&pin).status.success());
+    assert_eq!(std::fs::read(&output).unwrap(), raw);
+}
