@@ -729,3 +729,8 @@ records an independently signed observation-specific operator acknowledgement.
 Separate health and snapshot occurrences do not inherit acknowledgements after
 a state change or observation gap; the workflow cannot suppress delivery,
 resolve an incident or grant trading authority.
+
+The [portable fleet acknowledgement review](superpowers/specs/2026-12-08-apexes-fleet-ack-portable.md)
+allows an independent recipient to replay both selected journals and verify
+every signature without opening the source SQLite databases. It reports only
+the selected historical observation, not current health or recovery authority.

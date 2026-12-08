@@ -196,12 +196,18 @@ def check_states(states, rows):
 
 
 def replay(connection, rows, pin, *, retain=False):
+    require(connection.execute("SELECT count(*) FROM sweeps").fetchone()[0] <= MAX_SWEEPS,
+            "history capacity exceeded")
+    return replay_rows(connection.execute("SELECT seq,body,digest FROM sweeps ORDER BY seq"),
+                       rows, pin, retain=retain)
+
+
+def replay_rows(records, rows, pin, *, retain=False):
+    """Shared canonical replay for SQLite and independently pinned transfers."""
     previous, digest = None, GENESIS
     entries = []
     count = 0
-    require(connection.execute("SELECT count(*) FROM sweeps").fetchone()[0] <= MAX_SWEEPS,
-            "history capacity exceeded")
-    for seq, raw, claimed in connection.execute("SELECT seq,body,digest FROM sweeps ORDER BY seq"):
+    for seq, raw, claimed in records:
         count += 1
         require(seq == count and count <= MAX_SWEEPS and type(raw) is bytes, "invalid history sequence")
         audit.sha(claimed)
