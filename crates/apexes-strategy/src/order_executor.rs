@@ -202,6 +202,17 @@ pub trait OrderExecutor: Send + Sync {
         None
     }
 
+    /// None means not a live funding provider. Some(None) is an explicit
+    /// unavailable observation, including invalidated or stale evidence.
+    fn live_next_funding_observation(
+        &self,
+        _event: &MarketEvent,
+        _instrument: &apexes_core::Instrument,
+        _now: DateTime<Utc>,
+    ) -> Option<Option<crate::NextFundingContext>> {
+        None
+    }
+
     /// Authenticated account-level Spot wallet observation, not strategy
     /// allocation or permission to trade. Unsupported sources are unavailable.
     fn spot_wallet_observation(

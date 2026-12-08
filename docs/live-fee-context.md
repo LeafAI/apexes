@@ -87,6 +87,31 @@ historical-rule qualification.
   cache and an unsupported source remains unavailable. Those adapter tests use
   the isolated PostgreSQL service provided by CI.
 
+## Bounded live next-funding context
+
+Live sessions using the owned order-manager executor may expose the
+most recent validated indicative USD-M funding mark on intervening
+callbacks for the exact configured instrument. The original event time,
+receipt time, next funding boundary, mark, rate and payload digest are
+retained. The callback decision timestamp is updated; age is not
+refreshed by a tick, depth update, bar or trade. The original five-second
+event-age limit and strictly future settlement boundary remain mandatory.
+The Drift next_funding object has retained_live=true on the owned live
+cache path; a directly decoded mark callback in simulation has false.
+The estimate remains hypothetical, not a final settled payment.
+
+Only explicit unit-multiplier Binance Crypto perpetual instruments with
+canonical native USDT/USDC pair identities qualify. The cache admits
+at most 32 symbol/venue slots, never evicting fresh evidence to admit an
+extra symbol. Invalid, missing-rate, duplicate or reordered marks clear
+the snapshot; a newer causal mark is required. A clock regression clears
+the affected snapshot. The retained event watermark prevents an old
+frame from resurrecting an invalidated estimate within its freshness
+window. Unseen non-mark callbacks do not allocate a slot. No durable
+cache, replay forward fill, inferred zero, settlement inference,
+exchange signature, funding authority or trading authorization is
+introduced. Other executors keep their direct mark-only behavior.
+Real feed and service qualification remains outstanding.
 ## Product-scoped live depth and combined cost
 
 Live Binance Barter depth events carry the selected subscription's asset

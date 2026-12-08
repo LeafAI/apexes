@@ -288,3 +288,39 @@ display request; a previous completion cannot reappear as the new result.
 A failed reload does not leave earlier evidence visible. Discarding a
 pending load does not interrupt filesystem verification; the single
 worker slot remains occupied until the completion is consumed.
+
+## Profiling exact receipt verification and report loading
+
+A selected retained result can be profiled without generating a new report or
+running a strategy:
+
+```sh
+cargo run --locked -p apexes-ui --bin apexes-report-profile -- \\
+  --store /path/to/research-artifacts \\
+  --result <64-character-result-id> \\
+  --warmup-loads 1 --samples 7
+```
+
+The command opens an existing store (it does not create one) and measures the
+exact selected result repeatedly. An optional `--compare` profiles a second
+distinct exact result and applies the same dataset/runtime/seed/timestamp
+compatibility guard used by the interactive viewer. It emits JSON with the raw
+per-load samples and nearest-rank minimum, p50, p95 and maximum timings for
+each receipt. `receipt_verification`
+includes reading, hashing and validating the result artifact and all typed
+experiment input artifacts. `output_decode` measures decoding the retained
+backtest output JSON. `validation_projection` includes producer/schema
+admission, series bounds and chronology checks, and the derived equity-return
+and drawdown arrays. Store-open time and exact output/sample/fill counts are
+reported separately.
+
+Warmups are bounded to 0–10 and measured loads to 1–100 per receipt. Each result
+ID must be an exact lowercase SHA-256 digest, and primary/comparison IDs must be
+distinct. Every sample must have identical decoded output size, equity-sample
+count and fill-row count; a shape change aborts the profile. The command is
+read-only: it does not publish artifacts, rewrite
+receipts, execute the experiment, or connect to an exchange. Its timings cover
+the `ReportModel` load path, not the GUI worker queue, headless frame rendering
+or physical display. Sequential samples have uncontrolled OS/filesystem cache
+state; the first measured sample is not guaranteed to be a cold-disk read.
+These local observations are diagnostic evidence, not a production SLA.
