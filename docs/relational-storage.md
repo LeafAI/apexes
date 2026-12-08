@@ -534,7 +534,11 @@ operate or observe the production backup system. A production sign-off still
 requires proof of actual database and backup identities,
 encrypted/off-site/immutable retention evidence, an application-level
 OMS/EMS/checkpoint recovery drill, and operational ownership of the approved
-objectives. No retention or deletion action is exposed by this tool.
+objectives. The operator procedure and blank packet are the
+[restore-and-restart drill](postgres-restore-drill-runbook.md) and its
+[evidence template](postgres-restore-drill-evidence-template.md). Filling
+the template is not production qualification. No retention or deletion
+action is exposed by this tool.
 
 Policy JSON has exactly these fields: `schema_version` (1), `policy_id`,
 `deployment`, `reviewer`, `max_rpo_seconds` (0–31,536,000),
