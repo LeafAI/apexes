@@ -10,6 +10,7 @@
 //! unified loop and switches `run_live_trading` over to it. This module
 //! has zero behavioral impact on any existing code path today.
 
+use crate::live_fee_cache::LiveFeeCache;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -30,11 +31,6 @@ use rust_decimal::Decimal;
 
 type LiveFeeRequest =
     Pin<Box<dyn Future<Output = Result<CostObservation, String>> + Send + 'static>>;
-
-fn fee_supported(instrument: &Instrument) -> bool {
-    (instrument.venue == Venue::Binance && instrument.asset_class == AssetClass::Spot)
-        || apexes_core::FuturesFeeSchedule::supports(instrument)
-}
 
 async fn resolve_fee_schedule(
     instrument: Instrument,
@@ -99,7 +95,7 @@ pub struct OrderManagerExecutor {
     last_open_orders: std::sync::Mutex<HashMap<OrderId, Order>>,
     spot_wallet: std::sync::RwLock<Option<WalletCache>>,
     wallet_refresh: tokio::sync::Mutex<()>,
-    live_costs: Arc<std::sync::RwLock<HashMap<String, CostObservation>>>,
+    live_costs: LiveFeeCache,
     live_depth_books: std::sync::Mutex<HashMap<LiveDepthKey, LiveDepthBook>>,
     live_funding: std::sync::Mutex<apexes_strategy::LiveFundingCache>,
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
@@ -177,7 +173,7 @@ impl OrderManagerExecutor {
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             spot_wallet: std::sync::RwLock::new(None),
             wallet_refresh: tokio::sync::Mutex::new(()),
-            live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            live_costs: LiveFeeCache::default(),
             live_depth_books: std::sync::Mutex::new(HashMap::new()),
             live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
             stop_checkpoint: None,
@@ -230,47 +226,20 @@ impl OrderManagerExecutor {
     /// observations. Network calls run outside the OMS lock and are bounded
     /// so a slow exchange cannot stall order submission or the market loop.
     pub async fn refresh_live_cost_observations(&self, instruments: &[Instrument]) -> usize {
-        const MAX_SYMBOLS: usize = 32;
         const MAX_PARALLEL: usize = 4;
-        let selected: Vec<Instrument> = instruments
-            .iter()
-            .filter(|instrument| fee_supported(instrument))
-            .cloned()
-            .collect();
-        if selected.len() > MAX_SYMBOLS {
-            tracing::warn!(
-                count = selected.len(),
-                max = MAX_SYMBOLS,
-                "live fee context exceeds bounded symbol scope; keeping prior observations"
-            );
+        let Some(refresh) = self.live_costs.begin(instruments) else {
+            tracing::warn!("live fee context scope refused");
             return 0;
-        }
-        // Market callbacks are symbol-keyed. Do not choose an arbitrary
-        // product when the configured symbol is ambiguous across products.
-        let selected: Vec<_> = selected
-            .into_iter()
-            .filter(|instrument| {
-                instruments
-                    .iter()
-                    .filter(|candidate| candidate.symbol == instrument.symbol)
-                    .count()
-                    == 1
-            })
-            .collect();
-        if let Ok(mut cache) = self.live_costs.write() {
-            cache.retain(|_, cost| {
-                selected
-                    .iter()
-                    .any(|instrument| cost.matches_instrument(instrument))
-            });
-        }
-        if selected.is_empty() {
-            return 0;
+        };
+        if refresh.scope().is_empty() {
+            return refresh.finish(Vec::new(), Utc::now());
         }
         let requests = match tokio::time::timeout(Duration::from_secs(2), async {
             let manager = self.order_manager.lock().await;
-            selected
-                .into_iter()
+            refresh
+                .scope()
+                .iter()
+                .cloned()
                 .map(|instrument| {
                     let selected = instrument.clone();
                     let request: LiveFeeRequest = if instrument.asset_class == AssetClass::Spot {
@@ -317,21 +286,12 @@ impl OrderManagerExecutor {
                 tasks.spawn(resolve_fee_schedule(instrument, request));
             }
         }
-        let mut refreshed = 0;
-        if let Ok(mut cache) = self.live_costs.write() {
-            for (symbol, result) in results {
-                match result {
-                    Ok(observation) => {
-                        cache.insert(symbol, observation);
-                        refreshed += 1;
-                    }
-                    Err(reason) => {
-                        tracing::warn!(%symbol, %reason, "live fee context unavailable");
-                    }
-                }
+        for (symbol, result) in &results {
+            if let Err(reason) = result {
+                tracing::warn!(%symbol, %reason, "live fee context unavailable");
             }
         }
-        refreshed
+        refresh.finish(results, Utc::now())
     }
 
     pub(crate) fn with_stop_checkpoint(mut self, checkpoint: Option<Arc<StopCheckpoint>>) -> Self {
@@ -371,7 +331,7 @@ impl OrderManagerExecutor {
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             spot_wallet: std::sync::RwLock::new(None),
             wallet_refresh: tokio::sync::Mutex::new(()),
-            live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            live_costs: LiveFeeCache::default(),
             live_depth_books: std::sync::Mutex::new(HashMap::new()),
             live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
             stop_checkpoint: None,
@@ -614,15 +574,7 @@ impl OrderExecutor for OrderManagerExecutor {
     }
 
     fn cost_observation(&self, instrument: &Instrument) -> Option<CostObservation> {
-        if !fee_supported(instrument) {
-            return None;
-        }
-        self.live_costs
-            .read()
-            .ok()?
-            .get(&instrument.symbol)
-            .filter(|cost| cost.matches_instrument(instrument))
-            .cloned()
+        self.live_costs.observation(instrument, Utc::now())
     }
 
     fn health_observation(&self) -> Option<apexes_strategy::HealthObservation> {

@@ -35,9 +35,25 @@ availability boundary, not an exchange publication timestamp.
 
 The shared 32-symbol cap applies to both products together. Ambiguous
 symbol selections are not queried or retained, and every cached
-observation must match the exact instrument's venue, asset class,
-base/quote currency and multiplier. A failed refresh may retain its
-prior matching observation only within its existing freshness window.
+observation must match the exact configured instrument (including product,
+currency, multiplier and trading increments). An oversized selection clears
+prior scope rather than silently using an old configuration.
+
+A new refresh fences every older in-flight refresh. While it is pending, a
+previous observation can still be read for an unchanged instrument within its
+original freshness window. On completion, only fresh authenticated successes
+for that generation are admitted; failed, missing or conflicting results are
+unavailable. Cancelling the active refresh or failing to obtain request handles
+invalidates its observations. An older generation cannot publish or invalidate
+a newer one. For unchanged scope, an invalidated observation cannot be
+resurrected by the same or an earlier observation timestamp; a strictly newer
+authenticated result is required. Identical observations at the same timestamp
+are idempotent only while still valid.
+
+The cache uses nonblocking reads and checks freshness against both the local
+wall clock and the callback decision time. No callback waits for an OMS lock
+or a fee-refresh network request. These rules affect strategy observations
+only; they do not change the order admission or commission reservation path.
 
 ## Context fields
 
@@ -86,6 +102,10 @@ historical-rule qualification.
 - Live adapter tests verify that only configured gateway evidence enters the
   cache and an unsupported source remains unavailable. Those adapter tests use
   the isolated PostgreSQL service provided by CI.
+- Pure cache regressions cover concurrent generations, cancellation, partial
+  failures, duplicate results, exact scope changes, ambiguous products, cap
+  overflow, watermark conflicts, explicit zero and nanosecond freshness
+  boundaries; no database or network is needed.
 
 ## Bounded live next-funding context
 
