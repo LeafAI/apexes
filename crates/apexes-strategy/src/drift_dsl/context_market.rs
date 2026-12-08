@@ -888,6 +888,35 @@ fn margin_capital_value(capital: crate::MarginCapitalObservation) -> DriftValue 
     ])
 }
 
+fn open_order_query_value(observation: crate::OpenOrderQueryObservation) -> DriftValue {
+    use crate::OpenOrderQueryOutcome;
+    object([
+        (
+            "outcome",
+            string(match observation.outcome {
+                OpenOrderQueryOutcome::Pending => "pending",
+                OpenOrderQueryOutcome::Succeeded => "succeeded",
+                OpenOrderQueryOutcome::Failed => "failed",
+                OpenOrderQueryOutcome::Cancelled => "cancelled",
+            }),
+        ),
+        ("started_at", string(&observation.started_at.to_rfc3339())),
+        (
+            "completed_at",
+            observation
+                .completed_at
+                .map_or(DriftValue::Null, |at| string(&at.to_rfc3339())),
+        ),
+        ("sampled_at", string(&observation.sampled_at.to_rfc3339())),
+        ("age_ms", DriftValue::Number(f64::from(observation.age_ms))),
+        ("elapsed_ms", number(Decimal::from(observation.elapsed_ms))),
+        (
+            "max_age_ms",
+            DriftValue::Number(f64::from(crate::OPEN_ORDER_QUERY_MAX_AGE_MS)),
+        ),
+    ])
+}
+
 fn health_value(health: &crate::HealthObservation) -> DriftValue {
     use crate::HealthPhase;
     let phase = health.phase.map_or(DriftValue::Null, |phase| {
@@ -915,6 +944,28 @@ fn health_value(health: &crate::HealthObservation) -> DriftValue {
         (
             "blocks_submissions",
             DriftValue::Bool(health.blocks_submissions),
+        ),
+        (
+            "open_order_queries",
+            health
+                .open_order_queries
+                .map_or(DriftValue::Null, |queries| {
+                    object([
+                        ("source", string("oms_gateway_open_orders_query")),
+                        (
+                            "spot",
+                            queries
+                                .spot
+                                .map_or(DriftValue::Null, open_order_query_value),
+                        ),
+                        (
+                            "perpetual",
+                            queries
+                                .perpetual
+                                .map_or(DriftValue::Null, open_order_query_value),
+                        ),
+                    ])
+                }),
         ),
     ])
 }
@@ -1926,5 +1977,78 @@ mod tests {
             missing_fields.get("allocation_shortfall"),
             Some(DriftValue::Null)
         ));
+    }
+}
+
+#[cfg(test)]
+mod open_order_query_tests {
+    use super::*;
+    use crate::{
+        HealthObservation, HealthPhase, OpenOrderQueryHealth, OpenOrderQueryObservation,
+        OpenOrderQueryOutcome,
+    };
+
+    #[test]
+    fn health_projection_distinguishes_unmanaged_unobserved_and_query_outcomes() {
+        let mut health = HealthObservation {
+            phase: None,
+            kill_switch_engaged: false,
+            blocks_submissions: false,
+            open_order_queries: None,
+        };
+        let DriftValue::Object(fields) = health_value(&health) else {
+            panic!("health object")
+        };
+        assert!(matches!(
+            fields.get("open_order_queries"),
+            Some(DriftValue::Null)
+        ));
+        health.phase = Some(HealthPhase::Running);
+        health.open_order_queries = Some(OpenOrderQueryHealth::default());
+        let DriftValue::Object(fields) = health_value(&health) else {
+            panic!("health object")
+        };
+        let Some(DriftValue::Object(queries)) = fields.get("open_order_queries") else {
+            panic!("queries")
+        };
+        assert!(matches!(queries.get("spot"), Some(DriftValue::Null)));
+        assert!(matches!(queries.get("perpetual"), Some(DriftValue::Null)));
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        for (outcome, label) in [
+            (OpenOrderQueryOutcome::Pending, "pending"),
+            (OpenOrderQueryOutcome::Succeeded, "succeeded"),
+            (OpenOrderQueryOutcome::Failed, "failed"),
+            (OpenOrderQueryOutcome::Cancelled, "cancelled"),
+        ] {
+            let observation = OpenOrderQueryObservation {
+                outcome,
+                started_at: at,
+                completed_at: (outcome != OpenOrderQueryOutcome::Pending).then_some(at),
+                sampled_at: at,
+                age_ms: 0,
+                elapsed_ms: 0,
+            };
+            health.open_order_queries = Some(OpenOrderQueryHealth {
+                spot: Some(observation),
+                perpetual: None,
+            });
+            let DriftValue::Object(fields) = health_value(&health) else {
+                panic!("health object")
+            };
+            let Some(DriftValue::Object(queries)) = fields.get("open_order_queries") else {
+                panic!("queries")
+            };
+            let Some(DriftValue::Object(spot)) = queries.get("spot") else {
+                panic!("spot")
+            };
+            assert_eq!(spot.get("outcome"), Some(&string(label)));
+            assert_eq!(spot.get("age_ms"), Some(&DriftValue::Number(0.0)));
+            assert_eq!(spot.get("max_age_ms"), Some(&DriftValue::Number(30_000.0)));
+            assert!(matches!(queries.get("perpetual"), Some(DriftValue::Null)));
+            assert_eq!(
+                fields.get("managed_gate_ready"),
+                Some(&DriftValue::Bool(true))
+            );
+        }
     }
 }
