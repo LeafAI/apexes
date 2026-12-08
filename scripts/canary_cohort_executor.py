@@ -108,13 +108,11 @@ def validate_workload(value):
     require(type(value["fence"]) is int and 0 <= value["fence"] <= 2**63 - 1,
             "invalid cohort workload fence")
     if value["pid"] is None:
-        require(value["process_start"] is None and value["process_group"] is None,
-                "incomplete cohort process identity")
+        require(value["process_start"] is None and value["process_group"] is None
+                and not value["started"] and value["fence"] == 0
+                and value["stop_action"] is None, "incomplete cohort process identity")
     else:
-        require(type(value["pid"]) is int and value["pid"] > 1
-                and value["process_group"] == value["pid"]
-                and isinstance(value["process_start"], str) and value["process_start"],
-                "invalid cohort process identity")
+        supervisor.selected_process(value)
     require(value["stop_action"] in (None, "terminated", "killed", "already_stopped"),
             "invalid cohort stop action")
     require((value["started"] and value["stop_action"] is None)
@@ -189,11 +187,10 @@ def validate_receipt(value, cohort_id):
         require(not any(item["started"] for item in workloads) and not errors,
                 "stopped cohort retains a running workload or stop error")
     if value["phase"] == "failed":
-        require(not any(item["started"] for item in workloads) and value["failure"] is not None,
-                "failed cohort retains a running workload or lacks failure evidence")
+        require(not any(item["started"] for item in workloads) and value["failure"] is not None
+                and not errors, "failed cohort retains a running workload or unresolved evidence")
     if value["phase"] == "partial-stop":
-        require(any(item["started"] for item in workloads) and bool(errors),
-                "partial-stop cohort must retain a process and stop error")
+        require(bool(errors), "partial-stop cohort must retain unresolved stop evidence")
     return value
 
 
@@ -325,15 +322,21 @@ def new_receipt(cohort_id, assignment, manifest_sha256):
     }
 
 
-def record_process(entry, state):
-    require(type(state.get("pid")) is int and state["pid"] > 1
-            and state.get("process_group") == state["pid"]
-            and isinstance(state.get("process_start"), str) and state["process_start"],
-            "supervisor returned no verifiable child process identity")
-    entry.update(started=True, fence=state["fence"], pid=state["pid"],
-                 process_start=state["process_start"], process_group=state["process_group"])
-    require(state["phase"] == "running" and state["release_id"] == entry["release_id"],
-            "supervisor started a different release than the cohort assignment")
+def record_prepared_process(entry, state):
+    """Persist the exact selected identity while its execution gate is shut."""
+    selected = supervisor.selected_process(state)
+    require(state["phase"] == "starting" and selected["release_id"] == entry["release_id"],
+            "supervisor prepared a different release than the cohort assignment")
+    require(not entry["started"] and entry["pid"] is None and entry["fence"] == 0
+            and selected["fence"] == 1, "cohort workload already has a selected process")
+    entry.update(started=True, fence=selected["fence"], pid=selected["pid"],
+                 process_start=selected["process_start"], process_group=selected["process_group"])
+
+
+def require_running_process(entry, state):
+    require(entry["started"] and state["phase"] == "running"
+            and state_matches_entry(state, entry),
+            "supervisor started a different release or process than the cohort assignment")
 
 
 def state_matches_entry(state, entry):
@@ -349,14 +352,33 @@ def cohort_lock_path(state_root, cohort_id):
     return private_directory(state_root) / f".{cohort_id}.lock"
 
 
+def inactive_state(entry, state_path, lock_path):
+    """No adoption or signals for an unrecorded or already stopped entry."""
+    try:
+        private_directory(state_path.parent)
+    except FileNotFoundError:
+        require(entry["pid"] is None and entry["fence"] == 0,
+                "recorded workload state directory missing")
+        return supervisor.initial_state()
+    with supervisor.SupervisorLock(lock_path):
+        state = supervisor.read_state(state_path)
+        require(state["phase"] == "stopped" and state["fence"] == entry["fence"],
+                "unrecorded or replaced workload state requires reconciliation")
+        require(entry["process_group"] is None
+                or not supervisor.group_has_live_members(entry["process_group"]),
+                "stopped workload group is still occupied")
+        return state
+
+
 def stop_started(receipt, cohort_dir):
     errors = []
     for entry in reversed(receipt["workloads"]):
-        if not entry["started"]:
-            continue
         state_path, lock_path, _workdir = workload_paths(
             cohort_dir, None, entry["workload_id"])
         try:
+            if not entry["started"]:
+                inactive_state(entry, state_path, lock_path)
+                continue
             # Compare the retained process identity under the same lock
             # that performs the signal and state transition. A prior read
             # outside that lock can race a replacement shadow process.
@@ -415,12 +437,17 @@ def start_cohort(database, genesis, artifact_root, manifest_path, manifest_sha25
                     workdir = create_private_child(work_cohort_dir, key)
                     state_path, per_workload_lock, _ = workload_paths(
                         cohort_dir, work_cohort_dir, entry["workload_id"])
+                    def retain_prepared(state):
+                        record_prepared_process(entry, state)
+                        receipt["updated_at"] = max(int(time.time()), receipt["updated_at"])
+                        write_receipt(receipt_file, receipt, cohort_id)
+
                     result = supervisor.start(
                         database, genesis, artifact_root, state_path, per_workload_lock,
-                        workdir, entry["role"], entry["workload_id"],
+                        workdir, entry["role"], entry["workload_id"], expected_policy=policy,
+                        before_release=retain_prepared,
                     )
-                    record_process(entry, result["state"])
-                    write_receipt(receipt_file, receipt, cohort_id)
+                    require_running_process(entry, result["state"])
                 require(Journal.inspect_existing(database, genesis) == policy,
                         "canary policy changed before cohort startup completed")
             # The pinned-manifest context has now verified that its bytes and inode stayed fixed.
@@ -453,6 +480,13 @@ def stop_cohort(state_root, cohort_id):
     with supervisor.SupervisorLock(cohort_lock_path(state_root, cohort_id)):
         receipt = read_receipt(path, cohort_id)
         if receipt["phase"] == "stopped":
+            # Idempotence is conditional on every retained selection still
+            # being inactive. An old false-stopped receipt must not hide a child.
+            errors = stop_started(receipt, cohort_dir)
+            if not errors:
+                return read_receipt(path, cohort_id)
+            receipt["phase"] = "partial-stop"
+            write_receipt(path, receipt, cohort_id)
             return receipt
         receipt["phase"] = "stopping"
         receipt["updated_at"] = max(int(time.time()), receipt["updated_at"])
