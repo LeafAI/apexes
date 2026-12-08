@@ -48,6 +48,7 @@ pub struct InstrumentContext<'a> {
     historical_rules: Option<&'a HistoricalRuleContext>,
     margin_input_coverage: Option<crate::MarginInputCoverage>,
     observed_funding: Option<&'a crate::ObservedFundingContext>,
+    live_next_funding: Option<Option<&'a crate::NextFundingContext>>,
     spot_wallet: Option<apexes_core::SpotWalletObservation>,
     demo_account: Option<&'a crate::DemoAccountObservation>,
 }
@@ -74,6 +75,7 @@ impl<'a> InstrumentContext<'a> {
             historical_rules: None,
             margin_input_coverage: None,
             observed_funding: None,
+            live_next_funding: None,
             spot_wallet: None,
             demo_account: None,
             rules: rules.get(&instrument.symbol),
@@ -164,6 +166,21 @@ impl<'a> InstrumentContext<'a> {
 
     pub fn observed_funding(self) -> Option<&'a crate::ObservedFundingContext> {
         self.observed_funding
+    }
+
+    /// None = executor does not participate; Some(None) = live source
+    /// unavailable/refused. Explicit refusal must never fall back to raw data.
+    pub fn with_live_next_funding(
+        mut self,
+        observation: Option<&'a crate::NextFundingContext>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        self.live_next_funding = Some(observation.filter(|o| o.matches_at(self.instrument, now)));
+        self
+    }
+
+    pub fn live_next_funding(self) -> Option<Option<&'a crate::NextFundingContext>> {
+        self.live_next_funding
     }
 
     /// Attach an observation selected by the live executor for this exact
@@ -289,6 +306,7 @@ mod tests {
             historical_rules: None,
             margin_input_coverage: None,
             observed_funding: None,
+            live_next_funding: None,
             spot_wallet: None,
             demo_account: None,
         };

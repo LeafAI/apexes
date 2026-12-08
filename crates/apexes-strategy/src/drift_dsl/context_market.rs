@@ -100,6 +100,7 @@ fn next_funding_value(context: crate::NextFundingContext) -> DriftValue {
     });
     object([
         ("source", string("indicative_mark_price_funding")),
+        ("retained_live", DriftValue::Bool(context.retained_live())),
         ("source_id", string(context.source_id())),
         ("symbol", string(context.symbol())),
         ("venue", string("binance")),
@@ -1136,6 +1137,88 @@ mod tests {
                 .demo_account(now)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn live_funding_projection_retains_source_time_and_honors_explicit_refusal() {
+        use crate::next_funding_context::tests::{at, instrument, update};
+        let instrument = instrument();
+        let mark = MarketEvent::MarkPrice(update(dec!(0.001)));
+        let mut cache = crate::LiveFundingCache::default();
+        let first = cache.observe(&mark, &instrument, at()).unwrap();
+        let now = at() + TimeDelta::milliseconds(100);
+        let event = MarketEvent::Tick(apexes_core::Tick {
+            symbol: instrument.symbol.clone(),
+            venue: Venue::Binance,
+            bid_price: dec!(999),
+            bid_size: Decimal::ONE,
+            ask_price: dec!(1001),
+            ask_size: Decimal::ONE,
+            timestamp: now,
+        });
+        let retained = cache.observe(&event, &instrument, now).unwrap();
+        let rules = HashMap::new();
+        let market =
+            InstrumentContext::for_event(&event, std::slice::from_ref(&instrument), &rules)
+                .unwrap();
+        let mut base = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &HashMap::new(),
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now,
+            market: Some(market),
+            book: None,
+            depth_book: None,
+            costs: None,
+            capital: None,
+            health: None,
+        };
+        assert!(crate::NextFundingContext::for_event(&event, &base).is_none());
+        assert!(first.retained_live());
+        assert!(retained.retained_live());
+        base.market = Some(market.with_live_next_funding(Some(&retained), now));
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &event, &base);
+        let DriftValue::Object(fields) = value else {
+            panic!("context")
+        };
+        let Some(DriftValue::Object(funding)) = fields.get("next_funding") else {
+            panic!("funding")
+        };
+        assert!(
+            matches!(funding.get("event_at"), Some(DriftValue::String(v)) if v.as_str() == first.event_at().to_rfc3339())
+        );
+        assert!(
+            matches!(funding.get("decision_at"), Some(DriftValue::String(v)) if v.as_str() == now.to_rfc3339())
+        );
+        assert!(
+            matches!(funding.get("payload_sha256"), Some(DriftValue::String(v)) if v.as_str() == first.payload_sha256())
+        );
+        assert!(matches!(
+            funding.get("retained_live"),
+            Some(DriftValue::Bool(true))
+        ));
+        let Some(DriftValue::NativeFunction(estimate)) = funding.get("estimate_payment") else {
+            panic!("estimate")
+        };
+        assert!(
+            matches!(futures::executor::block_on(estimate(vec![DriftValue::Number(2.0)])), DriftValue::Number(n) if (n - 2.0).abs() < f64::EPSILON)
+        );
+
+        base.market = Some(market.with_live_next_funding(Some(&first), now));
+        assert!(crate::NextFundingContext::for_event(&event, &base).is_none());
+        let mark_market =
+            InstrumentContext::for_event(&mark, std::slice::from_ref(&instrument), &rules).unwrap();
+        base.market = Some(mark_market.with_live_next_funding(None, now));
+        assert!(crate::NextFundingContext::for_event(&mark, &base).is_none());
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &mark, &base);
+        let DriftValue::Object(fields) = value else {
+            panic!("context")
+        };
+        assert!(matches!(fields.get("next_funding"), Some(DriftValue::Null)));
     }
 
     #[test]
