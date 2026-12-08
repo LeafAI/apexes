@@ -237,7 +237,8 @@ impl OrderManagerExecutor {
             return 0;
         };
         if refresh.scope().is_empty() {
-            return refresh.finish(Vec::new(), Utc::now());
+            return refresh
+                .finish_with_clock(Vec::new(), || (Utc::now(), std::time::Instant::now()));
         }
         let requests = match tokio::time::timeout(Duration::from_secs(2), async {
             let manager = self.order_manager.lock().await;
@@ -296,7 +297,7 @@ impl OrderManagerExecutor {
                 tracing::warn!(%symbol, %reason, "live fee context unavailable");
             }
         }
-        refresh.finish(results, Utc::now())
+        refresh.finish_with_clock(results, || (Utc::now(), std::time::Instant::now()))
     }
 
     pub(crate) fn with_stop_checkpoint(mut self, checkpoint: Option<Arc<StopCheckpoint>>) -> Self {
@@ -588,7 +589,8 @@ impl OrderExecutor for OrderManagerExecutor {
     }
 
     fn cost_observation(&self, instrument: &Instrument) -> Option<CostObservation> {
-        self.live_costs.observation(instrument, Utc::now())
+        self.live_costs
+            .observation_with_clock(instrument, || (Utc::now(), std::time::Instant::now()))
     }
 
     fn health_observation(&self) -> Option<apexes_strategy::HealthObservation> {
