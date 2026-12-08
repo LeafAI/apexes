@@ -137,6 +137,67 @@ class ShadowSupervisorTests(unittest.TestCase):
         self.assertEqual(current["state"]["fence"], original["fence"])
         self.assertEqual(current["state"]["release_id"], original["release_id"])
 
+
+    def test_selected_trust_gate_refuses_unsigned_abort_before_stopping_child(self):
+        selected = {"namespace": "shadow-eu", "registry_sha256": "a" * 64}
+        started = supervisor.start(
+            self.database, self.stable, self.artifacts, self.state,
+            self.lock, self.workdir, "stable", selected_approval=selected,
+        )
+        self.running = started["state"]
+        expected = Journal.inspect_existing(self.database, self.stable)
+        self.journal.apply_intent("unsigned-abort", {
+            "kind": "rollback", "actor": "operator", "reviewer": "reviewer",
+        }, int(time.time()))
+        for expected_policy in (None, expected):
+            with self.subTest(expected_policy=expected_policy):
+                with self.assertRaisesRegex(ValueError, "lacks independently verified approval"):
+                    supervisor.switch_shadow(
+                        self.database, self.stable, self.artifacts,
+                        self.state, self.lock, self.workdir, "stable",
+                        expected_policy=expected_policy, selected_approval=selected,
+                        expected_process=supervisor.selected_process(self.running),
+                    )
+                current = supervisor.status(self.state, self.lock)
+                self.assertTrue(current["process_alive"])
+                self.assertEqual(current["state"], self.running)
+
+    def test_selected_trust_gate_is_checked_again_before_child_can_exec(self):
+        selected = {"namespace": "shadow-eu", "registry_sha256": "a" * 64}
+        expected = Journal.inspect_existing(self.database, self.stable)
+        def inject_unsigned_abort(starting):
+            self.assertEqual(starting["phase"], "starting")
+            self.assertFalse((self.workdir / "observed.json").exists())
+            self.journal.apply_intent("unsigned-abort", {
+                "kind": "rollback", "actor": "operator", "reviewer": "reviewer",
+            }, int(time.time()))
+        with self.assertRaisesRegex(ValueError, "lacks independently verified approval"):
+            supervisor.start(
+                self.database, self.stable, self.artifacts,
+                self.state, self.lock, self.workdir, "stable",
+                expected_policy=expected, selected_approval=selected,
+                before_release=inject_unsigned_abort,
+            )
+        self.assertFalse((self.workdir / "observed.json").exists())
+        state = supervisor.read_state(self.state)
+        self.assertEqual(state["phase"], "stopped")
+        self.assertEqual(state["fence"], 1)
+
+    def test_selected_trust_gate_refuses_preexisting_unsigned_policy_before_fork(self):
+        selected = {"namespace": "shadow-eu", "registry_sha256": "a" * 64}
+        self.journal.apply_intent("unsigned-abort", {
+            "kind": "rollback", "actor": "operator", "reviewer": "reviewer",
+        }, int(time.time()))
+        with patch.object(supervisor, "launch_shadow") as launch:
+            with self.assertRaisesRegex(ValueError, "lacks independently verified approval"):
+                supervisor.start(
+                    self.database, self.stable, self.artifacts,
+                    self.state, self.lock, self.workdir, "stable",
+                    selected_approval=selected,
+                )
+            launch.assert_not_called()
+        self.assertEqual(supervisor.read_state(self.state), supervisor.initial_state())
+
     def test_start_binds_a_valid_workload_identity_to_the_shadow_child(self):
         result = supervisor.start(
             self.database, self.stable, self.artifacts, self.state, self.lock,

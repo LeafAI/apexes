@@ -12,6 +12,8 @@ from unittest.mock import patch
 import canary_systemd_service as service
 from canary_release import canonical, identity
 
+SELECTION = {"namespace": "production", "registry_sha256": "d" * 64}
+
 GENESIS = {
     "commit": "a" * 40,
     "artifact_sha256": "b" * 64,
@@ -27,6 +29,7 @@ class FakeSupervisor:
         self.recovers = 0
         self.status_results = []
         self.switches = []
+        self.approval_selections = []
         self.state = {"phase": "stopped", "fence": 0, "release_id": None}
 
     def start(
@@ -40,7 +43,9 @@ class FakeSupervisor:
         role,
         workload_id,
         expected_policy=None,
+        selected_approval=None,
     ):
+        self.approval_selections.append(selected_approval)
         self.fence += 1
         self.started.append((database, genesis, artifact_root, role, workload_id))
         selected = expected_policy["stable"] if expected_policy else GENESIS
@@ -70,7 +75,9 @@ class FakeSupervisor:
         workload_id,
         expected_policy=None,
         expected_process=None,
+        selected_approval=None,
     ):
+        self.approval_selections.append(selected_approval)
         service.supervisor.require_selected_process(self.state, expected_process)
         self.switches.append((role, workload_id, expected_policy))
         self.fence += 1
@@ -204,13 +211,17 @@ class CanarySystemdServiceTests(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 service.validate_config(changed)
 
-    def test_policy_follow_config_requires_v2_explicit_boolean_and_stable_role(self):
-        follow = dict(self.config, schema_version=2, follow_policy=True, role="stable")
+    def test_policy_follow_config_requires_v3_explicit_boolean_stable_role_and_selection(self):
+        follow = dict(self.config, schema_version=3, follow_policy=True, role="stable", approval_selection=SELECTION)
         normalized = service.validate_config(follow)
         self.assertTrue(normalized["follow_policy"])
         self.assertEqual(normalized["role"], "stable")
         for mutate in (
             lambda value: value.pop("follow_policy"),
+            lambda value: value.pop("approval_selection"),
+            lambda value: value.update(approval_selection={"namespace": "production"}),
+            lambda value: value.update(approval_selection=dict(SELECTION, registry_sha256="D" * 64)),
+            lambda value: value.update(follow_policy=False),
             lambda value: value.update(follow_policy=1),
             lambda value: value.update(role="candidate"),
             lambda value: value.update(extra=True),
@@ -348,10 +359,13 @@ class CanarySystemdServiceTests(unittest.TestCase):
         command = {
             "kind": kind,
             "generation": before["generation"],
+            "actor": "alice",
+            "reviewer": "bob",
             "approval_verification": {
                 "version": 1,
                 "operation": operation,
-                "namespace": "production",
+                **SELECTION,
+                "signatures": {"actor": {"identity": "alice"}, "reviewer": {"identity": "bob"}},
                 "generation": before["generation"],
                 "state_sha256": state_digest,
                 "approval_verified": True,
@@ -367,7 +381,7 @@ class CanarySystemdServiceTests(unittest.TestCase):
         }
 
     def test_policy_follow_stages_do_not_switch_shadow_release(self):
-        follow = dict(self.config, schema_version=2, follow_policy=True, role="stable")
+        follow = dict(self.config, schema_version=3, follow_policy=True, role="stable", approval_selection=SELECTION)
         initial = self.policy_snapshot(GENESIS, 0)
         staged = self.policy_snapshot(GENESIS, 1)
         snapshots = iter(((initial, None), (staged, None)))
@@ -377,14 +391,14 @@ class CanarySystemdServiceTests(unittest.TestCase):
             notify=self.notify,
             stop_event=FakeStopEvent([0.0], 2),
             supervisor_api=self.fake,
-            policy_reader=lambda *_: next(snapshots),
+            policy_reader=lambda *_, **__: next(snapshots),
         )
         self.assertEqual(result, 0)
         self.assertEqual(self.fake.switches, [])
         self.assertEqual(self.fake.started[0][-2:], ("stable", "shadow-engine-a"))
 
     def test_policy_follow_requires_two_party_receipt_before_switching_stable(self):
-        follow = dict(self.config, schema_version=2, follow_policy=True, role="stable")
+        follow = dict(self.config, schema_version=3, follow_policy=True, role="stable", approval_selection=SELECTION)
         new_release = {
             "commit": "f" * 40,
             "artifact_sha256": "a" * 64,
@@ -400,10 +414,11 @@ class CanarySystemdServiceTests(unittest.TestCase):
             notify=self.notify,
             stop_event=FakeStopEvent([0.0], 2),
             supervisor_api=self.fake,
-            policy_reader=lambda *_: next(snapshots),
+            policy_reader=lambda *_, **__: next(snapshots),
         )
         self.assertEqual(result, 0)
         self.assertEqual(len(self.fake.switches), 1)
+        self.assertEqual(self.fake.approval_selections, [SELECTION, SELECTION])
         self.assertEqual(self.fake.switches[0][0:2], ("stable", "shadow-engine-a"))
         self.assertEqual(self.fake.state["release_id"], identity(new_release))
         self.assertGreater(self.fake.state["fence"], 1)
@@ -414,7 +429,7 @@ class CanarySystemdServiceTests(unittest.TestCase):
     def test_policy_follow_rejects_unsigned_stable_change_and_stops_without_switch(
         self,
     ):
-        follow = dict(self.config, schema_version=2, follow_policy=True, role="stable")
+        follow = dict(self.config, schema_version=3, follow_policy=True, role="stable", approval_selection=SELECTION)
         new_release = {
             "commit": "f" * 40,
             "artifact_sha256": "a" * 64,
@@ -436,13 +451,13 @@ class CanarySystemdServiceTests(unittest.TestCase):
                 notify=self.notify,
                 stop_event=FakeStopEvent([0.0], 2),
                 supervisor_api=self.fake,
-                policy_reader=lambda *_: next(snapshots),
+                policy_reader=lambda *_, **__: next(snapshots),
             )
         self.assertEqual(self.fake.switches, [])
         self.assertEqual(self.fake.stops, 1)
 
     def test_policy_follow_rejects_unapproved_stable_at_startup(self):
-        follow = dict(self.config, schema_version=2, follow_policy=True, role="stable")
+        follow = dict(self.config, schema_version=3, follow_policy=True, role="stable", approval_selection=SELECTION)
         new_release = {
             "commit": "f" * 40,
             "artifact_sha256": "a" * 64,
@@ -462,12 +477,12 @@ class CanarySystemdServiceTests(unittest.TestCase):
                 notify=self.notify,
                 stop_event=threading.Event(),
                 supervisor_api=self.fake,
-                policy_reader=lambda *_: (changed, unsigned_change),
+                policy_reader=lambda *_, **__: (changed, unsigned_change),
             )
         self.assertEqual(self.fake.started, [])
 
     def test_policy_follow_accepts_signed_rollback_to_previous_stable(self):
-        follow = dict(self.config, schema_version=2, follow_policy=True, role="stable")
+        follow = dict(self.config, schema_version=3, follow_policy=True, role="stable", approval_selection=SELECTION)
         promoted_release = {
             "commit": "f" * 40,
             "artifact_sha256": "a" * 64,
@@ -488,11 +503,65 @@ class CanarySystemdServiceTests(unittest.TestCase):
             notify=self.notify,
             stop_event=FakeStopEvent([0.0], 2),
             supervisor_api=self.fake,
-            policy_reader=lambda *_: next(snapshots),
+            policy_reader=lambda *_, **__: next(snapshots),
         )
         self.assertEqual(result, 0)
         self.assertEqual(len(self.fake.switches), 1)
         self.assertEqual(self.fake.state["release_id"], identity(GENESIS))
+
+
+    def test_legacy_v2_follow_refuses_before_creating_or_starting_workload(self):
+        config = dict(self.config, schema_version=2, follow_policy=True, role="stable")
+        with self.assertRaisesRegex(ValueError, "requires schema v3"):
+            service.run_service(config, config["workload_id"], notify=self.notify,
+                                supervisor_api=self.fake)
+        self.assertEqual(self.fake.started, [])
+        self.assertEqual(list(Path(config["state_root"]).iterdir()), [])
+        self.assertEqual(list(Path(config["work_root"]).iterdir()), [])
+
+    def test_cold_start_at_genesis_requires_selected_approval_for_retained_rollback(self):
+        config = dict(self.config, schema_version=3, follow_policy=True,
+                      role="stable", approval_selection=SELECTION)
+        previous = dict(GENESIS, commit="f" * 40)
+        before = self.policy_snapshot(previous, 1)
+        after = self.policy_snapshot(GENESIS, 2)
+        change = self.approved_change(before, after, "rollback", "rollback-op", 102)
+        change["command"]["approval_verification"]["registry_sha256"] = "e" * 64
+        with self.assertRaisesRegex(ValueError, "trust root"):
+            service.run_service(config, config["workload_id"], notify=self.notify,
+                                supervisor_api=self.fake,
+                                policy_reader=lambda *_, **__: (after, change))
+        self.assertEqual(self.fake.started, [])
+
+    def test_wrong_registry_on_new_stable_stops_old_child_without_switch(self):
+        config = dict(self.config, schema_version=3, follow_policy=True,
+                      role="stable", approval_selection=SELECTION)
+        initial = self.policy_snapshot(GENESIS, 0)
+        promoted = self.policy_snapshot(dict(GENESIS, commit="f" * 40), 1)
+        change = self.approved_change(initial, promoted, "promote", "promote-op", 101)
+        change["command"]["approval_verification"]["namespace"] = "other"
+        snapshots = iter(((initial, None), (promoted, change)))
+        def selected_reader(*_, **kwargs):
+            self.assertEqual(kwargs["selected_approval"], SELECTION)
+            return next(snapshots)
+        with self.assertRaisesRegex(ValueError, "trust root"):
+            service.run_service(config, config["workload_id"], notify=self.notify,
+                                stop_event=FakeStopEvent([0.0], 2),
+                                supervisor_api=self.fake, policy_reader=selected_reader)
+        self.assertEqual(self.fake.switches, [])
+        self.assertEqual(self.fake.stops, 1)
+
+    def test_actual_config_file_can_reach_status_entrypoint(self):
+        config_path = self.root / "status-config.json"
+        config_path.write_bytes(canonical(self.config).encode())
+        config_path.chmod(0o600)
+        # read_config validates the disk document but must not hand a
+        # partially normalized object to an entrypoint that validates again.
+        loaded = service.read_config(config_path)
+        self.assertEqual(loaded, self.config)
+        service.workload_paths(service.validate_config(loaded))
+        result = service.status(loaded, loaded["workload_id"], supervisor_api=self.fake)
+        self.assertEqual(result["state"]["phase"], "stopped")
 
     def test_failed_child_returns_failure_for_systemd_restart_and_exec_stop_post_recovery(
         self,

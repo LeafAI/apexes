@@ -794,25 +794,48 @@ is a single-host shadow process integration step only; #274 remains In Progress
 until safe atomic live deployment switching and independent production
 recovery/rollback drills are implemented and qualified.
 
-### Following approved stable-policy changes (schema v2)
+### Following approved stable-policy changes (schema v3)
 
-Schema v1 remains the fixed-role service described above. Schema v2 adds an
-explicit `follow_policy` boolean. Set it to `true` only for a workload whose
-role is `stable`; candidate-following mode is refused. The canonical config
-uses the same private owner-only file and the same path/root constraints:
+Schema v1 remains the fixed-role service. Schema v2 with
+\`follow_policy=false\` retains fixed-role behavior; v2 with
+\`follow_policy=true\` now refuses before launching a workload. Migrate
+policy-following stable services to schema v3, which requires an explicit
+independent approval selection. Candidate-following mode remains refused.
+Provision the namespace and canonical registry SHA-256 from the separately
+trusted registry, not from a journal receipt or a newly supplied approval.
+For example (substitute the independently selected registry digest):
 
-```json
-{"artifact_root":"/var/lib/apexes/releases","database":"/var/lib/apexes-canary/policy.db","follow_policy":true,"genesis_release":"/etc/apexes-canary/genesis.json","lock_root":"/run/apexes-canary/locks","poll_interval_ms":500,"role":"stable","schema_version":2,"state_root":"/var/lib/apexes-canary/state","work_root":"/var/lib/apexes-canary/work","workload_id":"shadow-engine-a"}
-```
+\`\`\`json
+{"approval_selection":{"namespace":"shadow-eu","registry_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"artifact_root":"/var/lib/apexes/releases","database":"/var/lib/apexes-canary/policy.db","follow_policy":true,"genesis_release":"/etc/apexes-canary/genesis.json","lock_root":"/run/apexes-canary/locks","poll_interval_ms":500,"role":"stable","schema_version":3,"state_root":"/var/lib/apexes-canary/state","work_root":"/var/lib/apexes-canary/work","workload_id":"shadow-engine-a"}
+\`\`\`
 
-In this opt-in mode the wrapper reads the policy journal in a read-only,
-consistent snapshot and verifies the complete retained event chain. It watches
-only for a change to the selected `stable` release. A candidate-stage update
-does not restart the child. A stable change is followed only when the exact
-journal event is a `promote` or `rollback` carrying the independently verified
-two-person actor/reviewer receipt; the receipt must bind the event operation,
-policy generation and pre-transition state. Unsigned low-level edits, missing
-or inconsistent evidence, and policy races fail closed.
+The wrapper reads the policy journal in a read-only consistent snapshot.
+Every promotion and rollback in the retained chain, including a candidate
+abort that does not change stable, must carry a replay-valid two-person
+receipt matching the selected namespace, registry digest and command signer
+identities. A rollback to genesis is not a fresh genesis. Unsigned historical
+events or a mixed-registry history refuse; do not silently adopt the newest
+registry or rewrite the old journal to make it pass. A new trust-root
+migration protocol is not provided. Keep the prior journal for audit and
+independently establish a reviewed new policy history before changing roots.
+
+Candidate-stage updates alone do not restart the child. A stable change is
+followed only after selected approval admission, including a second replay
+before the supervisor stops the old process and another immediately before
+releasing the new child from its startup gate. This is receipt admission
+under a trusted journal and coordinator, not cryptographic re-verification
+of every historical signature, an atomic cross-process transaction, remote
+attestation, or protection against a malicious database administrator.
+Legacy fixed-role and read-only audit tools retain their existing scope.
+
+An authorized coordinator retry now verifies the original signed statement,
+registry, keys and signatures at the retained commit time against the
+historical pre-transition state and exact retained receipt. It requires an
+existing artifact verification receipt and never upgrades an unsigned
+historical operation. Retrying an approved rollback after its target is no
+longer available remains possible as historical evidence. A historical
+retry neither refreshes approval nor re-verifies current artifact bytes,
+and cannot authorize another deployment.
 
 For an approved change the existing process-group supervisor stops the prior
 shadow child and starts the selected stable artifact under a strictly newer
