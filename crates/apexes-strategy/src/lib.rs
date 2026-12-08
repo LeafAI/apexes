@@ -71,7 +71,10 @@ pub mod capital_context;
 pub use capital_context::CapitalObservation;
 
 pub mod health_context;
-pub use health_context::{HealthObservation, HealthPhase};
+pub use health_context::{
+    HealthObservation, HealthPhase, OPEN_ORDER_QUERY_MAX_AGE_MS, OpenOrderQueryHealth,
+    OpenOrderQueryObservation, OpenOrderQueryOutcome,
+};
 
 pub mod order_outcome;
 pub use order_outcome::{AttemptStage, OrderOutcome, OrderOutcomeKind};

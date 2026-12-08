@@ -4,8 +4,10 @@
 //! endpoint. Deliberately independent of the market-event loop: a
 //! halt must work precisely when no market events are arriving.
 
-use std::sync::Mutex;
+use crate::open_order_query_health::{Product, Stamp, Tracker};
+use apexes_strategy::OpenOrderQueryOutcome;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
@@ -36,6 +38,7 @@ impl SessionPhase {
 struct Health {
     phase: SessionPhase,
     reason: String,
+    open_order_queries: Tracker,
 }
 
 #[derive(Debug, Default)]
@@ -58,6 +61,7 @@ impl KillSwitch {
             health: Mutex::new(Some(Health {
                 phase: SessionPhase::Initializing,
                 reason: "initializing live dependencies".into(),
+                open_order_queries: Tracker::default(),
             })),
             ..Self::default()
         }
@@ -83,7 +87,7 @@ impl KillSwitch {
     /// the health lock; no free-form fault message is returned to scripts.
     pub fn health_observation(&self) -> apexes_strategy::HealthObservation {
         use apexes_strategy::{HealthObservation, HealthPhase};
-        let health = self.health_lock();
+        let mut health = self.health_lock();
         let phase = health.as_ref().map(|h| match h.phase {
             SessionPhase::Initializing => HealthPhase::Initializing,
             SessionPhase::Reconciling => HealthPhase::Reconciling,
@@ -97,7 +101,30 @@ impl KillSwitch {
             kill_switch_engaged,
             blocks_submissions: kill_switch_engaged
                 || phase.is_some_and(|p| p != HealthPhase::Running),
+            open_order_queries: health
+                .as_mut()
+                .map(|h| h.open_order_queries.snapshot(Stamp::now())),
         }
+    }
+
+    /// Track only an actual gateway call for an explicit supported product.
+    /// Drop of the in-flight future reports cancellation, not a success.
+    pub(crate) fn begin_open_order_query(
+        self: &Arc<Self>,
+        asset: apexes_core::AssetClass,
+    ) -> Option<OpenOrderQueryGuard> {
+        let product = Product::from_asset_class(asset)?;
+        let generation = self
+            .health_lock()
+            .as_mut()?
+            .open_order_queries
+            .begin(product, Stamp::now())?;
+        Some(OpenOrderQueryGuard {
+            gate: Arc::clone(self),
+            product,
+            generation,
+            finished: false,
+        })
     }
 
     pub fn begin_reconciliation(&self) {
@@ -235,6 +262,40 @@ impl KillSwitch {
     }
 }
 
+pub(crate) struct OpenOrderQueryGuard {
+    gate: Arc<KillSwitch>,
+    product: Product,
+    generation: u64,
+    finished: bool,
+}
+
+impl OpenOrderQueryGuard {
+    fn record(&self, outcome: OpenOrderQueryOutcome) {
+        if let Some(health) = self.gate.health_lock().as_mut() {
+            health
+                .open_order_queries
+                .finish(self.product, self.generation, outcome, Stamp::now());
+        }
+    }
+
+    pub(crate) fn complete(mut self, succeeded: bool) {
+        self.record(if succeeded {
+            OpenOrderQueryOutcome::Succeeded
+        } else {
+            OpenOrderQueryOutcome::Failed
+        });
+        self.finished = true;
+    }
+}
+
+impl Drop for OpenOrderQueryGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.record(OpenOrderQueryOutcome::Cancelled);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +345,51 @@ mod tests {
             .unwrap();
     }
     #[test]
+    fn query_guards_track_drop_and_ignore_unmanaged_or_unsupported_products() {
+        use apexes_core::AssetClass;
+        use apexes_strategy::OpenOrderQueryOutcome::*;
+        let legacy = Arc::new(KillSwitch::new());
+        assert!(legacy.begin_open_order_query(AssetClass::Spot).is_none());
+        assert!(legacy.health_observation().open_order_queries.is_none());
+        let gate = Arc::new(KillSwitch::managed());
+        assert!(gate.begin_open_order_query(AssetClass::Future).is_none());
+        let first = gate.begin_open_order_query(AssetClass::Spot).unwrap();
+        let replacement = gate.begin_open_order_query(AssetClass::Spot).unwrap();
+        drop(first);
+        assert_eq!(
+            gate.health_observation()
+                .open_order_queries
+                .unwrap()
+                .spot
+                .unwrap()
+                .outcome,
+            Pending
+        );
+        replacement.complete(true);
+        let observed = gate.health_observation().open_order_queries.unwrap();
+        assert_eq!(observed.spot.unwrap().outcome, Succeeded);
+        assert!(observed.perpetual.is_none());
+        let pending = gate.begin_open_order_query(AssetClass::Perpetual).unwrap();
+        drop(pending);
+        assert_eq!(
+            gate.health_observation()
+                .open_order_queries
+                .unwrap()
+                .perpetual
+                .unwrap()
+                .outcome,
+            Cancelled
+        );
+        gate.engage("fixture fault");
+        let halted = gate.health_observation();
+        assert!(halted.blocks_submissions);
+        assert_eq!(
+            halted.open_order_queries.unwrap().spot.unwrap().outcome,
+            Succeeded
+        );
+    }
+
+    #[test]
     fn health_observation_matches_gate_through_managed_and_legacy_transitions() {
         use apexes_strategy::{HealthObservation, HealthPhase};
         let gate = KillSwitch::managed();
@@ -293,7 +399,8 @@ mod tests {
                 HealthObservation {
                     phase: Some(phase),
                     kill_switch_engaged: engaged,
-                    blocks_submissions: blocked
+                    blocks_submissions: blocked,
+                    open_order_queries: Some(apexes_strategy::OpenOrderQueryHealth::default()),
                 }
             );
             assert_eq!(gate.blocks_submissions(), blocked);
@@ -323,7 +430,8 @@ mod tests {
             HealthObservation {
                 phase: None,
                 kill_switch_engaged: false,
-                blocks_submissions: false
+                blocks_submissions: false,
+                open_order_queries: None,
             }
         );
         assert_eq!(legacy.health_observation().managed_gate_ready(), None);
@@ -334,7 +442,8 @@ mod tests {
             HealthObservation {
                 phase: None,
                 kill_switch_engaged: true,
-                blocks_submissions: true
+                blocks_submissions: true,
+                open_order_queries: None,
             }
         );
         legacy.release();

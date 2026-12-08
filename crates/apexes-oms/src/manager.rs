@@ -2386,11 +2386,15 @@ impl OrderManager {
 
         let mut all_exchange_orders: Vec<(OrderId, Option<String>, OrderStatus)> = Vec::new();
         for asset_class in &asset_classes {
-            let exchange_orders = self
-                .gateway
-                .query_all_open_orders(*asset_class)
-                .await
-                .map_err(|reason| OmsError::QueryFailed { reason })?;
+            let attempt = self
+                .kill_switch
+                .as_ref()
+                .and_then(|gate| gate.begin_open_order_query(*asset_class));
+            let result = self.gateway.query_all_open_orders(*asset_class).await;
+            if let Some(attempt) = attempt {
+                attempt.complete(result.is_ok());
+            }
+            let exchange_orders = result.map_err(|reason| OmsError::QueryFailed { reason })?;
             all_exchange_orders.extend(exchange_orders);
         }
 
@@ -2616,11 +2620,15 @@ impl OrderManager {
     ) -> Result<Vec<OrderId>, OmsError> {
         let mut unknown = Vec::new();
         for asset_class in asset_classes {
-            let exchange_orders = self
-                .gateway
-                .query_all_open_orders(*asset_class)
-                .await
-                .map_err(|reason| OmsError::QueryFailed { reason })?;
+            let attempt = self
+                .kill_switch
+                .as_ref()
+                .and_then(|gate| gate.begin_open_order_query(*asset_class));
+            let result = self.gateway.query_all_open_orders(*asset_class).await;
+            if let Some(attempt) = attempt {
+                attempt.complete(result.is_ok());
+            }
+            let exchange_orders = result.map_err(|reason| OmsError::QueryFailed { reason })?;
             unknown.extend(
                 exchange_orders
                     .into_iter()
@@ -2660,6 +2668,130 @@ mod tests {
             .register::<Arc<dyn ExecutionGateway>, ()>((), gateway)
             .unwrap();
         registry
+    }
+
+    // A controllable mock transport used only by the isolated database test.
+    struct HealthQueryGateway {
+        exchange: MockExecutionGateway,
+        mode: std::sync::atomic::AtomicU8,
+        entered: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ExecutionGateway for HealthQueryGateway {
+        async fn submit_order(&self, order: &Order) -> GatewayOutcome {
+            self.exchange.submit_order(order).await
+        }
+        async fn cancel_order(&self, order: &Order) -> GatewayOutcome {
+            self.exchange.cancel_order(order).await
+        }
+        async fn query_order_status(&self, order: &Order) -> Result<Option<OrderStatus>, String> {
+            self.exchange.query_order_status(order).await
+        }
+        async fn query_all_open_orders(
+            &self,
+            asset: AssetClass,
+        ) -> Result<Vec<(OrderId, Option<String>, OrderStatus)>, String> {
+            match self.mode.load(std::sync::atomic::Ordering::SeqCst) {
+                1 => Err("controlled transport failure".into()),
+                2 => {
+                    self.entered.notify_one();
+                    std::future::pending().await
+                }
+                _ => self.exchange.query_all_open_orders(asset).await,
+            }
+        }
+        async fn query_fills_for_order(
+            &self,
+            order: &Order,
+        ) -> Result<Vec<crate::ExchangeFill>, String> {
+            self.exchange.query_fills_for_order(order).await
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn managed_open_order_query_health_tracks_gateway_results_and_cancel() {
+        use apexes_strategy::OpenOrderQueryOutcome::*;
+        use std::sync::atomic::Ordering;
+        let gateway = Arc::new(HealthQueryGateway {
+            exchange: MockExecutionGateway::new(),
+            mode: std::sync::atomic::AtomicU8::new(0),
+            entered: tokio::sync::Notify::new(),
+        });
+        let mut manager = if let Ok(url) = std::env::var("APEXES_QUERY_HEALTH_TEST_POSTGRES_URL") {
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            let private: bool = sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'")
+                .fetch_one(&pool).await.unwrap();
+            assert!(
+                private,
+                "requires a private socket-only qualification cluster"
+            );
+            let store = OrderStore::new(&url).await.unwrap();
+            OrderManager::new(store, &registry_with_gateway(gateway.clone()))
+                .await
+                .unwrap()
+        } else {
+            fresh_manager(gateway.clone()).await
+        };
+        let gate = Arc::new(KillSwitch::managed());
+        manager = manager.with_kill_switch(gate.clone());
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        let observations = || gate.health_observation().open_order_queries.unwrap();
+        assert!(observations().spot.is_none());
+        assert!(manager.reconcile().await.unwrap().is_empty());
+        assert!(
+            observations().spot.is_none(),
+            "empty reconciliation makes no gateway query"
+        );
+        assert!(
+            manager
+                .unknown_exchange_orders(&[AssetClass::Spot])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(observations().spot.unwrap().outcome, Succeeded);
+        assert!(observations().perpetual.is_none());
+
+        gateway.mode.store(1, Ordering::SeqCst);
+        assert!(
+            manager
+                .unknown_exchange_orders(&[AssetClass::Perpetual])
+                .await
+                .is_err()
+        );
+        assert_eq!(observations().perpetual.unwrap().outcome, Failed);
+        assert_eq!(observations().spot.unwrap().outcome, Succeeded);
+
+        gateway.mode.store(2, Ordering::SeqCst);
+        {
+            let query = manager.unknown_exchange_orders(&[AssetClass::Spot]);
+            tokio::pin!(query);
+            tokio::select! {
+                _ = &mut query => panic!("controlled pending query unexpectedly completed"),
+                _ = gateway.entered.notified() => {}
+            }
+            assert_eq!(observations().spot.unwrap().outcome, Pending);
+        }
+        assert_eq!(observations().spot.unwrap().outcome, Cancelled);
+        assert_eq!(observations().perpetual.unwrap().outcome, Failed);
+        assert_eq!(gate.health_observation().managed_gate_ready(), Some(true));
+
+        // A tracked mock order activates the periodic reconciliation path.
+        gateway.mode.store(0, Ordering::SeqCst);
+        let id = manager
+            .submit_order(sample_intent(), &HashMap::new(), &HashMap::new())
+            .await
+            .unwrap();
+        assert!(manager.open_orders().contains_key(&id));
+        manager.reconcile().await.unwrap();
+        assert_eq!(observations().spot.unwrap().outcome, Succeeded);
+        gateway.mode.store(1, Ordering::SeqCst);
+        assert!(manager.reconcile().await.is_err());
+        assert_eq!(observations().spot.unwrap().outcome, Failed);
+        assert_eq!(gate.health_observation().managed_gate_ready(), Some(false));
     }
 
     /// Wraps a `PreTradeCheck` that always rejects, for testing
