@@ -80,6 +80,8 @@ impl WalletCache {
     }
 }
 
+type LiveDepthKey = (Venue, String, Option<AssetClass>);
+
 /// Adapts `OrderManager` (live trading's real, asynchronous order
 /// submission/tracking backend) to `OrderExecutor`. Wraps the SAME
 /// `Arc<tokio::sync::Mutex<OrderManager>>` `run_live_trading` already
@@ -98,7 +100,7 @@ pub struct OrderManagerExecutor {
     spot_wallet: std::sync::RwLock<Option<WalletCache>>,
     wallet_refresh: tokio::sync::Mutex<()>,
     live_costs: Arc<std::sync::RwLock<HashMap<String, CostObservation>>>,
-    live_depth_books: std::sync::Mutex<HashMap<(Venue, String, Option<AssetClass>), LiveDepthBook>>,
+    live_depth_books: std::sync::Mutex<HashMap<LiveDepthKey, LiveDepthBook>>,
     live_funding: std::sync::Mutex<apexes_strategy::LiveFundingCache>,
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
     recovered_parent_callbacks: Vec<ParentCallbackCheckpoint>,
@@ -664,13 +666,12 @@ impl OrderExecutor for OrderManagerExecutor {
         books.retain(|_, book| !book.is_stale_at(now));
         if let MarketEvent::Depth(update) = event {
             let key = (event.venue(), event.symbol().to_owned(), update.asset_class);
-            if !books.contains_key(&key) {
-                if update.is_invalidation()
+            if !books.contains_key(&key)
+                && (update.is_invalidation()
                     || !update.is_snapshot
-                    || books.len() >= MAX_SYMBOL_BOOKS
-                {
-                    return None;
-                }
+                    || books.len() >= MAX_SYMBOL_BOOKS)
+            {
+                return None;
             }
             let observed = books
                 .entry(key.clone())
