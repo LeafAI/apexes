@@ -2,46 +2,19 @@
 """Explicit Futures demo route from run-testnet.sh; never launch Spot."""
 from dataclasses import dataclass
 import os
+import runpy
 from pathlib import Path
 import stat
 import sys
 
 PRODUCT = "binance-usdm-demo"
-KEY = "APEXES_FUTURES_DEMO_API_KEY"
-SECRET = "APEXES_FUTURES_DEMO_API_SECRET"
-RUNTIME = "APEXES_FUTURES_DEMO_DATABASE_URL"
-MIGRATION = "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL"
-
-# These are environment *permissions*, not action admission. The existing
-# source wrapper and native CLI still validate all confirmations, config,
-# selected owner, database, limits and contract terms.
-ACTION_ENV = {
-    "plan": frozenset(),
-    "prepare-execute": frozenset(),
-    "inspect-db": frozenset({RUNTIME, MIGRATION}),
-    "provision": frozenset({MIGRATION}),
-    "check-runtime": frozenset({RUNTIME}),
-    "inspect-recovery": frozenset({RUNTIME}),
-    "observe": frozenset({RUNTIME, KEY, SECRET}),
-    "audit-recovery": frozenset({RUNTIME, KEY, SECRET}),
-    # Reserved for the subsequent bounded audit commands. A selected installed
-    # or source operator without the action must still refuse it itself.
-    "audit-recovery-income": frozenset({RUNTIME, KEY, SECRET}),
-    "audit-recovery-history": frozenset({RUNTIME, KEY, SECRET}),
-    "audit-recovery-flat": frozenset({RUNTIME, KEY, SECRET}),
-    "inspect-local-archive": frozenset({MIGRATION}),
-    "preserve-local-archive": frozenset({MIGRATION}),
-    "audit-archived-flat": frozenset({MIGRATION, KEY, SECRET}),
-    "finalize-archived-flat": frozenset({MIGRATION, KEY, SECRET}),
-    "inspect-finalized-archive": frozenset({MIGRATION}),
-    "reconcile-terminal": frozenset({RUNTIME, KEY, SECRET}),
-    "execute": frozenset({RUNTIME, KEY, SECRET}),
-}
-GENERIC = frozenset({
-    "API_KEY", "API_SECRET", "KEY_PAIR", "DATABASE_URL", "APEXES_NETWORK",
-    "APEXES_BINANCE_CONFIG", "BINANCE_API_KEY", "BINANCE_API_SECRET",
-    "BINANCE_SECRET_KEY", "BINANCE_BASE_URL", "BINANCE_TESTNET",
-})
+# Load only the trusted checkout's self-contained native policy. The
+# selector itself is invoked with -I, so do not depend on sys.path or
+# import Python code from the selected installation.
+_POLICY = runpy.run_path(str(Path(__file__).resolve().with_name("run_futures_demo_native.py")))
+KEY, SECRET, RUNTIME, MIGRATION = (_POLICY[name] for name in ("KEY", "SECRET", "RUNTIME", "MIGRATION"))
+ACTION_ENV = _POLICY["ACTION_ENV"]
+GENERIC = _POLICY["GENERIC"]
 SELECTORS = frozenset({"--product", "--native-install", "--binary-sha256", "--manifest-sha256", "--source"})
 HEX = frozenset("0123456789abcdef")
 USAGE = """Usage:
@@ -110,10 +83,7 @@ def parse(arguments):
 
 
 def child_environment(arguments, environ):
-    action = arguments[0]
-    allowed = ACTION_ENV[action]
-    if action == "inspect-db":
-        allowed = frozenset({MIGRATION if arguments[1] == "migration" else RUNTIME})
+    allowed = _POLICY["action_permissions"](arguments)
     return {
         name: value
         for name, value in environ.items()
@@ -160,7 +130,13 @@ def main():
     try:
         selection = parse(sys.argv[1:])
         argv = command(selection, Path(__file__).resolve().parent)
-        env = child_environment(selection.arguments, os.environ)
+        if selection.install is None:
+            env = child_environment(selection.arguments, os.environ)
+        else:
+            try:
+                env = _POLICY["native_environment"](selection.arguments, os.environ)
+            except ValueError:
+                raise Refusal("native action environment refused; inspect selected role configuration") from None
         # Preserve the caller's working directory, exact argv, exit status,
         # stdout and stderr. Neither shell interpolation nor fallback is used.
         os.execve(argv[0], argv, env)

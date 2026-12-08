@@ -23,6 +23,7 @@ PIN = "a" * 64
 FIXTURE = {
     select.KEY: "fixture-demo-api-key",
     select.SECRET: "fixture-demo-api-secret",
+    native.RELAY_TOKEN: "fixture-demo-relay-token",
     select.RUNTIME: "fixture-runtime-url",
     select.MIGRATION: "fixture-migration-url",
     "APEXES_FUTURES_DEMO_UNKNOWN": "fixture-unknown-demo",
@@ -146,10 +147,11 @@ class ProductLauncherTests(unittest.TestCase):
         self.config = self.caller / "selected config.json"
         self.config.write_text("{}\n", encoding="utf-8")
         self.log = self.root / "invoked.json"
+        self.status = self.root / "fixture-status"
+        self.status.write_text("0")
         self.env = {
-            **os.environ, **FIXTURE,
+            **{k: v for k, v in os.environ.items() if k not in native.PG_DEFAULTS}, **FIXTURE,
             "PATH": str(self.bin) + ":" + os.path.dirname(sys.executable) + ":" + os.defpath,
-            "FIXTURE_RECORD": str(self.log), "FIXTURE_STATUS": "0",
         }
         self.fakescript = (
             "#!" + sys.executable + "\n"
@@ -157,11 +159,12 @@ class ProductLauncherTests(unittest.TestCase):
             "from pathlib import Path\n"
             "selected = [k for k in os.environ if k.startswith(('APEXES_FUTURES_DEMO_', 'APEXES_CRED_'))"
             " or k in " + repr(sorted(select.GENERIC)) + "]\n"
-            "Path(os.environ['FIXTURE_RECORD']).write_text(json.dumps("
-            "dict(argv=sys.argv[1:], cwd=os.getcwd(), env={k: os.environ[k] for k in selected})))\n"
+            "Path(" + repr(str(self.log)) + ").write_text(json.dumps("
+            "dict(argv=sys.argv[1:], cwd=os.getcwd(), env={k: os.environ[k] for k in selected}, "
+            "environment=dict(os.environ))))\n"
             "print('fixture stdout')\n"
             "print('fixture stderr', file=sys.stderr)\n"
-            "sys.exit(int(os.environ['FIXTURE_STATUS']))\n"
+            "sys.exit(int(Path(" + repr(str(self.status)) + ").read_text()))\n"
         )
         self.fake("cargo", self.fakescript)
         for name in ("psql", "docker", "nc"):
@@ -184,10 +187,11 @@ class ProductLauncherTests(unittest.TestCase):
 
     def run_launcher(self, *arguments, status=0, env=None):
         self.log.unlink(missing_ok=True)
+        self.status.write_text(str(status))
         result = subprocess.run(
             ["/bin/bash", "-x", str(self.scripts / "run-testnet.sh"), *arguments],
             cwd=self.caller, capture_output=True, text=True, timeout=10,
-            env={**self.env, "FIXTURE_STATUS": str(status), **(env or {})}, check=False,
+            env={**self.env, **(env or {})}, check=False,
         )
         for secret in FIXTURE.values():
             if secret != "mainnet":
@@ -260,6 +264,21 @@ class ProductLauncherTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(record["argv"][7:], ["inspect-db", role])
             self.assert_environment(record, allowed)
+
+    def test_source_explicit_relay_execution_only_inherits_relay_token(self):
+        flags = self.confirm + ["--duration-seconds", "10", "--drain-seconds", "5",
+                                "--max-orders", "1", "--max-market-events", "10",
+                                "--market-source", "loopback-relay", "--relay-port", "1234",
+                                "--drain-policy", "observe-only"]
+        for action, allowed in (
+            ("execute", {select.RUNTIME, select.KEY, select.SECRET, native.RELAY_TOKEN}),
+            ("prepare-execute", set()), ("check-runtime", {select.RUNTIME}),
+        ):
+            with self.subTest(action=action):
+                result, record = self.run_launcher(*PREFIX, action, self.config.name, *flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(record["argv"][7:], [action, str(self.config), *flags])
+                self.assert_environment(record, allowed)
 
     def test_source_reconciliation_requires_all_distinct_confirmations(self):
         extra = ["--confirm-epoch", "1", "--confirm-session-id", "session",

@@ -43,6 +43,8 @@ def run(binary, architecture, output, commit, run_id, attempt):
                                                         root, config, original)
         plan = review.decode_artifact(installed)
         review.validate_plan(plan)
+        relay_ok = native.qualify_relay_admission(install, pin, receipt["manifest_sha256"],
+                                                  root, config, plan, installed)
         selected = q.flags(config, plan, q.sha(installed), "direct", "observe-only", None)
         original, err, _ = q.run(binary, root, ["prepare-execute", *selected], 0)
         q.require(not err, "original preparation stderr")
@@ -82,6 +84,7 @@ def run(binary, architecture, output, commit, run_id, attempt):
               "build_profile": "dev-without-debug-info",
               "reinstalled_plan_and_preparation_match": True,
               "reinstalled_independent_manifest_and_support_integrity_verified": integrity_ok,
+              "reinstalled_explicit_relay_token_admission_verified": relay_ok,
               "reinstalled_rehearsal_workspace_verified": workspace_ok,
               "reinstalled_execution_requires_confirmation": True,
               "reinstalled_recovery_requires_selected_runtime": True,

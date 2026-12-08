@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import stat
 import subprocess
 import sys
@@ -24,12 +25,15 @@ class NativeDeploymentTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="apexes-native-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.status = self.root / "selected status"
+        self.status.write_text("0\n")
         self.binary = self.root / "selected native binary"
         self.binary.write_text(
             "#!/bin/sh\n"
             "printf '%s\\n' \"$@\"\n"
             "printf 'fixture stderr\\n' >&2\n"
-            "exit \"${FIXTURE_STATUS:-0}\"\n",
+            f"read -r status < {shlex.quote(str(self.status))}\n"
+            "exit \"$status\"\n",
             encoding="utf-8",
         )
         self.binary.chmod(0o700)
@@ -46,7 +50,7 @@ class NativeDeploymentTests(unittest.TestCase):
                "--binary-sha256", expected if expected is not None else self.digest,
                *args]
         return subprocess.run(cmd, cwd=self.root, capture_output=True, text=True,
-                              env={**os.environ, **(env or {})}, timeout=10, check=False)
+                              env={**{k: v for k, v in os.environ.items() if k not in launch.PG_DEFAULTS}, **(env or {})}, timeout=10, check=False)
 
     def assert_refused(self, result):
         self.assertNotEqual(result.returncode, 0)
@@ -91,8 +95,8 @@ class NativeDeploymentTests(unittest.TestCase):
     def test_process_exit_and_stderr_preserved(self):
         self.install()
         for status in (0, 1, 2, 3, 137):
-            result = self.run_launch("execute", "plan.json",
-                                     env={"FIXTURE_STATUS": str(status)})
+            self.status.write_text(str(status) + "\n")
+            result = self.run_launch("execute", "plan.json")
             self.assertEqual(result.returncode, status, result.stderr)
             self.assertEqual(result.stdout, "execute\nplan.json\n")
             self.assertEqual(result.stderr, "fixture stderr\n")

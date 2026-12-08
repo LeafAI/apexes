@@ -56,6 +56,44 @@ def invoke_selected(install, pin, directory, args, expected, manifest_pin=None):
               len(process.stderr) <= q.MAX_OUTPUT, "explicit product launcher output bounds")
     return process.stdout, process.stderr
 
+def qualify_relay_admission(install, pin, manifest_pin, root, config, plan, plan_raw):
+    # The compiled CLI must receive a valid, explicit relay token before
+    # requiring a runtime connection. No database URL or venue credentials
+    # are present; these are admission-only checks, never exchange execution.
+    scripts = Path(__file__).resolve().parent
+    base = ["--binary-sha256", pin]
+    direct = [sys.executable, "-I", "-B", str(install / stage.LAUNCHER), *base]
+    trusted = [sys.executable, "-I", "-B", str(scripts / stage.LAUNCHER),
+               "--launch-install", str(install), *base, "--manifest-sha256", manifest_pin]
+    product = ["/bin/bash", str(scripts / "run-testnet.sh"), "--product", "binance-usdm-demo",
+               "--native-install", str(install), *base]
+    commands = (direct, trusted, product, [*product, "--manifest-sha256", manifest_pin])
+    relay = q.flags(config, plan, q.sha(plan_raw), "loopback-relay", "observe-only", 1234)
+    direct_flags = q.flags(config, plan, q.sha(plan_raw), "direct", "observe-only", None)
+    token_key = "APEXES_FUTURES_DEMO_RELAY_TOKEN"
+    env = {"HOME": str(root), "PATH": os.path.dirname(sys.executable) + os.pathsep + os.defpath,
+           "LC_ALL": "C", "RUST_BACKTRACE": "0"}
+
+    def invoke_admission(command, flags, token, expected):
+        selected = dict(env)
+        if token is not None:
+            selected[token_key] = token
+        process = subprocess.run([*command, "execute", *flags], cwd=root, env=selected,
+                                 stdin=subprocess.DEVNULL, capture_output=True,
+                                 timeout=25, check=False)
+        q.require(process.returncode == 1 and not process.stdout and expected in process.stderr,
+                  "selected relay credential admission drift")
+        q.require(len(process.stderr) <= q.MAX_OUTPUT and q.TOKEN.encode() not in process.stderr,
+                  "relay admission diagnostic bounds or disclosure")
+
+    for command in commands:
+        invoke_admission(command, relay, None, b"missing APEXES_FUTURES_DEMO_RELAY_TOKEN")
+        invoke_admission(command, relay, "invalid", b"invalid loopback relay configuration")
+        invoke_admission(command, relay, q.TOKEN, b"missing APEXES_FUTURES_DEMO_DATABASE_URL")
+        invoke_admission(command, direct_flags, "invalid", b"missing APEXES_FUTURES_DEMO_DATABASE_URL")
+    return True
+
+
 def qualify_install_integrity(install, pin, manifest_pin, root, config, original):
     """Exercise trusted offline verification and actual pinned product launch."""
     launcher = Path(__file__).resolve().parent / stage.LAUNCHER
@@ -219,6 +257,8 @@ def qualify(binary):
                                                  root, config, before)
         plan = review.decode_artifact(staged)
         review.validate_plan(plan)
+        relay_ok = qualify_relay_admission(install, checksum, receipt["manifest_sha256"],
+                                            root, config, plan, staged)
         selected = q.flags(config, plan, q.sha(staged), "direct", "observe-only", None)
         original, err, _ = q.run(binary, root, ["prepare-execute", *selected], 0)
         q.require(not err, "original preparation stderr")
@@ -268,6 +308,7 @@ def qualify(binary):
             "native_execution_requires_confirmation": True,
             "native_binary_pin_enforced": True,
             "native_independent_manifest_and_support_integrity_verified": integrity_ok,
+            "native_explicit_relay_token_admission_verified": relay_ok,
             "native_recovery_requires_selected_runtime": True,
             "native_audit_requires_selected_marker_and_runtime": True,
             "native_income_audit_requires_marker_and_runtime": True,

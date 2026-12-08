@@ -538,6 +538,70 @@ class Fixture:
                 "portable grants receipt flags")
         shutil.rmtree(install)
 
+    def qualify_native_environment(self, install, binary_pin, manifest_pin):
+        # Exercise all three actual native launch entry points against the
+        # disposable database, not a mock of the connection or CLI.
+        _, directory, _, env = self.real
+        plan, plan_raw, _ = self.portable
+        migration = "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL"
+        runtime = "APEXES_FUTURES_DEMO_DATABASE_URL"
+        inherited = {
+            **env, "HOME": str(directory), "PATH": os.defpath,
+            "LC_ALL": "C", "DATABASE_URL": env[migration],
+            "APEXES_FUTURES_DEMO_API_KEY": "not-a-venue-credential",
+            "APEXES_FUTURES_DEMO_API_SECRET": "not-a-venue-secret",
+            "APEXES_TESTNET_API_KEY": "not-a-spot-credential",
+            "RUST_BACKTRACE": "full",
+        }
+        base = ["--binary-sha256", binary_pin]
+        commands = [
+            [sys.executable, "-I", "-B", str(install / native_stage.LAUNCHER), *base],
+            [sys.executable, "-I", "-B", str(SCRIPT.parent / native_stage.LAUNCHER),
+             "--launch-install", str(install), *base, "--manifest-sha256", manifest_pin],
+            [sys.executable, "-I", "-B", str(SCRIPT.parent / "run_testnet_futures_demo.py"),
+             "--native-install", str(install), *base, "--manifest-sha256", manifest_pin],
+        ]
+        before = self.acl(), self.state()
+
+        def invoke(command, arguments, selected_env, success):
+            process = subprocess.run(command + arguments, cwd=directory, env=selected_env,
+                                     stdin=subprocess.DEVNULL, capture_output=True,
+                                     timeout=30, check=False)
+            require((process.returncode == 0) == success, "native environment qualification status")
+            require(b"not-a-venue-secret" not in process.stdout + process.stderr
+                    and b"ambient-secret" not in process.stdout + process.stderr,
+                    "native environment diagnostics leaked selected values")
+            if success:
+                require(not process.stderr, "native environment qualification stderr")
+                return process.stdout
+            require(not process.stdout and process.stderr, "native environment refusal output")
+            return process.stderr
+
+        for command in commands:
+            for role, key in (("migration", migration), ("runtime", runtime)):
+                result = reviewer.decode_artifact(invoke(command, ["inspect-db", role], inherited, True))
+                require(result == {"database_sha256": plan[role + "_database_sha256"],
+                                   "source": key, "independent_verification_required": True},
+                        "selected native database identity drift")
+                missing = {name: value for name, value in inherited.items() if name != key}
+                result = invoke(command, ["inspect-db", role], missing, False)
+                require(("missing " + key).encode() in result, "selected role URL must not fall back")
+            for name in ("PGSSLMODE", "PGOPTIONS", "PGPASSWORD"):
+                # Refuse even when the explicit selected role would otherwise
+                # connect. Never silently weaken ambient TLS requirements.
+                value = "verify-full" if name == "PGSSLMODE" else "ambient-secret"
+                result = invoke(command, ["inspect-db", "runtime"],
+                                {**inherited, name: value}, False)
+                require(b"environment refused" in result or b"ambient PostgreSQL" in result,
+                        "ambient database defaults must refuse before native connection")
+            # Offline plan remains exactly reproducible with ambient database
+            # settings and unrelated credentials present in the caller.
+            config = self.real[2][0]
+            result = invoke(command, ["plan", config],
+                            {**inherited, "PGSSLMODE": "verify-full", "PGPASSWORD": "ambient-secret"}, True)
+            require(result == plan_raw, "offline plan changed under ambient configuration")
+        require((self.acl(), self.state()) == before, "native environment check mutated owner or ACL")
+
     def qualify_portable_setup(self):
         binary, directory, selected, env = self.real
         plan, plan_raw, _ = self.portable
@@ -554,7 +618,8 @@ class Fixture:
         selection_path.write_bytes(selection_raw)
         install = directory / "setup-check-install"
         binary_pin = reviewer.sha(binary.read_bytes())
-        native_stage.stage(binary, binary_pin, install, SCRIPT.parent)
+        staged = native_stage.stage(binary, binary_pin, install, SCRIPT.parent)
+        self.qualify_native_environment(install, binary_pin, staged["manifest_sha256"])
         selected_workspace = directory / "setup-check-workspace"
         prepared = workspace.prepare(selection_path, reviewer.sha(selection_raw),
                                      source, source_pin, install, binary_pin, selected_workspace)
@@ -771,6 +836,7 @@ def exercise(fixture, real=False):
             "compiled_operator_provision_and_preflight_verified": real,
             "packaged_portable_grants_verified": real,
             "packaged_read_only_setup_check_verified": real,
+            "native_selected_role_environment_verified": real,
             "role_catalog_route_pins_verified": True,
             "compiled_native_recovery_inspection_verified": real,
             "wrong_selection_and_unsafe_grants_refused": True,
