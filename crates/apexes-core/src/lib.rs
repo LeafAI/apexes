@@ -17,6 +17,7 @@ pub mod order;
 pub mod registry;
 pub mod spot_wallet;
 pub mod symbol_rules;
+pub mod usdm_wallet;
 
 pub use account::{FundMovement, FundMovementStatus, WalletId};
 pub use chain_data::{ChainBlockHeader, ChainDataProvider, DexPool, PendingTransactionHash};
@@ -31,3 +32,4 @@ pub use market_data::{
 pub use order::{MarginMode, Order, OrderId, OrderStatus, OrderType, Side};
 pub use spot_wallet::{SpotWalletBalance, SpotWalletObservation, SpotWalletSnapshot};
 pub use symbol_rules::{Conformed, RuleViolation, SymbolRules};
+pub use usdm_wallet::{UsdmWalletBalance, UsdmWalletObservation, UsdmWalletSnapshot};

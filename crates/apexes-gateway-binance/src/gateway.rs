@@ -9,6 +9,9 @@ use apexes_core::{
 use apexes_oms::{ExchangeFill, ExecutionGateway, GatewayOutcome, SpotFeeSchedule};
 use apexes_strategy::{OrderIntent, Position};
 
+#[path = "usdm_wallet.rs"]
+mod usdm_wallet;
+
 #[path = "spot_evidence.rs"]
 mod spot_evidence;
 
@@ -1222,6 +1225,27 @@ impl ExecutionGateway for BinanceExecutionGateway {
             }),
         )
         .ok_or_else(|| "invalid or stale authenticated Spot wallet observation".into())
+    }
+
+    async fn usdm_wallet_snapshot(&self) -> Result<apexes_core::UsdmWalletSnapshot, String> {
+        if self.spot_only {
+            return Err("authenticated USD-M wallet unavailable for Spot-only gateway".into());
+        }
+        let requested_at = Utc::now();
+        let (status, body) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.rest
+                .signed_request("GET", ApiFamily::Futures, "/fapi/v2/balance", ""),
+        )
+        .await
+        .map_err(|_| "USD-M wallet request timed out".to_string())?
+        .map_err(|_| "USD-M wallet request failed".to_string())?;
+        let received_at = Utc::now();
+        if !status.is_success() {
+            return Err(format!("USD-M wallet response: HTTP {status}"));
+        }
+        usdm_wallet::parse_snapshot(&body, requested_at, received_at)
+            .ok_or_else(|| "invalid or stale authenticated USD-M wallet observation".into())
     }
 
     async fn spot_fee_schedule(&self, instrument: &Instrument) -> Result<SpotFeeSchedule, String> {

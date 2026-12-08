@@ -180,6 +180,12 @@ pub trait ExecutionGateway: Send + Sync {
         Err("authenticated Spot wallet unavailable".into())
     }
 
+    /// Product-specific authenticated USD-M wallet evidence. Never return
+    /// the merged Spot/futures ledger or manufacture unavailable balances.
+    async fn usdm_wallet_snapshot(&self) -> Result<apexes_core::UsdmWalletSnapshot, String> {
+        Err("authenticated USD-M wallet unavailable".into())
+    }
+
     /// Read the authenticated account-level Spot fee schedule without
     /// submitting an order. Unsupported gateways must report unavailable;
     /// they must never manufacture a zero-fee schedule.
