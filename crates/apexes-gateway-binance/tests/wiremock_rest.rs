@@ -1971,3 +1971,150 @@ async fn usdm_fee_schedule_preserves_explicit_zero_and_rejects_error_status() {
             .is_err()
     );
 }
+
+fn usdm_wallet_row(asset: &str) -> serde_json::Value {
+    serde_json::json!({
+        "accountAlias": "not-projected",
+        "asset": asset,
+        "balance": "200.12345678",
+        "crossWalletBalance": "180",
+        "crossUnPnl": "-3.125",
+        "availableBalance": "75.50",
+        "maxWithdrawAmount": "60",
+        "marginAvailable": true,
+        "updateTime": 0
+    })
+}
+
+fn usdm_wallet_instrument(quote: &str) -> Instrument {
+    Instrument::new(
+        format!("BTC{quote}"),
+        MarketType::Crypto,
+        Venue::Binance,
+        AssetClass::Perpetual,
+        Some("BTC".into()),
+        Some(quote.into()),
+        dec!(0.1),
+        dec!(0.001),
+        dec!(1),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn usdm_wallet_snapshot_is_signed_and_never_merges_spot() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    let mut other = usdm_wallet_row("USDC");
+    other["balance"] = serde_json::json!("900");
+    other["marginAvailable"] = serde_json::json!(false);
+    Mock::given(method("GET"))
+        .and(path("/fapi/v2/balance"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([usdm_wallet_row("USDT"), other])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    let before = Utc::now();
+    let snapshot = gateway.usdm_wallet_snapshot().await.unwrap();
+    let after = Utc::now();
+    let view = snapshot
+        .observation(&usdm_wallet_instrument("USDT"), after)
+        .unwrap();
+    assert!(before <= view.requested_at() && view.received_at() <= after);
+    let balance = view.balance();
+    assert_eq!(balance.wallet, dec!(200.12345678));
+    assert_eq!(balance.cross_wallet, dec!(180));
+    assert_eq!(balance.cross_unrealized_pnl, dec!(-3.125));
+    assert_eq!(balance.available, dec!(75.50));
+    assert_eq!(balance.max_withdraw, dec!(60));
+    assert!(balance.margin_available);
+    assert!(balance.updated_at.is_none());
+    let other = snapshot
+        .observation(&usdm_wallet_instrument("USDC"), after)
+        .unwrap();
+    assert_eq!(other.balance().wallet, dec!(900));
+    assert!(!other.balance().margin_available);
+    assert!(snapshot.observation(&spot_instrument(), after).is_none());
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.method.as_str() == "GET" && r.url.path().starts_with("/fapi/"))
+    );
+    let request = requests
+        .iter()
+        .find(|r| r.url.path() == "/fapi/v2/balance")
+        .unwrap();
+    assert!(request.headers.contains_key("x-mbx-apikey"));
+    assert!(
+        request
+            .url
+            .query_pairs()
+            .any(|(key, value)| key == "signature" && !value.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn usdm_wallet_snapshot_refuses_spot_only_without_request() {
+    let server = MockServer::start().await;
+    let gateway = gateway_against(&server).await.spot_only();
+    assert!(gateway.usdm_wallet_snapshot().await.is_err());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn usdm_wallet_snapshot_redacts_failure_response() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/fapi/v2/balance"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("private account detail"))
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    let error = gateway.usdm_wallet_snapshot().await.unwrap_err();
+    assert!(!error.contains("private account detail"));
+    assert!(!error.contains("test-api-key"));
+}
+
+#[tokio::test]
+async fn usdm_wallet_snapshot_refuses_missing_fields_and_distinguishes_missing_quote() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    let mut incomplete = usdm_wallet_row("USDT");
+    incomplete
+        .as_object_mut()
+        .unwrap()
+        .remove("availableBalance");
+    Mock::given(method("GET"))
+        .and(path("/fapi/v2/balance"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([incomplete])))
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    assert!(gateway.usdm_wallet_snapshot().await.is_err());
+    server.reset().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/fapi/v2/balance"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([usdm_wallet_row("USDC")])),
+        )
+        .mount(&server)
+        .await;
+    let snapshot = gateway.usdm_wallet_snapshot().await.unwrap();
+    assert!(
+        snapshot
+            .observation(&usdm_wallet_instrument("USDT"), Utc::now())
+            .is_none()
+    );
+    assert!(
+        snapshot
+            .observation(&usdm_wallet_instrument("USDC"), Utc::now())
+            .is_some()
+    );
+}
