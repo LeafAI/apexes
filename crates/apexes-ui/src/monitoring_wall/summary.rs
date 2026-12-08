@@ -495,8 +495,8 @@ mod tests {
         stale.overview.heartbeat = Heartbeat::Offline;
         stale.overview.freshness = SnapshotFreshness::Offline;
         let unique = row("unique", Some("unique"), Some("Live / Testnet"), now);
-        let first = [fresh.clone(), stale.clone(), unique.clone()];
-        let result = summarize(&first, now);
+        let mut rows = [fresh, stale, unique];
+        let result = summarize(&rows, now);
         assert_eq!(result.duplicate_identity, 2);
         assert_eq!(result.eligible, 1);
         assert_eq!(result.scopes["Live / Testnet"].orders.value, Some(3.0));
@@ -509,8 +509,7 @@ mod tests {
             ]
         );
 
-        stale.overview.reported_engine_identity = None;
-        let rows = [fresh, stale, unique];
+        rows[1].overview.reported_engine_identity = None;
         let result = summarize(&rows, now);
         assert_eq!(result.duplicate_identity, 0);
         assert_eq!(result.eligible, 2);
