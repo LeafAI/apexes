@@ -23,6 +23,7 @@ python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_rev
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_jetstream_inbox_audit.py
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_jetstream_inbox_audit_bundle.py
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_compare_jetstream_inbox_quiescent.py
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_compare_jetstream_inbox_pending_tail.py
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_jetstream_baseline.py
 PYTHONPATH="$tmp/site" python3 -B -m unittest discover -s scripts -p test_qualify_jetstream_remote.py
 PYTHONPATH="$tmp/site" python3 -B -m unittest discover -s scripts -p test_jetstream_external_bundle.py

@@ -5,7 +5,7 @@
 use apexes_core::{MarketEvent, TradeEvent, Venue};
 use apexes_message_bus::{
     durable::{DurablePublisher, DurableScope, MAX_EVENT_BYTES},
-    inbox::ConsumerInbox,
+    inbox::{CommitOutcome, ConsumerInbox},
     jetstream::JetStreamPublisher,
     jetstream_consumer::JetStreamConsumer,
 };
@@ -404,6 +404,9 @@ impl Local {
         self.bytes()
     }
     async fn seed(&mut self, broker: &Broker, ack_final: bool) {
+        self.seed_with_stage(broker, ack_final, true).await;
+    }
+    async fn seed_with_stage(&mut self, broker: &Broker, ack_final: bool, stage: bool) {
         // Obtain policy through the real read-only CLI using INFO-only
         // credentials. No local journal exists yet.
         let policy = receipt(
@@ -457,7 +460,9 @@ impl Local {
         let checkpoint = inbox.prefix_checkpoint(3).unwrap();
         drop(inbox);
         drop(consumer);
-        self.stage();
+        if stage {
+            self.stage();
+        }
         // Observe prefix without *any* broker environment, preserving stage.
         let result = receipt(
             &run(
@@ -471,7 +476,7 @@ impl Local {
             result["checkpoint"],
             serde_json::to_value(checkpoint).unwrap()
         );
-        assert_eq!(result["staging_present"], true);
+        assert_eq!(result["staging_present"], stage);
         assert_eq!(result["journal_mutated"], false);
         assert_eq!(result["prior_checkpoint_matched"], false);
         self.config["prefix_checkpoint"] = result["checkpoint"].clone();
@@ -530,7 +535,26 @@ fn offline_result(cmd: &mut Command) -> Value {
 }
 
 fn capture_bundle(local: &Local, broker: &Broker, parent: &Path, name: &str) -> (PathBuf, String) {
-    let original = local.bytes();
+    capture_bundle_with_floor(local, broker, parent, name, 3)
+}
+
+fn observed_journal(local: &Local) -> (Vec<u8>, Option<Vec<u8>>) {
+    let stage = match fs::read(local.dir.join(".consumer.tmp")) {
+        Ok(raw) => Some(raw),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("unexpected staging read error: {error}"),
+    };
+    (fs::read(local.dir.join("consumer.json")).unwrap(), stage)
+}
+
+fn capture_bundle_with_floor(
+    local: &Local,
+    broker: &Broker,
+    parent: &Path,
+    name: &str,
+    expected_floor: u64,
+) -> (PathBuf, String) {
+    let original = observed_journal(local);
     let local_output = run(
         &local.config_path,
         &["--inspect-prefix", "--checkpoint-count", "3"],
@@ -541,10 +565,16 @@ fn capture_bundle(local: &Local, broker: &Broker, parent: &Path, name: &str) -> 
     receipt(&local_output, "apexes-inbox-prefix-observation-v1");
     let floor_observation = audit_receipt(&floor, "apexes-inbox-ack-floor-observation-v1");
     let prefix_observation = audit_receipt(&prefix, "apexes-inbox-retained-prefix-observation-v1");
-    assert_eq!(floor_observation["retained_producer_sequence"], 3);
-    assert_eq!(prefix_observation["ack_floor_mapped_producer_sequence"], 3);
+    assert_eq!(
+        floor_observation["retained_producer_sequence"],
+        expected_floor
+    );
+    assert_eq!(
+        prefix_observation["ack_floor_mapped_producer_sequence"],
+        expected_floor
+    );
     assert_eq!(prefix_observation["rows"].as_array().unwrap().len(), 3);
-    assert_eq!(local.bytes(), original);
+    assert_eq!(observed_journal(local), original);
 
     let source = parent.join(format!("{name}-source"));
     fs::create_dir(&source).unwrap();
@@ -575,7 +605,10 @@ fn capture_bundle(local: &Local, broker: &Broker, parent: &Path, name: &str) -> 
     let result = offline_result(&mut cmd);
     assert_eq!(result["recorded_review_recomputed"], true);
     assert_eq!(result["review"]["recorded_progress_agrees"], true);
-    assert_eq!(result["review"]["retained_floor_producer_sequence"], 3);
+    assert_eq!(
+        result["review"]["retained_floor_producer_sequence"],
+        expected_floor
+    );
     assert_eq!(result["physical_multi_host_qualified"], false);
     assert_eq!(result["resume_authorized"], false);
     let pin = result["manifest_sha256"].as_str().unwrap().to_owned();
@@ -588,7 +621,7 @@ fn capture_bundle(local: &Local, broker: &Broker, parent: &Path, name: &str) -> 
         .arg(&pin);
     append_selected_args(&mut verify, local);
     assert_eq!(offline_result(&mut verify), result);
-    assert_eq!(local.bytes(), original);
+    assert_eq!(observed_journal(local), original);
     (destination, pin)
 }
 
@@ -945,4 +978,117 @@ async fn actual_quiescent_audit_bundles_match_after_controlled_broker_restart() 
         &compare_bundles(&local, &before, &after).output().unwrap(),
         Some("quiescent inbox comparison refused"),
     );
+}
+
+#[tokio::test]
+#[ignore = "requires pinned isolated NATS; scripts/check_jetstream.sh --rust"]
+async fn actual_committed_pending_tail_replayed_once_after_controlled_restart() {
+    let mut broker = Broker::start().await;
+    let _stream = broker.stream().await;
+    let mut local = Local::new();
+    // No uncertain staging in this synthetic fixture. The read-only
+    // observations must never be used to authorize production recovery.
+    local.seed_with_stage(&broker, false, false).await;
+    let original = observed_journal(&local);
+    assert!(original.1.is_none());
+    let initial = broker.state().await;
+    assert_eq!(initial["messages"], 6);
+    assert_eq!(initial["ack_stream"], 4);
+    assert_eq!(initial["ack_pending"], 1);
+    assert_eq!(initial["pending"], 0);
+    let evidence = tempfile::tempdir().unwrap();
+    let before = capture_bundle_with_floor(&local, &broker, evidence.path(), "before", 2);
+    assert_eq!(broker.state().await, initial);
+
+    broker.restart().await;
+    let restarted = broker.state().await;
+    assert_eq!(restarted["ack_stream"], 4);
+    assert_eq!(restarted["ack_pending"], 1);
+    assert_eq!(restarted["pending"], 0);
+    assert_eq!(restarted["messages"], 6);
+    assert_eq!(observed_journal(&local), original);
+    let _restarted = capture_bundle_with_floor(&local, &broker, evidence.path(), "restarted", 2);
+    assert_eq!(broker.state().await, restarted);
+
+    // A deliberately privileged fixture operation, independent of the
+    // audit commands, rebinds the same durable and original journal.
+    let policy = local.config["policy_sha256"].as_str().unwrap();
+    let checkpoint = serde_json::from_value(local.config["prefix_checkpoint"].clone()).unwrap();
+    let mut inbox = ConsumerInbox::open_checkpointed(
+        &local.dir,
+        scope(),
+        DURABLE.into(),
+        Some(policy),
+        &checkpoint,
+    )
+    .unwrap();
+    let mut consumer = JetStreamConsumer::bind_guarded_pinned(
+        broker.client.clone(),
+        scope(),
+        DURABLE.into(),
+        Duration::from_secs(3),
+        policy,
+    )
+    .await
+    .unwrap();
+    inbox.verify_consumer(&consumer).unwrap();
+    let delivery = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if let Some(delivery) = consumer.next().await.unwrap() {
+                // A delivery borrows the consumer; commit it inside the loop.
+                assert_eq!(delivery.sequence(), 3);
+                assert_eq!(delivery.stream_sequence(), 6);
+                assert!(delivery.deliveries() >= 2);
+                break inbox.commit_and_ack_observed(delivery).await.unwrap();
+            }
+        }
+    })
+    .await
+    .expect("pending tail was not redelivered");
+    assert_eq!(delivery.outcome, CommitOutcome::AlreadyCommitted);
+    assert_eq!(delivery.producer_sequence, 3);
+    assert_eq!(delivery.stream_sequence, 6);
+    assert_eq!(delivery.committed_high_water, 3);
+    assert_eq!(inbox.prefix_checkpoint(3).unwrap(), checkpoint);
+    assert_eq!(inbox.high_water().unwrap(), 3);
+    assert!(consumer.next().await.unwrap().is_none());
+    drop(inbox);
+    drop(consumer);
+    assert_eq!(observed_journal(&local), original);
+
+    let final_state = broker.state().await;
+    assert_eq!(final_state["messages"], 6);
+    assert_eq!(final_state["ack_stream"], 6);
+    assert_eq!(final_state["ack_pending"], 0);
+    assert_eq!(final_state["pending"], 0);
+    let after = capture_bundle_with_floor(&local, &broker, evidence.path(), "after", 3);
+    assert_eq!(broker.state().await, final_state);
+    let mut cmd = offline_command("compare_jetstream_inbox_pending_tail.py");
+    cmd.arg("--before")
+        .arg(&before.0)
+        .arg(&before.1)
+        .arg("--after")
+        .arg(&after.0)
+        .arg(&after.1);
+    append_selected_args(&mut cmd, &local);
+    let result = offline_result(&mut cmd);
+    assert_eq!(result["recorded_pending_tail_to_acknowledged"], true);
+    assert_eq!(result["selected_tail"]["stream_sequence"], 6);
+    assert_eq!(result["committed_snapshot_unchanged"], true);
+    assert!(
+        result["additional_recorded_consumer_deliveries"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    for flag in [
+        "restart_occurred_verified",
+        "redelivery_identity_independently_verified",
+        "causal_ack_verified",
+        "physical_multi_host_qualified",
+        "resume_authorized",
+    ] {
+        assert_eq!(result[flag], false, "{flag}");
+    }
+    assert_eq!(observed_journal(&local), original);
 }
