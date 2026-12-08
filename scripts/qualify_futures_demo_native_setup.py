@@ -16,6 +16,7 @@ import tempfile
 import prepare_futures_demo_workspace as w
 import review_futures_demo_operator as r
 import review_futures_demo_setup as setup
+import run_futures_demo_native as native
 
 VERSION = "apexes-futures-demo-native-setup-check-v1"
 MIGRATION = "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL"
@@ -109,11 +110,13 @@ def summarize(files, plan, args):
 
 
 def selected_env(environ):
+    r.require(not (native.PG_DEFAULTS & environ.keys()),
+              "ambient PostgreSQL connection defaults refused; configure the selected role URLs")
     for name in (MIGRATION, RUNTIME):
         r.require(type(environ.get(name)) is str and bool(environ[name].strip()),
                   "both explicitly configured dedicated database URLs required")
     r.require(environ[MIGRATION] != environ[RUNTIME], "distinct dedicated database URLs required")
-    return {name: environ[name] for name in (MIGRATION, RUNTIME)}
+    return {name: environ[name] for name in {MIGRATION, RUNTIME} | native.TLS_ENV if name in environ}
 
 
 def invoke(install, args, root, role, urls, plan, files):
@@ -131,7 +134,8 @@ def invoke(install, args, root, role, urls, plan, files):
     # runtime checks, and strip exchange credentials, generic DB URLs,
     # proxy, loader and interpreter settings. No shell or PATH discovery.
     env = {"HOME": str(root), "PATH": "/nonexistent", "LC_ALL": "C",
-           "RUST_BACKTRACE": "0", key: urls[key]}
+           "RUST_BACKTRACE": "0", key: urls[key],
+           **{name: urls[name] for name in native.TLS_ENV if name in urls}}
     try:
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             process = subprocess.run(argv, cwd=root, env=env, stdin=subprocess.DEVNULL,

@@ -146,6 +146,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_prepare_futures_demo_workspace.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_setup.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native_environment.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_apply_futures_demo_native_grants.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_prepare_futures_demo_native_schema.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_futures_demo_native_setup.py -v
@@ -723,6 +724,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_terminal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_prepare_futures_demo_workspace.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native_environment.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_apply_futures_demo_native_grants.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_prepare_futures_demo_native_schema.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_futures_demo_native_setup.py -v

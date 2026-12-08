@@ -13,6 +13,10 @@ recovery. This is a local deployment path, not a signed release service.
 For independently pinned verification of the complete installed package and
 trusted-source launch, see the [installation integrity workflow](2026-12-08-apexes-futures-demo-install-integrity.md).
 
+The [native action environment policy](2026-12-08-apexes-futures-demo-native-environment.md)
+limits native children to the selected role and action credentials and
+requires connection defaults to be configured explicitly in the role URL.
+
 ## Build and stage
 
 Use the same architecture and operating system as the intended runtime.

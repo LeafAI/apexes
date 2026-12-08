@@ -146,10 +146,11 @@ class ProductLauncherTests(unittest.TestCase):
         self.config = self.caller / "selected config.json"
         self.config.write_text("{}\n", encoding="utf-8")
         self.log = self.root / "invoked.json"
+        self.status = self.root / "fixture-status"
+        self.status.write_text("0")
         self.env = {
-            **os.environ, **FIXTURE,
+            **{k: v for k, v in os.environ.items() if k not in native.PG_DEFAULTS}, **FIXTURE,
             "PATH": str(self.bin) + ":" + os.path.dirname(sys.executable) + ":" + os.defpath,
-            "FIXTURE_RECORD": str(self.log), "FIXTURE_STATUS": "0",
         }
         self.fakescript = (
             "#!" + sys.executable + "\n"
@@ -157,11 +158,12 @@ class ProductLauncherTests(unittest.TestCase):
             "from pathlib import Path\n"
             "selected = [k for k in os.environ if k.startswith(('APEXES_FUTURES_DEMO_', 'APEXES_CRED_'))"
             " or k in " + repr(sorted(select.GENERIC)) + "]\n"
-            "Path(os.environ['FIXTURE_RECORD']).write_text(json.dumps("
-            "dict(argv=sys.argv[1:], cwd=os.getcwd(), env={k: os.environ[k] for k in selected})))\n"
+            "Path(" + repr(str(self.log)) + ").write_text(json.dumps("
+            "dict(argv=sys.argv[1:], cwd=os.getcwd(), env={k: os.environ[k] for k in selected}, "
+            "environment=dict(os.environ))))\n"
             "print('fixture stdout')\n"
             "print('fixture stderr', file=sys.stderr)\n"
-            "sys.exit(int(os.environ['FIXTURE_STATUS']))\n"
+            "sys.exit(int(Path(" + repr(str(self.status)) + ").read_text()))\n"
         )
         self.fake("cargo", self.fakescript)
         for name in ("psql", "docker", "nc"):
@@ -184,10 +186,11 @@ class ProductLauncherTests(unittest.TestCase):
 
     def run_launcher(self, *arguments, status=0, env=None):
         self.log.unlink(missing_ok=True)
+        self.status.write_text(str(status))
         result = subprocess.run(
             ["/bin/bash", "-x", str(self.scripts / "run-testnet.sh"), *arguments],
             cwd=self.caller, capture_output=True, text=True, timeout=10,
-            env={**self.env, "FIXTURE_STATUS": str(status), **(env or {})}, check=False,
+            env={**self.env, **(env or {})}, check=False,
         )
         for secret in FIXTURE.values():
             if secret != "mainnet":

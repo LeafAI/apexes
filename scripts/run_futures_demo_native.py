@@ -33,8 +33,64 @@ MAX_SUPPORT = 256 * 1024
 MAX_MANIFEST = 16384
 MANIFEST = "manifest.json"
 VERIFY_VERSION = "apexes-futures-demo-install-verification-v1"
-ACTIONS = {"plan", "inspect-db", "provision", "observe", "inspect-recovery", "audit-recovery", "audit-recovery-income", "audit-recovery-history", "audit-recovery-flat", "inspect-local-archive", "preserve-local-archive", "audit-archived-flat", "finalize-archived-flat", "inspect-finalized-archive", "reconcile-terminal", "prepare-execute",
-           "check-runtime", "execute"}
+KEY = "APEXES_FUTURES_DEMO_API_KEY"
+SECRET = "APEXES_FUTURES_DEMO_API_SECRET"
+RUNTIME = "APEXES_FUTURES_DEMO_DATABASE_URL"
+MIGRATION = "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL"
+
+# These are environment *permissions*, not action admission. The existing
+# source wrapper and native CLI still validate all confirmations, config,
+# selected owner, database, limits and contract terms.
+ACTION_ENV = {
+    "plan": frozenset(),
+    "prepare-execute": frozenset(),
+    "inspect-db": frozenset({RUNTIME, MIGRATION}),
+    "provision": frozenset({MIGRATION}),
+    "check-runtime": frozenset({RUNTIME}),
+    "inspect-recovery": frozenset({RUNTIME}),
+    "observe": frozenset({RUNTIME, KEY, SECRET}),
+    "audit-recovery": frozenset({RUNTIME, KEY, SECRET}),
+    # Reserved for the subsequent bounded audit commands. A selected installed
+    # or source operator without the action must still refuse it itself.
+    "audit-recovery-income": frozenset({RUNTIME, KEY, SECRET}),
+    "audit-recovery-history": frozenset({RUNTIME, KEY, SECRET}),
+    "audit-recovery-flat": frozenset({RUNTIME, KEY, SECRET}),
+    "inspect-local-archive": frozenset({MIGRATION}),
+    "preserve-local-archive": frozenset({MIGRATION}),
+    "audit-archived-flat": frozenset({MIGRATION, KEY, SECRET}),
+    "finalize-archived-flat": frozenset({MIGRATION, KEY, SECRET}),
+    "inspect-finalized-archive": frozenset({MIGRATION}),
+    "reconcile-terminal": frozenset({RUNTIME, KEY, SECRET}),
+    "execute": frozenset({RUNTIME, KEY, SECRET}),
+}
+GENERIC = frozenset({
+    "API_KEY", "API_SECRET", "KEY_PAIR", "DATABASE_URL", "APEXES_NETWORK",
+    "APEXES_BINANCE_CONFIG", "BINANCE_API_KEY", "BINANCE_API_SECRET",
+    "BINANCE_SECRET_KEY", "BINANCE_BASE_URL", "BINANCE_TESTNET",
+})
+ACTIONS = frozenset(ACTION_ENV)
+# Native code does not need the caller's build, shell, credential-agent
+# or language-interpreter environment. Retain only named process context.
+BASE_ENV = frozenset({
+    "HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP", "LANG", "LANGUAGE",
+    "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC",
+    "LC_TIME", "TZ",
+})
+TLS_ENV = frozenset({"SSL_CERT_FILE", "SSL_CERT_DIR"})
+VENUE_ENV = frozenset({
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+})
+# SQLx initializes its connection options from these variables before
+# parsing the selected URL. Refuse ambient connection defaults rather
+# than silently dropping e.g. PGSSLMODE=verify-full and weakening TLS.
+PG_DEFAULTS = frozenset({
+    "PGHOST", "PGHOSTADDR", "PGPORT", "PGUSER", "PGDATABASE", "PGPASSWORD",
+    "PGPASSFILE", "PGOPTIONS", "PGAPPNAME", "PGSSLMODE", "PGSSLROOTCERT",
+    "PGSSLCERT", "PGSSLKEY", "PGSSLPASSWORD", "PGSSLCRL", "PGSSLCRLDIR",
+    "PGSERVICE", "PGSERVICEFILE", "PGSYSCONFDIR", "PGREQUIRESSL",
+    "PGGSSENCMODE", "PGCHANNELBINDING", "PGCONNECT_TIMEOUT",
+})
 HEX = frozenset("0123456789abcdef")
 
 
@@ -45,6 +101,36 @@ class Refusal(ValueError):
 def require(condition, message):
     if not condition:
         raise Refusal(message)
+
+
+def action_permissions(arguments):
+    require(arguments and arguments[0] in ACTION_ENV, "explicit supported action required")
+    action = arguments[0]
+    if action == "inspect-db":
+        require(len(arguments) == 2 and arguments[1] in {"migration", "runtime"},
+                "explicit dedicated database role required")
+        return frozenset({MIGRATION if arguments[1] == "migration" else RUNTIME})
+    return ACTION_ENV[action]
+
+
+def native_environment(arguments, environ):
+    allowed = action_permissions(arguments)
+    database = bool(allowed & {RUNTIME, MIGRATION})
+    venue = KEY in allowed
+    if database:
+        require(not (PG_DEFAULTS & environ.keys()),
+                "ambient PostgreSQL connection defaults refused; configure the selected role URL")
+    permitted = BASE_ENV | allowed
+    if database or venue:
+        permitted |= TLS_ENV
+    if venue:
+        permitted |= VENUE_ENV
+    # Do not copy unknown application variables, credentials, dynamic
+    # loader overrides or interpreter startup hooks into the native child.
+    # This controls child inheritance, not the already started interpreter.
+    result = {name: value for name, value in environ.items() if name in permitted}
+    result["RUST_BACKTRACE"] = "0"
+    return result
 
 
 def identity(info):
@@ -187,7 +273,7 @@ def verify_installation(directory, expected, manifest_pin):
 
 
 def launch(directory, expected, arguments, manifest_pin=None):
-    require(arguments and arguments[0] in ACTIONS, "explicit supported action required")
+    env = native_environment(arguments, os.environ)
     # The native CLI performs the same complete plan/role/contract admission
     # as the source-tree launcher. Never fill in any missing confirmation.
     fd, path, before = verify_binary(directory, expected, manifest_pin)
@@ -198,9 +284,9 @@ def launch(directory, expected, arguments, manifest_pin=None):
         # A trusted owner-controlled directory is required on both platforms.
         if os.execve in os.supports_fd:
             os.set_inheritable(fd, True)
-            os.execve(fd, [str(path), *arguments], os.environ)
+            os.execve(fd, [str(path), *arguments], env)
         else:
-            os.execve(path, [str(path), *arguments], os.environ)
+            os.execve(path, [str(path), *arguments], env)
     finally:
         os.close(fd)
 

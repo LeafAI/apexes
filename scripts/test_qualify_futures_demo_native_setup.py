@@ -121,6 +121,19 @@ class SetupCheckTests(unittest.TestCase):
                 self.capture(env=urls)
             self.assertFalse(self.args.output.exists())
 
+    def test_ambient_postgres_defaults_refused_before_output_or_native_process(self):
+        for name in ("PGSSLMODE", "PGOPTIONS", "PGPASSWORD", "PGHOSTADDR"):
+            with self.subTest(name=name), patch.object(check, "invoke") as invoke:
+                with self.assertRaisesRegex(r.Refusal, "ambient PostgreSQL"):
+                    check.capture(self.args, {**self.urls, name: "private-setting"})
+                invoke.assert_not_called()
+                self.assertFalse(self.args.output.exists())
+
+    def test_selected_environment_preserves_only_explicit_tls_context_and_roles(self):
+        tls = {"SSL_CERT_FILE": "/selected/ca", "SSL_CERT_DIR": "/selected/certs"}
+        self.assertEqual(check.selected_env({**self.urls, **tls, "HTTP_PROXY": "never",
+                                           "OTHER_APP_TOKEN": "never"}), {**self.urls, **tls})
+
     def test_migration_mismatch_stops_before_runtime(self):
         self.changed["migration"] = {"source": check.RUNTIME}
         with self.assertRaises(r.Refusal):
@@ -172,14 +185,16 @@ class SetupCheckTests(unittest.TestCase):
 
     def test_no_generic_or_exchange_environment_reaches_actual_invocation(self):
         files, plan = check.workspace_files(self.args.workspace, self.args)
-        urls = {**self.urls, "DATABASE_URL": "never", "APEXES_FUTURES_DEMO_API_SECRET": "never",
+        urls = {**self.urls, "SSL_CERT_FILE": "/selected/ca",
+                "DATABASE_URL": "never", "APEXES_FUTURES_DEMO_API_SECRET": "never",
                 "HTTP_PROXY": "never", "PYTHONPATH": "never"}
         for role in check.RECEIPTS:
             raw = w.encoded(self.receipt(role))
             def fake_process(argv, **kw):
                 key = check.MIGRATION if role == "migration" else check.RUNTIME
                 self.assertEqual(kw["env"], {"HOME": str(self.args.output), "PATH": "/nonexistent",
-                                            "LC_ALL": "C", "RUST_BACKTRACE": "0", key: urls[key]})
+                                            "LC_ALL": "C", "RUST_BACKTRACE": "0", key: urls[key],
+                                            "SSL_CERT_FILE": "/selected/ca"})
                 self.assertEqual(argv[1:3], ["-I", "-B"])
                 self.assertNotIn("execute", argv)
                 self.assertNotIn("observe", argv)

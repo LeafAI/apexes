@@ -27,6 +27,8 @@ native operator's local environment:
 - APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL
 - APEXES_FUTURES_DEMO_DATABASE_URL
 
+Unset ambient PostgreSQL defaults as required by the
+[native environment policy](2026-12-08-apexes-futures-demo-native-environment.md).
 Use the existing role connection policy, with explicit canonical
 schema search paths and appropriate verified TLS configuration. Use
 absolute paths for any URL-selected certificate files. Do not pass
