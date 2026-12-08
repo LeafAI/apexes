@@ -421,3 +421,62 @@ The [gate-scoped signed dossier review](superpowers/specs/2026-12-08-apexes-sign
 optionally verifies every gate against the independently pinned reviewer
 registry, release, dossier and signature bundle. This authenticates
 selected signatures, not production qualification or deployment authority.
+
+### Portable exact signed dossier review
+
+The portable production dossier exports the complete exact signed
+release-gate selection to one private, bounded file. It includes the
+original manifest, reviewer registry, signature bundle and all 15
+selected evidence preimages. It does not include private signing keys
+or credentials as separate inputs; evidence itself may be sensitive,
+so review and protect it before transfer.
+
+Export (the selected digests must be retained independently):
+
+    python3 scripts/portable_production_dossier.py \
+      --commit "$COMMIT" --release-sha256 "$RELEASE_PIN" \
+      --manifest-sha256 "$MANIFEST_PIN" --registry-sha256 "$REGISTRY_PIN" \
+      --bundle-sha256 "$SIGNATURE_PIN" export \
+      --manifest /private/dossier/manifest.json \
+      --registry /private/registry.json --bundle /private/signatures.json \
+      --output /private/selected-dossier.bin
+
+The export verifies the copied preimages and all gate signatures before
+exclusive publication. Retain the emitted archive_sha256 independently.
+The recipient needs only the archive, original selection pins and archive
+pin; no source file access, exchange connection or signing keys:
+
+    python3 scripts/portable_production_dossier.py \
+      --commit "$COMMIT" --release-sha256 "$RELEASE_PIN" \
+      --manifest-sha256 "$MANIFEST_PIN" --registry-sha256 "$REGISTRY_PIN" \
+      --bundle-sha256 "$SIGNATURE_PIN" review \
+      --archive /private/selected-dossier.bin --archive-sha256 "$ARCHIVE_PIN" \
+      --output /private/portable-review.json
+
+The format starts with the APEXES-PRODUCTION-DOSSIER-V1 magic line.
+Each subsequent frame is a nonempty unsigned 64-bit big-endian length
+and exact bytes: manifest, registry, signature bundle, then evidence
+in the fixed production_release_gate.GATES order. There are no archive
+member names, compression or trailing data. The total bound is 256 MiB,
+including framing; existing individual metadata/evidence limits still
+apply. Larger dossiers require an independently selected alternate
+retention mechanism and are not silently truncated.
+
+Verification stages evidence in a temporary private directory using
+only the pinned manifest's strictly validated relative paths; the
+manifest.json path is reserved. Path traversal, conflicting paths,
+symlinks/hard links at source and archive admission, missing/extra frames,
+mismatched pins, and invalid signatures refuse. Files are streamed
+in 64 KiB blocks, with no large evidence in memory. Verification needs
+temporary storage for the evidence in addition to the archive. Use
+trusted parent directories, sufficient disk, and restricted access
+to both archive and staging location. Exclusive output is not an
+external immutable custody system; a host crash can leave a private
+temporary file requiring operator cleanup.
+
+The resulting report establishes exact selected preimage integrity and
+gate-specific Ed25519 signature verification only. It cannot establish
+the truth of the evidence, independent human review, external custody,
+production qualification, deployment permission or trading authority.
+Actual authorized testnet, GPU, live-network and recovery drills remain
+outstanding.
