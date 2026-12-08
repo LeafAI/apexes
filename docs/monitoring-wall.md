@@ -301,3 +301,10 @@ The [native wall's fresh-only scope metrics and navigation](superpowers/specs/20
 display per-metric coverage and independent environment subtotals,
 exclude duplicate identities, and page the read-only session cards.
 Retained stale scrapes do not appear as current metric values.
+
+The [comparable scrape-interval projection](superpowers/specs/2026-12-08-apexes-metric-series-window.md)
+uses consecutive successful scrapes, per-series counter deltas and
+validated histogram deltas. First scrapes, failed scrapes, resets and
+changed series membership do not manufacture interval throughput, error
+percentages or p95 values. Native wall latency is a bucket upper bound,
+not an exact per-order duration or pooled fleet percentile.

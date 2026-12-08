@@ -114,9 +114,9 @@ fn show_summary(ui: &mut egui::Ui, summary: &Summary<'_>) {
                 for (label, measure, suffix) in [
                     ("Observed orders / sec", scope.orders, " /s"),
                     ("Observed fills / sec", scope.fills, " /s"),
-                    ("Worst session submit p95", scope.worst_submit_p95, " ms"),
-                    ("Worst session order error", scope.worst_order_error, "%"),
-                    ("Worst session REST error", scope.worst_rest_error, "%"),
+                    ("Worst session interval submit p95", scope.worst_submit_p95, " ms"),
+                    ("Worst session interval order error", scope.worst_order_error, "%"),
+                    ("Worst session interval REST error", scope.worst_rest_error, "%"),
                 ] {
                     metric_row(ui, label, Some(coverage(measure, scope.sessions, suffix)));
                 }
@@ -187,7 +187,7 @@ fn session_card(
             .show(ui, |ui| {
                 metric_row(
                     ui,
-                    "Submit p95",
+                    "Interval submit p95",
                     sample
                         .and_then(|s| s.p95_submit_latency_ms)
                         .map(|v| format_number(v, " ms")),
@@ -208,14 +208,14 @@ fn session_card(
                 );
                 metric_row(
                     ui,
-                    "Order error rate",
+                    "Interval order error rate",
                     sample
                         .and_then(|s| s.order_error_rate_percent)
                         .map(|v| format_number(v, "%")),
                 );
                 metric_row(
                     ui,
-                    "REST error rate",
+                    "Interval REST error rate",
                     sample
                         .and_then(|s| s.rest_error_rate_percent)
                         .map(|v| format_number(v, "%")),
@@ -468,7 +468,7 @@ mod tests {
         );
         assert!(
             harness
-                .query_all_by_label_contains("Submit p95")
+                .query_all_by_label_contains("Interval submit p95")
                 .next()
                 .is_some()
         );

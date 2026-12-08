@@ -4,6 +4,9 @@
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
+#[path = "metrics_monitor/series.rs"]
+mod series;
+use series::{Histogram, Series};
 
 const SCRAPE_INTERVAL: Duration = Duration::from_secs(2);
 const SCRAPE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -78,7 +81,9 @@ impl MetricsState {
                 None => MetricsFreshness::Waiting,
             };
         };
-        if now.saturating_duration_since(sample.scraped_at) > STALE_AFTER {
+        if sample.scraped_at > now {
+            MetricsFreshness::Degraded
+        } else if now.saturating_duration_since(sample.scraped_at) > STALE_AFTER {
             MetricsFreshness::Stale
         } else if self.last_error.is_some() {
             MetricsFreshness::Degraded
@@ -90,37 +95,36 @@ impl MetricsState {
     pub fn sample_age(&self, now: Instant) -> Option<Duration> {
         self.last_success
             .as_ref()
-            .map(|sample| now.saturating_duration_since(sample.scraped_at))
+            .and_then(|sample| now.checked_duration_since(sample.scraped_at))
     }
 }
 
 #[derive(Debug, Clone, Default)]
 struct Counters {
-    orders: Option<f64>,
-    order_outcomes: f64,
-    order_errors: f64,
+    orders: Series,
+    rest: Series,
     fills: Option<f64>,
-    rest_requests: f64,
-    rest_errors: f64,
     rest_rate_limited: Option<f64>,
+    histogram: Histogram,
 }
 
 #[derive(Debug, Clone, Default)]
 struct RawMetrics {
     counters: Counters,
-    latency_buckets: Vec<(f64, f64)>,
-    latency_count: Option<f64>,
     market_data_idle_seconds: Option<f64>,
-    stream_values: Vec<f64>,
-    stream_reconnects: Option<f64>,
+    stream_values: Series,
+    stream_reconnects: Series,
     open_orders: Option<f64>,
     open_positions: Option<f64>,
     kill_switch_engaged: Option<bool>,
 }
 
 fn metrics_url(websocket_url: &str) -> Result<reqwest::Url, String> {
-    let mut url = reqwest::Url::parse(websocket_url)
-        .map_err(|error| format!("invalid engine URL: {error}"))?;
+    let mut url =
+        reqwest::Url::parse(websocket_url).map_err(|_| "invalid engine URL".to_string())?;
+    if !url.username().is_empty() || url.password().is_some() || url.host_str().is_none() {
+        return Err("engine URL must not contain credentials".into());
+    }
     let scheme = match url.scheme() {
         "ws" => "http",
         "wss" => "https",
@@ -156,7 +160,11 @@ fn parse_labels(input: &str) -> Option<Vec<(String, String)>> {
         let mut closed = false;
         for ch in chars.by_ref() {
             if escaped {
-                value.push(ch);
+                value.push(match ch {
+                    'n' => '\n',
+                    '\\' | '"' => ch,
+                    _ => return None,
+                });
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
@@ -167,13 +175,14 @@ fn parse_labels(input: &str) -> Option<Vec<(String, String)>> {
                 value.push(ch);
             }
         }
-        if !closed {
+        if !closed || labels.iter().any(|(name, _)| name == &key) {
             return None;
         }
         labels.push((key, value));
         match chars.next() {
             None => break,
-            Some(',') => {}
+            Some(',') if chars.peek().is_some() => {}
+            Some(',') => return None,
             _ => return None,
         }
     }
@@ -190,9 +199,6 @@ fn sample(line: &str) -> Option<MetricSample> {
     }
     let split = line.rfind(char::is_whitespace)?;
     let value = line[split..].trim().parse::<f64>().ok()?;
-    if !value.is_finite() || value < 0.0 {
-        return None;
-    }
     let name_and_labels = line[..split].trim();
     if let Some(open) = name_and_labels.find('{') {
         if !name_and_labels.ends_with('}') {
@@ -206,109 +212,38 @@ fn sample(line: &str) -> Option<MetricSample> {
     }
 }
 
-fn label<'a>(labels: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    labels
-        .iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value.as_str())
-}
-
 fn parse_prometheus(text: &str) -> Result<RawMetrics, String> {
-    if text.len() > MAX_METRICS_BODY {
+    if !series::body_valid(text) {
         return Err("metrics response exceeds 2 MiB".into());
     }
     let mut raw = RawMetrics::default();
-    let mut orders_seen = false;
-    let mut fills_seen = false;
+    let mut recognized = false;
     for line in text.lines() {
-        if line.starts_with("# HELP apexes_orders_submitted_total ") {
-            orders_seen = true;
-        }
-        let Some((name, labels, value)) = sample(line) else {
-            if !line.trim().is_empty() && !line.starts_with('#') {
-                return Err("malformed Prometheus sample".into());
-            }
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
             continue;
-        };
-        match name.as_str() {
-            "apexes_orders_submitted_total" => {
-                orders_seen = true;
-                raw.counters.orders = Some(raw.counters.orders.unwrap_or_default() + value);
-                if label(&labels, "result").is_some() {
-                    raw.counters.order_outcomes += value;
-                }
-                if matches!(
-                    label(&labels, "result"),
-                    Some("rejected" | "uncertain" | "risk_rejected" | "halted")
-                ) {
-                    raw.counters.order_errors += value;
-                }
-            }
-            "apexes_fills_total" => {
-                fills_seen = true;
-                raw.counters.fills = Some(value);
-            }
-            "apexes_rest_requests_total" => {
-                raw.counters.rest_requests += value;
-                if matches!(label(&labels, "class"), Some("4xx" | "5xx")) {
-                    raw.counters.rest_errors += value;
-                }
-            }
-            "apexes_rest_rate_limited_total" => raw.counters.rest_rate_limited = Some(value),
-            "apexes_order_submit_latency_seconds_bucket" => {
-                let upper = label(&labels, "le")
-                    .and_then(|value| {
-                        if value == "+Inf" {
-                            Some(f64::INFINITY)
-                        } else {
-                            value.parse().ok()
-                        }
-                    })
-                    .ok_or_else(|| "invalid latency histogram bucket".to_string())?;
-                raw.latency_buckets.push((upper, value));
-            }
-            "apexes_order_submit_latency_seconds_count" => raw.latency_count = Some(value),
-            "apexes_market_data_idle_seconds" => raw.market_data_idle_seconds = Some(value),
-            "apexes_stream_connected" => raw.stream_values.push(value),
-            "apexes_stream_reconnects_total" => {
-                raw.stream_reconnects = Some(raw.stream_reconnects.unwrap_or_default() + value)
-            }
-            "apexes_open_orders" => raw.open_orders = Some(value),
-            "apexes_open_positions" => raw.open_positions = Some(value),
-            "apexes_kill_switch_engaged" => raw.kill_switch_engaged = Some(value >= 1.0),
-            _ => {}
         }
+        // The process registry includes signed equity/P&L gauges and other
+        // unselected families; their values cannot poison this projection.
+        let name = line
+            .split(|c: char| c == '{' || c.is_whitespace())
+            .next()
+            .unwrap_or_default();
+        if !series::recognized(name) {
+            continue;
+        }
+        let (name, labels, value) = sample(line).ok_or("malformed selected Prometheus sample")?;
+        if !series::recognized(&name) {
+            return Err("malformed selected Prometheus sample".into());
+        }
+        series::ingest(&mut raw, &name, &labels, value)?;
+        recognized = true;
     }
-    if orders_seen && raw.counters.orders.is_none() {
-        raw.counters.orders = Some(0.0);
-    }
-    if !fills_seen {
-        raw.counters.fills = None;
-    }
-    if raw.counters.orders.is_none()
-        && raw.counters.fills.is_none()
-        && raw.market_data_idle_seconds.is_none()
-    {
+    if !recognized {
         return Err("response contains no recognised Apexes metrics".into());
     }
+    series::finish(&mut raw)?;
     Ok(raw)
-}
-
-fn percentile_latency_ms(buckets: &[(f64, f64)], count: Option<f64>) -> Option<f64> {
-    let count = count.filter(|count| *count > 0.0)?;
-    let target = count * 0.95;
-    let mut sorted = buckets.to_vec();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-    sorted
-        .into_iter()
-        .find(|(_, cumulative)| *cumulative >= target)
-        .and_then(|(upper, _)| upper.is_finite().then_some(upper * 1000.0))
-}
-
-fn rate(current: Option<f64>, previous: Option<f64>, seconds: f64) -> Option<f64> {
-    let current = current?;
-    let previous = previous?;
-    (seconds > 0.0 && current >= previous).then_some((current - previous) / seconds)
 }
 
 fn snapshot(
@@ -316,51 +251,17 @@ fn snapshot(
     previous: Option<(Instant, Counters)>,
     now: Instant,
 ) -> MetricsSnapshot {
-    let orders_per_second = previous.as_ref().and_then(|(at, old)| {
-        rate(
-            raw.counters.orders,
-            old.orders,
-            now.duration_since(*at).as_secs_f64(),
-        )
-    });
-    let fills_per_second = previous.as_ref().and_then(|(at, old)| {
-        rate(
-            raw.counters.fills,
-            old.fills,
-            now.duration_since(*at).as_secs_f64(),
-        )
-    });
-    let order_total = raw.counters.order_outcomes;
-    let order_error_rate_percent =
-        (order_total > 0.0).then_some(raw.counters.order_errors / order_total * 100.0);
-    let rest_error_rate_percent = (raw.counters.rest_requests > 0.0)
-        .then_some(raw.counters.rest_errors / raw.counters.rest_requests * 100.0);
-    let user_stream_status = if raw.stream_values.is_empty() {
-        None
-    } else {
-        let connected = raw
-            .stream_values
-            .iter()
-            .filter(|value| **value >= 1.0)
-            .count();
-        Some(if connected == raw.stream_values.len() {
-            UserStreamStatus::Connected
-        } else if connected == 0 {
-            UserStreamStatus::Disconnected
-        } else {
-            UserStreamStatus::Partial
-        })
-    };
+    let interval = series::interval(&raw, previous, now);
     MetricsSnapshot {
         scraped_at: now,
-        orders_per_second,
-        fills_per_second,
-        order_error_rate_percent,
-        rest_error_rate_percent,
-        p95_submit_latency_ms: percentile_latency_ms(&raw.latency_buckets, raw.latency_count),
+        orders_per_second: interval.orders_rate,
+        fills_per_second: interval.fills_rate,
+        order_error_rate_percent: interval.order_errors,
+        rest_error_rate_percent: interval.rest_errors,
+        p95_submit_latency_ms: interval.submit_p95,
         market_data_idle_seconds: raw.market_data_idle_seconds,
-        user_stream_status,
-        user_stream_reconnects: raw.stream_reconnects,
+        user_stream_status: series::stream_status(&raw.stream_values),
+        user_stream_reconnects: raw.stream_reconnects.total(),
         rest_rate_limited: raw.counters.rest_rate_limited,
         open_orders: raw.open_orders,
         open_positions: raw.open_positions,
@@ -381,7 +282,7 @@ async fn bounded_response_text(response: reqwest::Response) -> Result<String, Me
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| MetricsError::Transport(error.to_string()))?;
+        let chunk = chunk.map_err(|_| MetricsError::Transport("HTTP transport failure".into()))?;
         if bytes.len().saturating_add(chunk.len()) > MAX_METRICS_BODY {
             return Err(MetricsError::Invalid(
                 "metrics response exceeds 2 MiB".into(),
@@ -415,10 +316,10 @@ pub async fn run_metrics_poller(
         .build()
     {
         Ok(client) => client,
-        Err(error) => {
+        Err(_) => {
             let _ = sender.send(MetricsState {
                 last_success: None,
-                last_error: Some(MetricsError::Transport(error.to_string())),
+                last_error: Some(MetricsError::Transport("HTTP transport failure".into())),
             });
             return;
         }
@@ -452,12 +353,20 @@ pub async fn run_metrics_poller(
                 },
                 Err(error) => state.last_error = Some(error),
             },
-            Err(error) => state.last_error = Some(MetricsError::Transport(error.to_string())),
+            Err(_) => {
+                state.last_error = Some(MetricsError::Transport("HTTP transport failure".into()))
+            }
+        }
+        if state.last_error.is_some() {
+            previous = None;
         }
         if sender.send(state.clone()).is_err() {
             return;
         }
-        tokio::time::sleep(SCRAPE_INTERVAL).await;
+        tokio::select! {
+            _ = sender.closed() => return,
+            _ = tokio::time::sleep(SCRAPE_INTERVAL) => {}
+        }
     }
 }
 
@@ -588,24 +497,35 @@ apexes_kill_switch_engaged 0
     #[test]
     fn parses_latency_throughput_errors_and_degraded_feed_metrics() {
         let raw = parse_prometheus(SAMPLE).unwrap();
-        assert_eq!(raw.counters.orders, Some(111.0));
-        assert_eq!(raw.counters.order_errors, 11.0);
-        assert_eq!(raw.counters.rest_errors, 4.0);
-        assert_eq!(
-            percentile_latency_ms(&raw.latency_buckets, raw.latency_count),
-            Some(25.0)
-        );
         let now = Instant::now();
-        let prior = Counters {
-            orders: Some(90.0),
-            fills: Some(70.0),
-            ..Counters::default()
-        };
-        let view = snapshot(raw, Some((now - Duration::from_secs(2), prior)), now);
-        assert_eq!(view.orders_per_second, Some(10.5));
+        let previous = parse_prometheus(
+            r#"
+apexes_orders_submitted_total{result="accepted"} 0
+apexes_orders_submitted_total{result="rejected"} 0
+apexes_orders_submitted_total{result="uncertain"} 0
+apexes_orders_submitted_total{result="risk_rejected"} 0
+apexes_orders_submitted_total{result="halted"} 0
+apexes_fills_total 70
+apexes_order_submit_latency_seconds_bucket{le="0.005"} 0
+apexes_order_submit_latency_seconds_bucket{le="0.01"} 0
+apexes_order_submit_latency_seconds_bucket{le="0.025"} 0
+apexes_order_submit_latency_seconds_bucket{le="+Inf"} 0
+apexes_order_submit_latency_seconds_count 0
+apexes_rest_requests_total{class="2xx"} 0
+apexes_rest_requests_total{class="5xx"} 0
+"#,
+        )
+        .unwrap();
+        let view = snapshot(
+            raw,
+            Some((now - Duration::from_secs(2), previous.counters)),
+            now,
+        );
+        assert_eq!(view.orders_per_second, Some(55.5));
         assert_eq!(view.fills_per_second, Some(5.0));
         assert!((view.order_error_rate_percent.unwrap() - 11.0 / 111.0 * 100.0).abs() < 1e-9);
         assert_eq!(view.rest_error_rate_percent, Some(4.0 / 204.0 * 100.0));
+        assert_eq!(view.p95_submit_latency_ms, Some(25.0));
         assert_eq!(view.market_data_idle_seconds, Some(0.75));
         assert_eq!(view.user_stream_status, Some(UserStreamStatus::Partial));
         assert_eq!(view.user_stream_reconnects, Some(4.0));
@@ -618,11 +538,11 @@ apexes_kill_switch_engaged 0
         )
         .unwrap();
         let now = Instant::now();
-        let previous = Counters {
-            orders: Some(100.0),
-            fills: Some(100.0),
-            ..Counters::default()
-        };
+        let previous = parse_prometheus(
+            "apexes_orders_submitted_total{result=\"accepted\"} 100\napexes_fills_total 100\n",
+        )
+        .unwrap()
+        .counters;
         let view = snapshot(raw, Some((now - Duration::from_secs(1), previous)), now);
         assert_eq!(view.orders_per_second, None);
         assert_eq!(view.fills_per_second, None);
@@ -674,3 +594,7 @@ apexes_kill_switch_engaged 0
         );
     }
 }
+
+#[cfg(test)]
+#[path = "metrics_monitor/interval_tests.rs"]
+mod interval_tests;
