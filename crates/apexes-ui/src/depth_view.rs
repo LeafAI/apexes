@@ -1,5 +1,6 @@
 //! Read-only bounded depth observation display. Incremental observations
 //! are never silently represented as a complete reconstructed book.
+use crate::feed_health::StreamHealth;
 use apexes_core::{DepthUpdate, PriceLevel, Venue};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -170,7 +171,14 @@ impl DepthView {
             observed_levels: count,
         };
     }
-    pub fn show(&self, ui: &mut egui::Ui, symbol: &str, connected: bool, now: DateTime<Utc>) {
+    pub fn show(
+        &self,
+        ui: &mut egui::Ui,
+        symbol: &str,
+        connected: bool,
+        now: DateTime<Utc>,
+        feed_health: &StreamHealth,
+    ) {
         let Some(o) = self.observation(symbol) else {
             ui.label("No configured depth symbol");
             return;
@@ -191,8 +199,11 @@ impl DepthView {
                 } else {
                     "Incremental observation — not a complete order book"
                 });
-                if !o.current(connected, now) {
-                    ui.label("Last known / stale or disconnected depth");
+                if !o.current(connected, now) || !feed_health.is_fresh() {
+                    ui.label(format!(
+                        "Last known / stale or disconnected depth — {}",
+                        feed_health.label()
+                    ));
                 }
                 ui.label(format!(
                     "Sequence: {} • observed levels: {} • timestamp: {}",
@@ -244,7 +255,16 @@ impl DepthView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feed_health::{Freshness, StreamHealth};
     use rust_decimal_macros::dec;
+    fn health(freshness: Freshness) -> StreamHealth {
+        StreamHealth {
+            freshness,
+            age: None,
+            exchange_timestamp: None,
+        }
+    }
+
     fn update(snapshot: bool, sequence: Option<u64>) -> DepthUpdate {
         DepthUpdate {
             symbol: "ETHUSDT".into(),
@@ -307,8 +327,15 @@ mod tests {
         assert_eq!(o.status, DepthStatus::Incremental);
         assert_eq!(o.bids.len(), 2);
         assert_eq!(o.bids[1].quantity, Decimal::ZERO);
-        let mut harness = egui_kittest::Harness::builder()
-            .build_ui(|ui| view.show(ui, "ETHUSDT", false, depth.timestamp));
+        let mut harness = egui_kittest::Harness::builder().build_ui(|ui| {
+            view.show(
+                ui,
+                "ETHUSDT",
+                false,
+                depth.timestamp,
+                &health(Freshness::Disconnected),
+            )
+        });
         harness.run();
     }
     #[test]
@@ -455,7 +482,9 @@ mod tests {
         for theme in [egui::Theme::Dark, egui::Theme::Light] {
             let mut harness = egui_kittest::Harness::builder()
                 .with_theme(theme)
-                .build_ui(|ui| view.show(ui, "ETHUSDT", true, Utc::now()));
+                .build_ui(|ui| {
+                    view.show(ui, "ETHUSDT", true, Utc::now(), &health(Freshness::Fresh))
+                });
             harness.run();
         }
         let invalidation = DepthUpdate {
@@ -468,8 +497,15 @@ mod tests {
             ..update(true, Some(2))
         };
         view.observe(&invalidation);
-        let mut harness = egui_kittest::Harness::builder()
-            .build_ui(|ui| view.show(ui, "ETHUSDT", false, Utc::now()));
+        let mut harness = egui_kittest::Harness::builder().build_ui(|ui| {
+            view.show(
+                ui,
+                "ETHUSDT",
+                false,
+                Utc::now(),
+                &health(Freshness::Disconnected),
+            )
+        });
         harness.run();
     }
 }

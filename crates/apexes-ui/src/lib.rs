@@ -7,6 +7,7 @@ pub mod client;
 pub mod console_layout;
 pub mod depth_view;
 pub mod evaluation_view;
+pub mod feed_health;
 pub mod launcher;
 pub mod launcher_view;
 pub mod metrics_monitor;

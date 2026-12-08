@@ -50,6 +50,23 @@ Hovering a cell exposes its timestamp, price, quantity, and side. The panel
 labels the tape as observed receipts, not a complete exchange tape; missing
 messages and exchange-side completeness cannot be inferred from this view.
 
+## Stream freshness
+
+The transport indicator and market-data freshness are separate signals. For
+the selected symbol, the dashboard reports trade, ticker and depth receipt
+freshness independently. Age is measured with a local monotonic clock when the
+UI drains an event; exchange timestamps are retained for context but are not
+used to decide whether the local stream is fresh. The default thresholds are
+15 seconds for trades and 5 seconds for ticker and depth observations. These
+are operator visibility thresholds, not exchange latency guarantees.
+
+A transport reconnect invalidates the previous observation epoch. Retained
+trade/depth values remain visible as historical context, but each stream stays
+in a waiting state until a new event arrives. A depth invalidation specifically
+requires a subsequent depth observation before the depth stream is fresh. This
+prevents an open WebSocket or an old retained heatmap from being mistaken for
+current market data.
+
 ## Running and checking
 
 Run the dashboard from the workspace with `cargo run --locked -p apexes-ui`.
@@ -94,8 +111,9 @@ client, confirms the initial depth invalidation, stops the server, observes the
 client enter `Reconnecting`, restarts the server on the same address, confirms
 a second invalidation, and verifies a new depth snapshot reaches the client.
 The dashboard tests also verify per-symbol routing, stale-state semantics,
-invalid depth refusal, receipt-order preservation, bounded projections and
-headless rendering in both light and dark themes.
+independent local receipt freshness for trade/ticker/depth streams, reconnect
+epoch invalidation, invalid depth refusal, receipt-order preservation, bounded
+projections and headless rendering in both light and dark themes.
 
 An opt-in live-feed smoke test checks the real public Binance Spot provider
 without credentials (trade, ticker, synchronized depth snapshot and depth
@@ -110,4 +128,7 @@ one synchronized depth snapshot and one incremental depth event were received
 in 0.89 seconds. The retained run record is `docs/evidence/market-dashboard-live-feed-2026-12-06.md`.
 This is not a sustained availability SLA or a substitute for a manual review
 of the rendered desktop window. The dashboard feature stays In Progress until
-physical-display qualification is retained.
+physical-display qualification and a fresh post-reconnect UI review are
+retained. The 2026-12-08 external-display hot-plug record is in
+`docs/evidence/market-dashboard-display-reconnect-2026-12-08.md`; it also
+identified the distinction between an open transport and stale market events.
