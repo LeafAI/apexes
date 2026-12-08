@@ -145,6 +145,7 @@ pub struct DriftScriptStrategy {
     checkpoint_global_config: Option<ScopedGlobalConfig>,
     global_state_invalid: bool,
     demo_reduce_only_scope: Option<DemoReduceOnlyScope>,
+    timers: Option<super::timers::DriftTimers>,
 }
 
 impl DriftScriptStrategy {
@@ -346,6 +347,9 @@ impl DriftScriptStrategy {
         }
         let mut strategy =
             Self::from_verified_source_with_params(source, overrides, expected_source_sha256)?;
+        if strategy.timers.is_some() {
+            return Err(StrategyError::TimerContract);
+        }
         strategy.demo_reduce_only_scope = Some(DemoReduceOnlyScope {
             symbol: symbol.into(),
             leverage: Decimal::from(leverage),
@@ -546,6 +550,8 @@ impl DriftScriptStrategy {
                 }
                 _ => (None, None),
             };
+        let timers =
+            super::timers::DriftTimers::discover(&interpreter, checkpoint_config.is_some())?;
         let result = Self {
             interpreter,
             on_parent_outcome_fn,
@@ -561,6 +567,7 @@ impl DriftScriptStrategy {
             checkpoint_global_config,
             global_state_invalid: false,
             demo_reduce_only_scope: None,
+            timers,
         };
         // Preserve the existing constructor contract for an unsupported
         // initial global image: it is inspectable but all callbacks/capture
@@ -713,6 +720,9 @@ impl DriftScriptStrategy {
     }
 
     fn call_outcome(&mut self, callback: DriftValue, value: DriftValue, name: &str) {
+        if self.timers.as_ref().is_some_and(|timers| !timers.usable()) {
+            return;
+        }
         if !self.callback_is_admissible(&callback) {
             tracing::error!(
                 callback = name,
@@ -820,11 +830,52 @@ impl DriftScriptStrategy {
 }
 
 impl Strategy for DriftScriptStrategy {
+    fn timer_capacity(&self) -> Option<usize> {
+        self.timers
+            .as_ref()
+            .map(super::timers::DriftTimers::capacity)
+    }
+
+    fn initialize_timers(
+        &mut self,
+        schedule: &mut crate::timer::TimerRegistration<'_>,
+    ) -> Result<(), crate::timer::TimerError> {
+        if let Some(timers) = &mut self.timers {
+            timers.initialize(&mut self.interpreter, schedule)?;
+        }
+        Ok(())
+    }
+
+    fn update_timers(
+        &mut self,
+        event: &apexes_core::MarketEvent,
+        schedule: &mut crate::timer::TimerRegistration<'_>,
+    ) -> Result<(), crate::timer::TimerError> {
+        if let Some(timers) = &mut self.timers {
+            timers.update(&mut self.interpreter, event, schedule)?;
+        }
+        Ok(())
+    }
+
+    fn on_timer(
+        &mut self,
+        observation: crate::timer::TimerObservation,
+        schedule: &mut crate::timer::TimerRegistration<'_>,
+    ) -> Result<(), crate::timer::TimerError> {
+        if let Some(timers) = &mut self.timers {
+            timers.observe(&mut self.interpreter, observation, schedule)?;
+        }
+        Ok(())
+    }
+
     fn on_market_event(
         &mut self,
         event: &apexes_core::MarketEvent,
         ctx: &StrategyContext,
     ) -> Vec<OrderIntent> {
+        if self.timers.as_ref().is_some_and(|timers| !timers.usable()) {
+            return Vec::new();
+        }
         if self
             .checkpoint_config
             .as_ref()

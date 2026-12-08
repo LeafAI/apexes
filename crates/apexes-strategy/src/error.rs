@@ -44,6 +44,9 @@ pub enum StrategyError {
     #[error("invalid scoped checkpoint configuration: {0}")]
     Checkpoint(#[from] crate::checkpoint::CheckpointError),
 
+    #[error("invalid or unsupported Drift timer contract")]
+    TimerContract,
+
     #[error("invalid dedicated Futures demo order scope")]
     DemoOrderScope,
 
