@@ -1258,6 +1258,61 @@ impl ExecutionGateway for BinanceExecutionGateway {
         Ok(schedule)
     }
 
+    async fn futures_fee_schedule(
+        &self,
+        instrument: &Instrument,
+    ) -> Result<apexes_core::FuturesFeeSchedule, String> {
+        use apexes_core::FuturesFeeSchedule;
+        if self.spot_only || !FuturesFeeSchedule::supports(instrument) {
+            return Err("live USD-M fee schedule requires supported Binance Futures".into());
+        }
+        let symbol = &instrument.symbol;
+        let started_at = Utc::now();
+        let (status, body) = self
+            .rest
+            .signed_request(
+                "GET",
+                ApiFamily::Futures,
+                "/fapi/v1/commissionRate",
+                &format!("symbol={symbol}"),
+            )
+            .await
+            .map_err(|_| "USD-M account commission request failed")?;
+        if !status.is_success() || body.len() > 4096 {
+            return Err("USD-M account commission unavailable".into());
+        }
+        // Typed serde rejects duplicate required fields and numeric values.
+        // Do not infer missing rates, accept floats, or parse error messages.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireCommission {
+            symbol: String,
+            maker_commission_rate: String,
+            taker_commission_rate: String,
+        }
+        let wire: WireCommission =
+            serde_json::from_str(&body).map_err(|_| "invalid USD-M commission response")?;
+        let parse =
+            |rate: &str| Decimal::from_str_exact(rate).map_err(|_| "invalid USD-M commission rate");
+        let received_at = Utc::now();
+        let schedule = FuturesFeeSchedule {
+            symbol: wire.symbol,
+            maker_rate: parse(&wire.maker_commission_rate)?,
+            taker_rate: parse(&wire.taker_commission_rate)?,
+            // Receipt time is the causal availability boundary. The
+            // response carries no exchange publication timestamp.
+            observed_at: received_at,
+        };
+        if &schedule.symbol != symbol
+            || !schedule.valid()
+            || received_at < started_at
+            || received_at - started_at > chrono::TimeDelta::seconds(5)
+        {
+            return Err("invalid authenticated USD-M fee schedule".into());
+        }
+        Ok(schedule)
+    }
+
     async fn spot_preflight(
         &self,
         intent: &OrderIntent,

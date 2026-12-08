@@ -1802,3 +1802,172 @@ async fn spot_fee_schedule_fails_closed_on_malformed_enabled_discount_evidence()
         );
     }
 }
+
+fn usdm_fee_instrument() -> Instrument {
+    let mut instrument = spot_instrument();
+    instrument.asset_class = AssetClass::Perpetual;
+    instrument
+}
+
+#[tokio::test]
+async fn usdm_fee_schedule_uses_signed_futures_get_and_exact_role_rates() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/commissionRate"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "symbol": "BTCUSDT",
+            "makerCommissionRate": "0.0002",
+            "takerCommissionRate": "0.0004",
+            "rpiCommissionRate": "0.0001"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    let started = Utc::now();
+    let schedule = gateway
+        .futures_fee_schedule(&usdm_fee_instrument())
+        .await
+        .unwrap();
+    assert_eq!(schedule.symbol, "BTCUSDT");
+    assert_eq!(schedule.maker_rate, dec!(0.0002));
+    assert_eq!(schedule.taker_rate, dec!(0.0004));
+    assert!(schedule.observed_at >= started && schedule.observed_at <= Utc::now());
+    assert!(schedule.valid());
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method.as_str() == "GET")
+    );
+    assert!(requests.iter().all(|request| matches!(
+        request.url.path(),
+        "/fapi/v1/time" | "/fapi/v1/commissionRate"
+    )));
+    let request = requests
+        .iter()
+        .find(|r| r.url.path() == "/fapi/v1/commissionRate")
+        .unwrap();
+    let query: std::collections::HashMap<_, _> = request.url.query_pairs().into_owned().collect();
+    assert_eq!(query["symbol"], "BTCUSDT");
+    assert_eq!(query["signature"].len(), 64);
+    assert!(query.contains_key("timestamp"));
+    assert_eq!(
+        request
+            .headers
+            .get("X-MBX-APIKEY")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "test-api-key"
+    );
+}
+
+#[tokio::test]
+async fn usdm_fee_schedule_refuses_unsupported_instruments_and_spot_only_before_io() {
+    let server = MockServer::start().await;
+    let gateway = gateway_against(&server).await;
+    let valid = usdm_fee_instrument();
+    for invalid in [
+        spot_instrument(),
+        Instrument {
+            multiplier: dec!(2),
+            ..valid.clone()
+        },
+        Instrument {
+            symbol: "BTCUSD".into(),
+            quote_currency: Some("USD".into()),
+            ..valid.clone()
+        },
+        Instrument {
+            base_currency: None,
+            ..valid.clone()
+        },
+        Instrument {
+            symbol: "BTCUSDT&other=x".into(),
+            ..valid.clone()
+        },
+        Instrument {
+            symbol: "BTCUSDT_260101".into(),
+            ..valid.clone()
+        },
+    ] {
+        assert!(gateway.futures_fee_schedule(&invalid).await.is_err());
+    }
+    assert!(
+        gateway
+            .spot_only()
+            .futures_fee_schedule(&valid)
+            .await
+            .is_err()
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn usdm_fee_schedule_refuses_missing_numeric_duplicate_foreign_and_invalid_rates() {
+    for body in [
+        r#"{"symbol":"BTCUSDT","makerCommissionRate":"0.0002"}"#,
+        r#"{"symbol":"ETHUSDT","makerCommissionRate":"0.0002","takerCommissionRate":"0.0004"}"#,
+        r#"{"symbol":"BTCUSDT","makerCommissionRate":0.0002,"takerCommissionRate":"0.0004"}"#,
+        r#"{"symbol":"BTCUSDT","makerCommissionRate":"0.0002","makerCommissionRate":"0","takerCommissionRate":"0.0004"}"#,
+        r#"{"symbol":"BTCUSDT","makerCommissionRate":"-0.0002","takerCommissionRate":"0.0004"}"#,
+        r#"{"symbol":"BTCUSDT","makerCommissionRate":"0","takerCommissionRate":"1"}"#,
+        r#"{"symbol":"BTCUSDT","makerCommissionRate":"NaN","takerCommissionRate":"0.0004"}"#,
+        r#"{"code":-2015,"msg":"Invalid API-key, IP, or permissions"}"#,
+        r#"{"symbol":"BTCUSDT","makerCommissionRate":null,"takerCommissionRate":"0.0004"}"#,
+    ] {
+        let server = MockServer::start().await;
+        mount_clock(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/fapi/v1/commissionRate"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gateway = gateway_against(&server).await;
+        assert!(
+            gateway
+                .futures_fee_schedule(&usdm_fee_instrument())
+                .await
+                .is_err(),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn usdm_fee_schedule_preserves_explicit_zero_and_rejects_error_status() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    let body = serde_json::json!({
+        "symbol": "BTCUSDT", "makerCommissionRate": "0", "takerCommissionRate": "0"
+    });
+    let mock = Mock::given(method("GET"))
+        .and(path("/fapi/v1/commissionRate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    let schedule = gateway
+        .futures_fee_schedule(&usdm_fee_instrument())
+        .await
+        .unwrap();
+    assert!(schedule.maker_rate.is_zero() && schedule.taker_rate.is_zero());
+    drop(mock);
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/commissionRate"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(
+        gateway
+            .futures_fee_schedule(&usdm_fee_instrument())
+            .await
+            .is_err()
+    );
+}

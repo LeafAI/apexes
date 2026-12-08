@@ -49,6 +49,58 @@ impl SpotFeeSchedule {
     }
 }
 
+/// Authenticated account-level Binance USD-M perpetual commission rates.
+/// Fractions, not bps. This is not a funding observation, a fee-asset
+/// reservation, a guarantee of discounts, or a venue execution quote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuturesFeeSchedule {
+    pub symbol: String,
+    pub maker_rate: Decimal,
+    pub taker_rate: Decimal,
+    pub observed_at: DateTime<Utc>,
+}
+
+impl FuturesFeeSchedule {
+    /// Only explicitly configured unit-multiplier linear USDT/USDC perpetuals
+    /// with exact native symbol identity. No inverse, dated or inferred pair.
+    pub fn supports(instrument: &crate::Instrument) -> bool {
+        let Some(base) = instrument.base_currency.as_deref() else {
+            return false;
+        };
+        let Some(quote) = instrument.quote_currency.as_deref() else {
+            return false;
+        };
+        let valid = |asset: &str| {
+            !asset.is_empty()
+                && asset.len() <= 24
+                && asset
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        };
+        instrument.venue == crate::Venue::Binance
+            && instrument.market_type == crate::MarketType::Crypto
+            && instrument.asset_class == crate::AssetClass::Perpetual
+            && instrument.multiplier == Decimal::ONE
+            && matches!(quote, "USDT" | "USDC")
+            && valid(base)
+            && base != quote
+            && instrument.symbol.len() <= 32
+            && instrument.symbol == format!("{base}{quote}")
+    }
+
+    pub fn valid(&self) -> bool {
+        !self.symbol.is_empty()
+            && self.symbol.len() <= 32
+            && self
+                .symbol
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && [self.maker_rate, self.taker_rate]
+                .iter()
+                .all(|rate| *rate >= Decimal::ZERO && *rate < Decimal::ONE)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +162,97 @@ mod tests {
         let mut invalid = schedule();
         invalid.discounted_maker_rate = Decimal::ONE;
         assert!(!invalid.valid());
+    }
+    #[test]
+    fn futures_scope_requires_explicit_native_linear_contract() {
+        let instrument = crate::Instrument::new(
+            "BTCUSDT",
+            crate::MarketType::Crypto,
+            crate::Venue::Binance,
+            crate::AssetClass::Perpetual,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        assert!(FuturesFeeSchedule::supports(&instrument));
+        assert!(FuturesFeeSchedule::supports(&crate::Instrument {
+            symbol: "BTCUSDC".into(),
+            quote_currency: Some("USDC".into()),
+            ..instrument.clone()
+        }));
+        for invalid in [
+            crate::Instrument {
+                multiplier: dec!(10),
+                ..instrument.clone()
+            },
+            crate::Instrument {
+                quote_currency: Some("USD".into()),
+                ..instrument.clone()
+            },
+            crate::Instrument {
+                base_currency: None,
+                ..instrument.clone()
+            },
+            crate::Instrument {
+                base_currency: Some("ETH".into()),
+                ..instrument.clone()
+            },
+            crate::Instrument {
+                asset_class: crate::AssetClass::Spot,
+                ..instrument.clone()
+            },
+            crate::Instrument {
+                symbol: "BTCUSDT_260101".into(),
+                ..instrument.clone()
+            },
+        ] {
+            assert!(!FuturesFeeSchedule::supports(&invalid), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn futures_schedule_refuses_negative_or_unbounded_rates_and_bad_symbol() {
+        let schedule = FuturesFeeSchedule {
+            symbol: "BTCUSDT".into(),
+            maker_rate: dec!(0.0002),
+            taker_rate: dec!(0.0004),
+            observed_at: Utc::now(),
+        };
+        assert!(schedule.valid());
+        assert!(
+            FuturesFeeSchedule {
+                maker_rate: Decimal::ZERO,
+                taker_rate: Decimal::ZERO,
+                ..schedule.clone()
+            }
+            .valid()
+        );
+        for invalid in [
+            FuturesFeeSchedule {
+                maker_rate: dec!(-0.001),
+                ..schedule.clone()
+            },
+            FuturesFeeSchedule {
+                taker_rate: Decimal::ONE,
+                ..schedule.clone()
+            },
+            FuturesFeeSchedule {
+                symbol: "BTC/USDT".into(),
+                ..schedule.clone()
+            },
+            FuturesFeeSchedule {
+                symbol: "".into(),
+                ..schedule.clone()
+            },
+            FuturesFeeSchedule {
+                symbol: "A".repeat(33),
+                ..schedule.clone()
+            },
+        ] {
+            assert!(!invalid.valid());
+        }
     }
 }

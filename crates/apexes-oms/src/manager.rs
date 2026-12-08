@@ -173,6 +173,17 @@ impl OrderManager {
         Box::pin(async move { gateway.spot_fee_schedule(&instrument).await })
     }
 
+    /// Owned fee request for read-only USD-M strategy context.
+    pub fn futures_fee_schedule_request(
+        &self,
+        instrument: Instrument,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<apexes_core::FuturesFeeSchedule, String>> + Send + 'static>,
+    > {
+        let gateway = Arc::clone(&self.gateway);
+        Box::pin(async move { gateway.futures_fee_schedule(&instrument).await })
+    }
+
     /// The request is scoped to the exact inventory-bound Spot session.
     /// Own the gateway handle so the account query never holds the OMS lock.
     pub fn spot_wallet_request(&self, instruments: &[Instrument]) -> Option<SpotWalletRequest> {

@@ -1,7 +1,7 @@
 //! F04.03 — Read-only simulated costs and authenticated live Spot fee evidence.
 //! These are not total execution cost or market-impact estimates.
-use apexes_core::SpotFeeSchedule;
 use apexes_core::{AssetClass, Instrument, MarketEvent, Venue};
+use apexes_core::{FuturesFeeSchedule, SpotFeeSchedule};
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
 
@@ -16,6 +16,7 @@ pub enum FeeRole {
 pub enum CostSource {
     FrozenSimulated,
     LiveBinanceAccountCommission,
+    LiveBinanceUsdmCommission,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,10 +136,43 @@ impl CostObservation {
         })
     }
 
+    /// Exact authenticated USD-M quote-notional schedule. Unknown fee asset,
+    /// rebates and unsupported contracts remain unavailable, not zero.
+    pub fn from_live_futures_fee_schedule(
+        instrument: &Instrument,
+        schedule: &FuturesFeeSchedule,
+    ) -> Option<Self> {
+        if !FuturesFeeSchedule::supports(instrument)
+            || schedule.symbol != instrument.symbol
+            || !schedule.valid()
+        {
+            return None;
+        }
+        Some(Self {
+            symbol: instrument.symbol.clone(),
+            venue: instrument.venue,
+            asset_class: instrument.asset_class,
+            base_currency: instrument.base_currency.clone()?,
+            quote_currency: instrument.quote_currency.clone()?,
+            maker_fee_bps: schedule.maker_rate.checked_mul(Decimal::from(10_000))?,
+            taker_fee_bps: schedule.taker_rate.checked_mul(Decimal::from(10_000))?,
+            funding_rate_bps: None,
+            source: CostSource::LiveBinanceUsdmCommission,
+            observed_at: Some(schedule.observed_at),
+            discounted_maker_fee_bps: None,
+            discounted_taker_fee_bps: None,
+            discount_asset: None,
+        })
+    }
+
     pub fn matches(&self, event: &MarketEvent, instrument: &Instrument) -> bool {
         self.symbol == event.symbol()
             && self.venue == event.venue()
-            && self.symbol == instrument.symbol
+            && self.matches_instrument(instrument)
+    }
+
+    pub fn matches_instrument(&self, instrument: &Instrument) -> bool {
+        self.symbol == instrument.symbol
             && self.venue == instrument.venue
             && instrument.quote_currency.as_deref() == Some(self.quote_currency.as_str())
             && instrument.asset_class == self.asset_class
@@ -182,7 +216,7 @@ impl CostObservation {
     pub fn is_fresh_at(&self, now: DateTime<Utc>) -> bool {
         match self.source {
             CostSource::FrozenSimulated => true,
-            CostSource::LiveBinanceAccountCommission => {
+            CostSource::LiveBinanceAccountCommission | CostSource::LiveBinanceUsdmCommission => {
                 self.observed_at.as_ref().is_some_and(|observed| {
                     observed <= &now
                         && now.signed_duration_since(*observed) <= Self::LIVE_FEE_MAX_AGE
@@ -420,5 +454,130 @@ mod tests {
             c.estimate_fee(smallest, FeeRole::Taker),
             Some(Decimal::ZERO)
         );
+    }
+    fn usdm_fixture() -> (Instrument, FuturesFeeSchedule) {
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            apexes_core::MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Perpetual,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let schedule = FuturesFeeSchedule {
+            symbol: instrument.symbol.clone(),
+            maker_rate: dec!(0.0002),
+            taker_rate: dec!(0.0004),
+            observed_at: Utc::now(),
+        };
+        (instrument, schedule)
+    }
+
+    #[test]
+    fn usdm_fee_context_preserves_native_rates_and_never_invents_funding_or_discount() {
+        let (instrument, schedule) = usdm_fixture();
+        let cost = CostObservation::from_live_futures_fee_schedule(&instrument, &schedule).unwrap();
+        assert_eq!(cost.source(), CostSource::LiveBinanceUsdmCommission);
+        assert_eq!(cost.quote_currency(), "USDT");
+        assert_eq!(cost.observed_at(), Some(schedule.observed_at));
+        assert_eq!(cost.maker_fee_bps(), dec!(2));
+        assert_eq!(cost.taker_fee_bps(), dec!(4));
+        assert_eq!(
+            cost.estimate_fee(dec!(1000), FeeRole::Maker),
+            Some(dec!(0.2))
+        );
+        assert_eq!(
+            cost.estimate_fee(dec!(1000), FeeRole::Taker),
+            Some(dec!(0.4))
+        );
+        assert_eq!(cost.discount_asset(), None);
+        assert_eq!(cost.discounted_maker_fee_bps(), None);
+        assert_eq!(cost.discounted_taker_fee_bps(), None);
+        assert_eq!(cost.funding_rate_bps(), None);
+        assert_eq!(
+            cost.clone()
+                .with_frozen_funding_rate(Some(dec!(1)))
+                .funding_rate_bps(),
+            None
+        );
+        assert_eq!(cost.estimate_funding_payment(dec!(1000)), None);
+        assert_eq!(cost.estimate_fee(Decimal::ZERO, FeeRole::Maker), None);
+        assert_eq!(cost.estimate_fee(Decimal::MAX, FeeRole::Taker), None);
+    }
+
+    #[test]
+    fn usdm_fee_context_exact_time_and_instrument_binding() {
+        let (instrument, schedule) = usdm_fixture();
+        let costs =
+            CostObservation::from_live_futures_fee_schedule(&instrument, &schedule).unwrap();
+        assert!(!costs.is_fresh_at(schedule.observed_at - TimeDelta::nanoseconds(1)));
+        assert!(costs.is_fresh_at(schedule.observed_at));
+        assert!(costs.is_fresh_at(schedule.observed_at + CostObservation::LIVE_FEE_MAX_AGE));
+        assert!(!costs.is_fresh_at(
+            schedule.observed_at + CostObservation::LIVE_FEE_MAX_AGE + TimeDelta::nanoseconds(1)
+        ));
+        assert!(costs.matches_instrument(&instrument));
+        for invalid in [
+            Instrument {
+                asset_class: AssetClass::Spot,
+                ..instrument.clone()
+            },
+            Instrument {
+                multiplier: dec!(2),
+                ..instrument.clone()
+            },
+            Instrument {
+                quote_currency: Some("USDC".into()),
+                ..instrument.clone()
+            },
+            Instrument {
+                base_currency: Some("ETH".into()),
+                ..instrument.clone()
+            },
+            Instrument {
+                symbol: "ETHUSDT".into(),
+                ..instrument.clone()
+            },
+        ] {
+            assert!(!costs.matches_instrument(&invalid));
+            assert!(CostObservation::from_live_futures_fee_schedule(&invalid, &schedule).is_none());
+        }
+    }
+
+    #[test]
+    fn usdm_fee_context_distinguishes_zero_missing_and_bad_schedule() {
+        let (instrument, schedule) = usdm_fixture();
+        let zero = FuturesFeeSchedule {
+            maker_rate: Decimal::ZERO,
+            taker_rate: Decimal::ZERO,
+            ..schedule.clone()
+        };
+        let cost = CostObservation::from_live_futures_fee_schedule(&instrument, &zero).unwrap();
+        assert_eq!(
+            cost.estimate_fee(dec!(100), FeeRole::Maker),
+            Some(Decimal::ZERO)
+        );
+        for invalid in [
+            FuturesFeeSchedule {
+                symbol: "ETHUSDT".into(),
+                ..schedule.clone()
+            },
+            FuturesFeeSchedule {
+                maker_rate: dec!(-0.0002),
+                ..schedule.clone()
+            },
+            FuturesFeeSchedule {
+                taker_rate: Decimal::ONE,
+                ..schedule.clone()
+            },
+        ] {
+            assert!(
+                CostObservation::from_live_futures_fee_schedule(&instrument, &invalid).is_none()
+            );
+        }
     }
 }

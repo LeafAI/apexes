@@ -35,7 +35,8 @@ impl ModeledCrossingContext {
         }
         let book = ctx.book.as_ref()?;
         let costs = ctx.costs.as_ref()?;
-        if book.source != BookSource::SimulatedRemainingDepth
+        if costs.source() != crate::CostSource::FrozenSimulated
+            || book.source != BookSource::SimulatedRemainingDepth
             || !book.matches_at(event, ctx.now)
             || !costs.matches(event, instrument)
             || book.spread().is_none()

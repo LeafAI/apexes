@@ -28,22 +28,23 @@ use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt};
 use rust_decimal::Decimal;
 
-type SpotFeeScheduleRequest =
-    Pin<Box<dyn Future<Output = Result<apexes_core::SpotFeeSchedule, String>> + Send + 'static>>;
+type LiveFeeRequest =
+    Pin<Box<dyn Future<Output = Result<CostObservation, String>> + Send + 'static>>;
 
-async fn resolve_spot_fee_schedule(
+fn fee_supported(instrument: &Instrument) -> bool {
+    (instrument.venue == Venue::Binance && instrument.asset_class == AssetClass::Spot)
+        || apexes_core::FuturesFeeSchedule::supports(instrument)
+}
+
+async fn resolve_fee_schedule(
     instrument: Instrument,
-    request: SpotFeeScheduleRequest,
+    request: LiveFeeRequest,
 ) -> (String, Result<CostObservation, String>) {
     let result = tokio::time::timeout(Duration::from_secs(5), request)
         .await
-        .map_err(|_| "Spot fee schedule request timed out".to_owned())
+        .map_err(|_| "live fee schedule request timed out".to_owned())
         .and_then(|result| result);
-    let observation = result.and_then(|schedule| {
-        CostObservation::from_live_spot_fee_schedule(&instrument, &schedule)
-            .ok_or_else(|| "invalid live Spot fee schedule evidence".to_owned())
-    });
-    (instrument.symbol, observation)
+    (instrument.symbol, result)
 }
 
 /// Internal, single-run opt-in and acknowledged stop receipt.
@@ -221,7 +222,7 @@ impl OrderManagerExecutor {
         }
     }
 
-    /// Refresh the bounded live Spot fee cache from authenticated gateway
+    /// Refresh the bounded live Spot/USD-M fee cache from authenticated gateway
     /// observations. Network calls run outside the OMS lock and are bounded
     /// so a slow exchange cannot stall order submission or the market loop.
     pub async fn refresh_live_cost_observations(&self, instruments: &[Instrument]) -> usize {
@@ -229,20 +230,37 @@ impl OrderManagerExecutor {
         const MAX_PARALLEL: usize = 4;
         let selected: Vec<Instrument> = instruments
             .iter()
-            .filter(|instrument| {
-                instrument.venue == Venue::Binance && instrument.asset_class == AssetClass::Spot
-            })
+            .filter(|instrument| fee_supported(instrument))
             .cloned()
             .collect();
-        if selected.is_empty() {
-            return 0;
-        }
         if selected.len() > MAX_SYMBOLS {
             tracing::warn!(
                 count = selected.len(),
                 max = MAX_SYMBOLS,
-                "live Spot fee context exceeds bounded symbol scope; keeping prior observations"
+                "live fee context exceeds bounded symbol scope; keeping prior observations"
             );
+            return 0;
+        }
+        // Market callbacks are symbol-keyed. Do not choose an arbitrary
+        // product when the configured symbol is ambiguous across products.
+        let selected: Vec<_> = selected
+            .into_iter()
+            .filter(|instrument| {
+                instruments
+                    .iter()
+                    .filter(|candidate| candidate.symbol == instrument.symbol)
+                    .count()
+                    == 1
+            })
+            .collect();
+        if let Ok(mut cache) = self.live_costs.write() {
+            cache.retain(|_, cost| {
+                selected
+                    .iter()
+                    .any(|instrument| cost.matches_instrument(instrument))
+            });
+        }
+        if selected.is_empty() {
             return 0;
         }
         let requests = match tokio::time::timeout(Duration::from_secs(2), async {
@@ -250,7 +268,22 @@ impl OrderManagerExecutor {
             selected
                 .into_iter()
                 .map(|instrument| {
-                    let request = manager.spot_fee_schedule_request(instrument.clone());
+                    let selected = instrument.clone();
+                    let request: LiveFeeRequest = if instrument.asset_class == AssetClass::Spot {
+                        let request = manager.spot_fee_schedule_request(instrument.clone());
+                        Box::pin(async move {
+                            let schedule = request.await?;
+                            CostObservation::from_live_spot_fee_schedule(&selected, &schedule)
+                                .ok_or_else(|| "invalid authenticated Spot fee evidence".into())
+                        })
+                    } else {
+                        let request = manager.futures_fee_schedule_request(instrument.clone());
+                        Box::pin(async move {
+                            let schedule = request.await?;
+                            CostObservation::from_live_futures_fee_schedule(&selected, &schedule)
+                                .ok_or_else(|| "invalid authenticated USD-M fee evidence".into())
+                        })
+                    };
                     (instrument, request)
                 })
                 .collect::<Vec<_>>()
@@ -259,7 +292,7 @@ impl OrderManagerExecutor {
         {
             Ok(requests) => requests,
             Err(_) => {
-                tracing::warn!("live Spot fee context could not obtain OMS request handles");
+                tracing::warn!("live fee context could not obtain OMS request handles");
                 return 0;
             }
         };
@@ -267,17 +300,17 @@ impl OrderManagerExecutor {
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..MAX_PARALLEL {
             if let Some((instrument, request)) = pending.next() {
-                tasks.spawn(resolve_spot_fee_schedule(instrument, request));
+                tasks.spawn(resolve_fee_schedule(instrument, request));
             }
         }
         let mut results = Vec::new();
         while let Some(joined) = tasks.join_next().await {
             match joined {
                 Ok(result) => results.push(result),
-                Err(error) => tracing::warn!(%error, "live Spot fee context task failed"),
+                Err(error) => tracing::warn!(%error, "live fee context task failed"),
             }
             if let Some((instrument, request)) = pending.next() {
-                tasks.spawn(resolve_spot_fee_schedule(instrument, request));
+                tasks.spawn(resolve_fee_schedule(instrument, request));
             }
         }
         let mut refreshed = 0;
@@ -289,7 +322,7 @@ impl OrderManagerExecutor {
                         refreshed += 1;
                     }
                     Err(reason) => {
-                        tracing::warn!(%symbol, %reason, "live Spot fee context unavailable");
+                        tracing::warn!(%symbol, %reason, "live fee context unavailable");
                     }
                 }
             }
@@ -576,13 +609,14 @@ impl OrderExecutor for OrderManagerExecutor {
     }
 
     fn cost_observation(&self, instrument: &Instrument) -> Option<CostObservation> {
-        if instrument.venue != Venue::Binance || instrument.asset_class != AssetClass::Spot {
+        if !fee_supported(instrument) {
             return None;
         }
         self.live_costs
             .read()
             .ok()?
             .get(&instrument.symbol)
+            .filter(|cost| cost.matches_instrument(instrument))
             .cloned()
     }
 
@@ -1493,6 +1527,71 @@ mod tests {
         let mut perpetual = instrument;
         perpetual.asset_class = AssetClass::Perpetual;
         assert!(executor.cost_observation(&perpetual).is_none());
+    }
+
+    #[tokio::test]
+    async fn live_usdm_fee_context_refresh_does_not_mix_spot_and_perpetual_roles() {
+        let gateway = Arc::new(MockExecutionGateway::new());
+        gateway.set_futures_fee_schedule(apexes_core::FuturesFeeSchedule {
+            symbol: "BTCUSDT".into(),
+            maker_rate: dec!(0.0002),
+            taker_rate: dec!(0.0004),
+            observed_at: Utc::now(),
+        });
+        let manager = fresh_order_manager(gateway).await;
+        let executor = OrderManagerExecutor::new(Arc::new(tokio::sync::Mutex::new(manager)));
+        let perpetual = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Perpetual,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let spot = Instrument {
+            asset_class: AssetClass::Spot,
+            ..perpetual.clone()
+        };
+        assert_eq!(
+            executor
+                .refresh_live_cost_observations(&[spot.clone(), perpetual.clone()])
+                .await,
+            0
+        );
+        assert!(executor.cost_observation(&perpetual).is_none());
+        assert_eq!(
+            executor
+                .refresh_live_cost_observations(std::slice::from_ref(&perpetual))
+                .await,
+            1
+        );
+        let costs = executor.cost_observation(&perpetual).unwrap();
+        assert_eq!(
+            costs.source(),
+            apexes_strategy::CostSource::LiveBinanceUsdmCommission
+        );
+        assert_eq!(costs.maker_fee_bps(), dec!(2));
+        assert_eq!(costs.taker_fee_bps(), dec!(4));
+        assert!(executor.cost_observation(&spot).is_none());
+        assert_eq!(
+            executor
+                .refresh_live_cost_observations(&[spot.clone(), perpetual.clone()])
+                .await,
+            0
+        );
+        assert!(executor.cost_observation(&perpetual).is_none());
+        assert!(
+            executor
+                .cost_observation(&Instrument {
+                    multiplier: dec!(2),
+                    ..perpetual
+                })
+                .is_none()
+        );
     }
 
     #[tokio::test]

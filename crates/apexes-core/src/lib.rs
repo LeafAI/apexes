@@ -20,7 +20,7 @@ pub mod symbol_rules;
 
 pub use account::{FundMovement, FundMovementStatus, WalletId};
 pub use chain_data::{ChainBlockHeader, ChainDataProvider, DexPool, PendingTransactionHash};
-pub use costs::SpotFeeSchedule;
+pub use costs::{FuturesFeeSchedule, SpotFeeSchedule};
 pub use error::ApexesError;
 pub use fill::{Fill, FillId};
 pub use instrument::{AssetClass, Instrument, MarketType, Venue};

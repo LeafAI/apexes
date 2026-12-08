@@ -187,6 +187,15 @@ pub trait ExecutionGateway: Send + Sync {
         Err("live Spot fee schedule unavailable".into())
     }
 
+    /// Read authenticated USD-M account commission. No order or position
+    /// mutation. Unsupported gateways must return unavailable.
+    async fn futures_fee_schedule(
+        &self,
+        _instrument: &Instrument,
+    ) -> Result<apexes_core::FuturesFeeSchedule, String> {
+        Err("live USD-M fee schedule unavailable".into())
+    }
+
     /// Validate current exchange rules for the exact intent and retrieve
     /// spendable inventory. Unsupported gateways must refuse managed orders.
     async fn spot_preflight(

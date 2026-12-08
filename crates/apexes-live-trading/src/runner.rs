@@ -971,6 +971,7 @@ async fn run_live_trading_inner<S: Strategy>(
     if config.instruments.iter().any(|instrument| {
         instrument.venue == Venue::Binance
             && instrument.asset_class == apexes_core::AssetClass::Spot
+            || apexes_core::FuturesFeeSchedule::supports(instrument)
     }) {
         let fee_executor = Arc::clone(&live_executor);
         let fee_instruments = config.instruments.clone();
