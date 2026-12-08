@@ -205,7 +205,10 @@ impl OrderManagerExecutor {
     /// refresh. Any failed refresh removes the old observation. No callback
     /// waits for the network or obtains a manager lock to read the cache.
     pub async fn refresh_spot_wallet(&self, instruments: &[Instrument]) -> bool {
-        let Some(refresh) = self.spot_wallet.begin(instruments, Utc::now()) else {
+        let Some(refresh) = self
+            .spot_wallet
+            .begin_with_clock(instruments, || (Utc::now(), std::time::Instant::now()))
+        else {
             return false;
         };
         let request = tokio::time::timeout(Duration::from_secs(2), async {
@@ -224,7 +227,7 @@ impl OrderManagerExecutor {
                 .and_then(Result::ok),
             None => None,
         };
-        refresh.finish(result, Utc::now())
+        refresh.finish_with_clock(result, || (Utc::now(), std::time::Instant::now()))
     }
 
     /// Refresh the bounded live Spot/USD-M fee cache from authenticated gateway
@@ -573,7 +576,8 @@ impl OrderExecutor for OrderManagerExecutor {
         instrument: &Instrument,
         now: DateTime<Utc>,
     ) -> Option<apexes_core::SpotWalletObservation> {
-        self.spot_wallet.observation(instrument, now, Utc::now())
+        self.spot_wallet
+            .observation_with_clock(instrument, now, || (Utc::now(), std::time::Instant::now()))
     }
 
     fn usdm_wallet_observation(

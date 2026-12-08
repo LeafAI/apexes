@@ -226,18 +226,14 @@ fn failed_refresh_cannot_reuse_previous_request_timestamp() {
     // Even a backward wall-clock jump and a new scope cannot reset the
     // last accepted account snapshot watermark.
     assert!(cache.begin(&[], at()).is_none());
-    assert!(
-        !cache
-            .begin(std::slice::from_ref(&btc), at())
-            .unwrap()
-            .finish(Some(btc_snapshot(at(), dec!(1))), later)
-    );
+    assert!(cache.begin(std::slice::from_ref(&btc), at()).is_none());
     assert!(cache.observation(&btc, later, later).is_none());
+    let recovered = later + TimeDelta::nanoseconds(1);
     assert!(
         cache
-            .begin(std::slice::from_ref(&btc), later)
+            .begin(std::slice::from_ref(&btc), recovered)
             .unwrap()
-            .finish(Some(btc_snapshot(later, dec!(3))), later)
+            .finish(Some(btc_snapshot(recovered, dec!(3))), recovered)
     );
 }
 
@@ -269,12 +265,7 @@ fn received_watermark_cannot_move_backwards() {
             .finish(Some(first), received)
     );
     let later = at() + TimeDelta::seconds(1);
-    assert!(
-        !cache
-            .begin(std::slice::from_ref(&btc), later)
-            .unwrap()
-            .finish(Some(btc_snapshot(later, dec!(2))), received)
-    );
+    assert!(cache.begin(std::slice::from_ref(&btc), later).is_none());
     assert!(cache.observation(&btc, received, received).is_none());
 }
 
@@ -334,7 +325,6 @@ fn both_clocks_enforce_exact_causal_boundaries() {
     );
     let early = received - TimeDelta::nanoseconds(1);
     assert!(cache.observation(&btc, early, received).is_none());
-    assert!(cache.observation(&btc, received, early).is_none());
     let bound = at() + SPOT_WALLET_MAX_AGE;
     assert!(cache.observation(&btc, bound, bound).is_some());
     let stale = bound + TimeDelta::nanoseconds(1);
@@ -439,4 +429,338 @@ fn ambiguous_asset_split_cannot_attach_to_another_pair() {
     assert!(cache.observation(&ambiguous, at(), at()).is_none());
     assert!(cache.begin(&[btc.clone(), ambiguous], at()).is_none());
     assert!(cache.observation(&btc, at(), at()).is_none());
+}
+
+fn seed_with_clock(
+    cache: &LiveWalletCache,
+    scope: &[Instrument],
+    wall: DateTime<Utc>,
+    mono: Instant,
+) {
+    assert!(
+        cache
+            .begin_with_clock(scope, || (wall, mono))
+            .unwrap()
+            .finish_with_clock(
+                Some(snapshot(
+                    wall,
+                    wall,
+                    &[("BTC", dec!(1)), ("ETH", dec!(2)), ("USDT", dec!(100))]
+                )),
+                || (wall, mono)
+            )
+    );
+}
+
+#[test]
+fn monotonic_expiry_is_inclusive_and_never_restores_amounts() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    let scope = std::slice::from_ref(&btc);
+    let mono = Instant::now();
+    seed_with_clock(&cache, scope, at(), mono);
+    let wall = at() + TimeDelta::seconds(20);
+    let bound = mono + MAX_AGE;
+    assert!(
+        cache
+            .observation_with_clock(&btc, wall, || (wall, bound))
+            .is_some()
+    );
+    assert!(
+        cache
+            .observation_with_clock(&btc, wall, || (wall, bound + Duration::from_nanos(1)))
+            .is_none()
+    );
+    let state = cache.state.read().unwrap();
+    assert!(
+        state.projection.is_none(),
+        "expired financial amounts must be dropped"
+    );
+    assert_eq!(state.watermark, Some((at(), at())));
+    drop(state);
+    let new_wall = wall + TimeDelta::seconds(1);
+    assert!(
+        cache
+            .observation_with_clock(&btc, new_wall, || (
+                new_wall,
+                bound + Duration::from_secs(1)
+            ))
+            .is_none()
+    );
+    let refresh = cache
+        .begin_with_clock(scope, || (new_wall, bound + Duration::from_secs(2)))
+        .unwrap();
+    assert!(
+        !refresh.finish_with_clock(Some(btc_snapshot(at(), dec!(99))), || (
+            new_wall,
+            bound + Duration::from_secs(3)
+        ))
+    );
+    assert!(
+        cache
+            .observation_with_clock(&btc, new_wall, || (
+                new_wall,
+                bound + Duration::from_secs(4)
+            ))
+            .is_none()
+    );
+}
+
+#[test]
+fn wall_rollback_revokes_all_pairs_and_requires_newer_request_after_recovery() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    let eth = pair("ETH", "USDT");
+    let scope = [btc.clone(), eth.clone()];
+    let mono = Instant::now();
+    seed_with_clock(&cache, &scope, at(), mono);
+    let before = at() + TimeDelta::seconds(10);
+    assert!(
+        cache
+            .observation_with_clock(&btc, before, || (before, mono + Duration::from_secs(10)))
+            .is_some()
+    );
+    let regressed = before - TimeDelta::nanoseconds(1);
+    assert!(
+        cache
+            .observation_with_clock(&btc, regressed, || (
+                regressed,
+                mono + Duration::from_secs(11)
+            ))
+            .is_none()
+    );
+    assert!(
+        cache
+            .observation_with_clock(&eth, before, || (before, mono + Duration::from_secs(12)))
+            .is_none()
+    );
+    let equal = cache
+        .begin_with_clock(&scope, || (before, mono + Duration::from_secs(13)))
+        .unwrap();
+    assert!(
+        !equal.finish_with_clock(Some(btc_snapshot(before, dec!(2))), || (
+            before,
+            mono + Duration::from_secs(14)
+        ))
+    );
+    let after = before + TimeDelta::nanoseconds(1);
+    let fresh = cache
+        .begin_with_clock(&scope, || (after, mono + Duration::from_secs(15)))
+        .unwrap();
+    assert!(
+        fresh.finish_with_clock(Some(btc_snapshot(after, dec!(3))), || (
+            after,
+            mono + Duration::from_secs(16)
+        ))
+    );
+    assert_eq!(
+        cache
+            .observation_with_clock(&btc, after, || (after, mono + Duration::from_secs(17)))
+            .unwrap()
+            .base
+            .free,
+        dec!(3)
+    );
+    assert!(
+        cache
+            .observation_with_clock(&eth, after, || (after, mono + Duration::from_secs(18)))
+            .is_none()
+    );
+}
+
+#[test]
+fn pending_generation_cannot_publish_after_clock_recovers() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    let scope = std::slice::from_ref(&btc);
+    let mono = Instant::now();
+    seed_with_clock(&cache, scope, at(), mono);
+    let before = at() + TimeDelta::seconds(5);
+    let pending = cache
+        .begin_with_clock(scope, || (before, mono + Duration::from_secs(5)))
+        .unwrap();
+    assert!(
+        cache
+            .observation_with_clock(&btc, before, || (before, mono + Duration::from_secs(6)))
+            .is_some()
+    );
+    assert!(
+        cache
+            .observation_with_clock(&btc, at(), || (at(), mono + Duration::from_secs(7)))
+            .is_none()
+    );
+    let after = before + TimeDelta::seconds(1);
+    assert!(
+        cache
+            .begin_with_clock(scope, || (after, mono + Duration::from_secs(8)))
+            .is_none()
+    );
+    assert!(
+        !pending.finish_with_clock(Some(btc_snapshot(after, dec!(4))), || (
+            after,
+            mono + Duration::from_secs(9)
+        ))
+    );
+    assert!(
+        cache
+            .observation_with_clock(&btc, after, || (after, mono + Duration::from_secs(10)))
+            .is_none()
+    );
+    let next = after + TimeDelta::seconds(1);
+    let fresh = cache
+        .begin_with_clock(scope, || (next, mono + Duration::from_secs(11)))
+        .unwrap();
+    assert!(
+        fresh.finish_with_clock(Some(btc_snapshot(next, dec!(5))), || (
+            next,
+            mono + Duration::from_secs(12)
+        ))
+    );
+    assert_eq!(
+        cache
+            .observation_with_clock(&btc, next, || (next, mono + Duration::from_secs(13)))
+            .unwrap()
+            .base
+            .free,
+        dec!(5)
+    );
+}
+
+#[test]
+fn monotonic_regression_during_completion_revokes_pending_and_old_projection() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    let scope = std::slice::from_ref(&btc);
+    let mono = Instant::now();
+    seed_with_clock(&cache, scope, at(), mono + Duration::from_secs(5));
+    let later = at() + TimeDelta::seconds(1);
+    let pending = cache
+        .begin_with_clock(scope, || (later, mono + Duration::from_secs(6)))
+        .unwrap();
+    assert!(!pending.finish_with_clock(Some(btc_snapshot(later, dec!(9))), || (later, mono)));
+    assert!(
+        cache
+            .observation_with_clock(&btc, later, || (later, mono + Duration::from_secs(7)))
+            .is_none()
+    );
+    assert!(cache.state.read().unwrap().projection.is_none());
+}
+
+#[test]
+fn total_refresh_age_includes_time_before_gateway_dispatch() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    let scope = std::slice::from_ref(&btc);
+    let mono = Instant::now();
+    let ticket = cache.begin_with_clock(scope, || (at(), mono)).unwrap();
+    let request = at() + TimeDelta::seconds(3);
+    let response = request + TimeDelta::seconds(2);
+    let evidence = snapshot(request, response, &[("BTC", dec!(1)), ("USDT", dec!(100))]);
+    // Wall timestamps are causal but the actual ticket has exceeded its
+    // monotonic freshness budget before the result is published.
+    assert!(!ticket.finish_with_clock(Some(evidence), || (
+        response,
+        mono + MAX_AGE + Duration::from_nanos(1)
+    )));
+    assert!(
+        cache
+            .observation_with_clock(&btc, response, || (
+                response,
+                mono + MAX_AGE + Duration::from_secs(1)
+            ))
+            .is_none()
+    );
+}
+
+#[test]
+fn future_decision_is_unavailable_without_destroying_causal_wallet() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    seed(&cache, &btc);
+    let wall = at() + TimeDelta::seconds(1);
+    assert!(
+        cache
+            .observation(&btc, wall + TimeDelta::nanoseconds(1), wall)
+            .is_none()
+    );
+    assert!(
+        cache
+            .observation(&btc, at() - TimeDelta::nanoseconds(1), wall)
+            .is_none()
+    );
+    assert!(cache.observation(&btc, wall, wall).is_some());
+}
+
+#[test]
+fn new_scope_cannot_reset_clock_fence_or_reuse_an_old_account_response() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    let eth = pair("ETH", "USDT");
+    seed(&cache, &btc);
+    let later = at() + TimeDelta::seconds(10);
+    assert!(cache.observation(&btc, later, later).is_some());
+    assert!(cache.begin(std::slice::from_ref(&eth), at()).is_none());
+    assert!(cache.observation(&btc, later, later).is_none());
+    let next = cache.begin(std::slice::from_ref(&eth), later).unwrap();
+    assert!(!next.finish(
+        Some(snapshot(
+            later,
+            later,
+            &[("ETH", dec!(2)), ("USDT", dec!(100))]
+        )),
+        later
+    ));
+    let recovered = later + TimeDelta::nanoseconds(1);
+    let next = cache.begin(std::slice::from_ref(&eth), recovered).unwrap();
+    assert!(next.finish(
+        Some(snapshot(
+            recovered,
+            recovered,
+            &[("ETH", dec!(3)), ("USDT", dec!(100))]
+        )),
+        recovered
+    ));
+    assert!(cache.observation(&btc, recovered, recovered).is_none());
+    assert_eq!(
+        cache
+            .observation(&eth, recovered, recovered)
+            .unwrap()
+            .base
+            .free,
+        dec!(3)
+    );
+}
+
+#[test]
+fn invalid_increments_refuse_scope_and_clear_prior_projection() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    seed(&cache, &btc);
+    let invalid = Instrument {
+        tick_size: Decimal::ZERO,
+        ..btc.clone()
+    };
+    assert!(cache.begin(&[invalid], at()).is_none());
+    assert!(cache.observation(&btc, at(), at()).is_none());
+    let invalid = Instrument {
+        lot_size: dec!(-1),
+        ..btc.clone()
+    };
+    assert!(cache.begin(&[invalid], at()).is_none());
+    assert!(cache.observation(&btc, at(), at()).is_none());
+}
+
+#[test]
+fn clock_is_sampled_only_after_successful_nonblocking_lock() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    seed(&cache, &btc);
+    let writer = cache.state.write().unwrap();
+    assert!(
+        cache
+            .observation_with_clock(&btc, at(), || panic!("must not sample while locked"))
+            .is_none()
+    );
+    drop(writer);
+    assert!(cache.observation(&btc, at(), at()).is_some());
 }
