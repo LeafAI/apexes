@@ -47,6 +47,15 @@ impl ResearchStore {
         if bytes.len() > MAX_BYTES {
             return Err(invalid("artifact exceeds 64 MiB"));
         }
+        if let Some(artifact) = Artifact::decode_canonical(&bytes) {
+            // The typed skeleton and strict byte grammar prove that these
+            // exact bytes are the canonical representation. Hash the bytes
+            // already read instead of serializing the entire payload again.
+            if format!("{:x}", Sha256::digest(&bytes)) != id {
+                return Err(ResearchError::Integrity);
+            }
+            return Ok(artifact);
+        }
         let artifact: Artifact = serde_json::from_slice(&bytes)?;
         drop(bytes);
         // Preserve canonical identity checking for both canonical and

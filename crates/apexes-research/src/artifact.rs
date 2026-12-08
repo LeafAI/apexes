@@ -61,6 +61,23 @@ impl Artifact {
         Ok(format!("{:x}", digest.finalize()))
     }
 
+    /// Decode only bytes proven to use the exact historical canonical wire.
+    /// All other representations go through the existing serde + canonical
+    /// identity path. Raw SHA-256 is sound only after this proof.
+    pub(crate) fn decode_canonical(wire: &[u8]) -> Option<Self> {
+        if wire.len() > MAX_BYTES {
+            return None;
+        }
+        let (header, content) = crate::byte_wire::split_tail(wire, b"\"content\":[", MAX_BYTES)?;
+        let mut artifact: Self = serde_json::from_slice(&header).ok()?;
+        if artifact.header().ok()? != header {
+            return None;
+        }
+        artifact.content = content;
+        artifact.validate().ok()?;
+        Some(artifact)
+    }
+
     pub fn kind(&self) -> ArtifactKind {
         self.kind
     }
@@ -321,6 +338,26 @@ mod streaming_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn canonical_fast_path_proves_exact_typed_header_and_payload() {
+        let artifact = fixture(
+            ArtifactKind::Dataset,
+            (0..=255).cycle().take(32769).collect(),
+        );
+        let wire = serde_json::to_vec(&artifact).unwrap();
+        assert_eq!(Artifact::decode_canonical(&wire), Some(artifact.clone()));
+        let pretty = serde_json::to_vec_pretty(&artifact).unwrap();
+        assert!(Artifact::decode_canonical(&pretty).is_none());
+        let alternate = String::from_utf8(wire)
+            .unwrap()
+            .replace("测试", r"\u6d4b\u8bd5");
+        assert!(Artifact::decode_canonical(alternate.as_bytes()).is_none());
+        assert_eq!(
+            serde_json::from_str::<Artifact>(&alternate).unwrap(),
+            artifact
+        );
     }
 
     #[test]

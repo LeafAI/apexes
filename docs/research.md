@@ -310,16 +310,27 @@ on the same ID; corrupt destinations are never overwritten. A failed
 publication removes its pending file when possible. Store directory
 synchronization and all previous trusted-directory assumptions remain.
 
-Reads retain the bounded JSON parser and artifact field validation.
-The encoded file buffer is released before canonical hashing, which
-uses the same chunk emitter instead of allocating another large JSON
-array. Historically accepted noncanonical JSON files (for example,
-pretty-printed artifacts) are still verified against their canonical
-identity, not their raw file digest. Such files are not rewritten.
-This avoids weakening identity checks in exchange for speed. The
-decoder still retains the parsed artifact and temporarily holds the
-bounded original encoded file; this is not a constant-memory parser
-or a change to portable closure serialization.
+Canonical local reads now recognize only the exact trailing numeric
+byte-array grammar emitted by the existing writer. The bounded decoder
+first reconstructs an empty-array header and compares it byte-for-byte
+with the typed canonical serialization; the array accepts only minimal
+decimal spellings of bytes, with exact separators and no trailing
+tokens. The full artifact is still validated. Only after this proof
+may the store hash the original bounded file buffer directly, avoiding
+another serialization of its payload. The selected SHA-256 identity
+must match, and no file is rewritten.
+
+Historically accepted noncanonical JSON (including reordered fields,
+alternate escapes and whitespace) falls back to the original serde
+parser and canonical hashing. The raw digest of a noncanonical file is
+not its artifact identity. Unknown/duplicate fields, unsupported
+versions, invalid values and wrong content hashes still fail closed.
+Revision-1 result receipt decoding uses the same restricted grammar
+and typed header check; the original legacy parser remains the
+compatibility fallback. Compact revision-2 parsing and complete typed
+input verification are unchanged. No encoding, artifact ID, replay
+semantics or size limit changes. This is still a bounded in-memory
+read, not a constant-memory parser or a portable closure format change.
 
 Ordinary tests independently compare the streamed bytes with the
 derived serde JSON representation across every possible byte value,
