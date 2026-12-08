@@ -69,6 +69,58 @@ duration of checking; these reads do not constitute an atomic filesystem
 snapshot or protect against privileged concurrent writers.
 Retain the checker output with the independently reviewed evidence.
 
+### Selected hosted CI attempt evidence
+
+For the workspace_ci gate, retain the exact GitHub Actions run-attempt
+response and its complete attempt-specific job inventory, not only a
+screenshot or an aggregate success label. Select the repository name
+and immutable numeric ID, workflow ID, full PR head SHA, run ID, exact
+attempt, event, and required native policy independently. For an approved
+read-only GitHub CLI session, collect the original response bytes:
+
+    umask 077
+    gh api "repos/$REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT" > run.json
+    gh api "repos/$REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" > jobs.json
+
+Review and retain the exact response SHA-256 pins through an independent
+channel. Do not commit private repository metadata or credentials.
+
+    python3 scripts/review_hosted_ci.py \
+      --repository "$REPOSITORY" --repository-id "$REPOSITORY_ID" \
+      --workflow-id "$WORKFLOW_ID" --head "$HEAD_SHA" --run-id "$RUN" \
+      --attempt "$ATTEMPT" --event pull_request --native "$NATIVE_POLICY" \
+      --run-sha256 "$RUN_PIN" --jobs-sha256 "$JOBS_PIN" retain \
+      --run-response run.json --jobs-response jobs.json --output ci-evidence.json
+
+Select native policy as required (both ARM64 and x86_64 must succeed)
+or not-required (the native matrix placeholder must be skipped).
+A successful aggregate is insufficient: the complete same-attempt
+inventory, expected job statuses, exact run/head identity, successful
+native-selection and aggregate gate steps, and causal job timestamps
+are checked. A partially rerun attempt that contains only failed-job
+retries cannot borrow earlier attempt jobs; select a complete successful
+attempt instead. Unexpected or paginated inventories refuse.
+
+The private receipt embeds exact API response bytes, not a rewritten
+JSON projection; its emitted SHA-256 is a separate independent pin.
+The offline review subcommand uses the same selection arguments and
+pins plus --receipt ci-evidence.json --receipt-sha256 "$RECEIPT_PIN"
+--output ci-review.json. It replays the evidence and byte-compares the
+canonical receipt. There is no network access or GitHub credential
+requirement in either command. Bounds are 512 KiB run, 4 MiB jobs,
+7 MiB receipt, and 512 steps per job.
+
+This verifier checks a selected local GitHub response's integrity and
+the current Apexes CI job contract, not GitHub-origin cryptographic
+attestation, latest-attempt status, workflow definition authenticity,
+or the actual tested checkout tree. A PR workflow may checkout a
+synthetic merge commit different from the API head_sha. The evidence
+does not independently establish the release binary's build identity;
+retain release provenance and reviewer selection separately. Native
+CI success is not physical production GPU or live venue qualification.
+No production, deployment or trading authority is granted.
+
+
 ## Synthetic PostgreSQL recovery
 
 The standard CI runs an unprivileged local-only drill using actual OMS
