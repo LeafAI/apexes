@@ -470,14 +470,8 @@ fn main() {
         futures::executor::block_on(load_promoted_startup_strategy(
             &launch_config,
             cli.strategy_recovery_receipt.as_deref(),
+            cli.warmup_review_receipt.as_deref(),
         ))
-        .and_then(|(strategy, lease)| {
-            if cli.warmup_review_receipt.is_some() {
-                Err(EngineError::UnsupportedStrategyRecovery)
-            } else {
-                Ok((strategy, lease))
-            }
-        })
     } else {
         load_startup_strategy_with_warmup(
             &launch_config,
@@ -512,6 +506,7 @@ fn main() {
 async fn load_promoted_startup_strategy(
     config: &LaunchConfig,
     receipt_path: Option<&std::path::Path>,
+    warmup_review_path: Option<&std::path::Path>,
 ) -> Result<(StrategyStartup<Box<dyn Strategy>>, Option<PromotionLease>), EngineError> {
     let promotion = config
         .promotion
@@ -599,7 +594,26 @@ async fn load_promoted_startup_strategy(
         .map_err(|error| EngineError::Promotion(error.to_string()))?;
 
     let expected_source = verified.binding().source_hash.as_str();
-    let startup = if let Some(path) = receipt_path {
+    let startup = build_promoted_startup_with_warmup(
+        config,
+        receipt_path,
+        warmup_review_path,
+        expected_source,
+        version.params,
+        &source,
+    )?;
+    Ok((startup, Some(lease)))
+}
+
+fn build_promoted_startup_with_warmup(
+    config: &LaunchConfig,
+    receipt_path: Option<&std::path::Path>,
+    warmup_review_path: Option<&std::path::Path>,
+    expected_source: &str,
+    version_params: Option<HashMap<String, rust_decimal::Decimal>>,
+    source: &str,
+) -> Result<StrategyStartup<Box<dyn Strategy>>, EngineError> {
+    if let Some(path) = receipt_path {
         let selection = RecoverySelection::read(path)?;
         selection.verify_launch_policy(&config.live_recovery_policy_sha256()?)?;
         selection.connected_database_identity()?;
@@ -607,14 +621,26 @@ async fn load_promoted_startup_strategy(
             return Err(EngineError::StrategyRecoveryFingerprint);
         }
         let parameters = selection.initial_params().clone();
-        if parameters != version.params.clone().unwrap_or_default() {
+        if parameters != version_params.unwrap_or_default() {
             return Err(EngineError::Promotion(
                 "recovery checkpoint parameters differ from the promoted version".into(),
             ));
         }
+        let warmup_review = match warmup_review_path {
+            Some(warmup_path) => {
+                let receipt = apexes_live_trading::WarmupReviewReceipt::read(warmup_path)?;
+                receipt.verify_matches_launch(&selection, &config.instruments)?;
+                Some(Box::new(receipt))
+            }
+            None => None,
+        };
+        let payload_version = selection.receipt().identity.payload_version;
         let build = || -> Result<Box<dyn Strategy>, EngineError> {
+            if payload_version != 1 {
+                return Err(EngineError::StrategyRecoveryFingerprint);
+            }
             let strategy = build_promoted_strategy(
-                &source,
+                source,
                 parameters.clone(),
                 Some(&config.instruments),
                 expected_source,
@@ -626,21 +652,33 @@ async fn load_promoted_startup_strategy(
             }
             Ok(strategy)
         };
-        StrategyStartup::Restore {
-            active: build()?,
-            candidate: build()?,
-            selection: Box::new(selection),
+        let active = build()?;
+        let candidate = build()?;
+        match warmup_review {
+            Some(warmup_review) => Ok(StrategyStartup::RestoreWithWarmupReview {
+                active,
+                candidate,
+                selection: Box::new(selection),
+                warmup_review,
+            }),
+            None => Ok(StrategyStartup::Restore {
+                active,
+                candidate,
+                selection: Box::new(selection),
+            }),
         }
     } else {
+        if warmup_review_path.is_some() {
+            return Err(EngineError::UnsupportedStrategyRecovery);
+        }
         let strategy = build_promoted_strategy(
-            &source,
-            version.params.unwrap_or_default(),
+            source,
+            version_params.unwrap_or_default(),
             None,
             expected_source,
         )?;
-        StrategyStartup::Legacy(strategy)
-    };
-    Ok((startup, Some(lease)))
+        Ok(StrategyStartup::Legacy(strategy))
+    }
 }
 
 /// Construct the executable strategy from the exact source and parameter
@@ -2588,6 +2626,59 @@ mod tests {
             ),
             Err(EngineError::WarmupReview(
                 apexes_live_trading::warmup_review::ReviewError::LaunchMismatch
+            ))
+        ));
+
+        // Promoted startup helper also enforces warmup review match and refusals
+        let script_source = std::fs::read_to_string(&script).unwrap();
+        let expected_source = strategy.scoped_source_sha256().unwrap().to_string();
+        let version_params = Some(selection.initial_params());
+        assert!(matches!(
+            build_promoted_startup_with_warmup(
+                &config,
+                Some(&selection_path),
+                Some(&review_path),
+                &expected_source,
+                version_params.clone(),
+                &script_source,
+            ),
+            Ok(StrategyStartup::RestoreWithWarmupReview { .. })
+        ));
+        assert!(matches!(
+            build_promoted_startup_with_warmup(
+                &config,
+                None,
+                Some(&review_path),
+                &expected_source,
+                version_params.clone(),
+                &script_source,
+            ),
+            Err(EngineError::UnsupportedStrategyRecovery)
+        ));
+        assert!(matches!(
+            build_promoted_startup_with_warmup(
+                &wrong_scope,
+                Some(&selection_path),
+                Some(&review_path),
+                &expected_source,
+                version_params.clone(),
+                &script_source,
+            ),
+            Err(EngineError::WarmupReview(
+                apexes_live_trading::warmup_review::ReviewError::LaunchMismatch
+            ))
+        ));
+        assert!(matches!(
+            build_promoted_startup_with_warmup(
+                &config,
+                Some(&selection_path),
+                Some(&missing_review),
+                &expected_source,
+                version_params,
+                &script_source,
+            ),
+            Err(EngineError::WarmupReview(
+                apexes_live_trading::warmup_review::ReviewError::File
             ))
         ));
 

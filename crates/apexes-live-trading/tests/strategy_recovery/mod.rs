@@ -1139,6 +1139,203 @@ async fn runner_refuses_durable_parent_history_without_orders_or_fills() {
     fixture.cleanup().await;
 }
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn reviewed_warmup_receipt_enforces_pre_claim_gates_and_one_time_claim() {
+    use apexes_live_trading::{
+        IndependentLaunchPolicy, PreparedSourcePinnedCapture, WarmupReviewReceipt,
+        warmup_review::encode_instruments,
+    };
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new().await;
+    let connected = OrderStore::inspect_connected_database(&fixture.url)
+        .await
+        .unwrap();
+    let policy_sha256 = "e".repeat(64);
+    let source_sha256 = "d".repeat(64);
+
+    let mut probe = Probe::new(42);
+    probe.config_digest = Some(identity().config_sha256);
+    probe.source_digest = Some(source_sha256.clone());
+    let prepared = PreparedSourcePinnedCapture::prepare_database_pinned(
+        &probe,
+        identity(),
+        cursor(),
+        OWNER_SHA256.into(),
+        HashMap::new(),
+        policy_sha256.clone(),
+        &connected,
+    )
+    .unwrap();
+
+    let mut store = fixture.store().await;
+    let ack = store
+        .publish_strategy_checkpoint(None, &identity(), cursor(), prepared.envelope())
+        .await
+        .unwrap();
+    drop(store);
+
+    let dir = std::env::temp_dir().join(format!("apexes-warmup-pg-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let selection_path = dir.join("selection.json");
+    prepared.retain_acknowledged(&ack, &selection_path).unwrap();
+    let selection = RecoverySelection::read(&selection_path).unwrap();
+    let selection_sha256 = format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(&selection_path).unwrap())
+    );
+    let instruments_sha256 = format!(
+        "{:x}",
+        Sha256::digest(encode_instruments(&base_config().instruments).unwrap())
+    );
+    let warmup_review = WarmupReviewReceipt {
+        schema_version: 1,
+        kind: "offline_source_pinned_warmup_review".into(),
+        selection_sha256,
+        opening_sha256: "1".repeat(64),
+        instruments_sha256,
+        observations_sha256: "2".repeat(64),
+        source_sha256: source_sha256.clone(),
+        checkpoint: ack.clone(),
+        instrument_count: base_config().instruments.len(),
+        replayed_observations: 1,
+        checkpoint_matches: true,
+        source_completeness_verified: false,
+        source_authenticity_verified: false,
+        actual_runtime_continuity_verified: false,
+        database_replayed: false,
+        startup_authorized: false,
+        execution_authorized: false,
+    };
+
+    let build_pair = || {
+        let mut active = Probe::new(999);
+        let mut candidate = Probe::new(0);
+        for instance in [&mut active, &mut candidate] {
+            instance.config_digest = Some(identity().config_sha256);
+            instance.source_digest = Some(source_sha256.clone());
+        }
+        (active, candidate)
+    };
+
+    // 1. Missing or mismatched policy refuses before claim.
+    for policy in [None, Some("a".repeat(64))] {
+        let reg = registry();
+        if let Some(digest) = policy {
+            reg.register::<IndependentLaunchPolicy, ()>(
+                (),
+                IndependentLaunchPolicy::new(digest).unwrap(),
+            )
+            .unwrap();
+        }
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let (active, candidate) = build_pair();
+        let observed = candidate.observed.clone();
+        let result = run_startup(
+            config,
+            &reg,
+            StrategyStartup::RestoreWithWarmupReview {
+                active,
+                candidate,
+                selection: Box::new(selection.clone()),
+                warmup_review: Box::new(warmup_review.clone()),
+            },
+            manager,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(health.is_engaged());
+        assert_eq!(fixture.claim_count().await, 0);
+    }
+
+    let reg = registry();
+    reg.register::<IndependentLaunchPolicy, ()>(
+        (),
+        IndependentLaunchPolicy::new(policy_sha256).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Scope and provenance mismatches refuse before claim.
+    let mut bad_scope = warmup_review.clone();
+    bad_scope.instruments_sha256 = "0".repeat(64);
+    let mut bad_prov = warmup_review.clone();
+    bad_prov.selection_sha256 = "0".repeat(64);
+    let mut bad_auth = warmup_review.clone();
+    bad_auth.startup_authorized = true;
+    for bad_review in [bad_scope, bad_prov, bad_auth] {
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let (active, candidate) = build_pair();
+        let observed = candidate.observed.clone();
+        let result = run_startup(
+            config,
+            &reg,
+            StrategyStartup::RestoreWithWarmupReview {
+                active,
+                candidate,
+                selection: Box::new(selection.clone()),
+                warmup_review: Box::new(bad_review),
+            },
+            manager,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(health.is_engaged());
+        assert_eq!(fixture.claim_count().await, 0);
+    }
+
+    // 3. Matching reviewed warmup receipt claims once and restores warmed state.
+    {
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let (active, candidate) = build_pair();
+        let observed = candidate.observed.clone();
+        run_startup(
+            config,
+            &reg,
+            StrategyStartup::RestoreWithWarmupReview {
+                active,
+                candidate,
+                selection: Box::new(selection.clone()),
+                warmup_review: Box::new(warmup_review.clone()),
+            },
+            manager,
+        )
+        .await
+        .unwrap();
+        assert_eq!(observed.lock().unwrap().first(), Some(&43));
+        assert!(!health.is_engaged());
+        assert_eq!(fixture.claim_count().await, 1);
+    }
+
+    // 4. Second startup with the same receipt is refused (one-time claim).
+    {
+        let (manager, config, health) = fixture.manager(&reg).await;
+        let (active, candidate) = build_pair();
+        let observed = candidate.observed.clone();
+        let result = run_startup(
+            config,
+            &reg,
+            StrategyStartup::RestoreWithWarmupReview {
+                active,
+                candidate,
+                selection: Box::new(selection),
+                warmup_review: Box::new(warmup_review),
+            },
+            manager,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(health.is_engaged());
+        assert_eq!(fixture.claim_count().await, 1);
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+    fixture.cleanup().await;
+}
+
 mod coherent;
 
 mod periodic_batch_model;

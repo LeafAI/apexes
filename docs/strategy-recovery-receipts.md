@@ -133,3 +133,30 @@ fixtures, including repeated byte-identical reviews, incorrect/missing
 pins, substituted source and instrument contract, noncanonical selection,
 legacy unpinned source, changed observation bytes and symlink refusal.
 No live venue or database is contacted by the new tests.
+
+## Wiring the reviewed receipt into runtime startup
+
+`apexes-engine` accepts `--warmup-review-receipt <PATH>` alongside
+`--strategy-recovery-receipt <PATH>` (supporting V1 scoped and V2
+exported-global checkpoints for standard live Drift launches, and V1
+scoped checkpoints for promoted releases), constructing
+`StrategyStartup::RestoreWithWarmupReview`.
+
+Before consuming the one-time durable recovery claim, runtime startup
+verifies:
+
+- canonical bounded receipt decoding (`WarmupReviewReceipt::read`,
+  refusing missing, symlink, oversized, noncanonical, or authority-marked
+  receipts),
+- `IndependentLaunchPolicy` presence and match against the recovery
+  selection,
+- exact match of `selection_sha256`, `source_sha256`, `checkpoint`,
+  and canonical `instruments_sha256` / `instrument_count` against the
+  actual launch inputs, and
+- matching strategy configuration and source digests on both `active`
+  and `candidate` instances.
+
+Any scope, policy, or provenance mismatch refuses before
+`claim_strategy_startup`; the one-time claim restriction, Spot behavior,
+and fail-closed mainnet guards remain unchanged.
+
