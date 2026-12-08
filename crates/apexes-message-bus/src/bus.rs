@@ -11,8 +11,8 @@ use std::time::Duration;
 #[path = "bus/scoped.rs"]
 mod scoped;
 use futures::StreamExt;
-pub use scoped::ScopedReceiver;
-use scoped::{Scope, connection_fault};
+use scoped::connection_fault;
+pub use scoped::{MarketEventScope, ScopedReceiver};
 use tokio::sync::{Mutex, broadcast};
 
 /// Default `tokio::sync::broadcast` channel capacity used by
@@ -154,7 +154,7 @@ impl MarketEventBus {
         &self,
         instruments: &[Instrument],
     ) -> Result<ScopedReceiver, ApexesError> {
-        let scope = Scope::new(instruments)?;
+        let scope = MarketEventScope::new(instruments)?;
         Ok(ScopedReceiver::new(
             self.subscribe(instruments).await?,
             scope,

@@ -56,8 +56,8 @@ fn bar(interval: BarInterval, price: rust_decimal::Decimal) -> MarketEvent {
     })
 }
 
-fn scope() -> Scope {
-    Scope::new(&[instrument("BTCUSDT", Venue::Binance)]).unwrap()
+fn scope() -> MarketEventScope {
+    MarketEventScope::new(&[instrument("BTCUSDT", Venue::Binance)]).unwrap()
 }
 
 #[test]
@@ -314,4 +314,90 @@ async fn dropping_idle_downsample_subscriber_releases_raw_receiver_immediately()
         .unwrap()
         .unwrap();
     assert_eq!(up.receiver_count(), 0);
+}
+
+#[tokio::test]
+async fn fallible_stream_emits_single_terminal_error_and_stable_eof() {
+    let (sender, raw) = broadcast::channel(4);
+    let mut stream = Box::pin(ScopedReceiver::new(raw, scope()).into_stream());
+    let first = trade("BTCUSDT", Venue::Binance, 1);
+    sender.send(first.clone()).unwrap();
+    sender.send(trade("ETHUSDT", Venue::Binance, 2)).unwrap();
+    sender.send(trade("BTCUSDT", Venue::Binance, 3)).unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap(), first);
+    assert!(
+        stream
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("out-of-scope")
+    );
+    assert_eq!(sender.receiver_count(), 0);
+    assert!(stream.next().await.is_none());
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn fallible_stream_lag_drops_retained_suffix_without_harming_peer() {
+    let (sender, raw) = broadcast::channel(2);
+    let mut peer = sender.subscribe();
+    let mut stream = Box::pin(ScopedReceiver::new(raw, scope()).into_stream());
+    for id in 0..5 {
+        let next = trade("BTCUSDT", Venue::Binance, id);
+        sender.send(next.clone()).unwrap();
+        assert_eq!(peer.recv().await.unwrap(), next);
+    }
+    assert!(
+        stream
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("lagged by 3 observations")
+    );
+    assert!(stream.next().await.is_none());
+    assert_eq!(sender.receiver_count(), 1);
+    let next = trade("BTCUSDT", Venue::Binance, 6);
+    sender.send(next.clone()).unwrap();
+    assert_eq!(peer.recv().await.unwrap(), next);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallible_stream_pending_poll_cancels_without_losing_event_and_drop_releases_receiver() {
+    let (sender, raw) = broadcast::channel(4);
+    let mut stream = Box::pin(ScopedReceiver::new(raw, scope()).into_stream());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), stream.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(sender.receiver_count(), 1);
+    let next = trade("BTCUSDT", Venue::Binance, 1);
+    sender.send(next.clone()).unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap(), next);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), stream.next())
+            .await
+            .is_err()
+    );
+    drop(stream);
+    assert_eq!(sender.receiver_count(), 0);
+}
+
+#[tokio::test]
+async fn fallible_stream_clean_eof_drains_exact_prefix() {
+    let (sender, raw) = broadcast::channel(4);
+    let stream = ScopedReceiver::new(raw, scope()).into_stream();
+    let events: Vec<_> = (0..3)
+        .map(|id| trade("BTCUSDT", Venue::Binance, id))
+        .collect();
+    for event in &events {
+        sender.send(event.clone()).unwrap();
+    }
+    drop(sender);
+    let actual = stream.collect::<Vec<_>>().await;
+    assert_eq!(actual, events.into_iter().map(Ok).collect::<Vec<_>>());
 }

@@ -1,5 +1,6 @@
 //! Explicit scope and terminal gap reporting for evidence-bearing local consumers.
 use apexes_core::{ApexesError, Instrument, MarketEvent, Venue};
+use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::broadcast;
 
@@ -15,12 +16,12 @@ pub(super) fn connection_fault(reason: impl Into<String>) -> ApexesError {
 
 /// The event wire shape carries venue and symbol, not asset class.
 /// Refuse two instruments whose identity cannot be distinguished on it.
-pub(super) struct Scope {
+pub struct MarketEventScope {
     symbols: HashMap<Venue, HashSet<String>>,
 }
 
-impl Scope {
-    pub(super) fn new(instruments: &[Instrument]) -> Result<Self, ApexesError> {
+impl MarketEventScope {
+    pub fn new(instruments: &[Instrument]) -> Result<Self, ApexesError> {
         if instruments.is_empty() || instruments.len() > MAX_INSTRUMENTS {
             return Err(connection_fault(
                 "strict market subscription scope outside bounds",
@@ -45,7 +46,7 @@ impl Scope {
         Ok(Self { symbols })
     }
 
-    fn admits(&self, event: &MarketEvent) -> bool {
+    pub fn admits(&self, event: &MarketEvent) -> bool {
         self.symbols
             .get(&event.venue())
             .is_some_and(|s| s.contains(event.symbol()))
@@ -58,17 +59,31 @@ impl Scope {
 /// This is local admission, not durable replay or a source-completeness proof.
 pub struct ScopedReceiver {
     receiver: Option<broadcast::Receiver<MarketEvent>>,
-    scope: Scope,
+    scope: MarketEventScope,
     fault: Option<String>,
 }
 
 impl ScopedReceiver {
-    pub(super) fn new(receiver: broadcast::Receiver<MarketEvent>, scope: Scope) -> Self {
+    pub(super) fn new(receiver: broadcast::Receiver<MarketEvent>, scope: MarketEventScope) -> Self {
         Self {
             receiver: Some(receiver),
             scope,
             fault: None,
         }
+    }
+
+    /// Pull-driven adapter: emit at most one terminal error, then EOF.
+    /// No detached forwarding task or secondary queue is created.
+    pub fn into_stream(self) -> impl futures::Stream<Item = Result<MarketEvent, ApexesError>> {
+        futures::stream::unfold(Some(self), |receiver| async move {
+            let mut receiver = receiver?;
+            match receiver.recv().await {
+                Ok(Some(event)) => Some((Ok(event), Some(receiver))),
+                Ok(None) => None,
+                Err(error) => Some((Err(error), None)),
+            }
+        })
+        .fuse()
     }
 
     fn fail(&mut self, reason: String) -> ApexesError {

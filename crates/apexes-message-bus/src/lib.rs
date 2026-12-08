@@ -27,4 +27,4 @@ mod journal_files;
 pub mod outbox;
 pub mod test_support;
 
-pub use bus::{MarketEventBus, ScopedReceiver, receiver_into_stream};
+pub use bus::{MarketEventBus, MarketEventScope, ScopedReceiver, receiver_into_stream};
