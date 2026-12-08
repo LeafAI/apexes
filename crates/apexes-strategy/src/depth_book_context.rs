@@ -540,29 +540,30 @@ mod tests {
     #[test]
     fn different_products_cannot_share_a_sequence_chain() {
         let mut book = LiveDepthBook::default();
+        let now = at() + TimeDelta::milliseconds(11);
         let mut first = snapshot();
         first.asset_class = Some(AssetClass::Spot);
         assert!(
-            book.observe_native_range(&MarketEvent::Depth(first.clone()), at())
+            book.observe_native_range(&MarketEvent::Depth(first.clone()), now)
                 .is_some()
         );
         let mut wrong = delta(11, 12, Some(10));
         wrong.asset_class = Some(AssetClass::Perpetual);
         assert!(
-            book.observe_native_range(&MarketEvent::Depth(wrong.clone()), at())
+            book.observe_native_range(&MarketEvent::Depth(wrong.clone()), now)
                 .is_none()
         );
         assert!(
-            book.observe_native_range(&MarketEvent::Depth(wrong.clone()), at())
+            book.observe_native_range(&MarketEvent::Depth(wrong.clone()), now)
                 .is_none()
         );
         first.asset_class = Some(AssetClass::Perpetual);
         let initial = book
-            .observe_native_range(&MarketEvent::Depth(first), at())
+            .observe_native_range(&MarketEvent::Depth(first), now)
             .unwrap();
         assert_eq!(initial.asset_class, Some(AssetClass::Perpetual));
         let observed = book
-            .observe_native_range(&MarketEvent::Depth(wrong.clone()), at())
+            .observe_native_range(&MarketEvent::Depth(wrong.clone()), now)
             .unwrap();
         assert_eq!(observed.asset_class, Some(AssetClass::Perpetual));
         wrong.asset_class = None;
@@ -573,7 +574,7 @@ mod tests {
             previous_final: Some(12),
         });
         assert!(
-            book.observe_native_range(&MarketEvent::Depth(wrong), at())
+            book.observe_native_range(&MarketEvent::Depth(wrong), now)
                 .is_none()
         );
     }
