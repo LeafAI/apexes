@@ -1329,6 +1329,22 @@ impl OperatorApp {
         &self.state
     }
 
+    /// Admit wall metrics only for the currently rendered socket generation.
+    /// A transport transition between pump and rendering is unavailable.
+    pub fn metrics_epoch(&self) -> u64 {
+        match (&self.status_rx, &self.epoch_rx) {
+            (Some(status), Some(epoch))
+                if status.has_changed().is_ok()
+                    && epoch.has_changed().is_ok()
+                    && *status.borrow() == ConnectionStatus::Connected
+                    && *epoch.borrow() == self.rendered_epoch =>
+            {
+                self.rendered_epoch
+            }
+            _ => 0,
+        }
+    }
+
     /// Takes in whatever the client task has delivered. Called every frame
     /// for every open console, shown or not, so a background tab is never
     /// behind and its health is current.
@@ -1496,5 +1512,43 @@ mod monitoring_preferences_tests {
                 .contains("session-a:heartbeat:stale")
         );
         std::fs::remove_file(path).ok();
+    }
+}
+
+#[cfg(test)]
+mod metrics_epoch_tests {
+    use super::*;
+
+    #[test]
+    fn wall_epoch_requires_current_rendered_connected_transport() {
+        let (events_tx, events) = mpsc::channel(4);
+        let (status, status_rx) = watch::channel(ConnectionStatus::Connected);
+        let (commands, _commands_rx) = mpsc::channel(4);
+        let (epoch, epoch_rx) = watch::channel(1);
+        let mut app = OperatorApp::new(
+            "ws://localhost:1234/session/ws".into(),
+            events,
+            status_rx,
+            commands,
+            epoch_rx,
+        );
+        assert_eq!(app.metrics_epoch(), 0);
+        app.pump();
+        assert_eq!(app.metrics_epoch(), 1);
+        epoch.send_replace(2);
+        assert_eq!(app.metrics_epoch(), 0);
+        app.pump();
+        assert_eq!(app.metrics_epoch(), 2);
+        status.send_replace(ConnectionStatus::Reconnecting);
+        assert_eq!(app.metrics_epoch(), 0);
+        status.send_replace(ConnectionStatus::Connected);
+        epoch.send_replace(0);
+        assert_eq!(app.metrics_epoch(), 0);
+        epoch.send_replace(3);
+        app.pump();
+        assert_eq!(app.metrics_epoch(), 3);
+        drop(epoch);
+        assert_eq!(app.metrics_epoch(), 0);
+        drop(events_tx);
     }
 }

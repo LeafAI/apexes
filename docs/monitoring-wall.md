@@ -308,3 +308,8 @@ validated histogram deltas. First scrapes, failed scrapes, resets and
 changed series membership do not manufacture interval throughput, error
 percentages or p95 values. Native wall latency is a bucket upper bound,
 not an exact per-order duration or pooled fleet percentile.
+
+The [connection-generation telemetry fence](superpowers/specs/2026-12-08-apexes-metrics-epoch-fence.md)
+discards HTTP metrics and rate baselines on each WebSocket reconnect.
+The first new sample has no derived interval rate. Retained samples
+from other transport generations are not displayed as current.
