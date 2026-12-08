@@ -374,7 +374,7 @@ impl ShellApp {
                         metrics: console.metrics.borrow().clone(),
                     })
                     .collect();
-                crate::monitoring_wall::show(ui, &sessions);
+                crate::monitoring_wall::show_at(ui, &sessions, now);
             }
             View::Console(id) => match self.consoles.iter_mut().find(|c| c.id == id) {
                 Some(console) => console.app.render(ui),

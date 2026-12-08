@@ -296,3 +296,8 @@ not real feed, Grafana rendering, physical-display, production-capacity or
 service-level evidence. The exact receipt is retained at
 `docs/evidence/monitoring-wall-synthetic-load-2026-12-07.json` and correctly
 retains `production_qualified` false.
+
+The [native wall's fresh-only scope metrics and navigation](superpowers/specs/2026-12-08-apexes-wall-fresh-coverage.md)
+display per-metric coverage and independent environment subtotals,
+exclude duplicate identities, and page the read-only session cards.
+Retained stale scrapes do not appear as current metric values.
