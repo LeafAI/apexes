@@ -49,6 +49,8 @@ class FakeSupervisor:
             "fence": self.fence,
             "release_id": identity(selected),
             "pid": 1234,
+            "process_group": 1234,
+            "process_start": "test:1",
         }
         return {
             "state": dict(self.state),
@@ -67,7 +69,9 @@ class FakeSupervisor:
         role,
         workload_id,
         expected_policy=None,
+        expected_process=None,
     ):
+        service.supervisor.require_selected_process(self.state, expected_process)
         self.switches.append((role, workload_id, expected_policy))
         self.fence += 1
         self.started.append((database, genesis, artifact_root, role, workload_id))
@@ -77,6 +81,8 @@ class FakeSupervisor:
             "fence": self.fence,
             "release_id": identity(selected),
             "pid": 1235,
+            "process_group": 1235,
+            "process_start": "test:2",
         }
         return {
             "state": dict(self.state),
@@ -93,7 +99,8 @@ class FakeSupervisor:
             "process_alive": self.state["phase"] == "running",
         }
 
-    def stop(self, state_path, lock_path):
+    def stop(self, state_path, lock_path, *, expected_process=None):
+        service.supervisor.require_selected_process(self.state, expected_process)
         self.stops += 1
         self.state = dict(self.state, phase="stopped")
         return {
@@ -493,7 +500,8 @@ class CanarySystemdServiceTests(unittest.TestCase):
         self.fake.status_results.extend(
             (
                 {
-                    "state": {"phase": "running", "fence": 1, "release_id": "d" * 64},
+                    "state": {"phase": "running", "fence": 1, "release_id": identity(GENESIS),
+                              "pid": 1234, "process_group": 1234, "process_start": "test:1"},
                     "process_alive": True,
                 },
                 {

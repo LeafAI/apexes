@@ -357,16 +357,11 @@ def stop_started(receipt, cohort_dir):
         state_path, lock_path, _workdir = workload_paths(
             cohort_dir, None, entry["workload_id"])
         try:
-            state_path.lstat()  # a missing state record is not proof of a stopped process
-            state = supervisor.read_state(state_path)
-            if state["phase"] == "stopped":
-                require(state["fence"] == entry["fence"]
-                        and not supervisor.group_has_live_members(entry["process_group"]),
-                        "stopped supervisor state still has a live or unverified process group")
-            else:
-                require(state_matches_entry(state, entry) and supervisor.process_matches(state),
-                        "cohort process identity no longer matches its receipt")
-            result = supervisor.stop(state_path, lock_path)
+            # Compare the retained process identity under the same lock
+            # that performs the signal and state transition. A prior read
+            # outside that lock can race a replacement shadow process.
+            result = supervisor.stop(
+                state_path, lock_path, expected_process=supervisor.selected_process(entry))
             entry["started"] = False
             entry["stop_action"] = "already_stopped" if result.get("already_stopped") else result["stop_action"]
         except Exception as error:
