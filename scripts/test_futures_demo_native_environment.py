@@ -115,7 +115,9 @@ class ProcessTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="native-environment-")
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        # Darwin exposes temporary directories via /var -> /private/var.
+        # Compare the actual physical cwd, not a spelling of its alias.
+        self.root = Path(temp.name).resolve(strict=True)
         self.record = self.root / "executed.json"
         self.install = self.root / "private stage"
         self.binary = self.root / "native fixture"
