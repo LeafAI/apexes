@@ -252,3 +252,10 @@ and position reconciliation still require qualification. HTTP tests use
 an injected journal backend to cover authorization and wire admission;
 the existing registry tests cover actual receipt validation and journal
 replay independently.
+
+The [request admission and cancellation fence](superpowers/specs/2026-12-08-apexes-promotion-admission-fence.md)
+acquires the single-operation slot before body extraction, bounds body
+reading to three seconds, and retains admission until an authenticated,
+validated backend operation actually terminates even if the caller
+disconnects. An uncertain response still requires exact-operation
+reconciliation, not a fresh mutation.
