@@ -5,8 +5,14 @@
 //! `docs/superpowers/specs/2026-08-03-apexes-message-bus-design.md`
 //! for the complete design.
 
-use apexes_core::{ApexesError, Instrument, MarketDataProvider, MarketEvent};
+use apexes_core::{ApexesError, BarInterval, Instrument, MarketDataProvider, MarketEvent, Venue};
+use std::collections::HashMap;
+use std::time::Duration;
+#[path = "bus/scoped.rs"]
+mod scoped;
 use futures::StreamExt;
+pub use scoped::ScopedReceiver;
+use scoped::{Scope, connection_fault};
 use tokio::sync::{Mutex, broadcast};
 
 /// Default `tokio::sync::broadcast` channel capacity used by
@@ -14,6 +20,18 @@ use tokio::sync::{Mutex, broadcast};
 /// a very bursty feed with slow consumers) should use
 /// `MarketEventBus::new_with_capacity` instead.
 const DEFAULT_BROADCAST_CAPACITY: usize = 1024;
+const MAX_BROADCAST_CAPACITY: usize = 1_048_576;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum EventKind {
+    Tick,
+    Depth,
+    Bar(BarInterval),
+    Trade,
+    MarkPrice,
+}
+
+type Bucket = (Venue, String, EventKind);
 
 enum BusState {
     NotConnected,
@@ -42,32 +60,35 @@ impl MarketEventBus {
         }
     }
 
-    /// Compares two instrument slices for order-independent set
-    /// equality. `Instrument` derives `PartialEq`/`Eq`/`Hash`, but a
-    /// `HashSet` comparison would silently ignore duplicate entries in
-    /// either slice (e.g. `[A, A]` vs `[A]` would incorrectly compare
-    /// equal) -- sorting a stable, comparable projection instead
-    /// preserves duplicate-count sensitivity. `Instrument` itself does
-    /// not derive `Ord`, so this sorts by the `(symbol, venue)` pair
-    /// (a unique key for any realistic instrument set this project
-    /// constructs) paired with the original `Instrument` for the
-    /// final equality check.
+    /// Compare the full instrument multiset, not merely a symbol/venue
+    /// ordering that can tie for distinct products or metadata.
     fn same_instrument_set(a: &[Instrument], b: &[Instrument]) -> bool {
         if a.len() != b.len() {
             return false;
         }
-        let mut a_sorted: Vec<&Instrument> = a.iter().collect();
-        let mut b_sorted: Vec<&Instrument> = b.iter().collect();
-        let sort_key = |i: &&Instrument| (i.symbol.clone(), format!("{:?}", i.venue));
-        a_sorted.sort_by_key(sort_key);
-        b_sorted.sort_by_key(sort_key);
-        a_sorted == b_sorted
+        let mut counts = HashMap::new();
+        for instrument in a {
+            *counts.entry(instrument).or_insert(0usize) += 1;
+        }
+        for instrument in b {
+            let Some(count) = counts.get_mut(instrument) else {
+                return false;
+            };
+            if *count == 0 {
+                return false;
+            }
+            *count -= 1;
+        }
+        true
     }
 
     pub async fn subscribe(
         &self,
         instruments: &[Instrument],
     ) -> Result<broadcast::Receiver<MarketEvent>, ApexesError> {
+        if !(1..=MAX_BROADCAST_CAPACITY).contains(&self.capacity) {
+            return Err(connection_fault("market bus capacity outside bounds"));
+        }
         let mut state = self.state.lock().await;
         match &*state {
             BusState::Connected {
@@ -127,90 +148,78 @@ impl MarketEventBus {
         }
     }
 
-    /// A bucket key identifying one independently-downsampled stream:
-    /// symbol, venue, and the `MarketEvent` variant discriminant (so a
-    /// `Tick` and a `Trade` for the same symbol/venue are sampled
-    /// independently, never overwriting each other's "last event").
-    fn downsample_bucket_key(
-        event: &MarketEvent,
-    ) -> (
-        String,
-        apexes_core::Venue,
-        std::mem::Discriminant<MarketEvent>,
-    ) {
-        let (symbol, venue) = match event {
-            MarketEvent::Tick(t) => (t.symbol.clone(), t.venue),
-            MarketEvent::Depth(d) => (d.symbol.clone(), d.venue),
-            MarketEvent::Bar(b) => (b.symbol.clone(), b.venue),
-            MarketEvent::Trade(t) => (t.symbol.clone(), t.venue),
-            MarketEvent::MarkPrice(m) => (m.symbol.clone(), m.venue),
-        };
-        (symbol, venue, std::mem::discriminant(event))
+    /// Opt-in strict subscription for ingestion and other consumers that
+    /// must distinguish a detected transport gap from normal EOF.
+    pub async fn subscribe_scoped(
+        &self,
+        instruments: &[Instrument],
+    ) -> Result<ScopedReceiver, ApexesError> {
+        let scope = Scope::new(instruments)?;
+        Ok(ScopedReceiver::new(
+            self.subscribe(instruments).await?,
+            scope,
+        ))
     }
 
+    fn downsample_bucket_key(event: &MarketEvent) -> Bucket {
+        let kind = match event {
+            MarketEvent::Tick(_) => EventKind::Tick,
+            MarketEvent::Depth(_) => EventKind::Depth,
+            MarketEvent::Bar(bar) => EventKind::Bar(bar.interval),
+            MarketEvent::Trade(_) => EventKind::Trade,
+            MarketEvent::MarkPrice(_) => EventKind::MarkPrice,
+        };
+        (event.venue(), event.symbol().to_owned(), kind)
+    }
+
+    /// Lossy display projection: last admitted event per venue/symbol/kind
+    /// (including exact bar interval) per complete sampling window.
+    /// Known upstream gaps close this projection instead of continuing
+    /// with deceptively complete-looking windows. The output broadcast
+    /// itself remains lossy; do not use it as a durable evidence stream.
     pub async fn subscribe_downsampled(
         &self,
         instruments: &[Instrument],
-        interval: std::time::Duration,
+        interval: Duration,
     ) -> Result<broadcast::Receiver<MarketEvent>, ApexesError> {
-        let mut raw_receiver = self.subscribe(instruments).await?;
-        let (downsampled_sender, downsampled_receiver) = broadcast::channel(self.capacity);
+        if interval.is_zero() || interval > Duration::from_secs(86_400) {
+            return Err(connection_fault("downsampling interval outside bounds"));
+        }
+        let raw_receiver = self.subscribe_scoped(instruments).await?;
+        let (sender, receiver) = broadcast::channel(self.capacity);
+        tokio::spawn(Self::forward_windows(raw_receiver, sender, interval));
+        Ok(receiver)
+    }
 
-        tokio::spawn(async move {
-            let mut latest_per_bucket: std::collections::HashMap<
-                (
-                    String,
-                    apexes_core::Venue,
-                    std::mem::Discriminant<MarketEvent>,
-                ),
-                MarketEvent,
-            > = std::collections::HashMap::new();
-            let mut window_timer = tokio::time::interval(interval);
-            window_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // `tokio::time::interval`'s very first `tick()` resolves
-            // immediately (by design -- it does not wait a full `interval`
-            // before its first completion). Left unconsumed, that would let
-            // the very first loop iteration race an immediate premature
-            // "window elapsed" against the first incoming event, flushing
-            // whatever (if anything) had already landed in
-            // `latest_per_bucket` well before a real `interval` has passed.
-            // Consuming that first immediate tick up front means the first
-            // real window boundary is genuinely `interval` after this task
-            // starts, matching the documented per-window semantics.
-            window_timer.tick().await;
-
-            loop {
-                tokio::select! {
-                    event = raw_receiver.recv() => {
-                        match event {
-                            Ok(event) => {
-                                let key = Self::downsample_bucket_key(&event);
-                                latest_per_bucket.insert(key, event);
-                            }
-                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                tracing::warn!(
-                                    skipped,
-                                    "MarketEventBus::subscribe_downsampled: raw receiver lagged, some events skipped"
-                                );
-                            }
-                            Err(broadcast::error::RecvError::Closed) => {
-                                tracing::info!(
-                                    "MarketEventBus::subscribe_downsampled: upstream broadcast closed, forwarding task exiting"
-                                );
-                                return;
-                            }
-                        }
+    async fn forward_windows(
+        mut raw: ScopedReceiver,
+        sender: broadcast::Sender<MarketEvent>,
+        interval: Duration,
+    ) {
+        let mut latest_per_bucket = HashMap::<Bucket, MarketEvent>::new();
+        let mut window_timer = tokio::time::interval(interval);
+        window_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        window_timer.tick().await;
+        loop {
+            tokio::select! {
+                _ = sender.closed() => return,
+                event = raw.recv() => match event {
+                    Ok(Some(event)) => {
+                        latest_per_bucket.insert(Self::downsample_bucket_key(&event), event);
                     }
-                    _ = window_timer.tick() => {
-                        for (_, event) in latest_per_bucket.drain() {
-                            let _ = downsampled_sender.send(event);
-                        }
+                    Ok(None) => return,
+                    Err(error) => {
+                        tracing::warn!(%error, "downsampling stopped after a detected upstream gap");
+                        return;
+                    }
+                },
+                _ = window_timer.tick() => {
+                    for (_, event) in latest_per_bucket.drain() {
+                        if sender.send(event).is_err() { return; }
                     }
                 }
             }
-        });
-
-        Ok(downsampled_receiver)
+        }
     }
 }
 
@@ -579,3 +588,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "bus/scoped_tests.rs"]
+mod scoped_tests;

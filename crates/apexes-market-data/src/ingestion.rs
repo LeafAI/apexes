@@ -8,15 +8,16 @@
 //! latency (a low-volume symbol's data shouldn't wait indefinitely)
 //! against ClickHouse insert efficiency (one-row-at-a-time inserts are
 //! wasteful). Runs until `stop_signal` fires, or the underlying
-//! `MarketEventBus`-adapted stream ends (via `receiver_into_stream`) --
+//! scoped `MarketEventBus` receiver ends --
 //! buffered observations are flushed on either exit. A failed write is
 //! surfaced to the caller; it is not an acknowledged durable batch and is
-//! never automatically retried after an ambiguous storage outcome.
+//! never automatically retried after an ambiguous storage outcome. Known
+//! local lag or a foreign observation terminates with an error after flushing
+//! only the already admitted prefix; never silently skip a detected gap.
 
 use apexes_core::{ApexesError, Instrument, MarketEvent};
-use apexes_message_bus::{MarketEventBus, receiver_into_stream};
+use apexes_message_bus::MarketEventBus;
 use apexes_storage::StorageWriter;
-use futures::StreamExt;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -114,9 +115,17 @@ async fn run_ingestion(
     bus: &MarketEventBus,
     writer: &impl IngestionWriter,
     instruments: &[Instrument],
+    stop_signal: oneshot::Receiver<()>,
+) -> Result<(), ApexesError> {
+    let stream = bus.subscribe_scoped(instruments).await?;
+    ingest_scoped(stream, writer, stop_signal).await
+}
+
+async fn ingest_scoped(
+    mut stream: apexes_message_bus::ScopedReceiver,
+    writer: &impl IngestionWriter,
     mut stop_signal: oneshot::Receiver<()>,
 ) -> Result<(), ApexesError> {
-    let mut stream = receiver_into_stream(bus.subscribe(instruments).await?);
     let mut buffers = Buffers::default();
     let mut flush_timer = tokio::time::interval(FLUSH_INTERVAL);
     flush_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -130,11 +139,21 @@ async fn run_ingestion(
                 flush_all(writer, &mut buffers).await?;
                 return Ok(());
             }
-            event = stream.next() => {
-                let Some(event) = event else {
-                    tracing::warn!("run_ingestion_loop: provider stream ended, flushing remaining buffers");
-                    flush_all(writer, &mut buffers).await?;
-                    return Ok(());
+            event = stream.recv() => {
+                let event = match event {
+                    Ok(Some(event)) => event,
+                    Ok(None) => {
+                        tracing::warn!("run_ingestion_loop: provider stream ended, flushing remaining buffers");
+                        flush_all(writer, &mut buffers).await?;
+                        return Ok(());
+                    }
+                    Err(gap) => {
+                        // Preserve already admitted observations, but never
+                        // write the retained suffix after a detected gap.
+                        tracing::warn!(%gap, "ingestion stopped after a detected market bus gap");
+                        flush_all(writer, &mut buffers).await?;
+                        return Err(gap);
+                    }
                 };
                 buffers.push(event);
                 if buffers.any_over_size_threshold() {
@@ -268,6 +287,68 @@ mod tests {
                 .collect();
             assert_eq!(ids, ["0", "1"]);
         }
+    }
+
+    #[tokio::test]
+    async fn foreign_observation_flushes_only_admitted_prefix_and_returns_error() {
+        let first = sample_trade();
+        let mut foreign = first.clone();
+        if let MarketEvent::Trade(t) = &mut foreign {
+            t.venue = Venue::Okx;
+        }
+        let mut suffix = first.clone();
+        if let MarketEvent::Trade(t) = &mut suffix {
+            t.trade_id = Some("suffix".into());
+        }
+        let bus = MarketEventBus::new(Box::new(FiniteFeed(vec![first.clone(), foreign, suffix])));
+        let writer = RecordingWriter::default();
+        let (_stop, receiver) = oneshot::channel();
+        let err = run_ingestion(&bus, &writer, &[sample_instrument_for_bus_test()], receiver)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("out-of-scope"));
+        assert_eq!(*writer.batches.lock().unwrap(), vec![vec![first]]);
+    }
+
+    #[tokio::test]
+    async fn lagged_ingestion_never_writes_retained_suffix() {
+        let mock = MockMarketDataProvider::new();
+        let handle = mock.handle();
+        let bus = MarketEventBus::new_with_capacity(Box::new(mock), 1);
+        let instruments = [sample_instrument_for_bus_test()];
+        let mut witness = bus.subscribe(&instruments).await.unwrap();
+        let stream = bus.subscribe_scoped(&instruments).await.unwrap();
+        // Synchronize with the actual forwarding task rather than a sleep.
+        for _ in 0..3 {
+            let event = sample_trade();
+            handle.push_event(event.clone());
+            assert_eq!(witness.recv().await.unwrap(), event);
+        }
+        let writer = RecordingWriter::default();
+        let (_stop, receiver) = oneshot::channel();
+        let err = ingest_scoped(stream, &writer, receiver).await.unwrap_err();
+        assert!(err.to_string().contains("lagged by 2 observations"));
+        assert!(writer.batches.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_failure_after_detected_gap_is_not_retried() {
+        let first = sample_trade();
+        let mut foreign = first.clone();
+        if let MarketEvent::Trade(t) = &mut foreign {
+            t.symbol = "OTHER".into();
+        }
+        let bus = MarketEventBus::new(Box::new(FiniteFeed(vec![first.clone(), foreign])));
+        let writer = RecordingWriter {
+            fail: true,
+            ..Default::default()
+        };
+        let (_stop, receiver) = oneshot::channel();
+        let error = run_ingestion(&bus, &writer, &[sample_instrument_for_bus_test()], receiver)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not acknowledged"));
+        assert_eq!(*writer.batches.lock().unwrap(), vec![vec![first]]);
     }
 
     use apexes_message_bus::test_support::MockMarketDataProvider;
