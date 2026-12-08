@@ -1,19 +1,20 @@
 //! F04.03 — bounded read-only authenticated live commission observations.
 //! Generation fencing prevents stale concurrent refreshes from restoring
 //! superseded scope or evidence. No order admission authority.
-use apexes_core::{AssetClass, FuturesFeeSchedule, Instrument, Venue};
+use apexes_core::{AssetClass, FuturesFeeSchedule, Instrument};
 use apexes_strategy::{CostObservation, CostSource};
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::sync::RwLock;
+use std::time::Instant;
 
 const MAX_SYMBOLS: usize = 32;
 
 pub(crate) fn fee_supported(instrument: &Instrument) -> bool {
-    (instrument.venue == Venue::Binance
-        && instrument.asset_class == AssetClass::Spot
-        && instrument.multiplier == rust_decimal::Decimal::ONE)
-        || FuturesFeeSchedule::supports(instrument)
+    (apexes_core::spot_wallet::wallet_pair(instrument).is_some()
+        || FuturesFeeSchedule::supports(instrument))
+        && instrument.tick_size > rust_decimal::Decimal::ZERO
+        && instrument.lot_size > rust_decimal::Decimal::ZERO
 }
 
 #[derive(Debug)]
@@ -23,14 +24,16 @@ struct Slot {
     // request fails. A stale response cannot resurrect a refused sample.
     latest: Option<CostObservation>,
     available: bool,
+    admitted: Option<(DateTime<Utc>, Instant)>,
 }
 
 impl Slot {
     fn invalidate(&mut self) {
         self.available = false;
+        self.admitted = None;
     }
 
-    fn admit(&mut self, cost: CostObservation, now: DateTime<Utc>) -> bool {
+    fn admit(&mut self, cost: CostObservation, now: DateTime<Utc>, mono: Instant) -> bool {
         let expected = match self.instrument.asset_class {
             AssetClass::Spot => CostSource::LiveBinanceAccountCommission,
             AssetClass::Perpetual => CostSource::LiveBinanceUsdmCommission,
@@ -51,19 +54,48 @@ impl Slot {
             self.invalidate();
             return false;
         }
+        // Identical repeat evidence cannot reset its monotonic age.
+        if self.latest.as_ref() != Some(&cost) {
+            self.admitted = Some((now, mono));
+        }
         self.latest = Some(cost);
         self.available = true;
         true
     }
 
-    fn observation(&self, instrument: &Instrument, now: DateTime<Utc>) -> Option<CostObservation> {
+    fn expire(&mut self, now: DateTime<Utc>, mono: Instant) {
+        if !self.available {
+            return;
+        }
+        let fresh = self.latest.as_ref().is_some_and(|cost| {
+            cost.is_fresh_at(now)
+                && self.admitted.is_some_and(|(wall, start)| {
+                    let Some(elapsed) = mono.checked_duration_since(start) else {
+                        return false;
+                    };
+                    let Some(observed) = cost.observed_at() else {
+                        return false;
+                    };
+                    let Ok(initial) = (wall - observed).to_std() else {
+                        return false;
+                    };
+                    initial.checked_add(elapsed).is_some_and(|age| {
+                        CostObservation::LIVE_FEE_MAX_AGE
+                            .to_std()
+                            .is_ok_and(|limit| age <= limit)
+                    })
+                })
+        });
+        if !fresh {
+            self.invalidate();
+        }
+    }
+
+    fn observation(&self, instrument: &Instrument) -> Option<CostObservation> {
         if !self.available || &self.instrument != instrument {
             return None;
         }
-        self.latest
-            .as_ref()
-            .filter(|cost| cost.is_fresh_at(now))
-            .cloned()
+        self.latest.clone()
     }
 }
 
@@ -71,6 +103,31 @@ impl Slot {
 struct State {
     generation: u64,
     slots: HashMap<String, Slot>,
+    wall: Option<DateTime<Utc>>,
+    monotonic: Option<Instant>,
+    clock_refused: bool,
+    recovery_after: Option<DateTime<Utc>>,
+}
+
+impl State {
+    fn advance(&mut self, now: DateTime<Utc>, mono: Instant) -> bool {
+        if self.wall.is_some_and(|wall| now < wall)
+            || self.monotonic.is_some_and(|previous| mono < previous)
+        {
+            self.recovery_after = self.wall;
+            self.clock_refused = true;
+            for slot in self.slots.values_mut() {
+                slot.invalidate();
+            }
+            return false;
+        }
+        self.wall = Some(now);
+        self.monotonic = Some(mono);
+        for slot in self.slots.values_mut() {
+            slot.expire(now, mono);
+        }
+        true
+    }
 }
 
 /// Readers never wait on a refresh or the OMS manager lock.
@@ -116,6 +173,7 @@ impl LiveFeeCache {
             return None;
         };
         state.generation = generation;
+        state.clock_refused = false;
         let Some(scope) = scope else {
             // An oversized new configuration invalidates previous scope.
             state.slots.clear();
@@ -130,6 +188,7 @@ impl LiveFeeCache {
                     instrument: instrument.clone(),
                     latest: None,
                     available: false,
+                    admitted: None,
                 });
             state.slots.insert(instrument.symbol.clone(), slot);
         }
@@ -141,17 +200,22 @@ impl LiveFeeCache {
         })
     }
 
-    pub(crate) fn observation(
+    pub(crate) fn observation_with_clock(
         &self,
         instrument: &Instrument,
-        now: DateTime<Utc>,
+        clock: impl FnOnce() -> (DateTime<Utc>, Instant),
     ) -> Option<CostObservation> {
-        self.state
-            .try_read()
-            .ok()?
-            .slots
-            .get(&instrument.symbol)?
-            .observation(instrument, now)
+        let mut state = self.state.try_write().ok()?;
+        let (now, mono) = clock();
+        if !state.advance(now, mono) {
+            return None;
+        }
+        state.slots.get(&instrument.symbol)?.observation(instrument)
+    }
+
+    #[cfg(test)]
+    fn observation(&self, instrument: &Instrument, now: DateTime<Utc>) -> Option<CostObservation> {
+        self.observation_with_clock(instrument, || (now, Instant::now()))
     }
 }
 
@@ -169,10 +233,10 @@ impl Refresh<'_> {
         &self.scope
     }
 
-    pub(crate) fn finish(
+    pub(crate) fn finish_with_clock(
         mut self,
         results: Vec<(String, Result<CostObservation, String>)>,
-        now: DateTime<Utc>,
+        clock: impl FnOnce() -> (DateTime<Utc>, Instant),
     ) -> usize {
         self.finished = true;
         let Ok(mut state) = self.cache.state.write() else {
@@ -181,6 +245,11 @@ impl Refresh<'_> {
         if state.generation != self.generation {
             return 0;
         }
+        let (now, mono) = clock();
+        if !state.advance(now, mono) || state.clock_refused {
+            return 0;
+        }
+        let recovery_after = state.recovery_after;
         // Collect without selecting an arbitrary duplicate. Missing results
         // (including failed join tasks) are treated as explicit unavailability.
         let mut by_symbol = HashMap::new();
@@ -197,7 +266,13 @@ impl Refresh<'_> {
         let mut admitted = 0;
         for (symbol, slot) in &mut state.slots {
             if let Some(cost) = by_symbol.remove(symbol).flatten() {
-                if slot.admit(cost, now) {
+                if recovery_after
+                    .is_some_and(|boundary| cost.observed_at().is_none_or(|at| at <= boundary))
+                {
+                    slot.invalidate();
+                    continue;
+                }
+                if slot.admit(cost, now, mono) {
                     admitted += 1;
                 }
             } else {
@@ -205,6 +280,15 @@ impl Refresh<'_> {
             }
         }
         admitted
+    }
+
+    #[cfg(test)]
+    fn finish(
+        self,
+        results: Vec<(String, Result<CostObservation, String>)>,
+        now: DateTime<Utc>,
+    ) -> usize {
+        self.finish_with_clock(results, || (now, Instant::now()))
     }
 }
 
