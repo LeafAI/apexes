@@ -100,6 +100,7 @@ impl JetStreamConsumer {
         if guard.selected_sha256.is_none() {
             return Err("pinned policy required for ACK floor audit".into());
         }
+        let fence = OperationFence::new(Some(guard));
         let result = tokio::time::timeout(self.timeout, async {
             let before = AckProgress::from_info(&guard.checked_info().await?)?;
             let first = guard.retained_floor(&before).await?;
@@ -121,8 +122,8 @@ impl JetStreamConsumer {
         })
         .await
         .unwrap_or_else(|_| Err("JetStream ACK floor audit deadline elapsed".to_owned()));
-        if result.is_err() {
-            guard.refused.store(true, Ordering::Release);
+        if result.is_ok() {
+            fence.complete();
         }
         result
     }
@@ -145,6 +146,7 @@ impl JetStreamConsumer {
         if guard.selected_sha256.is_none() {
             return Err("pinned policy required for retained prefix audit".into());
         }
+        let fence = OperationFence::new(Some(guard));
         let result = tokio::time::timeout(self.timeout, async {
             let before = AckProgress::from_info(&guard.checked_info().await?)?;
             let first = guard.scan_prefix(payloads).await?;
@@ -161,8 +163,8 @@ impl JetStreamConsumer {
         })
         .await
         .unwrap_or_else(|_| Err("JetStream retained prefix audit deadline elapsed".into()));
-        if result.is_err() {
-            guard.refused.store(true, Ordering::Release);
+        if result.is_ok() {
+            fence.complete();
         }
         result
     }
@@ -237,10 +239,13 @@ impl JetStreamConsumer {
     /// Request at most one delivery; no implicit acknowledgement. Dropping
     /// the returned value leaves it unacknowledged. An empty batch is not
     /// proof of stream completeness. Errors never acknowledge poison data.
+    /// A guarded handle latches on interruption or invalid delivery; an
+    /// explicit rebind and reconciliation are required before another pull.
     pub async fn next(&mut self) -> Result<Option<Delivery<'_>>, String> {
         if let Some(guard) = &self.guard {
             guard.check().await?;
         }
+        let fence = OperationFence::new(self.guard.as_ref());
         let expires = self.timeout - Duration::from_secs(1);
         let message = tokio::time::timeout(self.timeout, async {
             let mut batch = self
@@ -263,6 +268,7 @@ impl JetStreamConsumer {
             guard.check().await?;
         }
         let Some(message) = message else {
+            fence.complete();
             return Ok(None);
         };
         let info = message
@@ -293,6 +299,7 @@ impl JetStreamConsumer {
             id,
             &message.message.payload,
         )?;
+        fence.complete();
         Ok(Some(Delivery {
             #[cfg(unix)]
             scope: &self.scope,
@@ -410,6 +417,34 @@ struct PolicyGuard {
     selected_sha256: Option<String>,
     refused: AtomicBool,
     timeout: Duration,
+}
+
+/// Refuse a guarded handle if an admitted operation exits without a complete
+/// outcome (including cancellation or unwinding). In particular, dropping a
+/// pull future does not cancel a request already waiting at the broker, and
+/// dropping an ACK future does not establish whether the broker applied it.
+struct OperationFence<'a> {
+    refused: Option<&'a AtomicBool>,
+}
+
+impl<'a> OperationFence<'a> {
+    fn new(guard: Option<&'a PolicyGuard>) -> Self {
+        Self {
+            refused: guard.map(|guard| &guard.refused),
+        }
+    }
+
+    fn complete(mut self) {
+        self.refused = None;
+    }
+}
+
+impl Drop for OperationFence<'_> {
+    fn drop(&mut self) {
+        if let Some(refused) = self.refused {
+            refused.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// Bounded consumer progress projection. Stream, consumer and producer
@@ -715,7 +750,8 @@ impl Delivery<'_> {
     }
 
     /// Typed version of the same explicit broker-confirmed ACK operation.
-    /// No retry or negative acknowledgment is issued on failure.
+    /// No retry or negative acknowledgment is issued on failure. A guarded
+    /// handle latches on interrupted or unconfirmed ACK after admission.
     pub async fn ack_observed(self) -> Result<(), AckFailure> {
         if let Some(guard) = self.guard {
             guard
@@ -723,7 +759,12 @@ impl Delivery<'_> {
                 .await
                 .map_err(|_| AckFailure::PolicyRefusedBeforeAck)?;
         }
-        confirm_ack(self.timeout, self.message.double_ack()).await
+        let fence = OperationFence::new(self.guard);
+        let result = confirm_ack(self.timeout, self.message.double_ack()).await;
+        if result.is_ok() {
+            fence.complete();
+        }
+        result
     }
 }
 
@@ -740,6 +781,87 @@ async fn confirm_ack<E>(
 #[cfg(test)]
 mod ack_tests {
     use super::*;
+
+    #[test]
+    fn operation_fence_completion_cannot_clear_existing_policy_refusal() {
+        let refused = AtomicBool::new(false);
+        OperationFence {
+            refused: Some(&refused),
+        }
+        .complete();
+        assert!(!refused.load(Ordering::Acquire));
+        let fence = OperationFence {
+            refused: Some(&refused),
+        };
+        refused.store(true, Ordering::Release);
+        fence.complete();
+        assert!(refused.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn operation_fence_latches_on_cancelled_future_after_admission() {
+        use std::future::pending;
+        let refused = AtomicBool::new(false);
+        let mut future = Box::pin(async {
+            let _fence = OperationFence {
+                refused: Some(&refused),
+            };
+            pending::<()>().await;
+        });
+        // Poll until a timer wins; cancellation has to drop the live token.
+        tokio::select! {
+            () = &mut future => panic!("unexpected completion"),
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        assert!(!refused.load(Ordering::Acquire));
+        drop(future);
+        assert!(refused.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn uncertain_ack_latches_after_admission_but_confirmed_ack_does_not() {
+        let refused = AtomicBool::new(false);
+        for outcome in [Ok(()), Err("transport")] {
+            refused.store(false, Ordering::Release);
+            let fence = OperationFence {
+                refused: Some(&refused),
+            };
+            let result = confirm_ack(Duration::from_millis(50), async { outcome }).await;
+            if result.is_ok() {
+                fence.complete();
+            } else {
+                drop(fence);
+            }
+            assert_eq!(refused.load(Ordering::Acquire), outcome.is_err());
+        }
+        refused.store(false, Ordering::Release);
+        let fence = OperationFence {
+            refused: Some(&refused),
+        };
+        let result = confirm_ack(
+            Duration::from_millis(10),
+            std::future::pending::<Result<(), ()>>(),
+        )
+        .await;
+        assert_eq!(result, Err(AckFailure::DeadlineElapsed));
+        drop(fence);
+        assert!(refused.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn operation_fence_latches_during_unwind_and_is_noop_without_guard() {
+        let refused = AtomicBool::new(false);
+        let unwind = std::panic::catch_unwind(|| {
+            let _fence = OperationFence {
+                refused: Some(&refused),
+            };
+            panic!("interrupted operation");
+        });
+        assert!(unwind.is_err());
+        assert!(refused.load(Ordering::Acquire));
+        OperationFence::new(None).complete();
+        drop(OperationFence::new(None));
+    }
 
     #[cfg(unix)]
     #[test]
