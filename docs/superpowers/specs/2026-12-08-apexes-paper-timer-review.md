@@ -58,3 +58,8 @@ Regression tests cover the canonical local and archived cases, missing
 or tampered files, invalid independent selections, re-pinned noncanonical
 evidence, re-pinned different scope, manifest authority escalation,
 archive report substitution, incomplete archive inputs and final symlinks.
+
+For optional independent original-input verification and explicit
+market-free timer schedule replay, see
+[quiet timer replay](2026-12-08-apexes-quiet-timer-replay.md).
+The original structural review mode remains available.
