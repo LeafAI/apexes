@@ -1215,3 +1215,286 @@ fn streaming_collision_refusal_never_replaces_existing_corrupt_file() {
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+// The independent oracle is the historical serde representation and its
+// SHA-256 identity, not the fast parser's own canonicality judgement.
+mod canonical_read_qualification {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    struct Fixture {
+        store: ResearchStore,
+        root: std::path::PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let (store, root) = store();
+            Self { store, root }
+        }
+
+        fn write(&self, id: &str, bytes: &[u8]) {
+            std::fs::write(self.root.join(format!("{id}.json")), bytes).unwrap();
+        }
+
+        fn assert_noncanonical(&self, original: &Artifact, wire: &[u8]) {
+            let canonical = original.id().unwrap();
+            let raw = digest(wire);
+            assert_ne!(canonical, raw);
+            self.write(&canonical, wire);
+            assert_eq!(self.store.get(&canonical).unwrap(), *original);
+            self.write(&raw, wire);
+            assert!(matches!(
+                self.store.get(&raw),
+                Err(ResearchError::Integrity)
+            ));
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn digest(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn rich_artifact(kind: ArtifactKind, bytes: Vec<u8>) -> Artifact {
+        Artifact::new(
+            kind,
+            r#"name-"content":[-\\-测试"#,
+            r#"rev-"output":["#,
+            BTreeMap::from([
+                ("content".into(), r#"escaped "content":[255]}"#.into()),
+                ("日本語".into(), r#"quote: " slash: \ /"#.into()),
+                ("a".into(), "non-ASCII-🦀".into()),
+            ]),
+            bytes,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn canonical_store_identity_matches_independent_serde_for_all_kinds() {
+        let fixture = Fixture::new();
+        for kind in [
+            ArtifactKind::Strategy,
+            ArtifactKind::Dataset,
+            ArtifactKind::Hypothesis,
+            ArtifactKind::Configuration,
+            ArtifactKind::Runtime,
+            ArtifactKind::Result,
+        ] {
+            for bytes in [
+                vec![0],
+                vec![255],
+                vec![0, 9, 10, 99, 100, 255],
+                (0..=255).cycle().take(8193).collect(),
+            ] {
+                let item = rich_artifact(kind, bytes);
+                let wire = serde_json::to_vec(&item).unwrap();
+                let selected = digest(&wire);
+                assert_eq!(item.id().unwrap(), selected);
+                fixture.write(&selected, &wire);
+                assert_eq!(fixture.store.get(&selected).unwrap(), item);
+                assert_eq!(fixture.store.put(&item).unwrap(), selected);
+            }
+        }
+    }
+
+    #[test]
+    fn historical_pretty_reordered_and_escaped_files_keep_canonical_identity() {
+        let fixture = Fixture::new();
+        let item = rich_artifact(ArtifactKind::Dataset, (0..=255).collect());
+        fixture.assert_noncanonical(&item, &serde_json::to_vec_pretty(&item).unwrap());
+        // serde_json::Value sorts keys rather than using the struct field order.
+        let value = serde_json::to_value(&item).unwrap();
+        fixture.assert_noncanonical(&item, &serde_json::to_vec(&value).unwrap());
+        let canonical = serde_json::to_string(&item).unwrap();
+        for alternate in [
+            canonical.replace("测试", r"\u6d4b\u8bd5"),
+            format!(" \n{canonical}\t\r\n"),
+            canonical.replace(r#""content":["#, r#""content": ["#),
+            canonical.replace("[0,1,2,3,", "[0, 1, 2, 3,"),
+        ] {
+            fixture.assert_noncanonical(&item, alternate.as_bytes());
+        }
+    }
+
+    #[test]
+    fn canonical_mutation_never_matches_previous_receipt() {
+        let fixture = Fixture::new();
+        let original = rich_artifact(ArtifactKind::Dataset, vec![9, 10, 99, 100, 255]);
+        let selected = original.id().unwrap();
+        let value = serde_json::to_value(&original).unwrap();
+        for (field, replacement) in [
+            ("name", serde_json::json!("different")),
+            ("revision", serde_json::json!("different")),
+            ("kind", serde_json::json!("strategy")),
+            ("metadata", serde_json::json!({"a":"changed"})),
+            ("content", serde_json::json!([9, 10, 99, 100, 254])),
+            ("content", serde_json::json!([9, 10, 99, 100])),
+        ] {
+            let mut changed = value.clone();
+            changed[field] = replacement;
+            let changed: Artifact = serde_json::from_value(changed).unwrap();
+            let wire = serde_json::to_vec(&changed).unwrap();
+            fixture.write(&selected, &wire);
+            assert!(matches!(
+                fixture.store.get(&selected),
+                Err(ResearchError::Integrity)
+            ));
+            let new_id = digest(&wire);
+            fixture.write(&new_id, &wire);
+            assert_eq!(fixture.store.get(&new_id).unwrap(), changed);
+        }
+    }
+
+    #[test]
+    fn invalid_artifact_cannot_be_selected_even_by_its_own_raw_hash() {
+        let fixture = Fixture::new();
+        let item = artifact(ArtifactKind::Dataset, &[0, 255]);
+        let canonical = serde_json::to_string(&item).unwrap();
+        let original_id = item.id().unwrap();
+        let malformed = [
+            canonical.replace("[0,255]", "[00,255]"),
+            canonical.replace("[0,255]", "[0,256]"),
+            canonical.replace("[0,255]", "[0,255,]"),
+            canonical.replace("[0,255]", "[0,255.0]"),
+            canonical.replace("[0,255]", "[0,255e0]"),
+            canonical.replace("[0,255]", "[]"),
+            canonical.replace("[0,255]", "[0,null]"),
+            canonical.replace("[0,255]", "[0,[255]]"),
+            canonical.replace(r#""schema_version":1"#, r#""schema_version":2"#),
+            canonical.replace(r#""name":"fixture""#, r#""name":"""#),
+            canonical.replace(r#""revision":"1""#, r#""revision":"""#),
+            canonical.replace(r#""metadata":{}"#, r#""metadata":{"":"value"}"#),
+            canonical.replace(r#""content":["#, r#""unknown":1,"content":["#),
+            canonical.replace(r#""content":["#, r#""content":[1],"content":["#),
+            canonical.replace(
+                r#""name":"fixture""#,
+                r#""name":"fixture","name":"fixture""#,
+            ),
+            [canonical.as_str(), "{}"].concat(),
+            canonical[..canonical.len() - 1].into(),
+        ];
+        for wire in malformed {
+            for selected in [original_id.clone(), digest(wire.as_bytes())] {
+                fixture.write(&selected, wire.as_bytes());
+                assert!(fixture.store.get(&selected).is_err(), "{wire}");
+            }
+        }
+    }
+
+    fn retained_legacy_result(
+        fixture: &Fixture,
+        experiment: &Experiment,
+        output: &[u8],
+    ) -> (String, Artifact) {
+        let id = fixture
+            .store
+            .run(experiment, |_| Ok(output.to_vec()))
+            .unwrap();
+        let result = fixture.store.get(&id).unwrap();
+        assert_eq!(result.revision(), "1");
+        (id, result)
+    }
+
+    #[test]
+    fn legacy_receipt_exact_output_and_inputs_are_still_required() {
+        let fixture = Fixture::new();
+        let experiment = inputs(&fixture.store);
+        let output: Vec<u8> = (0..=255).cycle().take(100_001).collect();
+        let (id, result) = retained_legacy_result(&fixture, &experiment, &output);
+        let receipt = fixture.store.inspect_result(&id).unwrap();
+        assert_eq!(receipt.experiment(), &experiment);
+        assert_eq!(receipt.output(), output);
+        // The fast result decoder must not bypass typed input closure checks.
+        fixture.write(experiment.dataset(), b"{}");
+        assert!(fixture.store.inspect_result(&id).is_err());
+        assert_eq!(fixture.store.get(&id).unwrap(), result);
+    }
+
+    #[test]
+    fn noncanonical_legacy_envelopes_keep_historical_semantics() {
+        let fixture = Fixture::new();
+        let experiment = inputs(&fixture.store);
+        let output = vec![0, 9, 10, 99, 100, 255];
+        let (_, original) = retained_legacy_result(&fixture, &experiment, &output);
+        let value: serde_json::Value = serde_json::from_slice(original.content()).unwrap();
+        let canonical = std::str::from_utf8(original.content()).unwrap();
+        for bytes in [
+            serde_json::to_vec_pretty(&value).unwrap(),
+            serde_json::to_vec(&value).unwrap(),
+            canonical
+                .replace("[0,9,10,99,100,255]", "[0, 9, 10, 99, 100, 255]")
+                .into_bytes(),
+        ] {
+            let variant = Artifact::new(
+                ArtifactKind::Result,
+                original.name(),
+                "1",
+                original.metadata().clone(),
+                bytes,
+            )
+            .unwrap();
+            let id = fixture.store.put(&variant).unwrap();
+            let receipt = fixture.store.inspect_result(&id).unwrap();
+            assert_eq!(receipt.experiment(), &experiment);
+            assert_eq!(receipt.output(), output);
+        }
+    }
+
+    #[test]
+    fn invalid_legacy_receipts_are_refused_after_outer_identity_passes() {
+        let fixture = Fixture::new();
+        let experiment = inputs(&fixture.store);
+        let (_, original) = retained_legacy_result(&fixture, &experiment, &[0, 255]);
+        let canonical = std::str::from_utf8(original.content()).unwrap();
+        for wire in [
+            canonical.replace("[0,255]", "[]"),
+            canonical.replace("[0,255]", "[0,256]"),
+            canonical.replace("[0,255]", "[0,0255]"),
+            canonical.replace("[0,255]", "[0,255,]"),
+            canonical.replace(r#""output":["#, r#""output":[1],"output":["#),
+            canonical.replace(r#""output":["#, r#""unknown":1,"output":["#),
+            canonical.replace(r#""schema_version":1"#, r#""schema_version":99"#),
+            canonical.replace(experiment.dataset(), &"x".repeat(64)),
+            [canonical, "{}"].concat(),
+        ] {
+            let variant = Artifact::new(
+                ArtifactKind::Result,
+                original.name(),
+                "1",
+                original.metadata().clone(),
+                wire.into_bytes(),
+            )
+            .unwrap();
+            let id = fixture.store.put(&variant).unwrap();
+            assert_eq!(fixture.store.get(&id).unwrap(), variant);
+            assert!(fixture.store.inspect_result(&id).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "large compact receipt capacity qualification"]
+    fn compact_receipt_large_output_is_still_verified_and_readable() {
+        let fixture = Fixture::new();
+        let experiment = inputs(&fixture.store);
+        // More than 64 MiB in the legacy double-encoded representation,
+        // but within the original compact artifact ceiling.
+        let output = vec![255; 6 * 1024 * 1024];
+        let id = fixture
+            .store
+            .run(&experiment, |_| Ok(output.clone()))
+            .unwrap();
+        let item = fixture.store.get(&id).unwrap();
+        assert_eq!(item.revision(), "2");
+        let receipt = fixture.store.inspect_result(&id).unwrap();
+        assert_eq!(receipt.experiment(), &experiment);
+        assert_eq!(receipt.output(), output);
+        assert!(fixture.store.inspect_result(&"a".repeat(64)).is_err());
+    }
+}

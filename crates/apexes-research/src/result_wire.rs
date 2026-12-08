@@ -90,7 +90,10 @@ pub(crate) fn decode(artifact: &Artifact) -> Result<ExperimentReceipt, ResearchE
     }
     let receipt = match artifact.revision() {
         // Retain legacy decoder behavior for historical revision-1 artifacts.
-        "1" => serde_json::from_slice(artifact.content())?,
+        "1" => match decode_canonical_legacy(artifact.content()) {
+            Some(receipt) => receipt,
+            None => serde_json::from_slice(artifact.content())?,
+        },
         "2" if artifact.name() == NAME && artifact.metadata().is_empty() => {
             decode_compact(artifact.content())?
         }
@@ -101,6 +104,22 @@ pub(crate) fn decode(artifact: &Artifact) -> Result<ExperimentReceipt, ResearchE
     }
     receipt.experiment.validate()?;
     Ok(receipt)
+}
+
+// Keep the revision-1 compatibility path for reordered fields, whitespace,
+// and any other historically accepted serde representation. The fast path
+// is used only for an exact typed canonical skeleton and strict byte grammar.
+fn decode_canonical_legacy(wire: &[u8]) -> Option<ExperimentReceipt> {
+    if wire.len() > MAX_BYTES {
+        return None;
+    }
+    let (header, output) = crate::byte_wire::split_tail(wire, b"\"output\":[", MAX_BYTES)?;
+    let mut receipt: ExperimentReceipt = serde_json::from_slice(&header).ok()?;
+    if serde_json::to_vec(&receipt).ok()? != header {
+        return None;
+    }
+    receipt.output = output;
+    Some(receipt)
 }
 
 fn decode_compact(content: &[u8]) -> Result<ExperimentReceipt, ResearchError> {
@@ -177,6 +196,22 @@ mod tests {
             assert_eq!(actual.id().unwrap(), old.id().unwrap());
             assert_eq!(decode(&actual).unwrap().output, output);
         }
+    }
+
+    #[test]
+    fn legacy_fast_path_is_used_only_for_exact_typed_wire() {
+        let receipt = ExperimentReceipt {
+            experiment: experiment(),
+            output: (0..=255).cycle().take(32769).collect(),
+        };
+        let wire = serde_json::to_vec(&receipt).unwrap();
+        assert_eq!(decode_canonical_legacy(&wire), Some(receipt.clone()));
+        let pretty = serde_json::to_vec_pretty(&receipt).unwrap();
+        assert!(decode_canonical_legacy(&pretty).is_none());
+        assert_eq!(
+            serde_json::from_slice::<ExperimentReceipt>(&pretty).unwrap(),
+            receipt
+        );
     }
 
     #[test]
