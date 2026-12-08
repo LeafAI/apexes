@@ -284,6 +284,8 @@ jobs:
       - name: Qualify fenced shadow process supervision
         timeout-minutes: 3
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_supervisor.py -v
+      - name: Test selected shadow process fencing
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_selected_fence.py -v
       - name: Qualify bounded shadow cohort execution
         timeout-minutes: 3
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_cohort_executor.py -v

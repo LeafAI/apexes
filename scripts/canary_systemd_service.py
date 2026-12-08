@@ -415,6 +415,13 @@ def run_service(
             config, genesis, policy_reader
         )
     start_kwargs = {"expected_policy": active_policy} if follow_policy else {}
+    poll_seconds = config["poll_interval_ms"] / 1000
+    watchdog_seconds = watchdog_interval(environ)
+    tick = (
+        min(poll_seconds, watchdog_seconds)
+        if watchdog_seconds is not None
+        else poll_seconds
+    )
     started = supervisor_api.start(
         config["database"],
         genesis,
@@ -427,26 +434,20 @@ def run_service(
         **start_kwargs,
     )
     initial = started["state"]
-    if follow_policy:
-        require(
-            started.get("shadow_only") is True
-            and started.get("deployment_authorized") is False
-            and initial.get("release_id") == identity(active_policy["stable"]),
-            "initial policy-following child did not start the selected shadow stable release",
-        )
-    fence = initial["fence"]
-    poll_seconds = config["poll_interval_ms"] / 1000
-    watchdog_seconds = watchdog_interval(environ)
-    tick = (
-        min(poll_seconds, watchdog_seconds)
-        if watchdog_seconds is not None
-        else poll_seconds
-    )
+    owned = supervisor.selected_process(initial)
     try:
+        if follow_policy:
+            require(
+                started.get("shadow_only") is True
+                and started.get("deployment_authorized") is False
+                and initial.get("release_id") == identity(active_policy["stable"]),
+                "initial policy-following child did not start the selected shadow stable release",
+            )
+        fence = owned["fence"]
         observed = supervisor_api.status(state_path, lock_path)
         require(
             observed["process_alive"] is True
-            and observed["state"]["fence"] == fence
+            and supervisor.process_selection_matches(observed["state"], owned)
             and observed["state"]["phase"] == "running",
             "shadow child did not remain healthy through systemd startup",
         )
@@ -462,8 +463,7 @@ def run_service(
             state = observed["state"]
             if (
                 observed["process_alive"] is not True
-                or state["fence"] != fence
-                or state["release_id"] != initial["release_id"]
+                or not supervisor.process_selection_matches(state, owned)
                 or state["phase"] != "running"
             ):
                 notify(f"STATUS=shadow workload {instance} exited or lost its fence")
@@ -485,6 +485,7 @@ def run_service(
                             "stable",
                             config["workload_id"],
                             expected_policy=next_policy,
+                            expected_process=owned,
                         )
                         next_state = switched["state"]
                         require(
@@ -497,16 +498,18 @@ def run_service(
                             == identity(next_policy["stable"]),
                             "policy-following shadow switch did not establish the selected fenced release",
                         )
+                        # The switch returned an exact newly owned child.
+                        # Adopt that selection before post-switch checks so
+                        # cleanup can stop it, but never an intervening replacement.
+                        owned = supervisor.selected_process(next_state)
                         observed = supervisor_api.status(state_path, lock_path)
                         require(
                             observed["process_alive"] is True
-                            and observed["state"].get("fence") == next_state["fence"]
-                            and observed["state"].get("release_id")
-                            == identity(next_policy["stable"]),
+                            and observed["state"].get("phase") == "running"
+                            and supervisor.process_selection_matches(observed["state"], owned),
                             "policy-following shadow child failed post-switch verification",
                         )
-                        initial = next_state
-                        fence = next_state["fence"]
+                        fence = owned["fence"]
                         require(
                             notify(
                                 f"STATUS=shadow workload {instance} follows approved stable release fence {fence}"
@@ -519,16 +522,16 @@ def run_service(
                 require(notify("WATCHDOG=1"), "systemd watchdog notification failed")
                 next_watchdog = now + watchdog_seconds
         notify("STOPPING=1")
-        supervisor_api.stop(state_path, lock_path)
+        supervisor_api.stop(state_path, lock_path, expected_process=owned)
         notify(f"STATUS=shadow workload {instance} stopped cleanly")
         return 0
     except BaseException:
-        # The supervisor's stop operation independently checks the persisted
-        # PID, process-start token, process group and fence before signalling.
+        # Stop compares the owned PID, start token, group and fence under
+        # its mutation lock; it cannot adopt a replacement for cleanup.
         # If the child is already dead or has been replaced it refuses safely;
         # systemd's cgroup cleanup and ExecStopPost then recover stale state.
         try:
-            supervisor_api.stop(state_path, lock_path)
+            supervisor_api.stop(state_path, lock_path, expected_process=owned)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             pass
         raise
