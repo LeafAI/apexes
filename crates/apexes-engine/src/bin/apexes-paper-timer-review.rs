@@ -7,6 +7,8 @@ use apexes_backtest::{
 use apexes_core::{Venue, binance_network::BinanceNetwork};
 use apexes_engine::evidence_input::read_bounded_regular;
 use clap::Parser;
+mod paper_timer_common;
+mod paper_timer_quiet_replay;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,6 +33,15 @@ struct Cli {
     scope_sha256: String,
     #[arg(long)]
     receipt_sha256: String,
+    /// Independently retained original producer config (with --source).
+    #[arg(long, requires = "source")]
+    config: Option<PathBuf>,
+    /// Independently retained original Drift source (with --config).
+    #[arg(long, requires = "config")]
+    source: Option<PathBuf>,
+    /// Explicitly replay the isolated timer hooks of a quiet-only capture.
+    #[arg(long, requires_all = ["config", "source"])]
+    qualify_quiet_replay: bool,
     /// Optional exact bytes exported by the separate read-only archive operator.
     #[arg(long, requires_all = ["archive_report", "archive_report_sha256", "session"])]
     exported_capture: Option<PathBuf>,
@@ -81,6 +92,8 @@ struct Review {
     logical_receipt_sha256: String,
     pending_sha256: String,
     observations: usize,
+    selected_input_bytes_verified: bool,
+    quiet_timer_replay_verified: bool,
     archive_session: Option<String>,
     archive_report_sha256: Option<String>,
     archive_bytes_match: bool,
@@ -210,7 +223,6 @@ fn review(cli: Cli) -> io::Result<Review> {
     let capture = CapturedPendingTimers::decode_verified(&pending, &receipt, &scope)
         .map_err(|_| invalid("canonical pending timer evidence refused"))?;
     let observations = capture.capture.turns.len();
-    drop(capture);
     drop(pending);
 
     let (archive_session, archive_report_sha256) = match (
@@ -248,6 +260,16 @@ fn review(cli: Cli) -> io::Result<Review> {
         }
         _ => return Err(invalid("incomplete archive selection")),
     };
+    let (selected_input_bytes_verified, quiet_timer_replay_verified) =
+        paper_timer_quiet_replay::verify(
+            &cli.config,
+            &cli.source,
+            &cli.config_sha256,
+            &cli.source_sha256,
+            &scope,
+            &capture,
+            cli.qualify_quiet_replay,
+        )?;
     Ok(Review {
         version: 1,
         kind: "fresh_paper_timer_review",
@@ -259,6 +281,8 @@ fn review(cli: Cli) -> io::Result<Review> {
         logical_receipt_sha256: receipt.sha256,
         pending_sha256,
         observations,
+        selected_input_bytes_verified,
+        quiet_timer_replay_verified,
         archive_bytes_match: archive_session.is_some(),
         archive_session,
         archive_report_sha256,
@@ -357,6 +381,9 @@ mod tests {
                 source_sha256,
                 scope_sha256: manifest.files["scope.json"].clone(),
                 receipt_sha256: manifest.files["receipt.json"].clone(),
+                config: None,
+                source: None,
+                qualify_quiet_replay: false,
                 exported_capture: None,
                 archive_report: None,
                 archive_report_sha256: None,
@@ -562,5 +589,8 @@ mod tests {
         fs::rename(&path, &renamed).unwrap();
         std::os::unix::fs::symlink(renamed, path).unwrap();
         assert!(review(f.cli).is_err());
+    }
+    mod selected_inputs {
+        include!("paper_timer_quiet_replay/tests.rs");
     }
 }

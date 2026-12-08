@@ -2,18 +2,15 @@
 //! account credentials, real execution, or managed recovery authority.
 use apexes_backtest::{
     cost_model::{CostModel, FlatFeeSchedule},
-    observation_receipt::ObservationReceipt,
     timer_observations::CapturedPendingTimers,
 };
-use apexes_core::{
-    AssetClass, Instrument, MarketType, Venue, binance_network::BinanceNetwork, registry::Registry,
-};
+use apexes_core::{Venue, binance_network::BinanceNetwork, registry::Registry};
 use apexes_engine::{GatewayMarketDataProvider, evidence_input::read_bounded_regular};
 use apexes_paper::{LatencyModel, PaperTradingConfig, run_paper_trading_with_timer_capture};
 use apexes_strategy::{Strategy, drift_dsl::DriftScriptStrategy};
 use clap::Parser;
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -23,6 +20,9 @@ use std::{
     time::Duration,
 };
 use tokio::sync::oneshot;
+
+mod paper_timer_common;
+use paper_timer_common::Config;
 
 const TOKEN: &str = "APEXES_PAPER_TIMER_GATEWAY_TOKEN";
 const CONFIRM: &str = "run-fresh-paper-timers";
@@ -44,20 +44,6 @@ struct Cli {
     confirm: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    version: u32,
-    gateway_url: String,
-    network: BinanceNetwork,
-    instruments: Vec<Instrument>,
-    initial_balances: HashMap<String, Decimal>,
-    maker_bps: Decimal,
-    taker_bps: Decimal,
-    duration_secs: u64,
-    max_event_age_secs: u64,
-}
-
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
@@ -75,72 +61,6 @@ fn pinned(path: &Path, pin: &str, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 impl Config {
-    fn scope(&self) -> Vec<(Venue, String)> {
-        self.instruments
-            .iter()
-            .map(|i| (i.venue, i.symbol.clone()))
-            .collect()
-    }
-
-    fn validate(&self) -> io::Result<()> {
-        let url =
-            url::Url::parse(&self.gateway_url).map_err(|_| invalid("gateway endpoint invalid"))?;
-        if self.version != 1
-            || self.network != BinanceNetwork::Testnet
-            || url.scheme() != "ws"
-            || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
-            || url.port().is_none()
-            || url.path() != "/market"
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !(1..=3600).contains(&self.duration_secs)
-            || !(1..=300).contains(&self.max_event_age_secs)
-            || self.instruments.is_empty()
-            || self.instruments.len() > 16
-            || self.initial_balances.is_empty()
-            || self.initial_balances.len() > 64
-            || self.initial_balances.values().any(|v| *v < Decimal::ZERO)
-            || [self.maker_bps, self.taker_bps]
-                .iter()
-                .any(|v| *v < Decimal::ZERO || *v > Decimal::from(100))
-        {
-            return Err(invalid("unsupported paper timer configuration"));
-        }
-        for instrument in &self.instruments {
-            if instrument.venue != Venue::Binance
-                || instrument.market_type != MarketType::Crypto
-                || instrument.asset_class != AssetClass::Spot
-                || instrument.tick_size <= Decimal::ZERO
-                || instrument.lot_size <= Decimal::ZERO
-                || instrument.multiplier != Decimal::ONE
-                || instrument.base_currency == instrument.quote_currency
-                || instrument
-                    .base_currency
-                    .as_deref()
-                    .is_none_or(|s| !currency(s))
-                || instrument
-                    .quote_currency
-                    .as_deref()
-                    .is_none_or(|s| !currency(s))
-                || !currency(&instrument.symbol)
-                || instrument.symbol
-                    != format!(
-                        "{}{}",
-                        instrument.base_currency.as_deref().unwrap_or_default(),
-                        instrument.quote_currency.as_deref().unwrap_or_default()
-                    )
-            {
-                return Err(invalid("invalid selected Spot instrument"));
-            }
-        }
-        if self.initial_balances.keys().any(|s| !currency(s)) {
-            return Err(invalid("invalid paper balance currency"));
-        }
-        ObservationReceipt::validate_scope(&self.scope()).map_err(io::Error::other)
-    }
-
     fn into_paper(self) -> PaperTradingConfig {
         PaperTradingConfig {
             instruments: self.instruments,
@@ -160,13 +80,6 @@ impl Config {
             control: None,
         }
     }
-}
-
-fn currency(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 32
-        && s.bytes()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
 const OUTPUT_FILES: [&str; 4] = [
