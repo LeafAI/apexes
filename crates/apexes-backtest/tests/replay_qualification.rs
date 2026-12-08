@@ -2425,3 +2425,109 @@ fn cross_margin_context_shares_account_ratio_across_two_simulated_positions() {
         assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 }
+
+#[test]
+fn margin_capital_observation_matches_actual_leveraged_ledger() {
+    use apexes_strategy::drift_dsl::DriftScriptStrategy;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Probe {
+        inner: DriftScriptStrategy,
+        observed: Arc<AtomicUsize>,
+    }
+    impl Strategy for Probe {
+        fn on_market_event(
+            &mut self,
+            event: &MarketEvent,
+            ctx: &StrategyContext,
+        ) -> Vec<OrderIntent> {
+            if let MarketEvent::Trade(trade) = event {
+                if trade.trade_id.as_deref() == Some("open") {
+                    let mc = ctx
+                        .margin_capital(event)
+                        .expect("flat perpetual margin_capital");
+                    assert_eq!(mc.quote_currency, "USDT");
+                    assert_eq!(mc.total_allocated_margin, Decimal::ZERO);
+                    assert_eq!(mc.event_allocated_margin, Decimal::ZERO);
+                    assert_eq!(mc.unallocated_quote, mc.ledger_balance);
+                    assert_eq!(mc.allocation_shortfall, Some(Decimal::ZERO));
+                    let marker = self.inner.on_market_event(event, ctx);
+                    assert_eq!(marker.len(), 1);
+                    assert_eq!(marker[0].quantity, dec!(1));
+                    return Perpetual.on_market_event(event, ctx);
+                }
+                if trade.trade_id.as_deref() == Some("probe") {
+                    let mc = ctx
+                        .margin_capital(event)
+                        .expect("leveraged perpetual margin_capital");
+                    let position = &ctx.positions[SYMBOL];
+                    assert_eq!(mc.quote_currency, "USDT");
+                    assert_eq!(mc.total_allocated_margin, position.allocated_margin);
+                    assert_eq!(mc.event_allocated_margin, dec!(10));
+                    assert_eq!(
+                        mc.unallocated_quote,
+                        mc.ledger_balance.map(|b| b - dec!(10))
+                    );
+                    assert_eq!(mc.allocation_shortfall, Some(Decimal::ZERO));
+                    let marker = self.inner.on_market_event(event, ctx);
+                    assert_eq!(marker.len(), 1);
+                    assert_eq!(marker[0].quantity, dec!(2));
+                    self.observed.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            Vec::new()
+        }
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/replay_margin_capital_context.drift");
+
+    let config = configuration(AssetClass::Perpetual, None);
+    let observed = Arc::new(AtomicUsize::new(0));
+    let report = futures::executor::block_on(run_backtest(
+        config,
+        &Registry::new(),
+        InMemoryMarketDataSource::new(vec![
+            depth(0, 1, dec!(100)),
+            trade(1, dec!(100), "open"),
+            mark(2),
+            trade(3, dec!(100), "probe"),
+        ]),
+        Probe {
+            inner: DriftScriptStrategy::from_file(&path).unwrap(),
+            observed: observed.clone(),
+        },
+    ))
+    .unwrap();
+    assert_eq!(report.trades.len(), 1);
+    assert_eq!(observed.load(Ordering::SeqCst), 1);
+
+    // Spot replay must leave margin_capital unavailable (None / null).
+    struct SpotProbe(DriftScriptStrategy, Arc<AtomicUsize>);
+    impl Strategy for SpotProbe {
+        fn on_market_event(
+            &mut self,
+            event: &MarketEvent,
+            ctx: &StrategyContext,
+        ) -> Vec<OrderIntent> {
+            assert!(ctx.margin_capital(event).is_none());
+            assert!(self.0.on_market_event(event, ctx).is_empty());
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+    }
+    let spot_observed = Arc::new(AtomicUsize::new(0));
+    futures::executor::block_on(run_backtest(
+        configuration(AssetClass::Spot, None),
+        &Registry::new(),
+        InMemoryMarketDataSource::new(vec![trade(0, dec!(100), "spot")]),
+        SpotProbe(
+            DriftScriptStrategy::from_file(&path).unwrap(),
+            spot_observed.clone(),
+        ),
+    ))
+    .unwrap();
+    assert_eq!(spot_observed.load(Ordering::SeqCst), 1);
+}

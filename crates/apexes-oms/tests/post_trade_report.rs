@@ -729,15 +729,27 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     assert_eq!(store.post_trade_execution_report().await.unwrap(), full);
 
     // Exercise the real executable, exact digest refusal, and exit status.
-    let path =
-        std::env::temp_dir().join(format!("apexes-report-selection-{}.json", Uuid::new_v4()));
+    // The offline attester pins both the selected leaf and its immediate
+    // parent's metadata throughout verification. A selection directly in
+    // shared /tmp can be refused when an unrelated CI process creates or
+    // removes a sibling. Isolate this fixture without weakening pinning.
+    let directory =
+        std::env::temp_dir().join(format!("apexes-report-selection-{}", Uuid::new_v4()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&directory).unwrap();
     struct Remove(std::path::PathBuf);
     impl Drop for Remove {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let _cleanup = Remove(path.clone());
+    let _cleanup = Remove(directory.clone());
+    let path = directory.join("selection.json");
     let mut selection = serde_json::json!({
         "schema_version": 1,
         "database_identity_sha256": identity.sha256(),
