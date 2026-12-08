@@ -43,6 +43,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_relay_session_alerts.py -v
       - name: Test selected-session fleet observation collector
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_collect_fleet_observations.py -v
+      - name: Test bounded fleet observation workers
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_fleet_observation_workers.py -v
       - name: Test durable selected-fleet incident history
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_record_fleet_incidents.py -v
       - name: Test shared signed fleet incident acknowledgements

@@ -250,20 +250,21 @@ def collect(args, environment=os.environ, loader=fetch):
         selected = config(raw)
     tokens = [relay.token(environment, row["token_env"]) for row in selected]
     require(len(set(tokens)) == len(tokens), "fleet tokens must be distinct")
-    # Reject any unsafe or incomplete selected credential before sending
-    # requests to any member of the fleet. TLS contexts are never shared
-    # between distinct selected sessions.
-    contexts = [fleet_mtls.context(row["tls"]) if row.get("tls") is not None else None
-                for row in selected]
-    def query(row, token, ctx):
-        if loader is fetch:
-            return collect_one(row, token, lambda r, t: fetch(r, t, ctx))
-        return collect_one(row, token, loader)
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as pool:
-        pending = [pool.submit(query, row, token, ctx)
-                   for row, token, ctx in zip(selected, tokens, contexts)]
-        observations = [task.result() for task in pending]
+    if loader is fetch:
+        # The production path uses killable workers, with an all-worker
+        # credential preflight barrier and one hard network deadline.
+        import fleet_observation_workers
+        observations = fleet_observation_workers.collect(selected, tokens)
+    else:
+        # In-process injected test loaders preserve the existing API;
+        # they do not claim hard transport deadline enforcement.
+        contexts = [fleet_mtls.context(row["tls"]) if row.get("tls") is not None else None
+                    for row in selected]
+        del contexts
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as pool:
+            pending = [pool.submit(collect_one, row, token, loader)
+                       for row, token in zip(selected, tokens, strict=True)]
+            observations = [task.result() for task in pending]
     completed_ns = time.time_ns()
     return build_receipt(selected, observations, completed_ns, attestation.sha(raw)), completed_ns
 
