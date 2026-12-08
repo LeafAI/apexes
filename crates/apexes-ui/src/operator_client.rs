@@ -12,7 +12,9 @@
 use apexes_backtest::SessionCommand;
 use apexes_engine::SessionMessage;
 use futures::{SinkExt, StreamExt};
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -33,7 +35,7 @@ fn build_request(
         .url
         .as_str()
         .into_client_request()
-        .map_err(|e| format!("bad engine url {:?}: {e}", config.url))?;
+        .map_err(|_| "invalid engine URL".to_string())?;
     if let Some(token) = &config.token {
         request.headers_mut().insert(
             "Authorization",
@@ -51,78 +53,205 @@ pub fn command_frame(command: SessionCommand) -> String {
         .expect("SessionMessage serialization cannot fail")
 }
 
-/// Runs until `events`' receiver is dropped.
+/// A local transport generation. Zero means that no socket is admitted.
+pub const EVENT_CAPACITY: usize = 32;
+const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+pub const COMMAND_CAPACITY: usize = 32;
+const COMMAND_MAX_AGE: Duration = Duration::from_secs(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub struct LinkEvent {
+    pub epoch: u64,
+    pub message: SessionMessage,
+}
+
+pub struct LinkCommand {
+    epoch: u64,
+    queued_at: Instant,
+    command: SessionCommand,
+}
+
+impl LinkCommand {
+    /// Bind the command to the generation actually rendered, never to a
+    /// fresh lookup of the currently connected socket at send time.
+    pub fn new(epoch: u64, command: SessionCommand) -> Self {
+        Self {
+            epoch,
+            command,
+            queued_at: Instant::now(),
+        }
+    }
+
+    fn admitted(&self, epoch: u64, now: Instant) -> bool {
+        epoch != 0
+            && self.epoch == epoch
+            && now
+                .checked_duration_since(self.queued_at)
+                .is_some_and(|age| age <= COMMAND_MAX_AGE)
+    }
+}
+
+/// Consume a bounded batch of observations from exactly the current
+/// transport. A watch receiver can miss an entire disconnect/reconnect
+/// cycle; the generation comparison still invalidates the old console.
+pub fn pump_current(
+    state: &mut crate::operator::OperatorState,
+    events: &mut mpsc::Receiver<LinkEvent>,
+    status: &watch::Receiver<ConnectionStatus>,
+    epoch: &watch::Receiver<u64>,
+    rendered_epoch: &mut u64,
+) {
+    let current = || {
+        if epoch.has_changed().is_err() || status.has_changed().is_err() {
+            (0, ConnectionStatus::Disconnected)
+        } else {
+            let generation = *epoch.borrow();
+            let connection = if generation != 0 {
+                ConnectionStatus::Connected
+            } else if *status.borrow() == ConnectionStatus::Connected {
+                ConnectionStatus::Reconnecting
+            } else {
+                *status.borrow()
+            };
+            (generation, connection)
+        }
+    };
+    let sync = |state: &mut crate::operator::OperatorState, rendered: &mut u64| {
+        let (generation, connection) = current();
+        if *rendered != generation {
+            state.reset_transport();
+            *rendered = generation;
+        }
+        state.set_connection(connection);
+        generation
+    };
+    sync(state, rendered_epoch);
+    for _ in 0..EVENT_CAPACITY {
+        let Ok(event) = events.try_recv() else { break };
+        // Refresh after receiving: a new epoch may have published its first
+        // identity message since the start of the frame. Do not lose it.
+        let generation = sync(state, rendered_epoch);
+        if generation != 0 && event.epoch == generation {
+            state.apply(event.message);
+        }
+    }
+    sync(state, rendered_epoch);
+}
+
+/// Runs until the console is dropped. No command is retried on another
+/// transport. A timed-out send is ambiguous, not an execution receipt.
 pub async fn run(
     config: OperatorClientConfig,
-    events: mpsc::UnboundedSender<SessionMessage>,
+    events: mpsc::Sender<LinkEvent>,
     status: watch::Sender<ConnectionStatus>,
-    mut commands: mpsc::UnboundedReceiver<SessionCommand>,
+    mut commands: mpsc::Receiver<LinkCommand>,
+    epoch: watch::Sender<u64>,
 ) {
     let mut backoff = BackoffState::new();
+    let mut generation = 0u64;
+    epoch.send_replace(0);
     loop {
-        // Anything clicked while we were down is stale: never replay it.
-        while commands.try_recv().is_ok() {}
-
-        match build_request(&config) {
+        for _ in 0..COMMAND_CAPACITY {
+            if commands.try_recv().is_err() {
+                break;
+            }
+        }
+        if events.is_closed() || commands.is_closed() {
+            return;
+        }
+        let request = match build_request(&config) {
+            Ok(request) => request,
             Err(reason) => {
                 tracing::error!(reason, "operator client: cannot build request");
-                let _ = status.send(ConnectionStatus::Disconnected);
-                return; // configuration error: retrying cannot help
+                status.send_replace(ConnectionStatus::Disconnected);
+                return;
             }
-            Ok(request) => match tokio_tungstenite::connect_async(request).await {
-                Ok((socket, _)) => {
-                    tracing::info!(url = %config.url, "operator client: connected");
-                    backoff.reset();
-                    let _ = status.send(ConnectionStatus::Connected);
-                    let (mut write, mut read) = socket.split();
-                    loop {
-                        tokio::select! {
-                            frame = read.next() => match frame {
-                                Some(Ok(Message::Text(text))) => {
-                                    match serde_json::from_str::<SessionMessage>(&text) {
-                                        Ok(message) => {
-                                            if events.send(message).is_err() {
-                                                return;
-                                            }
-                                        }
-                                        Err(error) => tracing::warn!(?error, "operator client: unparseable frame, skipping"),
-                                    }
-                                }
-                                Some(Ok(_)) => {}
-                                Some(Err(error)) => {
-                                    tracing::warn!(?error, "operator client: socket error, reconnecting");
+        };
+        let socket_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_MESSAGE_BYTES));
+        let connection = tokio::select! {
+            _ = events.closed() => return,
+            result = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async_with_config(request, Some(socket_config), false)) => result,
+        };
+        if let Ok(Ok((socket, _))) = connection {
+            let Some(next) = generation.checked_add(1) else {
+                status.send_replace(ConnectionStatus::Disconnected);
+                return;
+            };
+            generation = next;
+            tracing::info!("operator client: connected");
+            backoff.reset();
+            // Discard anything queued before the handshake completed,
+            // then publish the new generation. Even a racing producer
+            // with an old generation is refused by the send gate below.
+            for _ in 0..COMMAND_CAPACITY {
+                if commands.try_recv().is_err() {
+                    break;
+                }
+            }
+            epoch.send_replace(generation);
+            status.send_replace(ConnectionStatus::Connected);
+            let (mut write, mut read) = socket.split();
+            loop {
+                tokio::select! {
+                    _ = events.closed() => return,
+                    frame = read.next() => match frame {
+                        Some(Ok(Message::Text(text))) => {
+                            match serde_json::from_str::<SessionMessage>(&text) {
+                                Ok(SessionMessage::Command(_)) => {
+                                    tracing::warn!("operator client: unexpected server command; resetting transport");
                                     break;
                                 }
-                                None => {
-                                    tracing::warn!("operator client: engine closed the connection, reconnecting");
-                                    break;
-                                }
-                            },
-                            command = commands.recv() => match command {
-                                Some(command) => {
-                                    if write.send(Message::Text(command_frame(command).into())).await.is_err() {
+                                Ok(message) => {
+                                    if events.try_send(LinkEvent { epoch: generation, message }).is_err() {
+                                        tracing::warn!("operator observation queue unavailable; resetting transport");
                                         break;
                                     }
                                 }
-                                None => return, // UI is gone
-                            },
+                                Err(_) => {
+                                    tracing::warn!("operator client: invalid engine message; resetting transport");
+                                    break;
+                                }
+                            }
                         }
-                    }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        Some(Ok(_)) => {}
+                    },
+                    command = commands.recv() => match command {
+                        Some(command) if command.admitted(generation, Instant::now()) => {
+                            let result = tokio::time::timeout(WRITE_TIMEOUT,
+                                write.send(Message::Text(command_frame(command.command).into()))).await;
+                            if !matches!(result, Ok(Ok(()))) {
+                                tracing::warn!("operator command send outcome unknown; no replay");
+                                break;
+                            }
+                        }
+                        Some(command) if command.epoch == generation => {
+                            tracing::warn!("operator command expired before send; resetting transport without replay");
+                            break;
+                        }
+                        Some(_) => tracing::warn!("operator command belonged to a different transport; discarded"),
+                        None => return,
+                    },
                 }
-                Err(error) => {
-                    tracing::warn!(?error, "operator client: connect failed, retrying");
-                }
-            },
+            }
+        } else {
+            tracing::warn!("operator client: connection failed or timed out");
         }
-        let _ = status.send(ConnectionStatus::Reconnecting);
-        tokio::time::sleep(backoff.next_delay()).await;
+        epoch.send_replace(0);
+        status.send_replace(ConnectionStatus::Reconnecting);
+        tokio::select! {
+            _ = events.closed() => return,
+            _ = tokio::time::sleep(backoff.next_delay()) => {}
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn request_carries_the_bearer_token() {
@@ -198,9 +327,10 @@ mod tests {
             .is_err()
         });
 
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::channel(EVENT_CAPACITY);
         let (status_tx, mut status_rx) = watch::channel(ConnectionStatus::default());
-        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let (commands_tx, commands_rx) = mpsc::channel(COMMAND_CAPACITY);
+        let (epoch_tx, _epoch_rx) = watch::channel(0);
         let client = tokio::spawn(run(
             OperatorClientConfig {
                 url: format!("ws://{address}/session/ws"),
@@ -209,6 +339,7 @@ mod tests {
             events_tx,
             status_tx,
             commands_rx,
+            epoch_tx,
         ));
 
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -222,7 +353,7 @@ mod tests {
         .await
         .expect("the first closed socket should enter reconnect backoff");
         commands_tx
-            .send(SessionCommand::ResumeTrading)
+            .try_send(LinkCommand::new(0, SessionCommand::ResumeTrading))
             .expect("client command channel is open");
 
         assert!(server.await.unwrap(), "stale ResumeTrading must not replay");
@@ -246,3 +377,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "operator_client/link_tests.rs"]
+mod link_tests;

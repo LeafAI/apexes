@@ -21,7 +21,7 @@
 use apexes_supervisor::Supervisor;
 use apexes_ui::chrome::Chrome;
 use apexes_ui::client::ConnectionStatus;
-use apexes_ui::operator_client::{OperatorClientConfig, run};
+use apexes_ui::operator_client::{COMMAND_CAPACITY, EVENT_CAPACITY, OperatorClientConfig, run};
 use apexes_ui::operator_view::{OperatorApp, StandaloneConsole};
 use apexes_ui::shell_app::ShellApp;
 use clap::Parser;
@@ -91,9 +91,10 @@ fn run_console_only(
             "no APEXES_CONTROL_TOKEN set: only an engine running without auth will accept this console"
         );
     }
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
     let (status_tx, status_rx) = watch::channel(ConnectionStatus::default());
-    let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
+    let (epoch_tx, epoch_rx) = watch::channel(0);
     runtime.spawn(run(
         OperatorClientConfig {
             url: engine.clone(),
@@ -102,6 +103,7 @@ fn run_console_only(
         event_tx,
         status_tx,
         command_rx,
+        epoch_tx,
     ));
     let handle = runtime.handle().clone();
     let _runtime = runtime;
@@ -110,7 +112,7 @@ fn run_console_only(
         apexes_ui::chrome::native_options(),
         Box::new(move |_cc| {
             Ok(Box::new(StandaloneConsole::new(
-                OperatorApp::new(engine, event_rx, status_rx, command_tx)
+                OperatorApp::new(engine, event_rx, status_rx, command_tx, epoch_rx)
                     .with_shared_alerts(&handle, token),
                 Chrome::from_home(),
             )))

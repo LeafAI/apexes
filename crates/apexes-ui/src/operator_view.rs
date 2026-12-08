@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use apexes_backtest::SessionCommand;
 use apexes_core::{OrderType, Side};
-use apexes_engine::SessionMessage;
 use chrono::Utc;
 use egui::Color32;
 use tokio::sync::{mpsc, watch};
@@ -1211,9 +1210,11 @@ fn params(
 /// The `eframe` app: owns the state and the channels to the client task.
 pub struct OperatorApp {
     state: OperatorState,
-    events: Option<mpsc::UnboundedReceiver<SessionMessage>>,
+    events: Option<mpsc::Receiver<crate::operator_client::LinkEvent>>,
     status_rx: Option<watch::Receiver<ConnectionStatus>>,
-    commands: Option<mpsc::UnboundedSender<SessionCommand>>,
+    epoch_rx: Option<watch::Receiver<u64>>,
+    rendered_epoch: u64,
+    commands: Option<mpsc::Sender<crate::operator_client::LinkCommand>>,
     engine_url: String,
     preferences_path: Option<std::path::PathBuf>,
     shared_alerts: Option<crate::shared_alert_console::SharedAlertConsole>,
@@ -1222,21 +1223,30 @@ pub struct OperatorApp {
 impl OperatorApp {
     pub fn new(
         engine_url: String,
-        events: mpsc::UnboundedReceiver<SessionMessage>,
+        events: mpsc::Receiver<crate::operator_client::LinkEvent>,
         status_rx: watch::Receiver<ConnectionStatus>,
-        commands: mpsc::UnboundedSender<SessionCommand>,
+        commands: mpsc::Sender<crate::operator_client::LinkCommand>,
+        epoch_rx: watch::Receiver<u64>,
     ) -> Self {
         let preferences_path = std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
             .map(|home| crate::preferences::UiPreferences::default_path(&home));
-        Self::with_preferences_path(engine_url, events, status_rx, commands, preferences_path)
+        Self::with_preferences_path(
+            engine_url,
+            events,
+            status_rx,
+            commands,
+            epoch_rx,
+            preferences_path,
+        )
     }
 
     fn with_preferences_path(
         engine_url: String,
-        events: mpsc::UnboundedReceiver<SessionMessage>,
+        events: mpsc::Receiver<crate::operator_client::LinkEvent>,
         status_rx: watch::Receiver<ConnectionStatus>,
-        commands: mpsc::UnboundedSender<SessionCommand>,
+        commands: mpsc::Sender<crate::operator_client::LinkCommand>,
+        epoch_rx: watch::Receiver<u64>,
         preferences_path: Option<std::path::PathBuf>,
     ) -> Self {
         let mut state = OperatorState::default();
@@ -1252,6 +1262,8 @@ impl OperatorApp {
             state,
             events: Some(events),
             status_rx: Some(status_rx),
+            epoch_rx: Some(epoch_rx),
+            rendered_epoch: 0,
             commands: Some(commands),
             engine_url,
             preferences_path,
@@ -1265,6 +1277,8 @@ impl OperatorApp {
             state,
             events: None,
             status_rx: None,
+            epoch_rx: None,
+            rendered_epoch: 0,
             commands: None,
             engine_url: "test".to_string(),
             preferences_path: None,
@@ -1296,16 +1310,16 @@ impl OperatorApp {
     /// for every open console, shown or not, so a background tab is never
     /// behind and its health is current.
     pub fn pump(&mut self) {
-        if let Some(status_rx) = &mut self.status_rx {
-            let current = *status_rx.borrow_and_update();
-            if current != self.state.connection {
-                self.state.set_connection(current);
-            }
-        }
-        if let Some(events) = &mut self.events {
-            while let Ok(message) = events.try_recv() {
-                self.state.apply(message);
-            }
+        if let (Some(status), Some(epoch), Some(events)) =
+            (&self.status_rx, &self.epoch_rx, &mut self.events)
+        {
+            crate::operator_client::pump_current(
+                &mut self.state,
+                events,
+                status,
+                epoch,
+                &mut self.rendered_epoch,
+            );
         }
     }
 }
@@ -1341,7 +1355,15 @@ impl OperatorApp {
         }
         if let Some(tx) = &self.commands {
             for command in commands {
-                let _ = tx.send(command);
+                let tagged = crate::operator_client::LinkCommand::new(self.rendered_epoch, command);
+                if tx.try_send(tagged).is_err() {
+                    self.state.pending = None;
+                    self.state.pending_params.clear();
+                    self.state.notice = Some(
+                        "command queue unavailable; action not queued, review engine state".into(),
+                    );
+                    break;
+                }
             }
         }
     }
@@ -1402,14 +1424,16 @@ mod monitoring_preferences_tests {
             .set_acknowledged_alerts(std::collections::BTreeSet::from([existing_ack.clone()]));
         preferences.save(&path).unwrap();
 
-        let (_event_tx, event_rx) = mpsc::unbounded_channel();
+        let (_event_tx, event_rx) = mpsc::channel(crate::operator_client::EVENT_CAPACITY);
         let (_status_tx, status_rx) = watch::channel(ConnectionStatus::Disconnected);
-        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (command_tx, _command_rx) = mpsc::channel(crate::operator_client::COMMAND_CAPACITY);
+        let (_epoch_tx, epoch_rx) = watch::channel(0);
         let mut app = OperatorApp::with_preferences_path(
             "ws://test".into(),
             event_rx,
             status_rx,
             command_tx,
+            epoch_rx,
             Some(path.clone()),
         );
         assert_eq!(app.state().monitoring.thresholds(), initial);

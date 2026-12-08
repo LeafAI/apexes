@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, watch};
 use crate::chrome::{self, Chrome};
 use crate::client::ConnectionStatus;
 use crate::metrics_monitor::{MetricsState, run_metrics_poller};
-use crate::operator_client::{OperatorClientConfig, run};
+use crate::operator_client::{COMMAND_CAPACITY, EVENT_CAPACITY, OperatorClientConfig, run};
 use crate::operator_view::OperatorApp;
 use crate::report_workspace::ReportWorkspace;
 use crate::shell::{
@@ -152,9 +152,10 @@ impl ShellApp {
     }
 
     fn spawn_console(&self, id: &str, info: &SessionInfo) -> Console {
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(EVENT_CAPACITY);
         let (status_tx, status_rx) = watch::channel(ConnectionStatus::default());
-        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
+        let (epoch_tx, epoch_rx) = watch::channel(0);
         let (metrics_tx, metrics) = watch::channel(MetricsState::default());
         let metrics_task = self.runtime.spawn(run_metrics_poller(
             info.control_url.clone(),
@@ -169,11 +170,18 @@ impl ShellApp {
             event_tx,
             status_tx,
             command_rx,
+            epoch_tx,
         ));
         Console {
             id: id.to_string(),
-            app: OperatorApp::new(info.control_url.clone(), event_rx, status_rx, command_tx)
-                .with_shared_alerts(&self.runtime, info.token.clone()),
+            app: OperatorApp::new(
+                info.control_url.clone(),
+                event_rx,
+                status_rx,
+                command_tx,
+                epoch_rx,
+            )
+            .with_shared_alerts(&self.runtime, info.token.clone()),
             task,
             metrics,
             metrics_task: Some(metrics_task),
