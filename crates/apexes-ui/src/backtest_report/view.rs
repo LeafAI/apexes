@@ -1,3 +1,4 @@
+use super::period::PeriodCache;
 use super::projection::{ActivityCache, FillCache, PlotCache};
 use super::{
     DrawdownEpisodes, EpisodeFilter, FillFilter, GroupFee, PLOT_POINT_LIMIT, ReportError,
@@ -24,6 +25,7 @@ pub struct ReportApp {
     side: Option<Side>,
     plot_range: SampleRange,
     plot_cache: PlotCache,
+    period_cache: [PeriodCache; 2],
     primary_episodes: DrawdownEpisodes,
     comparison_episodes: Option<DrawdownEpisodes>,
     secondary_episodes: bool,
@@ -65,6 +67,7 @@ impl ReportApp {
             side: None,
             plot_range,
             plot_cache,
+            period_cache: Default::default(),
             primary_episodes,
             comparison_episodes,
             secondary_episodes: false,
@@ -240,6 +243,15 @@ impl ReportApp {
                 self.plot_range = SampleRange::all(&self.primary);
             }
         });
+        if let Some(index) = super::period::show(
+            ui,
+            &self.primary,
+            self.comparison.as_ref(),
+            self.plot_range,
+            &mut self.period_cache,
+        ) {
+            self.sample = index;
+        }
         self.plot_cache.update(
             &self.primary,
             self.comparison.as_ref(),
