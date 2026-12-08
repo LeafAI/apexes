@@ -810,7 +810,10 @@ fn legacy_strategy(
         StrategyStartup::Legacy(strategy) => Ok(strategy),
         StrategyStartup::Restore { .. }
         | StrategyStartup::RestoreWithWarmupReview { .. }
-        | StrategyStartup::RestoreCoherent { .. } => Err(EngineError::UnsupportedStrategyRecovery),
+        | StrategyStartup::RestoreCoherent { .. }
+        | StrategyStartup::RestoreCoherentWithWarmupReview { .. } => {
+            Err(EngineError::UnsupportedStrategyRecovery)
+        }
     }
 }
 

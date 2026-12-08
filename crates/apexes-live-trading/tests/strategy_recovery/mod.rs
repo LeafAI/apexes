@@ -202,7 +202,10 @@ async fn run_startup(
         StrategyStartup::Legacy(probe) => probe.observed.clone(),
         StrategyStartup::Restore { candidate, .. }
         | StrategyStartup::RestoreWithWarmupReview { candidate, .. }
-        | StrategyStartup::RestoreCoherent { candidate, .. } => candidate.observed.clone(),
+        | StrategyStartup::RestoreCoherent { candidate, .. }
+        | StrategyStartup::RestoreCoherentWithWarmupReview { candidate, .. } => {
+            candidate.observed.clone()
+        }
     };
     let (stop, receiver) = oneshot::channel();
     // Stop only after the expected fresh callback is actually reached.
