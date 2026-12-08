@@ -551,6 +551,7 @@ fn cost_value(costs: &crate::CostObservation) -> DriftValue {
     let source = match costs.source() {
         crate::CostSource::FrozenSimulated => "frozen_simulated_fees",
         crate::CostSource::LiveBinanceAccountCommission => "live_binance_account_commission",
+        crate::CostSource::LiveBinanceUsdmCommission => "live_binance_usdm_commission",
     };
     object([
         ("symbol", string(costs.symbol())),
@@ -561,6 +562,7 @@ fn cost_value(costs: &crate::CostObservation) -> DriftValue {
             string(match costs.source() {
                 crate::CostSource::FrozenSimulated => "frozen_simulated_rates",
                 crate::CostSource::LiveBinanceAccountCommission => "undiscounted_worst_case_roles",
+                crate::CostSource::LiveBinanceUsdmCommission => "account_usdm_quote_notional_roles",
             }),
         ),
         (
@@ -1261,6 +1263,61 @@ mod tests {
             fields.get("funding_rate_bps"),
             Some(DriftValue::Null)
         ));
+    }
+
+    #[test]
+    fn cost_value_exposes_distinct_live_usdm_source_and_no_funding_or_discount() {
+        let instrument = apexes_core::Instrument::new(
+            "BTCUSDT",
+            apexes_core::MarketType::Crypto,
+            Venue::Binance,
+            apexes_core::AssetClass::Perpetual,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let observed_at = Utc::now();
+        let schedule = apexes_core::FuturesFeeSchedule {
+            symbol: "BTCUSDT".into(),
+            maker_rate: dec!(0.0002),
+            taker_rate: dec!(0.0004),
+            observed_at,
+        };
+        let costs =
+            crate::CostObservation::from_live_futures_fee_schedule(&instrument, &schedule).unwrap();
+        let DriftValue::Object(fields) = cost_value(&costs) else {
+            panic!("cost context missing")
+        };
+        for (field, expected) in [
+            ("source", "live_binance_usdm_commission"),
+            ("fee_estimate_basis", "account_usdm_quote_notional_roles"),
+            ("quote_currency", "USDT"),
+        ] {
+            assert!(
+                matches!(fields.get(field), Some(DriftValue::String(value)) if value.as_str() == expected),
+                "{field}"
+            );
+        }
+        for field in [
+            "discount_asset",
+            "discount_balance_verified",
+            "discounted_maker_fee_bps",
+            "funding_rate_bps",
+        ] {
+            assert!(
+                matches!(fields.get(field), Some(DriftValue::Null)),
+                "{field}"
+            );
+        }
+        assert!(
+            matches!(fields.get("maker_fee_bps"), Some(DriftValue::Number(value)) if (*value-2.0).abs() < f64::EPSILON)
+        );
+        assert!(
+            matches!(fields.get("taker_fee_bps"), Some(DriftValue::Number(value)) if (*value-4.0).abs() < f64::EPSILON)
+        );
     }
 
     #[test]
