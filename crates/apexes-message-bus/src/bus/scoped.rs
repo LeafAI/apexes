@@ -1,0 +1,103 @@
+//! Explicit scope and terminal gap reporting for evidence-bearing local consumers.
+use apexes_core::{ApexesError, Instrument, MarketEvent, Venue};
+use std::collections::{HashMap, HashSet};
+use tokio::sync::broadcast;
+
+const MAX_INSTRUMENTS: usize = 4096;
+const MAX_SYMBOL_BYTES: usize = 128;
+
+pub(super) fn connection_fault(reason: impl Into<String>) -> ApexesError {
+    ApexesError::ConnectionFailed {
+        reason: reason.into(),
+        source_detail: None,
+    }
+}
+
+/// The event wire shape carries venue and symbol, not asset class.
+/// Refuse two instruments whose identity cannot be distinguished on it.
+pub(super) struct Scope {
+    symbols: HashMap<Venue, HashSet<String>>,
+}
+
+impl Scope {
+    pub(super) fn new(instruments: &[Instrument]) -> Result<Self, ApexesError> {
+        if instruments.is_empty() || instruments.len() > MAX_INSTRUMENTS {
+            return Err(connection_fault(
+                "strict market subscription scope outside bounds",
+            ));
+        }
+        let mut symbols = HashMap::<Venue, HashSet<String>>::new();
+        for instrument in instruments {
+            let symbol = &instrument.symbol;
+            if symbol.trim().is_empty()
+                || symbol.len() > MAX_SYMBOL_BYTES
+                || instrument.venue.market_type() != instrument.market_type
+                || !symbols
+                    .entry(instrument.venue)
+                    .or_default()
+                    .insert(symbol.clone())
+            {
+                return Err(connection_fault(
+                    "invalid or ambiguous strict market subscription scope",
+                ));
+            }
+        }
+        Ok(Self { symbols })
+    }
+
+    fn admits(&self, event: &MarketEvent) -> bool {
+        self.symbols
+            .get(&event.venue())
+            .is_some_and(|s| s.contains(event.symbol()))
+    }
+}
+
+/// A receiver with an exact scope and sticky terminal fault. On the first
+/// lag or foreign observation it drops the raw receiver and refuses all
+/// future reads. Clean upstream EOF remains distinct from a known gap.
+/// This is local admission, not durable replay or a source-completeness proof.
+pub struct ScopedReceiver {
+    receiver: Option<broadcast::Receiver<MarketEvent>>,
+    scope: Scope,
+    fault: Option<String>,
+}
+
+impl ScopedReceiver {
+    pub(super) fn new(receiver: broadcast::Receiver<MarketEvent>, scope: Scope) -> Self {
+        Self {
+            receiver: Some(receiver),
+            scope,
+            fault: None,
+        }
+    }
+
+    fn fail(&mut self, reason: String) -> ApexesError {
+        self.receiver = None;
+        self.fault = Some(reason.clone());
+        connection_fault(reason)
+    }
+
+    /// Cancellation-safe while waiting for a raw event (e.g. in select!).
+    pub async fn recv(&mut self) -> Result<Option<MarketEvent>, ApexesError> {
+        if let Some(reason) = &self.fault {
+            return Err(connection_fault(reason.clone()));
+        }
+        let Some(receiver) = &mut self.receiver else {
+            return Ok(None);
+        };
+        match receiver.recv().await {
+            Ok(event) if self.scope.admits(&event) => Ok(Some(event)),
+            Ok(_) => Err(self.fail(
+                "market subscription received an out-of-scope observation; reconciliation required"
+                    .into(),
+            )),
+            Err(broadcast::error::RecvError::Lagged(skipped)) => Err(self.fail(format!(
+                "market subscription lagged by {skipped} observations; reconciliation required"
+            ))),
+            Err(broadcast::error::RecvError::Closed) => {
+                self.receiver = None;
+                Ok(None)
+            }
+        }
+    }
+}
