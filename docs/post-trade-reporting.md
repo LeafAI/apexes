@@ -791,3 +791,60 @@ independently. These receipts preserve mismatches and OMS exception
 counts and are not external source authentication, independent custody,
 venue completeness, regulatory certification or production approval.
 No external destination was accessed during the qualification tests.
+
+### Exact-version retention for signed restricted execution exports
+
+The ordinary complete or recorded-window execution export now supports
+independently selected immutable retention via
+scripts/retain_execution_export.py. Unlike the detached attestation
+alone, retention requires the exact selection to include a non-null
+expected_journal_sha256. Select this snapshot commitment, exact selection
+and report digests, and the reviewer's Ed25519 public-key fingerprint
+through independent trusted channels. Use the preceding ordinary
+attestation preparation and verification workflow; refusal and Spot
+comparison signatures have separate domains and cannot substitute.
+
+The archive contains the original selection and report bytes, the
+public key, and detached signature; no private key is accepted.
+The 4 KiB selection, 64 MiB report and 96 MiB canonical archive bounds
+apply. The private receipt binds database identity, selected journal,
+complete/window producer kind and version, exact nanosecond window,
+snapshot counts, signature, signed-message digest, archive digest,
+destination and exact version. Exception exports retain reported exit
+code 2 and never become a reconciled result through retention.
+
+Use only an approved destination, independently reviewed credentials
+and TLS trust. Creation is conditional, content-addressed and
+COMPLIANCE-locked. The client requires bucket versioning and Object Lock
+before the write, then rechecks the exact version and retention, digest,
+signature, and all selected source bytes. A conditional collision is
+accepted only for identical bytes with sufficient retention.
+
+    python3 scripts/retain_execution_export.py \
+      --endpoint "$ENDPOINT" --region "$REGION" --bucket "$BUCKET" \
+      --namespace "$NAMESPACE" --retain-until "$UTC_DEADLINE" \
+      --credentials-file s3-credentials.json --receipt retained.json \
+      --selection-sha256 "$SELECTION_PIN" --report-sha256 "$REPORT_PIN" \
+      --signer-key-sha256 "$SIGNER_PIN" archive \
+      --selection selection.json --report report.json \
+      --public-key signer.pem --signature signature.bin
+
+With the same independent pins and destination, a read-only receiver
+can use its own credential identity, receipt path, and minimum future
+retention deadline. Replace the archive subcommand and its arguments
+with:
+
+    retrieve --archive-sha256 "$ARCHIVE_PIN" --version-id "$VERSION"
+
+No original files or signing key are required. Retain the archive and
+version pins independently from the provider; retrieval does not use
+the latest unpinned object version. Expired or insufficient retention,
+missing or wrong versions, invalid signatures, noncanonical archives,
+changed source bytes and mismatched pins refuse. A failed readback can
+leave a locked object, but no success receipt is issued.
+
+Verification proves consistency with the selected signed bytes and
+provider-reported retention only, not independent custody, database
+replay, exchange reconciliation, financial accuracy or authorization.
+The tests exercise real disposable Ed25519 signatures and local
+HTTPS/SigV4 S3 requests, not a production bucket or account.
