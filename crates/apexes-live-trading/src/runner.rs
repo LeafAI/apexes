@@ -528,7 +528,8 @@ async fn run_checkpoint_on_stop<S: Strategy>(
             None,
             handoff.map(|handoff| (selection.as_ref().clone(), handoff)),
         ),
-        StrategyStartup::RestoreCoherent { selection, .. } => {
+        StrategyStartup::RestoreCoherent { selection, .. }
+        | StrategyStartup::RestoreCoherentWithWarmupReview { selection, .. } => {
             if handoff.is_some() {
                 return Err(ApexesError::InvalidBacktestConfig {
                     reason: "opening risk handoff is not supported on coherent recovery startup"
