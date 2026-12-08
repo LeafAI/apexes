@@ -139,6 +139,7 @@ async fn metrics_track_real_forwarding_lifecycle_and_rejected_depth() {
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     await_metric(&client, &addr, "clients", 1).await;
     handle.push_event(MarketEvent::Depth(DepthUpdate {
+        asset_class: None,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         sequence: Some(2),

@@ -68,6 +68,7 @@ impl Kind {
                 ask_size: Decimal::ONE,
             }),
             Self::Depth => MarketEvent::Depth(DepthUpdate {
+                asset_class: None,
                 symbol,
                 venue,
                 timestamp,

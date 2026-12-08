@@ -5,7 +5,7 @@
 //! keeps a bounded local book, and drops the book on every ambiguity. It does
 //! not authorize orders or claim that the exchange will execute at these levels.
 
-use apexes_core::{DepthUpdate, MarketEvent, PriceLevel, Side, Venue};
+use apexes_core::{AssetClass, DepthUpdate, MarketEvent, PriceLevel, Side, Venue};
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
@@ -35,6 +35,7 @@ pub enum DepthBookSource {
 /// Detached, bounded view of a synchronized live L2 book at one callback time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DepthBookObservation {
+    pub asset_class: Option<AssetClass>,
     pub symbol: String,
     pub venue: Venue,
     pub observed_at: DateTime<Utc>,
@@ -54,7 +55,19 @@ impl DepthBookObservation {
         self.symbol == event.symbol()
             && self.venue == event.venue()
             && self.decision_at == now
+            && !matches!(event, MarketEvent::Depth(update) if update.asset_class != self.asset_class)
             && self.is_fresh_and_valid()
+    }
+
+    /// Unscoped legacy books remain displayable for Spot only. Live cost
+    /// estimates additionally require an explicit matching product.
+    pub fn matches_instrument(&self, instrument: &apexes_core::Instrument) -> bool {
+        self.symbol == instrument.symbol
+            && self.venue == instrument.venue
+            && match self.asset_class {
+                Some(product) => product == instrument.asset_class,
+                None => instrument.asset_class == AssetClass::Spot,
+            }
     }
 
     pub fn age_ms(&self) -> i64 {
@@ -76,6 +89,10 @@ impl DepthBookObservation {
             && self.max_age_ms == LIVE_DEPTH_MAX_AGE_MS
             && valid_symbol(&self.symbol)
             && self.venue == Venue::Binance
+            && matches!(
+                self.asset_class,
+                None | Some(AssetClass::Spot | AssetClass::Perpetual)
+            )
             && self.sequence > 0
             && self.observed_at <= self.decision_at
             && self.decision_at - self.observed_at
@@ -173,6 +190,7 @@ impl DepthBookObservation {
 #[derive(Debug, Default)]
 pub struct LiveDepthBook {
     symbol: Option<String>,
+    asset_class: Option<AssetClass>,
     venue: Option<Venue>,
     sequence: Option<u64>,
     observed_at: Option<DateTime<Utc>>,
@@ -226,6 +244,7 @@ impl LiveDepthBook {
 
     pub fn clear(&mut self) {
         self.symbol = None;
+        self.asset_class = None;
         self.venue = None;
         self.sequence = None;
         self.observed_at = None;
@@ -247,6 +266,10 @@ impl LiveDepthBook {
         }
         if !valid_symbol(&update.symbol)
             || update.venue != Venue::Binance
+            || !matches!(
+                update.asset_class,
+                None | Some(AssetClass::Spot | AssetClass::Perpetual)
+            )
             || update.timestamp > now
             || now - update.timestamp > TimeDelta::milliseconds(i64::from(LIVE_DEPTH_MAX_AGE_MS))
             || update.validate_source_range().is_err()
@@ -265,6 +288,7 @@ impl LiveDepthBook {
                 return false;
             }
             self.symbol = Some(update.symbol.clone());
+            self.asset_class = update.asset_class;
             self.venue = Some(update.venue);
             self.sequence = update.sequence;
             self.observed_at = Some(update.timestamp);
@@ -299,6 +323,7 @@ impl LiveDepthBook {
         };
         if self.symbol.as_deref() != Some(update.symbol.as_str())
             || self.venue != Some(update.venue)
+            || self.asset_class != update.asset_class
             || self.source != Some(source)
             || update.timestamp < self.observed_at.unwrap_or(update.timestamp)
             || next <= current
@@ -375,6 +400,7 @@ impl LiveDepthBook {
             return None;
         }
         let observation = DepthBookObservation {
+            asset_class: self.asset_class,
             symbol: symbol.to_owned(),
             venue,
             observed_at: self.observed_at?,
@@ -481,6 +507,7 @@ mod tests {
 
     fn snapshot() -> DepthUpdate {
         DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![
@@ -510,8 +537,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn different_products_cannot_share_a_sequence_chain() {
+        let mut book = LiveDepthBook::default();
+        let mut first = snapshot();
+        first.asset_class = Some(AssetClass::Spot);
+        assert!(
+            book.observe_native_range(&MarketEvent::Depth(first.clone()), at())
+                .is_some()
+        );
+        let mut wrong = delta(11, 12, Some(10));
+        wrong.asset_class = Some(AssetClass::Perpetual);
+        assert!(
+            book.observe_native_range(&MarketEvent::Depth(wrong.clone()), at())
+                .is_none()
+        );
+        assert!(
+            book.observe_native_range(&MarketEvent::Depth(wrong.clone()), at())
+                .is_none()
+        );
+        first.asset_class = Some(AssetClass::Perpetual);
+        let initial = book
+            .observe_native_range(&MarketEvent::Depth(first), at())
+            .unwrap();
+        assert_eq!(initial.asset_class, Some(AssetClass::Perpetual));
+        let observed = book
+            .observe_native_range(&MarketEvent::Depth(wrong.clone()), at())
+            .unwrap();
+        assert_eq!(observed.asset_class, Some(AssetClass::Perpetual));
+        wrong.asset_class = None;
+        wrong.sequence = Some(13);
+        wrong.source_range = Some(DepthSourceRange {
+            first: 13,
+            last: 13,
+            previous_final: Some(12),
+        });
+        assert!(
+            book.observe_native_range(&MarketEvent::Depth(wrong), at())
+                .is_none()
+        );
+    }
+
     fn delta(first: u64, last: u64, previous_final: Option<u64>) -> DepthUpdate {
         DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
@@ -592,6 +661,7 @@ mod tests {
         )
         .unwrap();
         let update = DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
@@ -636,6 +706,7 @@ mod tests {
         )
         .unwrap();
         let update = DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![],
@@ -810,6 +881,7 @@ mod tests {
         )
         .unwrap();
         let invalidation = DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![],
@@ -852,6 +924,7 @@ mod tests {
         )
         .unwrap();
         let older = DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {

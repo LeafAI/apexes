@@ -201,6 +201,7 @@ mod tests {
         };
         let mut engine = MatchingEngine::new(cost_model, dec!(0));
         engine.on_depth_update(&DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
@@ -259,6 +260,7 @@ mod tests {
         {
             let mut shared = engine.lock().unwrap();
             shared.on_depth_update(&DepthUpdate {
+                asset_class: None,
                 symbol: child.symbol.clone(),
                 venue: child.venue,
                 bids: vec![],
@@ -445,6 +447,7 @@ mod tests {
         let fills = apexes_ems::Ems::on_market_event(
             &ems,
             &apexes_core::MarketEvent::Depth(DepthUpdate {
+                asset_class: None,
                 symbol: "BTCUSDT".to_string(),
                 venue: Venue::Binance,
                 bids: vec![PriceLevel {

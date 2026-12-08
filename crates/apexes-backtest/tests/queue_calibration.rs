@@ -26,6 +26,7 @@ fn observation(index: i64, side: Side, volume: Decimal, filled: Decimal) -> Queu
         quantity: dec!(4),
         observed_filled: filled,
         snapshot: DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
