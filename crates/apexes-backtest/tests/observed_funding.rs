@@ -3,6 +3,8 @@ use apexes_backtest::{
     BacktestConfig, CostModel, EventLatencyPolicy, FlatFeeSchedule, InMemoryMarketDataSource,
     ReplaySpeed,
     benchmark::BenchmarkEvidence,
+    execution_performance::SymbolExecutionPerformance,
+    exit_attribution::ExitReason,
     funding_attribution::{FundingPriceSource, SymbolFunding},
     historical_dataset::{DatasetDefinition, DatasetStream, StreamKind, seal_dataset},
     leveraged_benchmark::LeveragedBenchmarkPolicy,
@@ -12,7 +14,7 @@ use apexes_backtest::{
 };
 use apexes_core::{
     AssetClass, Bar, BarInterval, DepthUpdate, Instrument, MarketEvent, MarketType, OrderType,
-    PriceLevel, Side, TradeEvent, Venue, registry::Registry,
+    PriceLevel, Side, TradeEvent, Venue, order::ExitMotive, registry::Registry,
 };
 use apexes_strategy::{OrderIntent, OrderRouting, Strategy, StrategyContext};
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
@@ -52,7 +54,11 @@ fn depth(seconds: i64, price: Decimal) -> MarketEvent {
         timestamp: at(seconds),
     })
 }
-struct RoundTrip(Side, apexes_strategy::drift_dsl::DriftScriptStrategy);
+struct RoundTrip(
+    Side,
+    ExitMotive,
+    apexes_strategy::drift_dsl::DriftScriptStrategy,
+);
 impl Strategy for RoundTrip {
     fn on_market_event(&mut self, event: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
         let costs = ctx.costs.as_ref().expect("frozen simulated fee context");
@@ -81,7 +87,7 @@ impl Strategy for RoundTrip {
         } else {
             assert!(observed.is_none());
         }
-        let marker = self.1.on_market_event(event, ctx);
+        let marker = self.2.on_market_event(event, ctx);
         assert_eq!(marker.len(), 1);
         assert_eq!(
             marker[0].quantity,
@@ -120,6 +126,14 @@ impl Strategy for RoundTrip {
             leverage: Some(dec!(2)),
             margin_mode: None,
         }]
+    }
+
+    fn exit_motive(&self, intent: &OrderIntent) -> ExitMotive {
+        if intent.side == self.0 {
+            ExitMotive::Unknown
+        } else {
+            self.1
+        }
     }
 }
 
@@ -263,6 +277,11 @@ async fn replay(
         &InMemoryMarketDataSource::new(events),
         RoundTrip(
             side,
+            if side == Side::Buy {
+                ExitMotive::StopLoss
+            } else {
+                ExitMotive::TakeProfit
+            },
             apexes_strategy::drift_dsl::DriftScriptStrategy::from_file(
                 &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("tests/fixtures/observed_funding_context.drift"),
@@ -278,16 +297,32 @@ fn observed_rates_reconcile_actual_cash_and_fee_adjusted_realized_pnl() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _guard = runtime.enter();
     futures::executor::block_on(async {
-        for (side, net, final_equity) in [
-            (Side::Buy, dec!(-0.065), dec!(1009.725)),
-            (Side::Sell, dec!(0.065), dec!(989.855)),
+        // The deliberately cross-paired motives prove they come from the
+        // strategy declaration, not from whether the close made or lost money.
+        for (side, net, final_equity, motive, realized) in [
+            (
+                Side::Buy,
+                dec!(-0.065),
+                dec!(1009.725),
+                ExitMotive::StopLoss,
+                dec!(9.79),
+            ),
+            (
+                Side::Sell,
+                dec!(0.065),
+                dec!(989.855),
+                ExitMotive::TakeProfit,
+                dec!(-10.21),
+            ),
         ] {
             let report = replay(side, false, false, false, 0).await.unwrap();
             let repeated = replay(side, false, false, false, 0).await.unwrap();
-            assert_eq!(
-                canonical_report_sha256(&report).unwrap(),
-                canonical_report_sha256(&repeated).unwrap()
-            );
+            let report_digest = canonical_report_sha256(&report).unwrap();
+            assert_eq!(report_digest, canonical_report_sha256(&repeated).unwrap());
+            let encoded = serde_json::to_vec(&report).unwrap();
+            let restored: apexes_backtest::BacktestReport =
+                serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(report_digest, canonical_report_sha256(&restored).unwrap());
             assert_eq!(report.trades.len(), 2);
             let Some(BenchmarkEvidence::LeveragedAvailable { comparison, .. }) = &report.benchmark
             else {
@@ -298,6 +333,21 @@ fn observed_rates_reconcile_actual_cash_and_fee_adjusted_realized_pnl() {
             };
             assert_eq!(comparison.final_strategy_equity, final_equity);
             assert_eq!(comparison.final_benchmark_equity, dec!(1200));
+            let execution = report.execution_performance.as_ref().unwrap();
+            let SymbolExecutionPerformance::Available(execution) = &execution.per_symbol["BTCUSDT"]
+            else {
+                panic!("unavailable execution performance");
+            };
+            let exits = execution.exit_attribution.as_ref().unwrap();
+            assert_eq!(exits.closes.len(), 1);
+            assert_eq!(exits.closes[0].reason, ExitReason::Strategy);
+            assert_eq!(exits.closes[0].motive, motive);
+            assert_eq!(exits.closes[0].net_realized, realized);
+            assert_eq!(exits.by_motive[&motive].net_realized, realized);
+            assert_eq!(
+                exits.by_reason[&ExitReason::Strategy].net_realized,
+                realized
+            );
             let funding = report.funding.as_ref().unwrap();
             assert_eq!(funding.rate_bps, None);
             assert_eq!(funding.settlements.len(), 2);
