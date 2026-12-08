@@ -711,3 +711,13 @@ HTTP collection, private exact preimage retention, credential-free
 CLI review, repeated unavailable receipts, archive admission and
 capacity, rollback with a retained orphan, incorrect totals and incident
 projections, and selected mTLS metadata without reading private keys.
+
+#### Selected-fleet incident delivery
+
+The separately selected [fleet incident webhook delivery workflow](superpowers/specs/2026-12-08-apexes-fleet-incident-delivery.md)
+notifies an explicitly configured HTTPS recipient of exact observed
+health/snapshot changes after an independently selected history
+baseline. It preserves a private durable outbox with immutable
+idempotency keys, does not poll or command engines, and does not
+export financial receipt preimages. HTTP acceptance is not downstream
+notification or recovery attestation.

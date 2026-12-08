@@ -45,6 +45,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_collect_fleet_observations.py -v
       - name: Test durable selected-fleet incident history
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_record_fleet_incidents.py -v
+      - name: Test selected-fleet incident webhook delivery
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_deliver_fleet_incidents.py -v
       - name: Test private fleet receipt archive and offline review
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_fleet_receipt_archive.py -v
       - name: Test selected-session fleet mutual TLS
