@@ -222,6 +222,7 @@ mod tests {
 
     fn delta() -> MarketEvent {
         MarketEvent::Depth(DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,

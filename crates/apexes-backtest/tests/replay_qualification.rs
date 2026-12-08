@@ -29,6 +29,7 @@ fn at(ms: i64) -> DateTime<Utc> {
 
 fn depth(ms: i64, sequence: u64, ask: Decimal) -> MarketEvent {
     MarketEvent::Depth(DepthUpdate {
+        source: None,
         asset_class: None,
         symbol: SYMBOL.into(),
         venue: Venue::Binance,

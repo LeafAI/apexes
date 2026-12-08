@@ -240,6 +240,7 @@ async fn weighted_portfolio_reconciles_with_actual_strategy_and_repeats_fingerpr
     events.insert(
         0,
         MarketEvent::Depth(DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: BTC.into(),
             venue: Venue::Binance,

@@ -372,6 +372,7 @@ impl TryFrom<DepthRow> for DepthUpdate {
             }
         };
         let update = DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: row.symbol,
             venue: parse_venue(&row.venue)?,
@@ -518,6 +519,7 @@ mod tests {
     #[test]
     fn original_range_round_trips_through_depth_storage_row() {
         let mut d = DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
@@ -552,6 +554,7 @@ mod tests {
     #[test]
     fn incomplete_and_inconsistent_stored_ranges_are_rejected() {
         let mut d = DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
@@ -745,6 +748,7 @@ mod tests {
     #[test]
     fn depth_update_round_trips_through_depth_row() {
         let update = DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
@@ -786,6 +790,7 @@ mod tests {
     #[test]
     fn depth_update_with_empty_sides_round_trips() {
         let update = DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "ETHUSDT".to_string(),
             venue: Venue::Okx,

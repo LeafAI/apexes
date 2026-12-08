@@ -158,6 +158,7 @@ mod tests {
 
     fn snapshot(index: usize, sequence: u64) -> DepthUpdate {
         DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,

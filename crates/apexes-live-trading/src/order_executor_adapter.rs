@@ -98,7 +98,7 @@ pub struct OrderManagerExecutor {
     spot_wallet: std::sync::RwLock<Option<WalletCache>>,
     wallet_refresh: tokio::sync::Mutex<()>,
     live_costs: Arc<std::sync::RwLock<HashMap<String, CostObservation>>>,
-    live_depth_books: std::sync::Mutex<HashMap<(Venue, String), LiveDepthBook>>,
+    live_depth_books: std::sync::Mutex<HashMap<(Venue, String, Option<AssetClass>), LiveDepthBook>>,
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
     recovered_parent_callbacks: Vec<ParentCallbackCheckpoint>,
     recovered_last_intent: u64,
@@ -643,13 +643,37 @@ impl OrderExecutor for OrderManagerExecutor {
         now: DateTime<Utc>,
     ) -> Option<DepthBookObservation> {
         const MAX_SYMBOL_BOOKS: usize = 32;
-        let key = (event.venue(), event.symbol().to_owned());
         let mut books = self.live_depth_books.lock().ok()?;
         books.retain(|_, book| !book.is_stale_at(now));
-        if !books.contains_key(&key) && books.len() >= MAX_SYMBOL_BOOKS {
+        if let MarketEvent::Depth(update) = event {
+            let key = (event.venue(), event.symbol().to_owned(), update.asset_class);
+            if !books.contains_key(&key) {
+                if update.is_invalidation()
+                    || !update.is_snapshot
+                    || books.len() >= MAX_SYMBOL_BOOKS
+                {
+                    return None;
+                }
+            }
+            let observed = books
+                .entry(key.clone())
+                .or_default()
+                .observe_selected(event, now);
+            if observed.is_none() {
+                books.remove(&key);
+            }
+            return observed;
+        }
+        // Non-depth events do not identify a product. Never guess when
+        // more than one scoped or legacy book is present for this symbol.
+        let mut candidates = books
+            .iter_mut()
+            .filter(|((venue, symbol, _), _)| *venue == event.venue() && symbol == event.symbol());
+        let (_, book) = candidates.next()?;
+        if candidates.next().is_some() {
             return None;
         }
-        books.entry(key).or_default().observe_barter(event, now)
+        book.observe_selected(event, now)
     }
 
     async fn submit(
@@ -1266,6 +1290,7 @@ mod tests {
             funding: None,
         });
         let depth_delta = MarketEvent::Depth(apexes_core::DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: apexes_core::Venue::Binance,
@@ -1682,6 +1707,7 @@ mod tests {
         let executor = OrderManagerExecutor::new(Arc::new(tokio::sync::Mutex::new(manager)));
         let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let snapshot = MarketEvent::Depth(apexes_core::DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
@@ -1725,6 +1751,7 @@ mod tests {
         // Barter sends a fully materialized current book, not raw deltas. The
         // adapter must replace both sides so the removed 100 bid disappears.
         let update = MarketEvent::Depth(apexes_core::DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
@@ -1762,6 +1789,7 @@ mod tests {
         );
 
         let invalidation = MarketEvent::Depth(apexes_core::DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,

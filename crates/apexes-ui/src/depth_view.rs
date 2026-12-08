@@ -384,6 +384,7 @@ mod tests {
 
     fn update(snapshot: bool, sequence: Option<u64>) -> DepthUpdate {
         DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "ETHUSDT".into(),
             venue: Venue::Binance,

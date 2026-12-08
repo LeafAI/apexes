@@ -67,6 +67,7 @@ fn capital_context_tracks_transit_resting_and_filled_holds_across_symbols() {
     };
     let events = vec![
         MarketEvent::Depth(DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,

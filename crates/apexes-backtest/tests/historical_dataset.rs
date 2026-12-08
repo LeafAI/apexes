@@ -621,6 +621,7 @@ fn depth_sequence_contract_refuses_invalidation_and_missing_sequence() {
     d.streams[0].kind = StreamKind::Depth;
     let depth = |sequence| {
         MarketEvent::Depth(apexes_core::DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
@@ -899,6 +900,7 @@ fn depth_increment_duplicates_removed_without_discarding_snapshots_or_invalidati
     let p = identity_policy(&d, &[IdentityContract::DepthIncrementSequence]);
     let depth = |snapshot, sequence| {
         MarketEvent::Depth(apexes_core::DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
@@ -1107,6 +1109,7 @@ fn range_fixture(
     d.streams[0].kind = StreamKind::Depth;
     let depth = |seq, snapshot, ms| {
         MarketEvent::Depth(apexes_core::DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
@@ -1640,6 +1643,7 @@ mod collector_reconciliation {
     ) {
         let at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 1).unwrap();
         let snapshot = DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,

@@ -38,6 +38,7 @@ fn trade(seconds: i64, price: Decimal) -> MarketEvent {
 }
 fn depth(seconds: i64, price: Decimal) -> MarketEvent {
     MarketEvent::Depth(DepthUpdate {
+        source: None,
         asset_class: None,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,

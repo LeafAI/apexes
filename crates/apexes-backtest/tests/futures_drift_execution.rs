@@ -62,6 +62,7 @@ fn events() -> Vec<MarketEvent> {
     let time = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
     let depth = |offset, seq| {
         MarketEvent::Depth(DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,

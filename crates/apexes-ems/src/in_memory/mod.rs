@@ -1180,6 +1180,7 @@ mod tests {
 
     fn depth_event(now: DateTime<Utc>) -> MarketEvent {
         MarketEvent::Depth(apexes_core::DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "OTHERSYMBOL".to_string(),
             venue: Venue::Binance,

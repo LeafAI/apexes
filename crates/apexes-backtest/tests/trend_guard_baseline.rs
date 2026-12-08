@@ -30,6 +30,7 @@ fn fixture(prices: &[Decimal]) -> Vec<MarketEvent> {
     for (i, &price) in prices.iter().enumerate() {
         let timestamp = start + Duration::seconds(i as i64 * 2);
         events.push(MarketEvent::Depth(DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: SYMBOL.into(),
             venue: Venue::Binance,

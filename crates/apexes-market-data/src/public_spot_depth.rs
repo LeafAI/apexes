@@ -2,7 +2,7 @@
 //! owns each symbol's snapshot, source ranges, invalidations and reconnects.
 //! A terminal capture error must invalidate that symbol on the shared feed.
 use crate::{provider::BinanceExchangeKind, raw_depth_capture};
-use apexes_core::{AssetClass, MarketEvent};
+use apexes_core::{AssetClass, DepthSource, MarketEvent};
 use chrono::Utc;
 use std::{collections::HashSet, future::Future};
 use tokio::sync::mpsc;
@@ -60,8 +60,11 @@ async fn relay(
             },
             event = rx.recv() => match event {
                 Some(MarketEvent::Depth(mut depth)) if depth.symbol == symbol
-                    && depth.asset_class.is_none_or(|product| product == AssetClass::Spot) => {
+                    && depth.asset_class.is_none_or(|product| product == AssetClass::Spot)
+                    && depth.source.is_none_or(|source| source == DepthSource::BinanceNativeSpotRange) => {
                     depth.asset_class = Some(AssetClass::Spot);
+                    depth.source = Some(DepthSource::BinanceNativeSpotRange);
+                    if depth.validate_live_source().is_err() { break "invalid native depth source contract".to_owned(); }
                     last_published = Some(depth.timestamp);
                     if tx.send(MarketEvent::Depth(depth)).is_err() {
                         return;
@@ -84,6 +87,7 @@ fn spot_invalidation(symbol: &str, at: chrono::DateTime<Utc>) -> MarketEvent {
     let mut event = raw_depth_capture::invalidation(symbol, at);
     if let MarketEvent::Depth(depth) = &mut event {
         depth.asset_class = Some(AssetClass::Spot);
+        depth.source = Some(DepthSource::BinanceNativeSpotRange);
     }
     event
 }
@@ -102,6 +106,7 @@ mod tests {
         let (tx, mut output) = mpsc::unbounded_channel();
         let (fail, wait) = oneshot::channel();
         let snapshot = MarketEvent::Depth(DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
@@ -121,6 +126,7 @@ mod tests {
         let mut expected = snapshot.clone();
         if let MarketEvent::Depth(depth) = &mut expected {
             depth.asset_class = Some(AssetClass::Spot);
+            depth.source = Some(DepthSource::BinanceNativeSpotRange);
         }
         let capture = async move {
             source.send(snapshot).await.unwrap();
@@ -136,6 +142,10 @@ mod tests {
                 };
                 assert_eq!(invalidation.symbol, "BTCUSDT");
                 assert_eq!(invalidation.asset_class, Some(AssetClass::Spot));
+                assert_eq!(
+                    invalidation.source,
+                    Some(DepthSource::BinanceNativeSpotRange)
+                );
                 assert!(invalidation.is_invalidation());
                 assert!(output.recv().await.is_none());
             });
