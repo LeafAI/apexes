@@ -22,8 +22,23 @@ The task refreshes every ten seconds (skipping missed ticks). The
 manager lock is held only to select and clone the gateway request,
 bounded by two seconds. Network work runs outside the manager lock,
 with a five-second deadline; the observed request-start/receipt
-interval must also be at most five seconds. Failed refresh clears the
-cache. Callback reads are nonblocking and require exact configured
+interval must also be at most five seconds. Failed or cancelled refresh
+clears the cache. A single-flight ticket admits only one outstanding
+account request. Equivalent reordered selections share the same scope;
+a conflicting or invalid selection revokes the old ticket and clears
+observations, without starting another concurrent request. A revoked
+ticket cannot publish even if the old scope is selected again before it
+finishes. While an unchanged scope is refreshing, previous observations
+may be read only within their original freshness budget.
+
+A new snapshot must have been requested after or at the refresh start.
+Request timestamps must strictly advance and receipt timestamps must
+not move backwards relative to the last accepted account snapshot.
+Watermarks survive failed refreshes and scope changes for the lifetime of
+the cache, but stale balances do not. Only explicitly observed selected
+pairs are retained; a missing pair in the new snapshot is unavailable
+rather than filled from older data. Unrelated account asset balances are
+not retained in the cache. Callback reads are nonblocking and require exact configured
 instrument identity, explicit base and quote balances, and no future
 receipt. Age is bounded to 30 seconds from request start against both
 the callback timestamp and local wall clock. No observation survives
@@ -55,7 +70,11 @@ checks. No new credential handling or order requests are introduced.
 ## Verification
 
 Unit tests cover causal age boundaries, pair binding, invalid balance
-snapshots and Drift null/zero behavior. Wiremock tests verify the
+snapshots and Drift null/zero behavior. Pure cache regressions exercise
+single-flight cancellation, scope changes and reordering, invalid scope
+revocation, stale or future responses, request/receipt watermarks, exact
+nanosecond boundaries, partial pair availability, bounded selection,
+nonblocking reads and restart isolation. Wiremock tests verify the
 authenticated GET-only Spot path and invalid/missing balance refusal.
 The PostgreSQL fixture checks that requests require an exact managed
 scope and own the gateway independently of the manager. Real venue
