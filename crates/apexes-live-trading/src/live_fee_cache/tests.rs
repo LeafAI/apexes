@@ -654,3 +654,319 @@ fn superseded_completion_cannot_regress_clock_watermark() {
     );
     assert_eq!(cache.observation(&i, later), Some(fresh));
 }
+
+#[test]
+fn slow_wall_does_not_reset_age_for_newer_commission_evidence() {
+    let cache = LiveFeeCache::default();
+    let i = spot();
+    let mono = Instant::now();
+    let elapsed = |seconds| mono + std::time::Duration::from_secs(seconds);
+    let later = at() + TimeDelta::seconds(1);
+    assert_eq!(
+        cache
+            .begin(std::slice::from_ref(&i))
+            .unwrap()
+            .finish_with_clock(vec![success(&i, spot_cost(&i, at(), dec!(0.001)))], || (
+                at(),
+                mono
+            )),
+        1
+    );
+    assert_eq!(
+        cache
+            .begin(std::slice::from_ref(&i))
+            .unwrap()
+            .finish_with_clock(vec![success(&i, spot_cost(&i, later, dec!(0.002)))], || (
+                later,
+                elapsed(302)
+            )),
+        0
+    );
+    assert!(
+        cache
+            .observation_with_clock(&i, || (later, elapsed(302)))
+            .is_none()
+    );
+    let recovered = at() + TimeDelta::seconds(303);
+    let cost = spot_cost(&i, recovered, dec!(0.003));
+    assert_eq!(
+        cache
+            .begin(std::slice::from_ref(&i))
+            .unwrap()
+            .finish_with_clock(vec![success(&i, cost.clone())], || (
+                recovered,
+                elapsed(303)
+            )),
+        1
+    );
+    assert_eq!(
+        cache.observation_with_clock(&i, || (recovered, elapsed(303))),
+        Some(cost)
+    );
+}
+
+#[test]
+fn effective_time_survives_empty_ambiguous_and_oversized_scope() {
+    let i = spot();
+    let derivative = instrument("BTCUSDT", AssetClass::Perpetual);
+    let other = instrument("ETHUSDT", AssetClass::Perpetual);
+    let mono = Instant::now();
+    let elapsed = |seconds| mono + std::time::Duration::from_secs(seconds);
+    let mut oversized = vec![i.clone()];
+    for index in 1..=MAX_SYMBOLS {
+        oversized.push(instrument(&format!("TOKEN{index}USDT"), AssetClass::Spot));
+    }
+    for scope in [vec![], vec![i.clone(), derivative.clone()], oversized] {
+        let cache = LiveFeeCache::default();
+        assert_eq!(
+            cache
+                .begin(std::slice::from_ref(&i))
+                .unwrap()
+                .finish_with_clock(vec![success(&i, spot_cost(&i, at(), dec!(0.001)))], || (
+                    at(),
+                    mono
+                )),
+            1
+        );
+        if let Some(refresh) = cache.begin(&scope) {
+            assert!(refresh.scope().is_empty());
+            assert_eq!(
+                refresh.finish_with_clock(vec![], || (at(), elapsed(310))),
+                0
+            );
+        }
+        let later = at() + TimeDelta::seconds(1);
+        assert_eq!(
+            cache
+                .begin(std::slice::from_ref(&other))
+                .unwrap()
+                .finish_with_clock(vec![success(&other, futures_cost(&other, later))], || (
+                    later,
+                    elapsed(311)
+                )),
+            0
+        );
+        assert!(
+            cache
+                .observation_with_clock(&other, || (later, elapsed(311)))
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn exact_effective_age_boundary_is_shared_across_both_products() {
+    let cache = LiveFeeCache::default();
+    let i = spot();
+    let f = instrument("ETHUSDT", AssetClass::Perpetual);
+    let scope = [i.clone(), f.clone()];
+    let mono = Instant::now();
+    let elapsed = |seconds| mono + std::time::Duration::from_secs(seconds);
+    assert!(cache.observation_with_clock(&i, || (at(), mono)).is_none());
+    let later = at() + TimeDelta::seconds(10);
+    let spot_cost = spot_cost(&i, later, dec!(0.002));
+    let future_cost = futures_cost(&f, later);
+    let result = || {
+        vec![
+            success(&i, spot_cost.clone()),
+            success(&f, future_cost.clone()),
+        ]
+    };
+    assert_eq!(
+        cache
+            .begin(&scope)
+            .unwrap()
+            .finish_with_clock(result(), || (later, elapsed(310))),
+        2
+    );
+    assert_eq!(
+        cache.observation_with_clock(&i, || (later, elapsed(310))),
+        Some(spot_cost.clone())
+    );
+    assert_eq!(
+        cache.observation_with_clock(&f, || (later, elapsed(310))),
+        Some(future_cost.clone())
+    );
+    let expired = elapsed(310) + std::time::Duration::from_nanos(1);
+    assert!(
+        cache
+            .observation_with_clock(&i, || (later, expired))
+            .is_none()
+    );
+    assert!(
+        cache
+            .observation_with_clock(&f, || (later, expired))
+            .is_none()
+    );
+    assert_eq!(
+        cache
+            .begin(&scope)
+            .unwrap()
+            .finish_with_clock(result(), || (later, expired)),
+        0
+    );
+}
+
+#[test]
+fn rollback_recovery_uses_effective_not_raw_wall_boundary_for_unseen_symbol() {
+    let cache = LiveFeeCache::default();
+    let i = spot();
+    let f = instrument("ETHUSDT", AssetClass::Perpetual);
+    let mono = Instant::now();
+    let elapsed = |seconds| mono + std::time::Duration::from_secs(seconds);
+    let later = at() + TimeDelta::seconds(1);
+    assert_eq!(
+        cache
+            .begin(std::slice::from_ref(&i))
+            .unwrap()
+            .finish_with_clock(vec![success(&i, spot_cost(&i, at(), dec!(0.001)))], || (
+                at(),
+                mono
+            )),
+        1
+    );
+    assert!(
+        cache
+            .observation_with_clock(&i, || (later, elapsed(30)))
+            .is_some()
+    );
+    let pending = cache.begin(std::slice::from_ref(&f)).unwrap();
+    assert!(
+        cache
+            .observation_with_clock(&f, || (at(), elapsed(31)))
+            .is_none()
+    );
+    let boundary = at() + TimeDelta::seconds(30);
+    assert_eq!(
+        pending.finish_with_clock(vec![success(&f, futures_cost(&f, boundary))], || (
+            boundary,
+            elapsed(32)
+        )),
+        0
+    );
+    for sample in [later, boundary] {
+        assert_eq!(
+            cache
+                .begin(std::slice::from_ref(&f))
+                .unwrap()
+                .finish_with_clock(vec![success(&f, futures_cost(&f, sample))], || (
+                    boundary,
+                    elapsed(33)
+                )),
+            0
+        );
+    }
+    let recovered = boundary + TimeDelta::nanoseconds(1);
+    let evidence = futures_cost(&f, recovered);
+    assert_eq!(
+        cache
+            .begin(std::slice::from_ref(&f))
+            .unwrap()
+            .finish_with_clock(vec![success(&f, evidence.clone())], || (
+                recovered,
+                elapsed(34)
+            )),
+        1
+    );
+    assert_eq!(
+        cache.observation_with_clock(&f, || (recovered, elapsed(34))),
+        Some(evidence)
+    );
+}
+
+#[test]
+fn fast_wall_followed_by_stall_accumulates_elapsed_after_wall_jump() {
+    let cache = LiveFeeCache::default();
+    let i = spot();
+    let mono = Instant::now();
+    let elapsed = |seconds| mono + std::time::Duration::from_secs(seconds);
+    let jump = at() + TimeDelta::seconds(1_000);
+    assert!(cache.observation_with_clock(&i, || (at(), mono)).is_none());
+    let sample = spot_cost(&i, jump, dec!(0.001));
+    assert_eq!(
+        cache
+            .begin(std::slice::from_ref(&i))
+            .unwrap()
+            .finish_with_clock(vec![success(&i, sample.clone())], || (jump, elapsed(1))),
+        1
+    );
+    assert_eq!(
+        cache.observation_with_clock(&i, || (jump, elapsed(301))),
+        Some(sample)
+    );
+    let newer = jump + TimeDelta::seconds(1);
+    assert_eq!(
+        cache
+            .begin(std::slice::from_ref(&i))
+            .unwrap()
+            .finish_with_clock(vec![success(&i, spot_cost(&i, newer, dec!(0.002)))], || (
+                newer,
+                elapsed(303)
+            )),
+        0
+    );
+}
+
+#[test]
+fn effective_clock_never_admits_future_receipt_even_if_projection_covers_it() {
+    let cache = LiveFeeCache::default();
+    let i = spot();
+    let mono = Instant::now();
+    assert!(cache.observation_with_clock(&i, || (at(), mono)).is_none());
+    let future = at() + TimeDelta::seconds(10);
+    assert_eq!(
+        cache
+            .begin(std::slice::from_ref(&i))
+            .unwrap()
+            .finish_with_clock(
+                vec![success(&i, spot_cost(&i, future, dec!(0.001)))],
+                || (at(), mono + std::time::Duration::from_secs(20))
+            ),
+        0
+    );
+    assert!(
+        cache
+            .observation_with_clock(&i, || (at(), mono + std::time::Duration::from_secs(20)))
+            .is_none()
+    );
+}
+
+#[test]
+fn superseded_completion_cannot_advance_effective_time_for_active_generation() {
+    let cache = LiveFeeCache::default();
+    let i = spot();
+    let mono = Instant::now();
+    let stale = cache.begin(std::slice::from_ref(&i)).unwrap();
+    let active = cache.begin(std::slice::from_ref(&i)).unwrap();
+    let cost = spot_cost(&i, at(), dec!(0.001));
+    assert_eq!(
+        stale.finish_with_clock(vec![success(&i, cost.clone())], || (
+            at(),
+            mono + std::time::Duration::from_secs(999)
+        )),
+        0
+    );
+    assert_eq!(
+        active.finish_with_clock(vec![success(&i, cost.clone())], || (at(), mono)),
+        1
+    );
+    assert_eq!(
+        cache.observation_with_clock(&i, || (at(), mono)),
+        Some(cost)
+    );
+}
+
+#[test]
+fn projection_overflow_invalidates_instead_of_wrapping_time() {
+    let mut state = State::default();
+    let mono = Instant::now();
+    let end = DateTime::<Utc>::MAX_UTC;
+    assert_eq!(state.advance(end, mono), Some(end));
+    assert_eq!(
+        state.advance(end, mono + std::time::Duration::from_nanos(1)),
+        None
+    );
+    assert!(state.clock_refused);
+    assert_eq!(state.recovery_after, Some(end));
+    assert_eq!(state.effective_wall, Some(end));
+}

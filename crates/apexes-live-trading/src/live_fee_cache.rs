@@ -3,7 +3,7 @@
 //! superseded scope or evidence. No order admission authority.
 use apexes_core::{AssetClass, FuturesFeeSchedule, Instrument};
 use apexes_strategy::{CostObservation, CostSource};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::Instant;
@@ -24,16 +24,19 @@ struct Slot {
     // request fails. A stale response cannot resurrect a refused sample.
     latest: Option<CostObservation>,
     available: bool,
-    admitted: Option<(DateTime<Utc>, Instant)>,
 }
 
 impl Slot {
     fn invalidate(&mut self) {
         self.available = false;
-        self.admitted = None;
     }
 
-    fn admit(&mut self, cost: CostObservation, now: DateTime<Utc>, mono: Instant) -> bool {
+    fn admit(
+        &mut self,
+        cost: CostObservation,
+        now: DateTime<Utc>,
+        effective: DateTime<Utc>,
+    ) -> bool {
         let expected = match self.instrument.asset_class {
             AssetClass::Spot => CostSource::LiveBinanceAccountCommission,
             AssetClass::Perpetual => CostSource::LiveBinanceUsdmCommission,
@@ -42,6 +45,7 @@ impl Slot {
         if cost.source() != expected
             || !cost.matches_instrument(&self.instrument)
             || !cost.is_fresh_at(now)
+            || !cost.is_fresh_at(effective)
         {
             self.invalidate();
             return false;
@@ -54,39 +58,18 @@ impl Slot {
             self.invalidate();
             return false;
         }
-        // Identical repeat evidence cannot reset its monotonic age.
-        if self.latest.as_ref() != Some(&cost) {
-            self.admitted = Some((now, mono));
-        }
         self.latest = Some(cost);
         self.available = true;
         true
     }
 
-    fn expire(&mut self, now: DateTime<Utc>, mono: Instant) {
-        if !self.available {
-            return;
-        }
-        let fresh = self.latest.as_ref().is_some_and(|cost| {
-            cost.is_fresh_at(now)
-                && self.admitted.is_some_and(|(wall, start)| {
-                    let Some(elapsed) = mono.checked_duration_since(start) else {
-                        return false;
-                    };
-                    let Some(observed) = cost.observed_at() else {
-                        return false;
-                    };
-                    let Ok(initial) = (wall - observed).to_std() else {
-                        return false;
-                    };
-                    initial.checked_add(elapsed).is_some_and(|age| {
-                        CostObservation::LIVE_FEE_MAX_AGE
-                            .to_std()
-                            .is_ok_and(|limit| age <= limit)
-                    })
-                })
-        });
-        if !fresh {
+    fn expire(&mut self, effective: DateTime<Utc>) {
+        if self.available
+            && !self
+                .latest
+                .as_ref()
+                .is_some_and(|cost| cost.is_fresh_at(effective))
+        {
             self.invalidate();
         }
     }
@@ -105,28 +88,51 @@ struct State {
     slots: HashMap<String, Slot>,
     wall: Option<DateTime<Utc>>,
     monotonic: Option<Instant>,
+    effective_wall: Option<DateTime<Utc>>,
     clock_refused: bool,
     recovery_after: Option<DateTime<Utc>>,
 }
 
 impl State {
-    fn advance(&mut self, now: DateTime<Utc>, mono: Instant) -> bool {
+    fn refuse_clock(&mut self) {
+        self.recovery_after = self.effective_wall.or(self.wall);
+        self.clock_refused = true;
+        for slot in self.slots.values_mut() {
+            slot.invalidate();
+        }
+    }
+
+    fn advance(&mut self, now: DateTime<Utc>, mono: Instant) -> Option<DateTime<Utc>> {
         if self.wall.is_some_and(|wall| now < wall)
             || self.monotonic.is_some_and(|previous| mono < previous)
         {
-            self.recovery_after = self.wall;
-            self.clock_refused = true;
-            for slot in self.slots.values_mut() {
-                slot.invalidate();
-            }
-            return false;
+            self.refuse_clock();
+            return None;
         }
+        // A session-wide clock floor survives scope churn and new fee receipts.
+        // A per-slot timer alone can be reset by a newer but already-old receipt
+        // when the wall clock is stalled or slower than monotonic elapsed time.
+        let effective = match (self.effective_wall, self.monotonic) {
+            (Some(previous), Some(start)) => {
+                let projected = mono
+                    .checked_duration_since(start)
+                    .and_then(|elapsed| TimeDelta::from_std(elapsed).ok())
+                    .and_then(|elapsed| previous.checked_add_signed(elapsed));
+                let Some(projected) = projected else {
+                    self.refuse_clock();
+                    return None;
+                };
+                now.max(projected)
+            }
+            _ => now,
+        };
         self.wall = Some(now);
         self.monotonic = Some(mono);
+        self.effective_wall = Some(effective);
         for slot in self.slots.values_mut() {
-            slot.expire(now, mono);
+            slot.expire(effective);
         }
-        true
+        Some(effective)
     }
 }
 
@@ -188,7 +194,6 @@ impl LiveFeeCache {
                     instrument: instrument.clone(),
                     latest: None,
                     available: false,
-                    admitted: None,
                 });
             state.slots.insert(instrument.symbol.clone(), slot);
         }
@@ -207,9 +212,7 @@ impl LiveFeeCache {
     ) -> Option<CostObservation> {
         let mut state = self.state.try_write().ok()?;
         let (now, mono) = clock();
-        if !state.advance(now, mono) {
-            return None;
-        }
+        state.advance(now, mono)?;
         state.slots.get(&instrument.symbol)?.observation(instrument)
     }
 
@@ -246,7 +249,10 @@ impl Refresh<'_> {
             return 0;
         }
         let (now, mono) = clock();
-        if !state.advance(now, mono) || state.clock_refused {
+        let Some(effective) = state.advance(now, mono) else {
+            return 0;
+        };
+        if state.clock_refused {
             return 0;
         }
         let recovery_after = state.recovery_after;
@@ -272,7 +278,7 @@ impl Refresh<'_> {
                     slot.invalidate();
                     continue;
                 }
-                if slot.admit(cost, now, mono) {
+                if slot.admit(cost, now, effective) {
                     admitted += 1;
                 }
             } else {
