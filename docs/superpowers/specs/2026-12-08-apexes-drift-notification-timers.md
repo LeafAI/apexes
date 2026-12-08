@@ -106,3 +106,8 @@ constructors. A real timer callback updates script state and changes
 only the next real market decision. The existing 51 Drift regressions
 are unchanged. Targeted local compilation and Clippy use compatible
 cached dependencies; hosted full workspace CI is required.
+
+The [actual shared-runner qualification](2026-12-08-apexes-drift-timer-session-qualification.md)
+exercises this contract through the real consumer-time unified loop,
+including quiet-market wakeups, market-driven timer changes, explicit
+stop, pending capture and exact fresh-interpreter replay.
