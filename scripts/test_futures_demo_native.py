@@ -246,6 +246,130 @@ class NativeDeploymentTests(unittest.TestCase):
         (self.output / stage.SUPPORT[0]).unlink()
         self.assert_refused(self.run_launch("plan", "plan.json"))
 
+    def rewrite(self, path, raw):
+        path.chmod(0o600)
+        path.write_bytes(raw)
+        path.chmod(0o400)
+
+    def trusted_verify(self, pin, binary_pin=None, *extra):
+        cmd = [sys.executable, "-I", "-B", str(self.scripts / stage.LAUNCHER),
+               "--verify-install", str(self.output), "--binary-sha256", binary_pin or self.digest,
+               "--manifest-sha256", pin, *extra]
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+
+    def test_trusted_offline_verifier_requires_both_independent_pins(self):
+        receipt = self.install()
+        result = self.trusted_verify(receipt["manifest_sha256"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertTrue(report["independent_manifest_pin_matched"])
+        self.assertTrue(report["local_installation_consistent"])
+        self.assertEqual(report["files"], json.loads((self.output / "manifest.json").read_bytes())["files"])
+        self.assertEqual(report["binary_sha256"], self.digest)
+        self.assertFalse(report["support_code_provenance_attested"])
+        self.assertFalse(report["native_execution_authorized"])
+        self.assertFalse(report["authenticated_demo_qualification_claimed"])
+        self.assertEqual(result.stderr, "")
+        for pin in ("a" * 64, "A" * 64, "a" * 63, self.digest):
+            self.assert_refused(self.trusted_verify(pin))
+        self.assert_refused(self.trusted_verify(receipt["manifest_sha256"], "a" * 64))
+        self.assert_refused(self.trusted_verify(receipt["manifest_sha256"], None, "plan", "config"))
+
+    def test_every_support_member_digest_checked_before_native_exec(self):
+        self.install()
+        for name in sorted(stage.SUPPORT):
+            path = self.output / name
+            original = path.read_bytes()
+            with self.subTest(name=name):
+                self.rewrite(path, original + b"\n# modified")
+                self.assert_refused(self.run_launch("plan", "config"))
+                self.rewrite(path, original)
+        self.assertEqual(self.run_launch("plan", "config").returncode, 0)
+
+    def test_manifest_repin_cannot_substitute_independent_manifest_selection(self):
+        receipt = self.install()
+        path = self.output / stage.SUPPORT[0]
+        modified = path.read_bytes() + b"\n# modified"
+        self.rewrite(path, modified)
+        marker = self.output / "manifest.json"
+        manifest = json.loads(marker.read_bytes())
+        manifest["files"][path.name] = {"sha256": sha(modified), "bytes": len(modified)}
+        self.rewrite(marker, (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode())
+        # Unpinned mode is only consistency checking, not provenance.
+        self.assertEqual(self.run_launch("plan", "config").returncode, 0)
+        self.assert_refused(self.trusted_verify(receipt["manifest_sha256"]))
+        self.assert_refused(self.run_launch("--manifest-sha256", receipt["manifest_sha256"], "plan", "config"))
+
+    def test_noncanonical_manifest_and_json_type_confusion_refused(self):
+        self.install()
+        marker = self.output / "manifest.json"
+        raw = marker.read_bytes()
+        value = json.loads(raw)
+        variants = [json.dumps(value).encode(), raw.replace(b'"product":', b'"product": "binance-usdm-demo", "product":', 1)]
+        for field, changed in (("extra", True), ("authenticated_demo_qualification_claimed", 0)):
+            variants.append((json.dumps({**value, field: changed}, sort_keys=True, indent=2) + "\n").encode())
+        value["files"][stage.SUPPORT[0]]["bytes"] = True
+        variants.append((json.dumps(value, sort_keys=True, indent=2) + "\n").encode())
+        for data in variants:
+            self.rewrite(marker, data)
+            self.assert_refused(self.run_launch("plan", "config"))
+        self.rewrite(marker, raw)
+        self.assertEqual(self.run_launch("plan", "config").returncode, 0)
+
+    def test_unexpected_inventory_and_unsafe_support_modes_refused(self):
+        self.install()
+        member = self.output / stage.SUPPORT[0]
+        for mode in (0o600, 0o500, 0o440, 0o4400):
+            member.chmod(mode)
+            self.assert_refused(self.run_launch("plan", "config"))
+        member.chmod(0o400)
+        extra = self.output / "unexpected.py"
+        extra.write_bytes(b"not selected")
+        self.assert_refused(self.run_launch("plan", "config"))
+        extra.unlink()
+        directory = self.output / "__pycache__"
+        directory.mkdir()
+        self.assert_refused(self.run_launch("plan", "config"))
+        directory.rmdir()
+        self.assertEqual(self.run_launch("plan", "config").returncode, 0)
+
+    def test_support_symlink_fifo_and_hardlink_refused(self):
+        self.install()
+        member = self.output / stage.SUPPORT[0]
+        raw = member.read_bytes()
+        alias = self.root / "alias support"
+        alias.write_bytes(raw)
+        alias.chmod(0o400)
+        member.unlink()
+        member.symlink_to(alias)
+        self.assert_refused(self.run_launch("plan", "config"))
+        member.unlink()
+        os.mkfifo(member, 0o400)
+        self.assert_refused(self.run_launch("plan", "config"))
+        member.unlink()
+        os.link(alias, member)
+        self.assert_refused(self.run_launch("plan", "config"))
+
+    def test_support_and_manifest_size_bounds_refuse(self):
+        receipt = self.install()
+        with patch.object(launch, "MAX_SUPPORT", 1):
+            with self.assertRaises(launch.Refusal):
+                launch.verify_installation(self.output, self.digest, receipt["manifest_sha256"])
+        with patch.object(launch, "MAX_MANIFEST", 1):
+            with self.assertRaises(launch.Refusal):
+                launch.verify_installation(self.output, self.digest, receipt["manifest_sha256"])
+
+    def test_trusted_selected_install_launch_requires_manifest_pin(self):
+        receipt = self.install()
+        cmd = [sys.executable, "-I", "-B", str(self.scripts / stage.LAUNCHER),
+               "--launch-install", str(self.output), "--binary-sha256", self.digest]
+        result = subprocess.run([*cmd, "plan", "config"], capture_output=True, text=True, timeout=10)
+        self.assert_refused(result)
+        result = subprocess.run([*cmd, "--manifest-sha256", receipt["manifest_sha256"], "plan", "config"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "plan\nconfig\n")
+
     def test_size_limits_checked_without_copying_huge_inputs(self):
         with patch.object(stage, "MAX_BINARY_BYTES", 1):
             with self.assertRaises(stage.Refusal):

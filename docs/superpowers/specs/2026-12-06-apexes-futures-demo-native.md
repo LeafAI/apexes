@@ -10,6 +10,9 @@ selected executable directly; it neither invokes Cargo nor looks up a
 binary in PATH. It does not enable Spot, mainnet, automatic execution or
 recovery. This is a local deployment path, not a signed release service.
 
+For independently pinned verification of the complete installed package and
+trusted-source launch, see the [installation integrity workflow](2026-12-08-apexes-futures-demo-install-integrity.md).
+
 ## Build and stage
 
 Use the same architecture and operating system as the intended runtime.
