@@ -183,6 +183,7 @@ async fn depth_endpoint_resets_then_delivers_observations_in_order() {
         .unwrap();
     assert!(matches!(event, MarketEvent::Depth(d) if d.symbol == "BTCUSDT" && d.is_invalidation()));
     let snapshot = DepthUpdate {
+        asset_class: None,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         bids: vec![PriceLevel {
@@ -289,6 +290,7 @@ async fn client_reconnects_after_server_restart_and_receives_fresh_depth() {
     assert!(matches!(second_reset, MarketEvent::Depth(depth) if depth.is_invalidation()));
 
     let fresh = DepthUpdate {
+        asset_class: None,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         bids: vec![PriceLevel {

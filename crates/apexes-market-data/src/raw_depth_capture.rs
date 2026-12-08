@@ -243,6 +243,7 @@ fn endpoints(symbol: &str, exchange: BinanceExchangeKind) -> Result<Endpoints, S
 
 pub(crate) fn invalidation(symbol: &str, at: DateTime<Utc>) -> MarketEvent {
     MarketEvent::Depth(DepthUpdate {
+        asset_class: None,
         symbol: symbol.into(),
         venue: Venue::Binance,
         bids: vec![],

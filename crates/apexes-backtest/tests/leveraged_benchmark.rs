@@ -300,6 +300,7 @@ async fn nonzero_cost_must_not_silently_round_to_zero() {
 fn depth(ms: i64) -> MarketEvent {
     use apexes_core::{DepthUpdate, PriceLevel};
     MarketEvent::Depth(DepthUpdate {
+        asset_class: None,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         timestamp: at(ms),

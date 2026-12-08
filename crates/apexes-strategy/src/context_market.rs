@@ -63,7 +63,10 @@ impl<'a> InstrumentContext<'a> {
     ) -> Option<Self> {
         let mut candidates = instruments.iter().filter(|i| i.symbol == event.symbol());
         let instrument = candidates.next()?;
-        if candidates.next().is_some() || instrument.venue != event.venue() {
+        if candidates.next().is_some()
+            || instrument.venue != event.venue()
+            || matches!(event, MarketEvent::Depth(depth) if depth.asset_class.is_some_and(|product| product != instrument.asset_class))
+        {
             return None;
         }
         Some(Self {
@@ -194,7 +197,9 @@ impl<'a> InstrumentContext<'a> {
     }
 
     pub fn matches(self, event: &MarketEvent) -> bool {
-        self.instrument.symbol == event.symbol() && self.instrument.venue == event.venue()
+        self.instrument.symbol == event.symbol()
+            && self.instrument.venue == event.venue()
+            && !matches!(event, MarketEvent::Depth(depth) if depth.asset_class.is_some_and(|product| product != self.instrument.asset_class))
     }
 }
 

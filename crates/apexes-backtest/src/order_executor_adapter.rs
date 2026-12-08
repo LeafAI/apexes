@@ -363,6 +363,7 @@ mod tests {
         };
         let mut engine = MatchingEngine::new(cost_model, dec!(0));
         engine.on_depth_update(&DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
@@ -432,6 +433,7 @@ mod tests {
         let executor = MatchingEngineOrderExecutor::new(Arc::new(Mutex::new(engine)));
         let at = Utc::now();
         let mut depth = DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
@@ -846,6 +848,7 @@ mod tests {
             dec!(0),
         );
         engine.on_depth_update(&DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
