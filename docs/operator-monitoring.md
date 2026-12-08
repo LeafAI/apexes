@@ -762,3 +762,10 @@ limits each selected HTTPS attempt to five seconds within one 15-second
 batch budget. An uncertain event remains pending; an explicit retry
 uses its unchanged idempotency key and body. Previously committed
 acceptances are retained and no later event is sent after refusal.
+
+The [selected fleet delivery inventory review](superpowers/specs/2026-12-08-apexes-fleet-delivery-review.md)
+replays exact selected history and verifies the durable outbox inventory
+without attempting delivery. A pinned portable inventory distinguishes
+recorded accepted, pending and not-yet-enqueued events, including a
+no-change history suffix. It does not attest receiver acceptance or
+downstream notification.

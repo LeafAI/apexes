@@ -53,6 +53,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_fleet_ack_portable.py -v
       - name: Test selected-fleet incident webhook delivery
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_deliver_fleet_incidents.py -v
+      - name: Verify selected fleet delivery inventory
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_fleet_delivery.py -v
       - name: Verify bounded fleet incident delivery workers
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_fleet_delivery_worker.py -v
       - name: Test private fleet receipt archive and offline review
