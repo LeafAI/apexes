@@ -19,6 +19,21 @@ SELECT set_config('apexes.demo_database_name', :'database_name', true) AS select
        set_config('apexes.demo_credential', :'credential_sha256', true) AS selected_credential,
        set_config('apexes.demo_owner', :'owner_sha256', true) AS selected_owner
 \gset
+-- Portable applications additionally bind both role-specific fingerprints
+-- to the observed administrator connection's catalog and route.
+\if :{?migration_database_sha256}
+  \if :{?runtime_database_sha256}
+SELECT set_config('apexes.demo_migration_pin', :'migration_database_sha256', true) AS migration_pin,
+       set_config('apexes.demo_runtime_pin', :'runtime_database_sha256', true) AS runtime_pin
+\gset
+  \else
+SELECT 1/0;
+  \endif
+\else
+  \if :{?runtime_database_sha256}
+SELECT 1/0;
+  \endif
+\endif
 DO $grant$
 DECLARE
     db_name text := current_setting('apexes.demo_database_name');
@@ -28,6 +43,11 @@ DECLARE
     runtime_name text := current_setting('apexes.demo_runtime_role');
     credential text := current_setting('apexes.demo_credential');
     owner_pin text := current_setting('apexes.demo_owner');
+    migration_pin text := current_setting('apexes.demo_migration_pin', true);
+    runtime_pin text := current_setting('apexes.demo_runtime_pin', true);
+    role_name text;
+    route_bytes text;
+    route_pin text;
     runtime_id oid;
     migration_id oid;
     schema_id oid;
@@ -92,6 +112,27 @@ BEGIN
       WHERE nspname=schema_name AND nspowner=migration_id;
     IF schema_id IS NULL OR has_schema_privilege(runtime_id,schema_id,'CREATE') THEN
         RAISE EXCEPTION 'Futures demo grant refused: migration-owned schema';
+    END IF;
+    IF migration_pin IS NOT NULL OR runtime_pin IS NOT NULL THEN
+        IF migration_pin IS NULL OR runtime_pin IS NULL
+           OR migration_pin !~ '^[0-9a-f]{64}$' OR runtime_pin !~ '^[0-9a-f]{64}$' THEN
+            RAISE EXCEPTION 'Futures demo grant refused: selected role route pins';
+        END IF;
+        FOREACH role_name IN ARRAY ARRAY[migration_name,runtime_name] LOOP
+            -- Match ConnectedDatabaseIdentity's compact JSON tuple, assuming
+            -- the required canonical single explicit schema search path.
+            -- Does not claim to observe a runtime or migration login here.
+            route_bytes := format('[%s,[%s,%s,%s,%s,%s,[%s],%s,%s]]',
+                to_json('apexes.connected-database.v1'::text),
+                to_json(db_name), to_json(role_name), to_json(schema_name),
+                db_id::bigint, schema_id::bigint, to_json(schema_name),
+                coalesce(to_json(host(inet_server_addr()))::text,'null'),
+                coalesce(inet_server_port()::text,'null'));
+            route_pin := encode(sha256(convert_to(route_bytes,'UTF8')),'hex');
+            IF route_pin <> (CASE WHEN role_name=migration_name THEN migration_pin ELSE runtime_pin END) THEN
+                RAISE EXCEPTION 'Futures demo grant refused: selected role route mismatch';
+            END IF;
+        END LOOP;
     END IF;
     IF NOT pg_try_advisory_xact_lock(hashtext(schema_name),20261126) THEN
         RAISE EXCEPTION 'Futures demo grant refused: owner lease busy';

@@ -146,6 +146,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_prepare_futures_demo_workspace.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_setup.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_apply_futures_demo_native_grants.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_package_futures_demo_macos.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_select_futures_demo_macos_ci.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_evidence.py -v
@@ -720,6 +721,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_terminal.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_prepare_futures_demo_workspace.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_apply_futures_demo_native_grants.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_package_futures_demo_macos.py -v
       - name: Build and qualify actual native operator
         env:

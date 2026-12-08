@@ -10,6 +10,7 @@ from decimal import Decimal
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -160,6 +161,7 @@ class Fixture:
         require(report["provisioned"] is True and report["identity"]["owner_sha256"] == self.owner,
                 "real provision receipt")
         self.real = (binary, directory, selected, env)
+        self.portable = (plan, plan_bytes, out)
         self.check_runtime(False)
 
     def check_runtime(self, success):
@@ -358,6 +360,59 @@ class Fixture:
             flags += ["-v", f"{key}={value}"]
         return self.psql(flags=[*flags, "-f", str(SCRIPT)], success=success)
 
+    def route_pins(self):
+        # Independently reconstruct the catalog/route tuple for both
+        # selected canonical role connections (the actual Rust probe is
+        # also compared in real mode).
+        row = json.loads(self.psql(f"""SELECT json_build_array(
+            oid::bigint, (SELECT oid::bigint FROM pg_namespace WHERE nspname='{SCHEMA}'),
+            host(inet_server_addr()), inet_server_port())
+            FROM pg_database WHERE datname=current_database()"""))
+        db_id, schema_id, address, port = row
+        def pin(role):
+            route = [self.db, role, SCHEMA, db_id, schema_id, [SCHEMA], address, port]
+            return reviewer.sha(json.dumps(["apexes.connected-database.v1", route],
+                                           separators=(",", ":")).encode())
+        return {"migration_database_sha256": pin(self.migration),
+                "runtime_database_sha256": pin(self.runtime)}
+
+    def apply_portable(self):
+        binary, directory, _, _ = self.real
+        plan, plan_bytes, receipt_bytes = self.portable
+        install = directory / "portable-grants"
+        staged = native_stage.stage(binary, reviewer.sha(binary.read_bytes()), install,
+                                    SCRIPT.parent)
+        plan_path = directory / "grant-plan.stdout"
+        receipt_path = directory / "grant-provision.stdout"
+        plan_path.write_bytes(plan_bytes)
+        receipt_path.write_bytes(receipt_bytes)
+        cmd = [sys.executable, "-B", str(install / "apply_futures_demo_native_grants.py"),
+               "apply", "--confirm", "initial-demo-runtime-grants",
+               "--psql", shutil.which("psql"), "--connection", "local",
+               "--host", self.host, "--port", str(self.port),
+               "--database-name", self.db, "--database-oid", self.oid,
+               "--admin-role", self.admin, "--migration-role", self.migration,
+               "--runtime-role", self.runtime, "--product", q.PRODUCT,
+               "--manifest-sha256", staged["manifest_sha256"],
+               "--sql-sha256", reviewer.sha(SCRIPT.read_bytes()),
+               "--plan", str(plan_path), "--plan-sha256", reviewer.sha(plan_bytes),
+               "--provision", str(receipt_path), "--provision-sha256", reviewer.sha(receipt_bytes),
+               "--provision-exit", "0", "--owner-sha256", self.owner,
+               "--migration-database-sha256", plan["migration_database_sha256"],
+               "--runtime-database-sha256", plan["runtime_database_sha256"]]
+        for field, pin in self.route_pins().items():
+            require(plan[field] == pin, "Rust database pin and catalog route disagree")
+        process = subprocess.run(cmd, env=self.environment(), capture_output=True,
+                                 timeout=60, check=False)
+        require(process.returncode == 0 and not process.stderr,
+                "packaged grant application failed")
+        result = reviewer.decode_artifact(process.stdout)
+        require(result["administrator_process_succeeded"] is True
+                and result["runtime_preflight_required"] is True
+                and result["ownership_reserved"] is False
+                and result["authenticated_demo_qualification_claimed"] is False,
+                "portable grants receipt flags")
+
     def grant_sql(self, command):
         self.psql(command)
 
@@ -484,7 +539,17 @@ def exercise(fixture, real=False):
         f.refuse_without_changes()
         f.grant_sql(revoke)
     require(f.state() == "0:idle:true", "pre-grant owner mutation")
-    f.apply()
+    pins = f.route_pins()
+    f.refuse_without_changes(migration_database_sha256=pins["migration_database_sha256"])
+    f.refuse_without_changes(runtime_database_sha256=pins["runtime_database_sha256"])
+    f.refuse_without_changes(**{**pins, "migration_database_sha256": "f" * 64})
+    f.refuse_without_changes(**{**pins, "runtime_database_sha256": "f" * 64})
+    f.refuse_without_changes(migration_database_sha256=pins["runtime_database_sha256"],
+                             runtime_database_sha256=pins["migration_database_sha256"])
+    if real:
+        f.apply_portable()
+    else:
+        f.apply(**pins)
     f.assert_permissions()
     first_acl = f.acl()
     f.apply()
@@ -504,6 +569,8 @@ def exercise(fixture, real=False):
         f.exercise_recovery()
     return {"real_postgres_acl_matrix_verified": True,
             "compiled_operator_provision_and_preflight_verified": real,
+            "packaged_portable_grants_verified": real,
+            "role_catalog_route_pins_verified": True,
             "compiled_native_recovery_inspection_verified": real,
             "wrong_selection_and_unsafe_grants_refused": True,
             "owner_epoch_unchanged": True,
