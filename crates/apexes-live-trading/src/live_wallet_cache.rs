@@ -7,8 +7,27 @@ use apexes_core::{
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
+use std::time::{Duration, Instant};
 
 const MAX_SCOPE: usize = 32;
+const MAX_AGE: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    wall: DateTime<Utc>,
+    mono: Instant,
+}
+
+impl Clock {
+    fn elapsed(self, earlier: Self) -> Option<Duration> {
+        Some(
+            (self.wall - earlier.wall)
+                .to_std()
+                .ok()?
+                .max(self.mono.checked_duration_since(earlier.mono)?),
+        )
+    }
+}
 
 fn normalized_scope(instruments: &[Instrument]) -> Option<Vec<Instrument>> {
     if instruments.is_empty() || instruments.len() > MAX_SCOPE {
@@ -29,6 +48,7 @@ fn normalized_scope(instruments: &[Instrument]) -> Option<Vec<Instrument>> {
 struct Projection {
     requested_at: DateTime<Utc>,
     received_at: DateTime<Utc>,
+    started: Clock,
     // Do not retain unrelated account assets after a refresh. Missing
     // explicit balances leave that pair unavailable, not zero.
     pairs: HashMap<String, SpotWalletObservation>,
@@ -38,25 +58,29 @@ impl Projection {
     fn new(
         scope: &[Instrument],
         snapshot: &SpotWalletSnapshot,
-        started: DateTime<Utc>,
-        now: DateTime<Utc>,
+        started: Clock,
+        now: Clock,
     ) -> Option<Self> {
+        if now.elapsed(started)? > MAX_AGE {
+            return None;
+        }
         let pairs: HashMap<_, _> = scope
             .iter()
             .filter_map(|instrument| {
-                let view = snapshot.observation(instrument, now)?;
+                let view = snapshot.observation(instrument, now.wall)?;
                 Some((instrument.symbol.clone(), view))
             })
             .collect();
         let first = pairs.values().next()?;
         // A response from before this refresh's request cannot be replayed
         // as fresh gateway evidence, even if still within the age limit.
-        if first.requested_at < started {
+        if first.requested_at < started.wall {
             return None;
         }
         Some(Self {
             requested_at: first.requested_at,
             received_at: first.received_at,
+            started,
             pairs,
         })
     }
@@ -70,9 +94,30 @@ struct State {
     watermark: Option<(DateTime<Utc>, DateTime<Utc>)>,
     active: bool,
     obsolete: bool,
+    clock: Option<Clock>,
+    recovery_after: Option<DateTime<Utc>>,
 }
 
 impl State {
+    fn advance(&mut self, now: Clock) -> bool {
+        if let Some(previous) = self.clock
+            && now.elapsed(previous).is_none()
+        {
+            self.recovery_after = Some(previous.wall);
+            self.invalidate();
+            self.obsolete |= self.active;
+            return false;
+        }
+        self.clock = Some(now);
+        if self.projection.as_ref().is_some_and(|p| {
+            now.elapsed(p.started).is_none_or(|age| age > MAX_AGE)
+                || now.wall - p.requested_at > apexes_core::spot_wallet::SPOT_WALLET_MAX_AGE
+        }) {
+            self.invalidate();
+        }
+        true
+    }
+
     fn invalidate(&mut self) {
         self.projection = None;
     }
@@ -86,9 +131,13 @@ impl State {
     }
 
     fn accept(&mut self, projection: Projection) -> bool {
-        if self.watermark.is_some_and(|(requested, received)| {
-            projection.requested_at <= requested || projection.received_at < received
-        }) {
+        if self
+            .recovery_after
+            .is_some_and(|at| projection.requested_at <= at)
+            || self.watermark.is_some_and(|(requested, received)| {
+                projection.requested_at <= requested || projection.received_at < received
+            })
+        {
             self.invalidate();
             return false;
         }
@@ -107,13 +156,18 @@ impl LiveWalletCache {
     /// Do not run multiple account requests concurrently. A duplicate
     /// request for the same scope is skipped; a conflicting request revokes
     /// the old ticket and observations without starting another query.
-    pub(crate) fn begin(
+    pub(crate) fn begin_with_clock(
         &self,
         instruments: &[Instrument],
-        started: DateTime<Utc>,
+        clock: impl FnOnce() -> (DateTime<Utc>, Instant),
     ) -> Option<WalletRefresh<'_>> {
         let scope = normalized_scope(instruments);
         let mut state = self.state.write().ok()?;
+        let (wall, mono) = clock();
+        let started = Clock { wall, mono };
+        if !state.advance(started) {
+            return None;
+        }
         let Some(scope) = scope else {
             state.replace_scope(Vec::new());
             state.invalidate();
@@ -133,18 +187,41 @@ impl LiveWalletCache {
         })
     }
 
-    pub(crate) fn observation(
+    pub(crate) fn observation_with_clock(
         &self,
         instrument: &Instrument,
         decision: DateTime<Utc>,
-        wall_clock: DateTime<Utc>,
+        clock: impl FnOnce() -> (DateTime<Utc>, Instant),
     ) -> Option<SpotWalletObservation> {
-        let state = self.state.try_read().ok()?;
+        let mut state = self.state.try_write().ok()?;
+        let (wall, mono) = clock();
+        if !state.advance(Clock { wall, mono }) || decision > wall {
+            return None;
+        }
         if !state.scope.iter().any(|selected| selected == instrument) {
             return None;
         }
         let view = *state.projection.as_ref()?.pairs.get(&instrument.symbol)?;
-        (view.matches_at(instrument, decision) && view.valid_at(wall_clock)).then_some(view)
+        (view.matches_at(instrument, decision) && view.valid_at(wall)).then_some(view)
+    }
+
+    #[cfg(test)]
+    fn begin(
+        &self,
+        instruments: &[Instrument],
+        started: DateTime<Utc>,
+    ) -> Option<WalletRefresh<'_>> {
+        self.begin_with_clock(instruments, || (started, Instant::now()))
+    }
+
+    #[cfg(test)]
+    fn observation(
+        &self,
+        instrument: &Instrument,
+        decision: DateTime<Utc>,
+        wall: DateTime<Utc>,
+    ) -> Option<SpotWalletObservation> {
+        self.observation_with_clock(instrument, decision, || (wall, Instant::now()))
     }
 }
 
@@ -154,7 +231,7 @@ impl LiveWalletCache {
 pub(crate) struct WalletRefresh<'a> {
     cache: &'a LiveWalletCache,
     scope: Vec<Instrument>,
-    started: DateTime<Utc>,
+    started: Clock,
     finished: bool,
 }
 
@@ -163,28 +240,36 @@ impl WalletRefresh<'_> {
         &self.scope
     }
 
-    pub(crate) fn finish(
+    pub(crate) fn finish_with_clock(
         mut self,
         snapshot: Option<SpotWalletSnapshot>,
-        now: DateTime<Utc>,
+        clock: impl FnOnce() -> (DateTime<Utc>, Instant),
     ) -> bool {
-        let projection = snapshot
-            .and_then(|snapshot| Projection::new(&self.scope, &snapshot, self.started, now));
         self.finished = true;
         let Ok(mut state) = self.cache.state.write() else {
             return false;
         };
+        let (wall, mono) = clock();
+        let now = Clock { wall, mono };
+        let valid = state.advance(now);
         state.active = false;
-        if state.obsolete || state.scope != self.scope {
+        if !valid || state.obsolete || state.scope != self.scope {
             state.invalidate();
             return false;
         }
-        if let Some(projection) = projection {
+        if let Some(projection) =
+            snapshot.and_then(|snapshot| Projection::new(&self.scope, &snapshot, self.started, now))
+        {
             state.accept(projection)
         } else {
             state.invalidate();
             false
         }
+    }
+
+    #[cfg(test)]
+    fn finish(self, snapshot: Option<SpotWalletSnapshot>, now: DateTime<Utc>) -> bool {
+        self.finish_with_clock(snapshot, || (now, Instant::now()))
     }
 }
 

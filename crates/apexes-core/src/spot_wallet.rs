@@ -40,6 +40,8 @@ pub struct SpotWalletObservation {
     symbol: [u8; 32],
     symbol_len: usize,
     base_len: usize,
+    tick_size: Decimal,
+    lot_size: Decimal,
 }
 
 impl SpotWalletObservation {
@@ -50,6 +52,8 @@ impl SpotWalletObservation {
             self.symbol_len == instrument.symbol.len()
                 && self.base_len == base.len()
                 && self.symbol[..self.symbol_len] == *instrument.symbol.as_bytes()
+                && self.tick_size == instrument.tick_size
+                && self.lot_size == instrument.lot_size
                 && self.valid_at(now)
         })
     }
@@ -79,6 +83,8 @@ pub fn wallet_pair(instrument: &Instrument) -> Option<(&str, &str)> {
         && instrument.market_type == crate::MarketType::Crypto
         && instrument.asset_class == AssetClass::Spot
         && instrument.multiplier == Decimal::ONE
+        && instrument.tick_size > Decimal::ZERO
+        && instrument.lot_size > Decimal::ZERO
         && asset(base)
         && asset(quote)
         && base != quote
@@ -137,6 +143,8 @@ impl SpotWalletSnapshot {
             symbol,
             symbol_len: instrument.symbol.len(),
             base_len: base.len(),
+            tick_size: instrument.tick_size,
+            lot_size: instrument.lot_size,
         })
     }
 }
@@ -262,5 +270,98 @@ mod tests {
             )
             .is_none()
         );
+    }
+    #[test]
+    fn detached_wallet_view_requires_full_selected_instrument_identity() {
+        let now = Utc::now();
+        let selected = instrument();
+        let balance = SpotWalletBalance {
+            free: dec!(10),
+            locked: dec!(2),
+        };
+        let snapshot = SpotWalletSnapshot::new(
+            now,
+            now,
+            [("BTC".into(), balance), ("USDT".into(), balance)],
+        )
+        .unwrap();
+        let view = snapshot.observation(&selected, now).unwrap();
+        for changed in [
+            Instrument {
+                tick_size: dec!(0.02),
+                ..selected.clone()
+            },
+            Instrument {
+                lot_size: dec!(0.002),
+                ..selected.clone()
+            },
+            Instrument {
+                multiplier: dec!(2),
+                ..selected.clone()
+            },
+            Instrument {
+                market_type: crate::MarketType::UsEquity,
+                ..selected.clone()
+            },
+            Instrument {
+                venue: Venue::Okx,
+                ..selected.clone()
+            },
+            Instrument {
+                asset_class: AssetClass::Perpetual,
+                ..selected.clone()
+            },
+            Instrument {
+                base_currency: Some("BT".into()),
+                quote_currency: Some("CUSDT".into()),
+                ..selected.clone()
+            },
+        ] {
+            assert!(!view.matches_at(&changed, now));
+        }
+        let updated = Instrument {
+            tick_size: dec!(0.02),
+            ..selected.clone()
+        };
+        let replacement = snapshot.observation(&updated, now).unwrap();
+        assert!(replacement.matches_at(&updated, now));
+        assert!(!replacement.matches_at(&selected, now));
+        assert_eq!(replacement.base, view.base);
+    }
+
+    #[test]
+    fn nonpositive_increments_never_create_spot_wallet_view() {
+        let now = Utc::now();
+        let balance = SpotWalletBalance {
+            free: Decimal::ZERO,
+            locked: Decimal::ZERO,
+        };
+        let snapshot = SpotWalletSnapshot::new(
+            now,
+            now,
+            [("BTC".into(), balance), ("USDT".into(), balance)],
+        )
+        .unwrap();
+        for invalid in [
+            Instrument {
+                tick_size: Decimal::ZERO,
+                ..instrument()
+            },
+            Instrument {
+                tick_size: dec!(-1),
+                ..instrument()
+            },
+            Instrument {
+                lot_size: Decimal::ZERO,
+                ..instrument()
+            },
+            Instrument {
+                lot_size: dec!(-1),
+                ..instrument()
+            },
+        ] {
+            assert!(wallet_pair(&invalid).is_none());
+            assert!(snapshot.observation(&invalid, now).is_none());
+        }
     }
 }
