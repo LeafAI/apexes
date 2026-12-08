@@ -1,8 +1,9 @@
 # Real-time market dashboard: depth and trade observations
 
 The `apexes-ui` dashboard is a read-only operator/research view over the existing
-`MarketEventBus`. It does not create orders, reconstruct a trading-grade local
-book, or make execution decisions.
+`MarketEventBus`. It does not create orders, create a trading-grade complete
+exchange book, or make execution decisions. Its bounded read-only projection
+merges a provider-qualified depth snapshot with only source-contiguous updates.
 
 ## Data path
 
@@ -22,24 +23,27 @@ book, or make execution decisions.
 
 ## Level-2 depth ladder
 
-The depth panel displays up to 20 observed levels per side, best price first.
-Bid and ask quantities use a shared linear scale based on the largest positive
-native quantity in the current observation. The bars are deliberately not
-cumulative depth, quote notional, or cross-asset comparable values. Zero-size
-incremental rows are shown as removals, not available liquidity. The UI reports
-snapshot versus incremental status, sequence, event timestamp, observed input
-level count, and stale/disconnected state.
+The depth panel displays up to 20 levels per side from a bounded local book,
+best price first. A valid provider snapshot establishes the book; subsequent
+updates are applied only when their source range bridges the prior sequence
+(`U..u` includes the prior update ID plus one for Spot, or `pu` equals the
+previous final ID when supplied). Zero-size delta rows remove a price from the
+book and are separately called out as recent removals. Bid and ask quantities
+use a shared linear scale based on the largest positive native quantity in the
+current projection. Bars are not cumulative depth, quote notional, or
+cross-asset comparable values. The UI reports snapshot/synchronized status,
+sequence, book and update level counts, event timestamp, and stale/disconnected
+state.
 
-Depth input is bounded to 20,000 input levels per event before projection.
-Malformed prices/quantities, duplicate prices within a side, invalid source
-ranges, non-increasing incremental sequences, and crossed two-sided snapshots
-are refused instead of leaving an apparently valid prior book on screen. A
-crossed-snapshot refusal is called out separately; incremental observations
-are not cross-checked because their bid/ask rows are only partial changes and
-are not a synchronized two-sided book. Snapshots discard zero-size rows. Incremental events are displayed as received;
-they are not merged into a locally reconstructed book. This is intentional:
-without a separately qualified snapshot/delta bridge and recovery protocol, a
-partial delta must never be represented as a complete book.
+Depth input is bounded to 20,000 levels per event and 20,000 retained levels
+per side. Malformed prices/quantities, duplicate prices within a side, invalid
+source ranges, sequence regressions/gaps, backwards timestamps, crossed
+snapshots, and crossed results after applying a delta clear the current
+projection. An incremental event cannot establish a book on its own; after an
+invalidation or reconnect, a new snapshot is required before freshness returns.
+The display remains explicitly a bounded local projection of the provider's
+depth-limited snapshot, not the complete exchange book. Zero-size snapshot
+levels are refused; zero-size delta levels are removals.
 
 ## Tick-by-tick trade heatmap
 
@@ -57,9 +61,10 @@ messages and exchange-side completeness cannot be inferred from this view.
 The transport indicator and market-data freshness are separate signals. For
 the selected symbol, the dashboard reports trade, ticker and depth receipt
 freshness independently. Depth receipt freshness is qualified by bounded
-event validation: invalid prices or quantities, duplicate side prices, invalid
-source ranges, non-advancing available sequences, oversized events, and crossed
-snapshots do not refresh the depth-health indicator. Invalid events retain
+stateful snapshot/delta validation: invalid prices or quantities, duplicate
+side prices, invalid source ranges, non-advancing or discontinuous sequences,
+oversized events, and crossed results do not refresh the depth-health indicator.
+The UI projection and freshness indicator share the same admission result. Invalid events retain
 receipt age and exchange timestamp as diagnostic context while the status
 returns to waiting for a valid observation. Age is measured with a local monotonic clock when the
 UI drains an event; exchange timestamps are retained for context but are not
@@ -68,10 +73,10 @@ used to decide whether the local stream is fresh. The default thresholds are
 are operator visibility thresholds, not exchange latency guarantees.
 
 A transport reconnect invalidates the previous observation epoch and resets
-the remembered depth sequence boundary. Retained trade/depth values remain
-visible as historical context, but each stream stays in a waiting state until
-a new valid event arrives. A new snapshot can establish a fresh sequence
-boundary after reconnect. A depth invalidation specifically
+the remembered depth sequence boundary and local book. Retained trade/depth
+values remain visible as historical context, but each stream stays in a
+waiting state until a new valid event arrives. Depth specifically requires a
+new synchronized snapshot before deltas can be admitted after reconnect. A depth invalidation specifically
 requires a subsequent depth observation before the depth stream is fresh. This
 prevents an open WebSocket or an old retained heatmap from being mistaken for
 current market data.
@@ -160,7 +165,22 @@ are fresh. The companion native freshness/heatmap capture remains
 
 The Level-2 observation and tick-by-tick heatmap panels are expanded by default
 so the two primary feature-9.1 visualizations are visible on first launch.
-Operators can still collapse either panel to make room for the candlestick and
-tick charts. The Level-2 panel labels snapshot versus incremental observations
+Their versioned widget IDs intentionally avoid inheriting a collapsed state
+that an older build may have persisted under the original label-derived IDs.
+After first launch, operators can still collapse either panel; the new state
+is retained across frames and restarts. This migration does not force panels
+open after an operator explicitly collapses them. The Level-2 panel labels snapshot versus incremental observations
 and retains the explicit boundary that an incremental update is not a complete
 order book.
+
+
+## Synchronized depth projection limits
+
+The provider's public Spot capture synchronizes its REST snapshot with the
+WebSocket update stream before publication. The UI independently applies the
+same sequence bridge to a bounded `BTreeMap` projection, so a missing update,
+sequence regression, malformed delta, or crossed resulting book clears the
+projection instead of displaying stale levels as current. The UI retains at
+most 20,000 price levels per side and renders the best 20 per side. This is a
+read-only depth-limited snapshot plus validated changes; it is not an
+exchange-complete book and must not be used as an execution quote source.
