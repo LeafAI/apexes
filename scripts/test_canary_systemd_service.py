@@ -1,5 +1,9 @@
 """Offline systemd service contract and fenced-supervisor integration tests."""
 
+import contextlib
+import errno
+import io
+import json
 import os
 import socket
 import stat
@@ -10,6 +14,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import canary_systemd_service as service
+import canary_sandbox
+NETWORK_SANDBOX_CHECK = service.assert_network_sandbox
 from canary_release import canonical, identity
 
 SELECTION = {"namespace": "production", "registry_sha256": "d" * 64}
@@ -162,6 +168,11 @@ class CanarySystemdServiceTests(unittest.TestCase):
         self.genesis.chmod(0o600)
         self.fake = FakeSupervisor()
         self.messages = []
+        # These tests exercise service lifecycle logic outside the real
+        # systemd AF_UNIX-only namespace; the preflight has dedicated tests.
+        self.network_sandbox_patch = patch.object(service, "assert_network_sandbox")
+        self.network_sandbox_patch.start()
+        self.addCleanup(self.network_sandbox_patch.stop)
 
     def notify(self, message):
         self.messages.append(message)
@@ -631,6 +642,157 @@ class CanarySystemdServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match"):
             service.recover_stale(self.config, "other", supervisor_api=self.fake)
 
+    def test_network_sandbox_preflight_requires_ipv4_and_ipv6_socket_denial(self):
+        attempts = []
+
+        def denied(family, kind):
+            attempts.append((family, kind))
+            raise OSError(errno.EAFNOSUPPORT, "address family blocked")
+
+        NETWORK_SANDBOX_CHECK(socket_factory=denied)
+        self.assertEqual(
+            attempts,
+            [
+                (socket.AF_INET, socket.SOCK_STREAM),
+                (socket.AF_INET6, socket.SOCK_STREAM),
+            ],
+        )
+
+        class UnexpectedSocket:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        unexpected = UnexpectedSocket()
+        with self.assertRaisesRegex(ValueError, "permits an Internet socket family"):
+            NETWORK_SANDBOX_CHECK(
+                socket_factory=lambda _family, _kind: unexpected
+            )
+        self.assertTrue(unexpected.closed)
+
+    def test_network_sandbox_refusal_precedes_workload_directory_or_child_creation(self):
+        with patch.object(
+            service,
+            "assert_network_sandbox",
+            side_effect=ValueError("canary service permits an Internet socket family"),
+        ):
+            with self.assertRaisesRegex(ValueError, "Internet socket family"):
+                service.run_service(
+                    self.config,
+                    self.config["workload_id"],
+                    supervisor_api=self.fake,
+                )
+        self.assertEqual(self.fake.started, [])
+        self.assertFalse((Path(self.config["work_root"]) / "shadow-engine-a").exists())
+
+    def test_network_sandbox_preflight_does_not_skip_ipv6_after_ipv4_denial(self):
+        calls = []
+        unexpected = type("SocketProbe", (), {"closed": False, "close": lambda self: setattr(self, "closed", True)})()
+
+        def partial(family, kind):
+            calls.append((family, kind))
+            if family == socket.AF_INET:
+                raise OSError(errno.EPERM, "IPv4 denied")
+            return unexpected
+
+        with self.assertRaisesRegex(ValueError, "permits an Internet socket family"):
+            NETWORK_SANDBOX_CHECK(socket_factory=partial)
+        self.assertEqual([family for family, _kind in calls], [socket.AF_INET, socket.AF_INET6])
+        self.assertTrue(unexpected.closed)
+
+    def test_network_sandbox_preflight_rejects_unexpected_probe_errors(self):
+        def failed(_family, _kind):
+            raise OSError(errno.EMFILE, "descriptor exhaustion")
+
+        with self.assertRaisesRegex(ValueError, "cannot verify canary network sandbox"):
+            NETWORK_SANDBOX_CHECK(socket_factory=failed)
+
+    def test_static_sandbox_verifier_accepts_repo_unit_and_reports_no_authority(self):
+        unit = Path(__file__).parents[1] / "deploy/systemd/apexes-canary-shadow@.service"
+        receipt = canary_sandbox.verify_unit(canary_sandbox.read_unit(unit))
+        self.assertTrue(receipt["static_contract_verified"])
+        self.assertTrue(receipt["private_network_configured"])
+        self.assertEqual(receipt["permitted_address_families"], ["AF_UNIX"])
+        self.assertEqual(receipt["cpu_quota"], "200%")
+        self.assertEqual(receipt["memory_max"], "2G")
+        self.assertEqual(receipt["memory_swap_max"], "0")
+        self.assertEqual(receipt["tasks_max"], 128)
+        self.assertEqual(receipt["open_files_max"], 4096)
+        self.assertFalse(receipt["deployment_authorized"])
+        self.assertFalse(receipt["production_qualified"])
+
+    def test_static_sandbox_verifier_refuses_missing_network_and_resource_limits(self):
+        original = canary_sandbox.read_unit(
+            Path(__file__).parents[1] / "deploy/systemd/apexes-canary-shadow@.service"
+        )
+        for old, new, message in (
+            (b"PrivateNetwork=yes", b"PrivateNetwork=no", "PrivateNetwork"),
+            (b"RestrictAddressFamilies=AF_UNIX\n", b"RestrictAddressFamilies=AF_UNIX AF_INET\n", "RestrictAddressFamilies"),
+            (b"MemoryMax=2G", b"MemoryMax=infinity", "MemoryMax"),
+            (b"CPUQuota=200%", b"CPUQuota=1000%", "CPUQuota"),
+            (b"TasksMax=128", b"TasksMax=infinity", "TasksMax"),
+            (b"CapabilityBoundingSet=\n", b"CapabilityBoundingSet=CAP_NET_ADMIN\n", "CapabilityBoundingSet"),
+        ):
+            with self.subTest(directive=message), self.assertRaisesRegex(ValueError, message):
+                canary_sandbox.verify_unit(original.replace(old, new, 1))
+
+    def test_static_sandbox_parser_refuses_duplicate_and_malformed_directives(self):
+        valid = canary_sandbox.read_unit(
+            Path(__file__).parents[1] / "deploy/systemd/apexes-canary-shadow@.service"
+        )
+        duplicate = valid.replace(b"PrivateNetwork=yes\n", b"PrivateNetwork=yes\nPrivateNetwork=no\n", 1)
+        malformed = valid + b"not-a-directive\n"
+        with self.assertRaisesRegex(ValueError, "duplicate PrivateNetwork"):
+            canary_sandbox.verify_unit(duplicate)
+        with self.assertRaisesRegex(ValueError, "invalid unit directive"):
+            canary_sandbox.verify_unit(malformed)
+
+    def test_sandbox_verifier_cli_emits_explicit_non_authorizing_receipt(self):
+        unit = Path(__file__).parents[1] / "deploy/systemd/apexes-canary-shadow@.service"
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = canary_sandbox.main(["--unit", str(unit)])
+        self.assertEqual(status, 0)
+        receipt = json.loads(stdout.getvalue())
+        self.assertTrue(receipt["static_contract_verified"])
+        self.assertFalse(receipt["deployment_authorized"])
+        self.assertFalse(receipt["production_qualified"])
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_sandbox_verifier_cli_refuses_invalid_unit_without_success_receipt(self):
+        unit = self.root / "invalid.service"
+        unit.write_text("[Service]\nPrivateNetwork=no\n")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = canary_sandbox.main(["--unit", str(unit)])
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("canary sandbox verification refused", stderr.getvalue())
+
+    def test_sandbox_unit_reader_refuses_symlink_hardlink_and_oversized_files(self):
+        source = Path(__file__).parents[1] / "deploy/systemd/apexes-canary-shadow@.service"
+        link = self.root / "unit-link.service"
+        link.symlink_to(source)
+        with self.assertRaises(OSError):
+            canary_sandbox.read_unit(link)
+        hardlink = self.root / "unit-hardlink.service"
+        os.link(source, hardlink)
+        with self.assertRaisesRegex(ValueError, "singly-linked"):
+            canary_sandbox.read_unit(hardlink)
+        writable = self.root / "writable.service"
+        writable.write_bytes(source.read_bytes())
+        writable.chmod(0o666)
+        with self.assertRaisesRegex(ValueError, "owner-controlled"):
+            canary_sandbox.read_unit(writable)
+        oversized = self.root / "oversized.service"
+        oversized.write_bytes(b"x" * (canary_sandbox.MAX_UNIT_BYTES + 1))
+        with self.assertRaisesRegex(ValueError, "size"):
+            canary_sandbox.read_unit(oversized)
+
     def test_systemd_unit_has_bounded_restart_watchdog_and_hardening(self):
         unit = (
             Path(__file__).parents[1] / "deploy/systemd/apexes-canary-shadow@.service"
@@ -648,6 +810,17 @@ class CanarySystemdServiceTests(unittest.TestCase):
             "ProtectHome=yes",
             "PrivateTmp=yes",
             "PrivateDevices=yes",
+            "PrivateNetwork=yes",
+            "RestrictAddressFamilies=AF_UNIX",
+            "CPUAccounting=yes",
+            "CPUQuota=200%",
+            "MemoryAccounting=yes",
+            "MemoryMax=2G",
+            "MemorySwapMax=0",
+            "TasksAccounting=yes",
+            "TasksMax=128",
+            "LimitNOFILE=4096",
+            "OOMPolicy=stop",
             "CapabilityBoundingSet=",
             "AmbientCapabilities=",
             "APEXES_LIVE_TRADING_DISABLED",
