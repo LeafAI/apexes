@@ -69,7 +69,9 @@ See [native deployment](superpowers/specs/2026-12-06-apexes-futures-demo-native.
 For a portable private configuration and offline native preparation before
 any authorized setup, see the [rehearsal workspace](superpowers/specs/2026-12-07-apexes-futures-demo-rehearsal-workspace.md).
 The deployment path does not qualify authenticated trading or enable
-mainnet Futures.
+mainnet Futures. When an authorized demo network is available, follow
+[authenticated qualification](futures-demo-qualification-runbook.md).
+That checklist does not itself qualify a session or enable mainnet.
 
 The [demo-only Drift example and reduction boundary](superpowers/specs/2026-12-07-apexes-futures-demo-drift-reduce-only.md)
 exercises one explicitly enabled opening and one reduce-only request; it is nontrading by default.
