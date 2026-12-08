@@ -7,6 +7,8 @@ EXACT = {
     b"Cargo.lock", b"Cargo.toml", b"rust-toolchain", b"rust-toolchain.toml",
     b".cargo/config.toml", b".cargo/config",
     b"crates/apexes-engine/Cargo.toml",
+    b"crates/apexes-market-data-gateway/Cargo.toml",
+    b"crates/apexes-market-data-gateway/src/bin/apexes-futures-demo-gateway.rs",
     b"crates/apexes-strategy/src/drift_dsl/convert.rs",
     b"crates/apexes-strategy/src/drift_dsl/strategy.rs",
     b"crates/apexes-strategy/src/error.rs",
@@ -17,6 +19,8 @@ EXACT = {
 PREFIX = (
     b"crates/apexes-engine/src/bin/futures_demo_operator/",
     b"crates/apexes-engine/src/futures_demo",
+    b"crates/apexes-market-data-gateway/src/futures_demo",
+    b"crates/apexes-market-data/src/futures_demo",
     b"crates/apexes-oms/src/futures_demo",
     b"crates/apexes-gateway-binance/src/futures_demo",
 )
@@ -26,6 +30,8 @@ SCRIPT_NAMES = {
     b"package_futures_demo_macos.py", b"qualify_futures_demo_macos.py",
     b"qualify_futures_demo_native.py", b"test_futures_demo_native.py",
     b"test_futures_demo_native_environment.py",
+    b"run_futures_demo_relay.py", b"qualify_futures_demo_relay.py",
+    b"test_futures_demo_native_relay.py",
     b"test_package_futures_demo_macos.py", b"select_futures_demo_macos_ci.py",
     b"test_select_futures_demo_macos_ci.py",
     b"qualify_futures_demo_binary_evidence.py",

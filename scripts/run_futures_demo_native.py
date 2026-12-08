@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import stat
 import sys
+from typing import NamedTuple
 
 BIN = "futures-demo-operator"
 PACKAGE_VERSION = "apexes-futures-demo-native-v4"
@@ -28,6 +29,19 @@ SUPPORT = {"run_futures_demo_native.py", "review_futures_demo_operator.py",
            "prepare_futures_demo_workspace.py", "apply_futures_demo_native_grants.py",
            "grant_futures_demo_runtime.sql", "prepare_futures_demo_native_schema.py",
            "prepare_futures_demo_schema.sql", "qualify_futures_demo_native_setup.py"}
+class PackageProfile(NamedTuple):
+    binary: str
+    support: frozenset
+    version: str
+
+
+OPERATOR_PROFILE = PackageProfile(BIN, frozenset(SUPPORT), PACKAGE_VERSION)
+RELAY_PROFILE = PackageProfile("apexes-futures-demo-gateway",
+    frozenset({"run_futures_demo_relay.py", "run_futures_demo_native.py"}),
+    "apexes-futures-demo-relay-native-v1")
+PROFILES = {"operator": OPERATOR_PROFILE, "relay": RELAY_PROFILE}
+
+
 MAX_BYTES = 512 * 1024 * 1024
 MAX_SUPPORT = 256 * 1024
 MAX_MANIFEST = 16384
@@ -198,14 +212,14 @@ def record(raw):
     return {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
 
 
-def check_completion(directory, expected, size, manifest_pin=None):
+def check_completion(directory, expected, size, manifest_pin=None, *, profile=OPERATOR_PROFILE):
     # The trusted source checker may independently pin the whole manifest.
     # Without that pin, this is consistency checking only; it cannot establish
     # the provenance of support code or authenticate an executing launcher.
     root = os.lstat(directory)
     require(stat.S_ISDIR(root.st_mode) and root.st_uid == os.geteuid()
             and root.st_mode & 0o077 == 0, "private installation directory required")
-    inventory = SUPPORT | {BIN, MANIFEST}
+    inventory = profile.support | {profile.binary, MANIFEST}
     require(set(os.listdir(directory)) == inventory, "unexpected or absent installation member")
     raw, info = read_member(directory, MANIFEST, MAX_MANIFEST)
     digest = hashlib.sha256(raw).hexdigest()
@@ -219,17 +233,17 @@ def check_completion(directory, expected, size, manifest_pin=None):
     require(type(manifest) is dict and set(manifest) == {
         "package_version", "product", "native_binary_sha256", "files",
         "authenticated_demo_qualification_claimed"
-    } and manifest["package_version"] == PACKAGE_VERSION
+    } and manifest["package_version"] == profile.version
             and manifest["product"] == "binance-usdm-demo"
             and manifest["native_binary_sha256"] == expected
             and manifest["authenticated_demo_qualification_claimed"] is False,
             "installation manifest selection mismatch")
     files = manifest["files"]
-    require(type(files) is dict and set(files) == SUPPORT | {BIN},
+    require(type(files) is dict and set(files) == profile.support | {profile.binary},
             "incomplete installation manifest")
-    expected_records = {BIN: {"sha256": expected, "bytes": size}}
+    expected_records = {profile.binary: {"sha256": expected, "bytes": size}}
     identities = {MANIFEST: identity(info)}
-    for name in sorted(SUPPORT):
+    for name in sorted(profile.support):
         member, info = read_member(directory, name, MAX_SUPPORT)
         expected_records[name] = record(member)
         identities[name] = identity(info)
@@ -243,7 +257,7 @@ def check_completion(directory, expected, size, manifest_pin=None):
     require(set(os.listdir(directory)) == inventory and identity(os.lstat(directory)) == identity(root),
             "installation directory changed")
     return {"version": VERIFY_VERSION, "product": "binance-usdm-demo",
-            "package_version": PACKAGE_VERSION, "binary_sha256": expected,
+            "package_version": profile.version, "binary_sha256": expected,
             "manifest_sha256": digest, "files": expected_records,
             "independent_manifest_pin_matched": manifest_pin is not None,
             "local_installation_consistent": True,
@@ -253,12 +267,12 @@ def check_completion(directory, expected, size, manifest_pin=None):
 
 
 
-def verify_binary(directory, expected, manifest_pin=None):
+def verify_binary(directory, expected, manifest_pin=None, *, profile=OPERATOR_PROFILE):
     canonical_pin(expected)
     root = os.lstat(directory)
     require(stat.S_ISDIR(root.st_mode) and root.st_uid == os.geteuid() and
             root.st_mode & 0o077 == 0, "private installation directory required")
-    path = directory / BIN
+    path = directory / profile.binary
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         before = os.fstat(fd)
@@ -279,7 +293,7 @@ def verify_binary(directory, expected, manifest_pin=None):
         require(count == before.st_size and identity(os.fstat(fd)) == identity(before) and
                 identity(os.lstat(path)) == identity(before), "native executable changed")
         require(hmac.compare_digest(digest.hexdigest(), expected), "native executable digest mismatch")
-        check_completion(directory, expected, count, manifest_pin)
+        check_completion(directory, expected, count, manifest_pin, profile=profile)
         require(identity(os.lstat(path)) == identity(before) and identity(os.fstat(fd)) == identity(before),
                 "native executable changed during installation verification")
         return fd, path, before
@@ -288,11 +302,11 @@ def verify_binary(directory, expected, manifest_pin=None):
         raise
 
 
-def verify_installation(directory, expected, manifest_pin):
+def verify_installation(directory, expected, manifest_pin, *, profile=OPERATOR_PROFILE):
     canonical_pin(manifest_pin)
-    fd, path, before = verify_binary(directory, expected, manifest_pin)
+    fd, path, before = verify_binary(directory, expected, manifest_pin, profile=profile)
     try:
-        result = check_completion(directory, expected, before.st_size, manifest_pin)
+        result = check_completion(directory, expected, before.st_size, manifest_pin, profile=profile)
         require(identity(os.lstat(path)) == identity(before) and identity(os.fstat(fd)) == identity(before),
                 "native executable changed during installation verification")
         return result
@@ -300,11 +314,10 @@ def verify_installation(directory, expected, manifest_pin):
         os.close(fd)
 
 
-def launch(directory, expected, arguments, manifest_pin=None):
-    env = native_environment(arguments, os.environ)
-    # The native CLI performs the same complete plan/role/contract admission
-    # as the source-tree launcher. Never fill in any missing confirmation.
-    fd, path, before = verify_binary(directory, expected, manifest_pin)
+def exec_selected(directory, expected, arguments, env, manifest_pin=None, *, profile=OPERATOR_PROFILE):
+    # Both native components use the same independently selected binary
+    # descriptor and exact package admission.
+    fd, path, before = verify_binary(directory, expected, manifest_pin, profile=profile)
     try:
         require(identity(os.lstat(path)) == identity(before), "native executable changed")
         # Linux supports fd-based exec (eliminating the pathname replacement
@@ -317,6 +330,12 @@ def launch(directory, expected, arguments, manifest_pin=None):
             os.execve(path, [str(path), *arguments], env)
     finally:
         os.close(fd)
+
+
+def launch(directory, expected, arguments, manifest_pin=None):
+    env = native_environment(arguments, os.environ)
+    # The native CLI still validates every explicit confirmation.
+    exec_selected(directory, expected, arguments, env, manifest_pin)
 
 
 def main():

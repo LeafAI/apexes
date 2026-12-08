@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 
 import stage_futures_demo_native as stage
+import run_futures_demo_native as native
 
 MANIFEST = "manifest.json"
 MEMBERS = {stage.BIN, stage.LAUNCHER, *stage.SUPPORT, MANIFEST}
@@ -34,13 +35,13 @@ def require(condition, message):
         raise stage.Refusal(message)
 
 
-def limit(name):
-    return (stage.MAX_BINARY_BYTES if name == stage.BIN else
+def limit(name, profile=native.OPERATOR_PROFILE):
+    return (stage.MAX_BINARY_BYTES if name == profile.binary else
             MAX_MANIFEST if name == MANIFEST else stage.MAX_SCRIPT_BYTES)
 
 
-def mode(name):
-    return 0o500 if name == stage.BIN else 0o400
+def mode(name, profile=native.OPERATOR_PROFILE):
+    return 0o500 if name == profile.binary else 0o400
 
 
 def file_identity(info):
@@ -77,13 +78,13 @@ def strict_object(items):
     return obj
 
 
-def check_manifest(raw, records, binary_pin):
+def check_manifest(raw, records, binary_pin, profile=native.OPERATOR_PROFILE):
     try:
         manifest = json.loads(raw, object_pairs_hook=strict_object)
     except (UnicodeError, ValueError, RecursionError):
         raise stage.Refusal("invalid installation manifest") from None
     expected = {
-        "package_version": stage.VERSION, "product": "binance-usdm-demo",
+        "package_version": profile.version, "product": "binance-usdm-demo",
         "files": records, "native_binary_sha256": binary_pin,
         "authenticated_demo_qualification_claimed": False,
     }
@@ -92,7 +93,12 @@ def check_manifest(raw, records, binary_pin):
             and manifest == expected, "installation manifest mismatch")
 
 
-def archive_record(path, arch, binary_pin, archive_pin=None):
+def member_order(profile):
+    return sorted(profile.support | {profile.binary}) + [MANIFEST]
+
+
+def archive_record(path, arch, binary_pin, archive_pin=None, *, profile=native.OPERATOR_PROFILE):
+    order = member_order(profile)
     fd, before = stage.opened(path, MAX_ARCHIVE)
     with os.fdopen(fd, "rb") as source:
         selected = checksum(source, before.st_size)
@@ -107,14 +113,14 @@ def archive_record(path, arch, binary_pin, archive_pin=None):
             # Do not collect an unbounded list of attacker-selected members.
             for entry in bundle:
                 index = len(members)
-                require(index < len(ORDER) and entry.name == ORDER[index],
+                require(index < len(order) and entry.name == order[index],
                         "unexpected, repeated or unordered archive member")
                 require(entry.type == tarfile.REGTYPE and not entry.pax_headers
-                        and not entry.linkname and entry.mode == mode(entry.name)
+                        and not entry.linkname and entry.mode == mode(entry.name, profile)
                         and entry.uid == 0 and entry.gid == 0 and entry.mtime == 0
-                        and 0 < entry.size <= limit(entry.name), "unsafe archive member")
+                        and 0 < entry.size <= limit(entry.name, profile), "unsafe archive member")
                 with bundle.extractfile(entry) as data:
-                    if entry.name == stage.BIN:
+                    if entry.name == profile.binary:
                         check_macho(data, arch)
                         data.seek(0)
                     if entry.name == MANIFEST:
@@ -124,13 +130,14 @@ def archive_record(path, arch, binary_pin, archive_pin=None):
                         records[entry.name] = {"sha256": checksum(data, entry.size),
                                                "bytes": entry.size}
                 members.append(entry)
-            require(len(members) == len(ORDER) and raw is not None,
+            require(len(members) == len(order) and raw is not None,
                     "incomplete archive")
-            require(records[stage.BIN]["sha256"] == binary_pin, "native binary pin mismatch")
-            check_manifest(raw, records, binary_pin)
+            require(records[profile.binary]["sha256"] == binary_pin, "native binary pin mismatch")
+            check_manifest(raw, records, binary_pin, profile)
             require(file_identity(os.fstat(source.fileno())) == file_identity(before),
                     "archive changed while reviewing")
-            return {"artifact_version": VERSION, "product": "binance-usdm-demo",
+            return {"artifact_version": (VERSION if profile == native.OPERATOR_PROFILE else
+                                                 "apexes-futures-demo-relay-macos-artifact-v1"), "product": "binance-usdm-demo",
                     "platform": "macos", "architecture": arch,
                     "archive_sha256": selected, "archive_bytes": before.st_size,
                     "native_binary_sha256": binary_pin,
@@ -138,36 +145,38 @@ def archive_record(path, arch, binary_pin, archive_pin=None):
                     "authenticated_demo_qualification_claimed": False}, records, raw
 
 
-def pack(binary, binary_pin, arch, output):
+def pack(binary, binary_pin, arch, output, *, profile=native.OPERATOR_PROFILE):
+    order = member_order(profile)
     stage.digest(binary_pin)
     fd, _ = stage.opened(binary, stage.MAX_BINARY_BYTES, True)
     with os.fdopen(fd, "rb") as source:
         check_macho(source, arch)
     with tempfile.TemporaryDirectory(prefix="futures-demo-macos-") as directory:
         install = Path(directory) / "staged"
-        stage.stage(binary, binary_pin, install, Path(__file__).resolve().parent)
+        stage.stage(binary, binary_pin, install, Path(__file__).resolve().parent, profile=profile)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         with os.fdopen(os.open(output, flags, 0o600), "wb") as stream:
             with tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as bundle:
-                for name in ORDER:
+                for name in order:
                     path = install / name
                     entry = tarfile.TarInfo(name)
                     entry.size = path.stat().st_size
-                    entry.mode = mode(name)
+                    entry.mode = mode(name, profile)
                     entry.uid = entry.gid = entry.mtime = 0
                     with path.open("rb") as source:
                         bundle.addfile(entry, source)
             stream.flush()
             os.fchmod(stream.fileno(), 0o400)
             os.fsync(stream.fileno())
-    receipt, _, _ = archive_record(output, arch, binary_pin)
+    receipt, _, _ = archive_record(output, arch, binary_pin, profile=profile)
     return receipt
 
 
-def install(archive, archive_pin, binary_pin, arch, destination):
+def install(archive, archive_pin, binary_pin, arch, destination, *, profile=native.OPERATOR_PROFILE):
+    order = member_order(profile)
     stage.digest(archive_pin)
     stage.digest(binary_pin)
-    receipt, records, manifest = archive_record(archive, arch, binary_pin, archive_pin)
+    receipt, records, manifest = archive_record(archive, arch, binary_pin, archive_pin, profile=profile)
     # Reopen and reselect the exact archive before copying. The independently
     # pinned member digests are checked again as bytes are written.
     fd, before = stage.opened(archive, MAX_ARCHIVE)
@@ -176,7 +185,7 @@ def install(archive, archive_pin, binary_pin, arch, destination):
         source.seek(0)
         os.mkdir(destination, 0o700)
         with tarfile.open(fileobj=source, mode="r:") as bundle:
-            for name in ORDER[:-1]:
+            for name in order[:-1]:
                 entry = bundle.next()
                 require(entry is not None and entry.name == name
                         and entry.type == tarfile.REGTYPE
@@ -187,7 +196,7 @@ def install(archive, archive_pin, binary_pin, arch, destination):
                     require(checksum(data, entry.size, output=out) == records[name]["sha256"],
                             "selected member bytes changed")
                     out.flush()
-                    os.fchmod(out.fileno(), mode(name))
+                    os.fchmod(out.fileno(), mode(name, profile))
                     os.fsync(out.fileno())
             entry = bundle.next()
             require(entry is not None and entry.name == MANIFEST and
@@ -213,6 +222,7 @@ def main():
     actions = parser.add_subparsers(dest="action", required=True)
     for action in ("pack", "install"):
         p = actions.add_parser(action)
+        p.add_argument("--component", choices=sorted(native.PROFILES), default="operator")
         p.add_argument("--architecture", choices=sorted(CPUS), required=True)
         p.add_argument("--binary-sha256", required=True)
         p.add_argument("--output", type=Path, required=True)
@@ -224,10 +234,10 @@ def main():
     args = parser.parse_args()
     try:
         if args.action == "pack":
-            result = pack(args.binary, args.binary_sha256, args.architecture, args.output)
+            result = pack(args.binary, args.binary_sha256, args.architecture, args.output, profile=native.PROFILES[args.component])
         else:
             result = install(args.archive, args.archive_sha256, args.binary_sha256,
-                             args.architecture, args.output)
+                             args.architecture, args.output, profile=native.PROFILES[args.component])
     except (stage.Refusal, OSError, tarfile.TarError, ValueError, EOFError):
         print("Native macOS artifact refused", file=sys.stderr)
         return 1
