@@ -39,6 +39,8 @@ SCRIPT_NAMES = {
     b"review_futures_demo_finalization.py", b"test_review_futures_demo_finalization.py",
     b"review_futures_demo_terminal.py", b"test_review_futures_demo_terminal.py",
     b"bundle_futures_demo_terminal.py", b"test_bundle_futures_demo_terminal.py",
+    b"prepare_futures_demo_native_schema.py", b"prepare_futures_demo_schema.sql",
+    b"test_prepare_futures_demo_native_schema.py",
     b"apply_futures_demo_native_grants.py", b"grant_futures_demo_runtime.sql",
     b"test_apply_futures_demo_native_grants.py", b"qualify_futures_demo_runtime_grants.py",
     b"prepare_futures_demo_workspace.py", b"test_prepare_futures_demo_workspace.py",

@@ -84,7 +84,8 @@ The installer does not bypass macOS security policy, code signing or
 quarantine. If platform policy refuses the binary, use the trusted
 local source-build path rather than disabling host protections.
 The archive contains no database configuration, credentials, strategy,
-Cargo cache, or operating-system installer. Version 2 archives include the separately selected PostgreSQL grant SQL
+Cargo cache, or operating-system installer. Version 3 archives include [fresh schema preparation](2026-12-08-apexes-futures-demo-portable-schema.md)
+and retain the separately selected PostgreSQL grant SQL
 and [portable administrator helper](2026-12-08-apexes-futures-demo-portable-grants.md).
 Earlier v1 artifacts require the original checkout-based procedure. Follow the native and
 runtime-grants specifications before any authenticated observation or

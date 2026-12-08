@@ -9,10 +9,12 @@ recovery workflow.
 
 ## Package selection
 
-New stages use native package v2 and macOS artifact v2. The installer
+The grant helper was introduced in native package v2 and macOS artifact v2.
+New stages use v3, which additionally includes the [fresh schema preparation
+workflow](2026-12-08-apexes-futures-demo-portable-schema.md). The installer
 from the same independently trusted source verifies the exact member
 allowlist including the SQL and administrator helper. Old v1 packages
-retain their own installed launcher; the v2 installer does not silently
+retain their own installed launcher; the current installer does not silently
 adopt an older archive or upgrade an existing installation. Stage or
 install into a fresh private directory using separately reviewed binary
 and archive pins. Independently record the manifest and SQL SHA-256

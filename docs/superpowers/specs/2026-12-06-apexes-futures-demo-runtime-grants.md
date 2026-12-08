@@ -16,7 +16,8 @@ manual SQL path remains available.
    logins. Neither login should inherit the other; runtime must not own
    the database, schema or tables, have role memberships, superuser,
    database/role creation, replication or bypass-RLS powers.
-2. Create the empty canonical schema owned by the migration login. Its
+2. Create the empty canonical schema owned by the migration login.
+   Native v3 includes a [fresh schema preparation command](2026-12-08-apexes-futures-demo-portable-schema.md). Its
    name is the literal prefix `apexes_futures_demo_` followed by the
    first 40 lowercase hex characters of the selected credential digest.
    Allow the runtime login CONNECT to the database and USAGE on that
