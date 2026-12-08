@@ -6,6 +6,10 @@ generic Spot engine runtime grant script. The initial grant helper
 matrix in a transaction after successful provisioning. It is not a
 migration, recovery command, or grant-repair utility.
 
+Native v2 installations include an independently pinned [portable administrator
+workflow](2026-12-08-apexes-futures-demo-portable-grants.md). The following
+manual SQL path remains available.
+
 ## Administrator prerequisites
 
 1. Select a dedicated demo database and independent migration/runtime

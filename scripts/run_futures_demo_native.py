@@ -15,7 +15,7 @@ import stat
 import sys
 
 BIN = "futures-demo-operator"
-PACKAGE_VERSION = "apexes-futures-demo-native-v1"
+PACKAGE_VERSION = "apexes-futures-demo-native-v2"
 SUPPORT = {"run_futures_demo_native.py", "review_futures_demo_operator.py",
            "bundle_futures_demo_evidence.py", "review_futures_demo_setup.py",
            "bundle_futures_demo_setup.py", "review_futures_demo_recovery.py",
@@ -25,7 +25,8 @@ SUPPORT = {"run_futures_demo_native.py", "review_futures_demo_operator.py",
            "review_futures_demo_archived_audit.py",
            "review_futures_demo_finalization.py",
            "review_futures_demo_terminal.py", "bundle_futures_demo_terminal.py",
-           "prepare_futures_demo_workspace.py"}
+           "prepare_futures_demo_workspace.py", "apply_futures_demo_native_grants.py",
+           "grant_futures_demo_runtime.sql"}
 MAX_BYTES = 512 * 1024 * 1024
 ACTIONS = {"plan", "inspect-db", "provision", "observe", "inspect-recovery", "audit-recovery", "audit-recovery-income", "audit-recovery-history", "audit-recovery-flat", "inspect-local-archive", "preserve-local-archive", "audit-archived-flat", "finalize-archived-flat", "inspect-finalized-archive", "reconcile-terminal", "prepare-execute",
            "check-runtime", "execute"}
