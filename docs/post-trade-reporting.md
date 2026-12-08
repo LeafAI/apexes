@@ -1065,3 +1065,66 @@ external custody or authorize trading or regulatory approval. The hosted
 private PostgreSQL fixture exercises clean and reservation-warning
 exports, wrong-principal refusal, and changed-capture refusal using the
 actual native binary and synthetic venue pages.
+
+### Reproduce the entire selected signed window partition
+
+For an operator-authorized restricted snapshot, the Linux-only
+`scripts/replay_execution_partition.py` combines signature admission,
+partition reconciliation and native report reproduction in one bounded
+operation. The manifest is the same version-1 manifest used by the
+offline window partition reviewer. Independently establish the expected
+manifest, exporter, signer public-key fingerprint, database identity and
+journal digests. Do not derive these trust pins from a destination that
+supplies untrusted evidence.
+
+```sh
+python3 scripts/replay_execution_partition.py \
+  --manifest /private/review/manifest.json \
+  --manifest-sha256 "$SELECTED_MANIFEST_SHA256" \
+  --signer-key-sha256 "$SELECTED_SIGNER_SHA256" \
+  --database-identity-sha256 "$SELECTED_DATABASE_SHA256" \
+  --journal-sha256 "$SELECTED_JOURNAL_SHA256" \
+  --exporter /private/bin/export-execution-report \
+  --exporter-sha256 "$SELECTED_EXPORTER_SHA256" \
+  --output /private/review/partition-replay.json
+```
+
+Use the same authorized read-only database URL environment variable and
+exporter ownership, permissions and independently selected executable
+requirements as single-report replay. All complete/window signatures,
+selections, exact journal pins, partition boundaries, counts and native
+amounts are admitted before any database-connected executable starts.
+The selected exporter is copied and sealed once, and the same sealed
+bytes and restricted environment are used for every member in manifest
+order. Each export must independently reproduce all typed fields and
+its expected exit status. Reports with equivalent JSON formatting may
+pass typed comparison but their byte differences are recorded.
+
+The campaign permits at most 32 windows plus one complete report, with
+128 MiB cumulative retained and replayed report bytes separately. Each
+export has at most 120 seconds and the whole campaign has a 600-second
+monotonic budget, including admission and final checks. These bounds
+are not a hard external OS watchdog for signature verification or file
+I/O. All original evidence descriptors stay open and are rechecked
+before the one exclusive 0600 receipt is published. A failed later
+window, mutated input, timeout, oversized result or conflicting pin
+refuses without publishing a partial receipt. Existing outputs are
+never overwritten.
+
+The receipt binds every member's selection, signature and retained and
+recomputed report hashes, window, index and status, and retains the
+partition reconciliation facts. Exit 0 means a fully reproduced clean
+partition; exit 2 means every member reproduced the same exception
+state. Structural exceptions preserve unavailable amounts; warning-only
+states retain reconciled native totals. Exit 1 means no new receipt.
+
+This is not one shared SQL transaction across all members. The native
+exporter independently checks the same selected journal digest in each
+restricted snapshot; the operator should use an isolated restored copy
+to prevent concurrent changes. The receipt does not prove continuous
+database immutability, executable build provenance, exchange completeness,
+external custody or regulatory compliance. The qualification fixture
+replays clean and reservation-warning partitions against disposable
+PostgreSQL and refuses the aggregate replay under each existing wrong
+principal, grant, row-level security, revoked SELECT and journal drift
+drill. No production account or service is used by these tests.

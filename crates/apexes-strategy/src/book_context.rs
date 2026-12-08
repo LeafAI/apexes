@@ -69,6 +69,21 @@ impl BookObservation {
         observation.is_fresh_and_valid().then_some(observation)
     }
 
+    /// Live executors require causal evidence against both clocks.
+    /// The callback clock alone can lag behind wall time under backpressure.
+    pub fn from_live_tick_with_wall_clock(
+        event: &MarketEvent,
+        now: DateTime<Utc>,
+        wall: DateTime<Utc>,
+    ) -> Option<Self> {
+        let observation = Self::from_live_tick(event, now)?;
+        (now <= wall
+            && observation.observed_at <= wall
+            && wall - observation.observed_at
+                <= TimeDelta::milliseconds(i64::from(Self::LIVE_TICK_MAX_AGE_MS)))
+        .then_some(observation)
+    }
+
     /// Check scope, exact callback time and configured freshness. A saved
     /// snapshot cannot be passed off as a fresh observation.
     pub fn matches_at(&self, event: &MarketEvent, now: DateTime<Utc>) -> bool {
