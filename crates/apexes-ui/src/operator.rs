@@ -187,6 +187,27 @@ impl OperatorState {
         }
     }
 
+    /// Drop all state derived from an earlier socket. Preserve local
+    /// preferences (monitor thresholds, acknowledgements and chart choice).
+    pub fn reset_transport(&mut self) {
+        self.set_connection(ConnectionStatus::Disconnected);
+        self.snapshot = None;
+        self.status = None;
+        self.monitoring.reset();
+        self.pending = None;
+        self.pending_params.clear();
+        self.param_edits.clear();
+        self.risk_limit_edits.clear();
+        self.risk_limits_last_snapshot = None;
+        self.risk_limits_session_id = None;
+        self.manual_order_symbol.clear();
+        self.manual_order_quantity.clear();
+        self.manual_order_price.clear();
+        self.manual_order_side.clear();
+        self.manual_order_type.clear();
+        self.notice = Some("connection changed; review current engine state before acting".into());
+    }
+
     /// Folds one engine message into the state.
     pub fn apply(&mut self, message: SessionMessage) {
         match message {
