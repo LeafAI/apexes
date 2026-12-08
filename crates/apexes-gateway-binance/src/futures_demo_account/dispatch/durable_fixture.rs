@@ -596,6 +596,21 @@ impl Fixture {
 #[ignore = "requires isolated PostgreSQL with role creation"]
 async fn partial_then_terminal_receipt_is_durable_and_replay_does_not_duplicate_fills() {
     let mut f = Fixture::start().await;
+    let startup = f
+        .session
+        .strategy_quiescent_account(Utc::now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(startup.source(), DemoAccountSource::FlatStartup);
+    assert_eq!(startup.amounts().wallet_usdt, dec!(200));
+    assert_eq!(startup.amounts().position_quantity, Decimal::ZERO);
+    assert!(
+        f.session
+            .strategy_quiescent_account(startup.requested_at() + chrono::TimeDelta::seconds(31))
+            .unwrap()
+            .is_none()
+    );
+
     assert_eq!(f.db.phase().await, "observing");
     assert_eq!(f.db.counts().await, (0, 0, 0));
     let DemoDispatchOutcome::Acknowledged {
@@ -607,6 +622,7 @@ async fn partial_then_terminal_receipt_is_durable_and_replay_does_not_duplicate_
     };
     assert_eq!(exchange_id, EXCHANGE_ID);
     assert_eq!(f.session.pending_order(), Some(order_id));
+    assert!(f.session.strategy_quiescent_account(Utc::now()).is_err());
     assert_eq!(f.db.phase().await, "execution_unresolved");
     assert_eq!(f.db.counts().await, (1, 0, 1));
     let DemoSessionUpdate::OrderCommitted {
@@ -621,6 +637,7 @@ async fn partial_then_terminal_receipt_is_durable_and_replay_does_not_duplicate_
     assert_eq!(new_fill_count, 1);
     assert_eq!(f.db.counts().await, (1, 1, 1));
     assert_eq!(f.session.position_quantity(), Decimal::ZERO);
+    assert!(f.session.strategy_quiescent_account(Utc::now()).is_err());
     assert_eq!(
         f.session.dispatch(&intent()).await,
         Err(DemoDispatchError::Pending)
@@ -644,6 +661,23 @@ async fn partial_then_terminal_receipt_is_durable_and_replay_does_not_duplicate_
     assert_eq!(terminal.fills()[1].exchange_trade_id, 2);
     assert_eq!(terminal.fills()[0].realized_pnl_usdt, Some(Decimal::ZERO));
     assert_eq!(terminal.account(), &account);
+    let observed = f
+        .session
+        .strategy_quiescent_account(Utc::now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.source(), DemoAccountSource::TerminalReconciliation);
+    assert_eq!(
+        observed.amounts(),
+        DemoAccountAmounts {
+            wallet_usdt: account.wallet_usdt,
+            available_usdt: account.available_usdt,
+            isolated_wallet_usdt: account.isolated_wallet,
+            position_quantity: account.position_quantity,
+        }
+    );
+    assert!(observed.received_at() >= startup.received_at());
+
     assert_eq!(account.wallet_usdt, dec!(199.9));
     assert_eq!(account.position_quantity, dec!(0.1));
     assert_eq!(f.session.position_quantity(), dec!(0.1));
