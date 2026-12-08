@@ -78,6 +78,7 @@ struct SymbolHealth {
     tick: Observation,
     depth: Observation,
     depth_sequence: Option<u64>,
+    depth_synchronized: bool,
 }
 
 /// Immutable status snapshot for one stream. `age` is based on local receipt
@@ -132,39 +133,56 @@ fn format_age(age: Duration) -> String {
 /// Reject malformed or obviously incoherent depth before it can refresh the
 /// operator-facing stream-health indicator. This is intentionally a bounded
 /// event-level check, not a local order-book reconstruction.
-fn valid_depth_update(update: &apexes_core::DepthUpdate, previous_sequence: Option<u64>) -> bool {
+fn valid_depth_update(
+    update: &apexes_core::DepthUpdate,
+    has_snapshot: bool,
+    previous_sequence: Option<u64>,
+) -> bool {
     const MAX_LEVELS: usize = 20_000;
     let count = update.bids.len().saturating_add(update.asks.len());
-    let valid_side = |levels: &[apexes_core::PriceLevel]| {
+    let valid_side = |levels: &[apexes_core::PriceLevel], snapshot: bool| {
         let mut prices = BTreeSet::new();
         levels.iter().all(|level| {
             level.price > Decimal::ZERO
                 && level.quantity >= Decimal::ZERO
+                && (!snapshot || level.quantity > Decimal::ZERO)
                 && prices.insert(level.price)
         })
     };
+    let source_link_valid = if update.is_snapshot {
+        update.sequence.is_some() && update.source_range.is_none()
+    } else {
+        match (
+            has_snapshot,
+            previous_sequence,
+            update.sequence,
+            update.source_range,
+        ) {
+            (true, Some(previous), Some(next), Some(range))
+                if next > previous && update.validate_source_range().is_ok() =>
+            {
+                if let Some(previous_final) = range.previous_final {
+                    previous_final == previous
+                } else {
+                    previous
+                        .checked_add(1)
+                        .is_some_and(|required| range.first <= required && required <= range.last)
+                }
+            }
+            _ => false,
+        }
+    };
     count <= MAX_LEVELS
         && update.validate_source_range().is_ok()
-        && valid_side(&update.bids)
-        && valid_side(&update.asks)
+        && valid_side(&update.bids, update.is_snapshot)
+        && valid_side(&update.asks, update.is_snapshot)
+        && (!update.is_snapshot || (!update.bids.is_empty() && !update.asks.is_empty()))
         && (!update.is_snapshot
             || !update
                 .bids
                 .iter()
                 .any(|bid| update.asks.iter().any(|ask| bid.price >= ask.price)))
-        && (update.is_snapshot
-            || update
-                .sequence
-                .zip(previous_sequence)
-                .is_none_or(|(next, previous)| next > previous))
-        && (update.is_snapshot
-            || update.source_range.is_none_or(|range| {
-                previous_sequence.is_none_or(|previous| {
-                    range
-                        .previous_final
-                        .is_none_or(|source_previous| source_previous == previous)
-                })
-            }))
+        && source_link_valid
 }
 
 /// Tracks independent trade, ticker and depth activity for configured symbols.
@@ -187,6 +205,17 @@ impl FeedHealth {
     /// Record a market event at the instant the UI drains it from the client
     /// queue. Unknown symbols and non-Binance events are intentionally ignored.
     pub fn observe(&mut self, event: &MarketEvent, received_at: Instant) {
+        self.observe_with_depth_validity(event, received_at, None);
+    }
+
+    /// Record an event while allowing the UI's stateful depth projection to
+    /// veto an update that becomes crossed only after applying its delta.
+    pub fn observe_with_depth_validity(
+        &mut self,
+        event: &MarketEvent,
+        received_at: Instant,
+        projection_valid: Option<bool>,
+    ) {
         match event {
             MarketEvent::Trade(trade) if trade.venue == Venue::Binance => {
                 if let Some(symbol) = self.symbols.get_mut(&trade.symbol) {
@@ -205,17 +234,23 @@ impl FeedHealth {
                         symbol.depth.exchange_timestamp = Some(update.timestamp);
                         symbol.depth.invalidate();
                         symbol.depth_sequence = None;
-                    } else if valid_depth_update(update, symbol.depth_sequence) {
+                        symbol.depth_synchronized = false;
+                    } else if projection_valid.unwrap_or_else(|| {
+                        valid_depth_update(update, symbol.depth_synchronized, symbol.depth_sequence)
+                    }) {
                         symbol.depth.record(received_at, update.timestamp);
-                        if update.sequence.is_some() || update.is_snapshot {
-                            symbol.depth_sequence = update.sequence;
+                        if update.is_snapshot {
+                            symbol.depth_synchronized = true;
                         }
+                        symbol.depth_sequence = update.sequence;
                     } else {
                         // Invalid market data is still useful diagnostic context,
                         // but must never refresh the operator's depth indicator.
                         symbol.depth.received_at = Some(received_at);
                         symbol.depth.exchange_timestamp = Some(update.timestamp);
                         symbol.depth.invalidate();
+                        symbol.depth_sequence = None;
+                        symbol.depth_synchronized = false;
                     }
                 }
             }
@@ -236,6 +271,7 @@ impl FeedHealth {
             symbol.tick.invalidate();
             symbol.depth.invalidate();
             symbol.depth_sequence = None;
+            symbol.depth_synchronized = false;
         }
     }
 
@@ -718,7 +754,7 @@ mod tests {
 
         for (name, update) in cases {
             assert!(
-                !valid_depth_update(&update, None),
+                !valid_depth_update(&update, true, Some(1)),
                 "{name} must not qualify as fresh depth"
             );
         }
@@ -737,9 +773,9 @@ mod tests {
         gap.is_snapshot = false;
         gap.sequence = Some(3);
         gap.source_range = Some(apexes_core::DepthSourceRange {
-            first: 2,
+            first: 3,
             last: 3,
-            previous_final: Some(0),
+            previous_final: None,
         });
         health.observe(&MarketEvent::Depth(gap), received + Duration::from_secs(1));
         assert_eq!(
@@ -756,23 +792,46 @@ mod tests {
     }
 
     #[test]
+    fn incremental_depth_cannot_be_fresh_before_a_synchronized_snapshot() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        let timestamp = Utc::now();
+        let mut delta = match depth("BTCUSDT", timestamp, false) {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        delta.is_snapshot = false;
+        delta.source_range = Some(apexes_core::DepthSourceRange {
+            first: 1,
+            last: 1,
+            previous_final: None,
+        });
+        health.observe(&MarketEvent::Depth(delta), received);
+        assert_eq!(
+            health
+                .stream("BTCUSDT", StreamKind::Depth, true, received)
+                .freshness,
+            Freshness::Waiting
+        );
+    }
+
+    #[test]
     fn reconnect_epoch_resets_depth_sequence_before_accepting_new_incrementals() {
         let mut health = FeedHealth::new(&symbols());
         let received = Instant::now();
         let timestamp = Utc::now();
         health.observe(&depth("BTCUSDT", timestamp, false), received);
         health.invalidate_connection_epoch();
-        let mut incremental = match depth("BTCUSDT", timestamp + ChronoDuration::seconds(1), false)
+        let mut replacement = match depth("BTCUSDT", timestamp + ChronoDuration::seconds(1), false)
         {
             MarketEvent::Depth(update) => update,
             _ => unreachable!(),
         };
-        incremental.is_snapshot = false;
-        // The first event in the new epoch is accepted by the health projection
-        // even if the exchange's sequence restarts below its previous value.
-        incremental.sequence = Some(1);
+        // A new connection epoch must establish a new snapshot before any
+        // incremental sequence can qualify as fresh.
+        replacement.sequence = Some(1);
         health.observe(
-            &MarketEvent::Depth(incremental),
+            &MarketEvent::Depth(replacement),
             received + Duration::from_secs(1),
         );
         assert_eq!(

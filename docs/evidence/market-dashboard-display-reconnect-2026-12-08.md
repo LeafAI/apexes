@@ -123,3 +123,57 @@ levels, oversized events, crossed snapshots, invalid source ranges, sequence
 regression, recovery with a new snapshot, and reconnect sequence reset. The
 full `apexes-ui` package suite passed with 279 tests; Clippy with warnings
 denied and `cargo fmt --check` also passed on the local worktree.
+
+
+## Production first-launch panel-state migration review — 2026-12-08
+
+A fresh native `apexes-ui` process was launched from the merged production
+source after the default-open panel change. The process connected to the public
+Binance Spot feed, selected BTCUSDT, and displayed fresh trade, ticker and
+depth receipts. The Level-2 panel opened without interaction and rendered a
+real incremental depth observation, its sequence and timestamp, bid/ask rows,
+and explicit zero-quantity removals. The panel continued to identify the data
+as incremental rather than a complete reconstructed order book.
+
+The first native review after PR #1000 showed that a prior collapsed state
+from the old label-derived `ui.collapsing` ID could override `default_open`
+in the persisted egui memory. The production header IDs are now versioned and
+unique, so legacy collapsed state is not inherited. A deterministic UI test
+seeds both old IDs as collapsed and verifies that the new depth and heatmap
+bodies render on consecutive frames. Operators can still collapse a panel
+afterward because the new IDs retain their own state.
+
+Screenshot: `market-dashboard-default-open-live-review-2026-12-08.png`.
+This image qualifies the actual production-source default-open Level-2 view;
+the companion heatmap/freshness screenshot remains
+`market-dashboard-feed-freshness-review-2026-12-08.jpg`.
+
+
+## UI synchronized depth projection — 2026-12-08
+
+The Level-2 UI now consumes the provider's already synchronized snapshot and
+source-range-qualified deltas into a bounded local projection. A snapshot is
+required to seed the book. Spot updates must include the previous update ID
+plus one in their source range; when a previous-final sequence is present, it
+must equal the last accepted sequence. The projection is invalidated on a gap,
+regression, backwards event timestamp, malformed level, capacity overflow, or
+crossed resulting best bid/ask. A fresh snapshot is required after invalidation
+or reconnect.
+
+The book is bounded to 20,000 retained levels per side, while the UI renders
+up to 20 best levels per side. Zero-quantity updates remove price levels and
+are reported separately as recent removals. The snapshot is provider-limited
+and does not represent the complete exchange book. The UI does not use this
+projection for order execution.
+
+Native live screenshot: `market-dashboard-synchronized-book-live-review-2026-12-08.png`.
+It records BTCUSDT with fresh trade/ticker/depth receipts, the synchronized
+local-book label, sequence `104874902371`, 2,000 retained snapshot levels,
+12 levels in the latest update, and rendered best bid/ask rows. The screenshot
+was captured from the actual production-source binary after the projection
+change, not from a temporary UI override.
+
+Regression coverage now exercises snapshot seeding, source-range continuity,
+zero-quantity removals, top-level replacement after deletion, crossed deltas,
+recovery with a new snapshot, reconnect snapshot requirements, and agreement
+between projection validity and the depth freshness indicator.
