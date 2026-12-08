@@ -22,6 +22,10 @@ use apexes_strategy_loader::StrategyRef;
 use apexes_supervisor::{LaunchRequest, SessionId, Supervisor, SupervisorError};
 use rust_decimal_macros::dec;
 
+#[path = "support/spot_testnet_readonly.rs"]
+mod spot_testnet_readonly;
+use spot_testnet_readonly::{SpotTestnetReadOnlyClient, assert_spot_testnet_quiescent};
+
 fn target_debug() -> PathBuf {
     let exe = std::env::current_exe().expect("current exe");
     exe.parent()
@@ -1629,8 +1633,32 @@ fn authorized_testnet_lifecycle_reconnect_restart_halt_and_spot_flatten_policy()
         supervisor: &sup,
         home: &home,
     };
+    // Establish a dedicated-account baseline before the supervisor starts.
+    // The observer exposes only signed/public GET requests; it has no order
+    // or cancellation operation and remains pinned to Binance Spot Testnet.
+    let exchange_observer =
+        SpotTestnetReadOnlyClient::for_testnet(key.clone(), secret.clone(), launch.symbols.clone())
+            .expect("construct Spot Testnet read-only observer");
+    let exchange_runtime = tokio::runtime::Runtime::new().expect("exchange observation runtime");
+    let exchange_baseline = exchange_runtime
+        .block_on(exchange_observer.observe(None))
+        .expect("read dedicated Spot Testnet account baseline");
+    assert_spot_testnet_quiescent(&exchange_baseline, &exchange_baseline)
+        .expect("dedicated Spot Testnet account must start without open orders");
+    let verify_exchange_quiescent = |stage: &str| {
+        let observed = exchange_runtime
+            .block_on(exchange_observer.observe(Some(exchange_baseline.trade_window_start_ms)))
+            .unwrap_or_else(|error| {
+                panic!("Spot Testnet read-only observation failed at {stage}: {error}")
+            });
+        assert_spot_testnet_quiescent(&exchange_baseline, &observed).unwrap_or_else(|error| {
+            panic!("Spot Testnet exchange-side reconciliation failed at {stage}: {error}")
+        });
+    };
+
     let first = sup.launch(launch.clone()).expect("first testnet startup");
     let first_snapshot = read_testnet_snapshot(&first.info).expect("first real snapshot");
+    verify_exchange_quiescent("first startup");
     let identity = first_snapshot.identity.as_ref().expect("engine identity");
     assert_eq!(identity.network.as_deref(), Some("testnet"));
     assert!(first_snapshot.equity > rust_decimal::Decimal::ZERO);
@@ -1642,6 +1670,7 @@ fn authorized_testnet_lifecycle_reconnect_restart_halt_and_spot_flatten_policy()
     // A second authenticated connection proves the server survives a client
     // disconnect and resumes the same engine session without relaunching it.
     let reconnected = read_testnet_snapshot(&first.info).expect("authenticated reconnect");
+    verify_exchange_quiescent("authenticated reconnect");
     assert_eq!(
         reconnected
             .identity
@@ -1650,12 +1679,14 @@ fn authorized_testnet_lifecycle_reconnect_restart_halt_and_spot_flatten_policy()
         Some(id.as_str())
     );
     let halted = halt_testnet_session(&first.info, false).expect("operator halt");
+    verify_exchange_quiescent("first operator halt");
     assert!(halted.halted);
     assert!(!halted.flatten_requested);
     sup.request_stop(&id, Duration::from_secs(30), false)
         .expect("graceful stop after halt");
     sup.forget(&id)
         .expect("remove stopped session before restart");
+    verify_exchange_quiescent("first graceful stop");
 
     // Reusing the exact session ID proves a clean new process can reconcile
     // the account after a previous process has exited.
@@ -1663,6 +1694,7 @@ fn authorized_testnet_lifecycle_reconnect_restart_halt_and_spot_flatten_policy()
         .launch(launch.clone())
         .expect("restart same testnet session ID");
     let before_flatten = read_testnet_snapshot(&second.info).expect("post-restart snapshot");
+    verify_exchange_quiescent("same-ID restart");
     assert_eq!(
         before_flatten
             .identity
@@ -1679,6 +1711,7 @@ fn authorized_testnet_lifecycle_reconnect_restart_halt_and_spot_flatten_policy()
         halt_testnet_session(&second.info, true).expect("explicit Spot flatten-policy request");
     assert!(flatten_halt.flatten_requested);
     let after_flatten = read_testnet_snapshot(&second.info).expect("post-flatten policy snapshot");
+    verify_exchange_quiescent("explicit Spot-preserving flatten policy");
     assert_eq!(
         after_flatten.balances, balances_before,
         "Spot holdings are not auto-unwound"
@@ -1688,4 +1721,5 @@ fn authorized_testnet_lifecycle_reconnect_restart_halt_and_spot_flatten_policy()
         .expect("graceful stop after Spot flatten-policy drill");
     sup.forget(&id)
         .expect("remove stopped session after Spot flatten-policy drill");
+    verify_exchange_quiescent("final graceful stop");
 }

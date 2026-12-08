@@ -86,8 +86,14 @@ class PortableTests(unittest.TestCase):
         self.args.bundle.unlink()
         for key in self.f.keys.values():
             key.unlink()
-        with patch.dict(os.environ, {}, clear=True):
-            # openssl is found via the platform default search path.
+        # Isolate credentials and other process configuration while keeping
+        # the caller's selected OpenSSL 3 executable available. On macOS the
+        # system /usr/bin/openssl is LibreSSL and lacks the Ed25519 support
+        # required by the verifier; clearing PATH would silently select it.
+        selected_openssl = shutil.which("openssl")
+        self.assertIsNotNone(selected_openssl, "OpenSSL is required for Ed25519 review")
+        review_env = {"PATH": str(Path(selected_openssl).resolve().parent)}
+        with patch.dict(os.environ, review_env, clear=True):
             independently_reviewed = portable.review(self.args)
         self.assertEqual(independently_reviewed, report)
 

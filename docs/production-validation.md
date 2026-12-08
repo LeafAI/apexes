@@ -532,3 +532,78 @@ the truth of the evidence, independent human review, external custody,
 production qualification, deployment permission or trading authority.
 Actual authorized testnet, GPU, live-network and recovery drills remain
 outstanding.
+
+## Runner-macos safe qualification snapshot (2026-12-09)
+
+The following are repeatable local observations from source commit
+`8a8436ca3939b83b4b1b9999f0186abb9c652216`. They are deliberately not
+substitutes for an independently reviewed release dossier or any of the
+15 production gates. All synthetic recovery receipts keep their explicit
+non-authorizing fields; no dossier gate is changed by this snapshot.
+
+| Area | Local observation | Qualification boundary |
+| --- | --- | --- |
+| Physical GPU | Apple M5 Pro, 16-core integrated GPU, Metal 4; `physical_metal_operator_chart_render` passed light/dark 1500x1250 and narrow light 760x1700 readback cases | The built-in display was online but asleep. This is synthetic headless Metal rendering, not physical-screen visual review or exact-release hardware qualification |
+| PostgreSQL backup/restore | PostgreSQL 16.15; synthetic dump/restore, exact retained rows, EMS/OMS relationships and constraint-refusal matrix passed | Receipt reports `deployment_recovery_qualified=false` |
+| PostgreSQL named PITR | Base-backup manifest verified; 4 WAL segments archived; named target reached; 2 synthetic rows restored; one local startup observation was 223.09 ms | Receipt reports `deployment_rpo_qualified=false` and `deployment_rto_qualified=false`; one synthetic local run does not set deployment objectives |
+| PostgreSQL runtime role | Restricted runtime positive and refusal matrix passed, including DDL/truncate/sequence mutation and migration-owner boundaries | Receipt reports `production_qualified=false`; real supervisor/engine lifecycle is separate |
+| PostgreSQL EMS restart | Three synthetic restart regressions passed for retained child ordering, missing-child refusal and non-contiguous journal refusal | Receipt reports `exchange_account_reconciled=false`, `live_execution_authorized=false` and `production_qualified=false` |
+| Spot Testnet network | Read-only `/api/v3/time` probe returned a midpoint offset observation of -236 ms | No credentials, account query, user stream, order submission or cancellation occurred; this does not qualify execution or exchange reconciliation |
+
+The selected offline Python suites passed 311 tests on this runner:
+
+- Production release dossier, signed gates, initializer and portable transfer: 55 tests.
+- Spot Testnet preflight and user-stream fixture contract: 26 tests.
+- PostgreSQL fixture, PITR/runtime-role and recovery receipt verification: 64 tests.
+- ClickHouse recovery, archive and bounded process harness: 23 tests.
+- Futures demo launcher, native package, offline recovery and macOS package tests: 143 tests.
+
+On the current `4d9041a8`-based tree, `cargo test --locked -p
+apexes-supervisor` also passed: 46 supervisor library tests, 34 launch
+integration tests, 2 non-ignored `real_binaries` authorization/loopback-WebSocket
+tests, and 7 new Spot Testnet read-only observer tests. The observer mocks
+verify the HMAC signature and GET-only request surface, and exercise account,
+open-order, trade-history and lifecycle-reconciliation refusal paths. Strict
+`cargo clippy --locked -p apexes-supervisor --all-targets -- -D warnings`
+passed. The opt-in network lifecycle remains ignored and was not executed.
+
+The test run includes local-only mocked and fixture paths. It is not a testnet
+order lifecycle run. The two macOS portability adjustments are confined to
+test fixtures: preserve the selected OpenSSL 3 executable when the portable
+Ed25519 dossier test clears other environment variables (system
+`/usr/bin/openssl` is LibreSSL on this host), and resolve the temporary root
+used by the native Futures product-launcher test before comparing child cwd
+and argv. Neither change modifies runtime trading or authorization behavior.
+
+The runner has Docker and Podman clients but neither a running Colima Docker
+daemon nor a running Podman machine. Therefore the container-backed native
+ClickHouse restore was not run locally; its offline archive/process tests do
+not replace that drill. No actual Binance Testnet lifecycle was run because
+there is no recorded operator approval and no isolated account credential
+set was supplied. The opt-in Rust lifecycle test is now strengthened with a
+separate Spot Testnet observer pinned to the Testnet REST endpoint. Its only
+operations are public server-time GET and signed account, account-wide open-
+orders, and configured-symbol trade-history GET requests. Before launch it
+requires `canTrade=true`, captures every returned balance, confirms that the
+entire account has no open orders, and fixes a bounded trade-history start
+window. It repeats those observations after startup, authenticated reconnect,
+halt, graceful stop, same-ID restart, `Halt(flatten=true)` and final stop.
+Reconciliation fails closed on balance drift, any open order, a new or missing
+trade ID, changed history coverage, permission loss, saturated trade-history
+pages, malformed/duplicate account data, or clock regression. The observer
+contains no order/cancel operation. Its local mock suite verifies the HMAC
+signatures and that every captured request is GET-only. This is code and mock
+coverage only: the ignored real Testnet lifecycle has not been run, and no
+exchange-side reconciliation result is claimed. The observation is limited to
+trade history for the exact configured strategy symbols; account balances and
+open orders are account-wide.
+
+No mainnet credential, order, cancellation or Spot unwind was used. The
+existing Spot-preserving halt/flatten defaults were not changed.
+
+F07.03 remains **In Progress**. Remaining external acceptance includes an
+explicitly approved dedicated Testnet lifecycle drill with independent
+exchange-side order/balance reconciliation, container/deployment-specific
+ClickHouse recovery, independent physical-screen review against the intended
+release, and signed release/policy review. Do not infer that any production
+or deployment gate passed from this workstation snapshot.

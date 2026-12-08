@@ -134,7 +134,10 @@ class ProductLauncherTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="apexes-product-")
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        # macOS exposes TMPDIR through /var, while getcwd()/subprocess
+        # return the canonical /private/var path. Keep fixture argv/cwd
+        # expectations aligned with the paths actually executed.
+        self.root = Path(tmp.name).resolve()
         self.scripts = self.root / "scripts"
         self.scripts.mkdir()
         self.bin = self.root / "bin"
