@@ -97,6 +97,10 @@ struct Cli {
     /// checkpoint. This is a one-time recovery, not automatic restart.
     #[arg(long)]
     strategy_recovery_receipt: Option<PathBuf>,
+    /// Optional reviewed warm-up receipt produced by `review-strategy-warmup`
+    /// for the exact recovery selection, scope, and source.
+    #[arg(long, requires = "strategy_recovery_receipt")]
+    warmup_review_receipt: Option<PathBuf>,
     /// Opt into a single-use coherent stop checkpoint and retain its boundary
     /// and timing in a pre-existing local directory. Requires ConsumerUtc.
     #[arg(long, requires = "strategy_recovery_receipt")]
@@ -128,6 +132,8 @@ enum EngineError {
     StrategyRecoveryFingerprint,
     #[error("failed to select independent strategy recovery receipt: {0}")]
     StrategyRecovery(#[from] apexes_live_trading::StrategyRecoveryError),
+    #[error("failed to verify reviewed warm-up receipt: {0}")]
+    WarmupReview(#[from] apexes_live_trading::warmup_review::ReviewError),
     #[error("failed to construct scoped strategy for recovery: {0}")]
     ScopedStrategy(#[from] apexes_strategy::StrategyError),
     #[error("invalid launch config: {0}")]
@@ -465,9 +471,20 @@ fn main() {
             &launch_config,
             cli.strategy_recovery_receipt.as_deref(),
         ))
+        .and_then(|(strategy, lease)| {
+            if cli.warmup_review_receipt.is_some() {
+                Err(EngineError::UnsupportedStrategyRecovery)
+            } else {
+                Ok((strategy, lease))
+            }
+        })
     } else {
-        load_startup_strategy(&launch_config, cli.strategy_recovery_receipt.as_deref())
-            .map(|strategy| (strategy, None))
+        load_startup_strategy_with_warmup(
+            &launch_config,
+            cli.strategy_recovery_receipt.as_deref(),
+            cli.warmup_review_receipt.as_deref(),
+        )
+        .map(|strategy| (strategy, None))
     };
     let (strategy, promotion_lease) = match startup {
         Ok(startup) => startup,
@@ -657,11 +674,23 @@ fn build_promoted_strategy(
     Ok(Box::new(strategy))
 }
 
+#[cfg(test)]
 fn load_startup_strategy(
     config: &LaunchConfig,
     receipt_path: Option<&std::path::Path>,
 ) -> Result<StrategyStartup<Box<dyn Strategy>>, EngineError> {
+    load_startup_strategy_with_warmup(config, receipt_path, None)
+}
+
+fn load_startup_strategy_with_warmup(
+    config: &LaunchConfig,
+    receipt_path: Option<&std::path::Path>,
+    warmup_review_path: Option<&std::path::Path>,
+) -> Result<StrategyStartup<Box<dyn Strategy>>, EngineError> {
     let Some(path) = receipt_path else {
+        if warmup_review_path.is_some() {
+            return Err(EngineError::UnsupportedStrategyRecovery);
+        }
         return Ok(StrategyStartup::Legacy(
             apexes_strategy_loader::load_strategy(&config.strategy_ref)?,
         ));
@@ -679,17 +708,39 @@ fn load_startup_strategy(
     let source_sha256 = selection
         .source_sha256()
         .ok_or(EngineError::StrategyRecoveryFingerprint)?;
+    let warmup_review = match warmup_review_path {
+        Some(warmup_path) => {
+            let receipt = apexes_live_trading::WarmupReviewReceipt::read(warmup_path)?;
+            receipt.verify_matches_launch(&selection, &config.instruments)?;
+            Some(Box::new(receipt))
+        }
+        None => None,
+    };
     let build = || -> Result<Box<dyn Strategy>, EngineError> {
-        let strategy =
-            apexes_strategy::drift_dsl::DriftScriptStrategy::from_file_with_verified_scoped_checkpoints(
+        let payload_version = selection.receipt().identity.payload_version;
+        let constructed = match payload_version {
+            1 => apexes_strategy::drift_dsl::DriftScriptStrategy::from_file_with_verified_scoped_checkpoints(
                 script,
                 selection.initial_params(),
                 &config.instruments,
                 source_sha256,
-            ).map_err(|error| match error {
-                apexes_strategy::StrategyError::Checkpoint(apexes_strategy::checkpoint::CheckpointError::Identity) => EngineError::StrategyRecoveryFingerprint,
-                other => other.into(),
-            })?;
+            ),
+            2 if warmup_review.is_some() => {
+                apexes_strategy::drift_dsl::DriftScriptStrategy::from_file_with_verified_scoped_global_checkpoints(
+                    script,
+                    selection.initial_params(),
+                    &config.instruments,
+                    source_sha256,
+                )
+            }
+            _ => return Err(EngineError::StrategyRecoveryFingerprint),
+        };
+        let strategy = constructed.map_err(|error| match error {
+            apexes_strategy::StrategyError::Checkpoint(
+                apexes_strategy::checkpoint::CheckpointError::Identity,
+            ) => EngineError::StrategyRecoveryFingerprint,
+            other => other.into(),
+        })?;
         if strategy.scoped_config_sha256()
             != Some(selection.receipt().identity.config_sha256.as_str())
         {
@@ -699,11 +750,19 @@ fn load_startup_strategy(
     };
     let active = build()?;
     let candidate = build()?;
-    Ok(StrategyStartup::Restore {
-        active,
-        candidate,
-        selection: Box::new(selection),
-    })
+    match warmup_review {
+        Some(warmup_review) => Ok(StrategyStartup::RestoreWithWarmupReview {
+            active,
+            candidate,
+            selection: Box::new(selection),
+            warmup_review,
+        }),
+        None => Ok(StrategyStartup::Restore {
+            active,
+            candidate,
+            selection: Box::new(selection),
+        }),
+    }
 }
 
 fn legacy_strategy(
@@ -711,9 +770,9 @@ fn legacy_strategy(
 ) -> Result<Box<dyn Strategy>, EngineError> {
     match startup {
         StrategyStartup::Legacy(strategy) => Ok(strategy),
-        StrategyStartup::Restore { .. } | StrategyStartup::RestoreCoherent { .. } => {
-            Err(EngineError::UnsupportedStrategyRecovery)
-        }
+        StrategyStartup::Restore { .. }
+        | StrategyStartup::RestoreWithWarmupReview { .. }
+        | StrategyStartup::RestoreCoherent { .. } => Err(EngineError::UnsupportedStrategyRecovery),
     }
 }
 
@@ -1241,7 +1300,9 @@ fn resolve_live_inventory_owner<S: Strategy>(
             &config.instruments,
         )
         .map_err(|reason| apexes_oms::OmsError::InvalidRow { reason })?;
-    if let StrategyStartup::Restore { selection, .. } = startup {
+    if let StrategyStartup::Restore { selection, .. }
+    | StrategyStartup::RestoreWithWarmupReview { selection, .. } = startup
+    {
         selection.verify_launch_policy(&config.live_recovery_policy_sha256()?)?;
         selection.verify_inventory_owner(&owner)?;
     }
@@ -1273,7 +1334,12 @@ async fn run_live_mode(
         kill_switch,
         stop_timing,
     } = live_params;
-    if stop_timing.is_some() && !matches!(&strategy, StrategyStartup::Restore { .. }) {
+    if stop_timing.is_some()
+        && !matches!(
+            &strategy,
+            StrategyStartup::Restore { .. } | StrategyStartup::RestoreWithWarmupReview { .. }
+        )
+    {
         kill_switch.fault("stop timing requires restored startup");
         return Err(EngineError::StopTimingPreflight(std::io::Error::other(
             "stop timing requires restored startup",
@@ -1321,7 +1387,10 @@ async fn run_live_mode(
     // initialization DDL, user-stream opening or execution registration.
     let runtime_role_required = apexes_oms::postgres_runtime_role_required()
         .map_err(|reason| EngineError::Promotion(reason.into()))?;
-    let qualified_store = if let StrategyStartup::Restore { selection, .. } = &strategy {
+    let qualified_store = if let StrategyStartup::Restore { selection, .. }
+    | StrategyStartup::RestoreWithWarmupReview { selection, .. } =
+        &strategy
+    {
         let result = async {
             let expected = selection.connected_database_identity()?;
             let mut store = if runtime_role_required {
@@ -1354,7 +1423,10 @@ async fn run_live_mode(
         None
     };
 
-    if matches!(&strategy, StrategyStartup::Restore { .. }) {
+    if matches!(
+        &strategy,
+        StrategyStartup::Restore { .. } | StrategyStartup::RestoreWithWarmupReview { .. }
+    ) {
         registry.register::<apexes_live_trading::IndependentLaunchPolicy, ()>(
             (),
             apexes_live_trading::IndependentLaunchPolicy::new(
@@ -2247,6 +2319,278 @@ mod tests {
             load_startup_strategy(&config, Some(&path)),
             Err(EngineError::UnsupportedStrategyRecovery)
         ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_startup_strategy_with_warmup_requires_matching_review_receipt() {
+        use apexes_backtest::observation_receipt::{
+            CompletedObservation, ObservationClock, ObservationReceipt,
+        };
+        use apexes_core::{MarketEvent, TradeEvent};
+        use apexes_gateway_binance::BinanceNetwork;
+        use apexes_live_trading::warmup_review::{
+            SelectedFile, SelectedWarmup, encode_instruments, review_selected_warmup,
+        };
+        use apexes_live_trading::{OpeningObservationEvidence, RecoverySelection, StrategyStartup};
+        use apexes_strategy::StrategyContext;
+        use apexes_strategy::checkpoint::{StateCursor, StateIdentity, capture, verify_checkpoint};
+        use sha2::{Digest, Sha256};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _enter = runtime.enter();
+
+        let dir =
+            std::env::temp_dir().join(format!("apexes-engine-warmup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("strategy.drift");
+        std::fs::write(
+            &script,
+            "let hot = param(\"hot\", 1);\nfunction on_market_event(event, ctx) {\n    ctx.state_set(\"p\", event.price * hot);\n    return [];\n}\nfunction on_warmup_event(event, ctx) {\n    ctx.state_set(\"p\", event.price * hot);\n    return [];\n}\n",
+        )
+        .unwrap();
+        let mut config = sample_launch_config(SessionMode::Live {
+            network: BinanceNetwork::Testnet,
+            risk_limits: apexes_engine::LiveRiskLimits {
+                max_order_notional: dec!(100),
+                max_order_quantity: dec!(1),
+                max_position_per_symbol: dec!(2),
+                max_daily_trade_count: 10,
+                min_account_equity: None,
+                max_daily_volume: None,
+            },
+            credentials_ref: "unused-test".into(),
+            auto_derisk_live: false,
+            reconcile_interval: std::time::Duration::from_secs(15),
+            ems_postgres_url:
+                "postgres://fixture@127.0.0.1:1/apexes?sslmode=disable&options[search_path]=fixture"
+                    .into(),
+            stale_data_timeout_secs: None,
+        });
+        config.strategy_ref = apexes_engine::StrategyRef::DriftScript {
+            path: script.clone(),
+        };
+        config.instruments = vec![sample_instrument("BTCUSDT", Venue::Binance)];
+
+        let params = HashMap::from([("hot".into(), dec!(7))]);
+        let mut strategy =
+            apexes_strategy::drift_dsl::DriftScriptStrategy::from_file_with_scoped_checkpoints(
+                &script,
+                params.clone(),
+                &config.instruments,
+            )
+            .unwrap();
+        let observed_at = chrono::DateTime::from_timestamp(1_800_000_001, 0).unwrap();
+        let cursor = StateCursor {
+            ordinal: 2,
+            observed_at,
+        };
+        let predecessor = StateCursor {
+            ordinal: 1,
+            observed_at: observed_at - chrono::TimeDelta::seconds(1),
+        };
+        let event = MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            price: dec!(100),
+            quantity: dec!(1),
+            side: None,
+            trade_id: None,
+            timestamp: observed_at,
+        });
+        let ctx = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &HashMap::new(),
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now: observed_at,
+            market: None,
+            book: None,
+            depth_book: None,
+            costs: None,
+            capital: None,
+            health: None,
+        };
+        assert!(strategy.on_market_event(&event, &ctx).is_empty());
+
+        let identity = StateIdentity {
+            strategy: "warmup_engine_test".into(),
+            revision: "1".into(),
+            config_sha256: strategy.scoped_config_sha256().unwrap().into(),
+            scope: "test".into(),
+            payload_version: 1,
+        };
+        let bytes = capture(&strategy, identity.clone(), cursor).unwrap();
+        let receipt = verify_checkpoint(&bytes, &identity, cursor).unwrap();
+        let source_sha256 = strategy.scoped_source_sha256().unwrap().to_string();
+        let policy_sha256 = config.live_recovery_policy_sha256().unwrap();
+        let database = apexes_oms::ConnectedDatabaseIdentity::from_sha256("c".repeat(64)).unwrap();
+
+        let gateway = apexes_gateway_binance::BinanceExecutionGateway::for_network(
+            BinanceNetwork::Testnet,
+            "fixture-key".into(),
+            "fixture-secret".into(),
+        );
+        let owner = gateway
+            .spot_inventory_owner(
+                &serde_json::to_value(&config.strategy_ref).unwrap(),
+                &config.instruments,
+            )
+            .unwrap();
+        let owner_sha256 = format!("{:x}", Sha256::digest(owner.as_bytes()));
+        let selection = RecoverySelection::new_database_pinned(
+            owner_sha256.clone(),
+            receipt.clone(),
+            params,
+            source_sha256,
+            policy_sha256,
+            &database,
+        )
+        .unwrap();
+        let selection_path = dir.join("selection.json");
+        selection.write_new(&selection_path).unwrap();
+
+        let scope = config
+            .instruments
+            .iter()
+            .map(|i| (i.venue, i.symbol.clone()))
+            .collect::<Vec<_>>();
+        let records = vec![CompletedObservation { cursor, event }];
+        let obs_receipt = ObservationReceipt::build(
+            predecessor,
+            cursor,
+            ObservationClock::ConsumerUtc,
+            &scope,
+            &records,
+        )
+        .unwrap();
+        let opening =
+            OpeningObservationEvidence::new(owner_sha256.clone(), receipt.clone(), obs_receipt)
+                .unwrap();
+        let opening_path = dir.join("opening.json");
+        let open_sha = opening.retain_selected_timing_export(
+            &dir.join("observations.json"),
+            &owner_sha256,
+            &receipt,
+            &scope,
+            &records,
+        );
+        let obs_sha = open_sha.unwrap();
+        let open_sha = opening.retain_selected_envelope(&opening_path).unwrap();
+        let obs_path = dir.join("observations.json");
+        let inst_path = dir.join("instruments.json");
+        std::fs::write(&inst_path, encode_instruments(&config.instruments).unwrap()).unwrap();
+
+        let sha = |p: &std::path::Path| format!("{:x}", Sha256::digest(std::fs::read(p).unwrap()));
+        let sel_sha = sha(&selection_path);
+        let inst_sha = sha(&inst_path);
+        let review = review_selected_warmup(SelectedWarmup {
+            recovery: SelectedFile {
+                path: &selection_path,
+                sha256: &sel_sha,
+            },
+            opening: SelectedFile {
+                path: &opening_path,
+                sha256: &open_sha,
+            },
+            instruments: SelectedFile {
+                path: &inst_path,
+                sha256: &inst_sha,
+            },
+            observations: SelectedFile {
+                path: &obs_path,
+                sha256: &obs_sha,
+            },
+            script: &script,
+        })
+        .unwrap();
+        let review_path = dir.join("warmup-review.json");
+        std::fs::write(&review_path, serde_json::to_vec(&review).unwrap()).unwrap();
+
+        // Match case
+        let startup =
+            load_startup_strategy_with_warmup(&config, Some(&selection_path), Some(&review_path))
+                .unwrap();
+        assert!(matches!(
+            startup,
+            StrategyStartup::RestoreWithWarmupReview { .. }
+        ));
+        // Mainnet stays fail-closed
+        let mainnet_gateway = apexes_gateway_binance::BinanceExecutionGateway::for_network(
+            BinanceNetwork::Mainnet,
+            "fixture-key".into(),
+            "fixture-secret".into(),
+        );
+        assert!(matches!(
+            resolve_live_inventory_owner(&mainnet_gateway, &config, &startup),
+            Err(EngineError::StrategyRecovery(
+                apexes_live_trading::StrategyRecoveryError::InventoryOwnerMismatch
+            ))
+        ));
+
+        // Missing warmup review receipt refuses
+        let missing_review = dir.join("missing-review.json");
+        assert!(matches!(
+            load_startup_strategy_with_warmup(
+                &config,
+                Some(&selection_path),
+                Some(&missing_review),
+            ),
+            Err(EngineError::WarmupReview(
+                apexes_live_trading::warmup_review::ReviewError::File
+            ))
+        ));
+
+        // Scope mismatch refuses
+        let mut wrong_scope = config.clone();
+        wrong_scope.instruments[0].tick_size = dec!(0.1);
+        assert!(matches!(
+            load_startup_strategy_with_warmup(
+                &wrong_scope,
+                Some(&selection_path),
+                Some(&review_path),
+            ),
+            Err(EngineError::WarmupReview(
+                apexes_live_trading::warmup_review::ReviewError::LaunchMismatch
+            ))
+        ));
+
+        // Policy mismatch refuses
+        let mut wrong_policy = config.clone();
+        if let SessionMode::Live { risk_limits, .. } = &mut wrong_policy.mode {
+            risk_limits.max_order_notional *= dec!(2);
+        }
+        assert!(matches!(
+            load_startup_strategy_with_warmup(
+                &wrong_policy,
+                Some(&selection_path),
+                Some(&review_path),
+            ),
+            Err(EngineError::StrategyRecovery(
+                apexes_live_trading::StrategyRecoveryError::LaunchPolicyMismatch
+            ))
+        ));
+
+        // Provenance mismatch refuses
+        let mut bad_review = review.clone();
+        bad_review.selection_sha256 = "0".repeat(64);
+        let bad_review_path = dir.join("bad-review.json");
+        std::fs::write(&bad_review_path, serde_json::to_vec(&bad_review).unwrap()).unwrap();
+        assert!(matches!(
+            load_startup_strategy_with_warmup(
+                &config,
+                Some(&selection_path),
+                Some(&bad_review_path),
+            ),
+            Err(EngineError::WarmupReview(
+                apexes_live_trading::warmup_review::ReviewError::LaunchMismatch
+            ))
+        ));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 
