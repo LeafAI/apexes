@@ -206,7 +206,7 @@ impl LiveWalletCache {
     }
 
     #[cfg(test)]
-    fn begin(
+    pub(crate) fn begin(
         &self,
         instruments: &[Instrument],
         started: DateTime<Utc>,
@@ -215,7 +215,7 @@ impl LiveWalletCache {
     }
 
     #[cfg(test)]
-    fn observation(
+    pub(crate) fn observation(
         &self,
         instrument: &Instrument,
         decision: DateTime<Utc>,
@@ -268,7 +268,7 @@ impl WalletRefresh<'_> {
     }
 
     #[cfg(test)]
-    fn finish(self, snapshot: Option<SpotWalletSnapshot>, now: DateTime<Utc>) -> bool {
+    pub(crate) fn finish(self, snapshot: Option<SpotWalletSnapshot>, now: DateTime<Utc>) -> bool {
         self.finish_with_clock(snapshot, || (now, Instant::now()))
     }
 }
