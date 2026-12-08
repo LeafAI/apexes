@@ -16,6 +16,7 @@ import sys
 
 import canary_audit as audit
 import collect_fleet_observations as fleet
+import fleet_delivery_worker as workers
 import record_fleet_incidents as history
 import relay_session_alerts as relay
 
@@ -196,7 +197,7 @@ def deliver(args, environ=None, transport=None):
     require(args.confirm == CONFIRM and args.state_dir is not None, "explicit delivery confirmation required")
     selected, heads, baseline, events = selection(args)
     if transport is None:
-        transport = relay.WebhookTransport(relay.token(os.environ if environ is None else environ, TOKEN_ENV))
+        transport = workers.DeadlineTransport(relay.token(os.environ if environ is None else environ, TOKEN_ENV))
     accepted = 0
     delivery_ok = True
     with lock_state(args.state_dir) as path:
