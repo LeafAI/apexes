@@ -38,7 +38,9 @@ pub mod context_market;
 pub use context_market::{HistoricalRuleContext, InstrumentContext, RuleContextSource};
 
 pub mod book_context;
+pub mod live_ticker_fence;
 pub use book_context::{BookIntegrity, BookObservation, BookSource};
+pub use live_ticker_fence::LiveTickerFence;
 pub mod depth_book_context;
 pub mod live_depth_cache;
 pub use depth_book_context::{
