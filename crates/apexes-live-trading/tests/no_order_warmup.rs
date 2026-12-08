@@ -1627,3 +1627,223 @@ fn operator_review_refuses_legacy_selection_even_when_exact_bytes_are_pinned() {
     args[index] = format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()));
     fixture.refused(&args);
 }
+
+#[test]
+fn runtime_warmup_review_receipt_matches_v1_v2_and_refuses_mismatch_or_missing() {
+    use apexes_core::registry::Registry;
+    use apexes_live_trading::{
+        IndependentLaunchPolicy, StrategyRecoveryError, StrategyStartup, WarmupReviewReceipt,
+        warmup_review::{SelectedFile, SelectedWarmup, encode_instruments, review_selected_warmup},
+    };
+    use sha2::{Digest, Sha256};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = runtime.enter();
+    let instruments = instruments();
+    let records = vec![
+        record(2, dec!(100), "BTCUSDT"),
+        record(3, dec!(200), "ETHUSDT"),
+    ];
+    let policy_sha256 = "e".repeat(64);
+    let database = apexes_oms::ConnectedDatabaseIdentity::from_sha256("c".repeat(64)).unwrap();
+
+    for (use_global, script_path) in [(false, script()), (true, global_script())] {
+        let (base_selection, opening) = if use_global {
+            global_receipt(&records, &instruments)
+        } else {
+            receipt(&records, &instruments, &script_path)
+        };
+        let source_sha256 = base_selection.source_sha256().unwrap().to_string();
+        let selection = RecoverySelection::new_database_pinned(
+            "b".repeat(64),
+            base_selection.receipt().clone(),
+            base_selection.initial_params(),
+            source_sha256.clone(),
+            policy_sha256.clone(),
+            &database,
+        )
+        .unwrap();
+        let fixture = ReviewFixture::new(
+            selection.clone(),
+            opening,
+            &instruments,
+            &records,
+            &script_path,
+        );
+        let sha256_of = |name: &str| {
+            format!(
+                "{:x}",
+                Sha256::digest(std::fs::read(fixture.path(name)).unwrap())
+            )
+        };
+        let sel_path = fixture.path("selection.json");
+        let open_path = fixture.path("opening.json");
+        let inst_path = fixture.path("scope.json");
+        let obs_path = fixture.path("observations.json");
+        let orig_path = fixture.path("original.drift");
+        let sel_sha = sha256_of("selection.json");
+        let open_sha = sha256_of("opening.json");
+        let inst_sha = sha256_of("scope.json");
+        let obs_sha = sha256_of("observations.json");
+        let review = review_selected_warmup(SelectedWarmup {
+            recovery: SelectedFile {
+                path: &sel_path,
+                sha256: &sel_sha,
+            },
+            opening: SelectedFile {
+                path: &open_path,
+                sha256: &open_sha,
+            },
+            instruments: SelectedFile {
+                path: &inst_path,
+                sha256: &inst_sha,
+            },
+            observations: SelectedFile {
+                path: &obs_path,
+                sha256: &obs_sha,
+            },
+            script: &orig_path,
+        })
+        .unwrap();
+        let review_path = fixture.path("warmup-review.json");
+        let review_bytes = serde_json::to_vec(&review).unwrap();
+        std::fs::write(&review_path, &review_bytes).unwrap();
+        let review_sha = format!("{:x}", Sha256::digest(&review_bytes));
+        let loaded = WarmupReviewReceipt::read(&review_path).unwrap();
+        assert_eq!(loaded, review);
+        assert_eq!(
+            WarmupReviewReceipt::read_selected(&review_path, &review_sha).unwrap(),
+            review
+        );
+
+        let build_strategy = || {
+            if use_global {
+                DriftScriptStrategy::from_file_with_verified_scoped_global_checkpoints(
+                    &orig_path,
+                    selection.initial_params(),
+                    &instruments,
+                    &source_sha256,
+                )
+                .unwrap()
+            } else {
+                DriftScriptStrategy::from_file_with_verified_scoped_checkpoints(
+                    &orig_path,
+                    selection.initial_params(),
+                    &instruments,
+                    &source_sha256,
+                )
+                .unwrap()
+            }
+        };
+
+        let registry = Registry::new();
+        registry
+            .register::<IndependentLaunchPolicy, ()>(
+                (),
+                IndependentLaunchPolicy::new(policy_sha256.clone()).unwrap(),
+            )
+            .unwrap();
+
+        // 1. Exact match succeeds pre-claim verification.
+        let startup = StrategyStartup::RestoreWithWarmupReview {
+            active: build_strategy(),
+            candidate: build_strategy(),
+            selection: Box::new(selection.clone()),
+            warmup_review: Box::new(loaded.clone()),
+        };
+        startup
+            .verify_pre_claim_inputs(&instruments, &registry)
+            .unwrap();
+
+        // 2. Scope mismatch (different order or subset of instruments) refuses.
+        let mut reversed = instruments.clone();
+        reversed.reverse();
+        assert!(matches!(
+            startup.verify_pre_claim_inputs(&reversed, &registry),
+            Err(StrategyRecoveryError::WarmupReviewMismatch)
+        ));
+        assert!(matches!(
+            startup.verify_pre_claim_inputs(&instruments[..1], &registry),
+            Err(StrategyRecoveryError::WarmupReviewMismatch)
+        ));
+
+        // 3. Policy mismatch or missing policy refuses before claim.
+        let empty_registry = Registry::new();
+        assert!(matches!(
+            startup.verify_pre_claim_inputs(&instruments, &empty_registry),
+            Err(StrategyRecoveryError::LaunchPolicyMismatch)
+        ));
+        let wrong_policy_registry = Registry::new();
+        wrong_policy_registry
+            .register::<IndependentLaunchPolicy, ()>(
+                (),
+                IndependentLaunchPolicy::new("a".repeat(64)).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            startup.verify_pre_claim_inputs(&instruments, &wrong_policy_registry),
+            Err(StrategyRecoveryError::LaunchPolicyMismatch)
+        ));
+        let policy_unpinned = StrategyStartup::RestoreWithWarmupReview {
+            active: build_strategy(),
+            candidate: build_strategy(),
+            selection: Box::new(base_selection.clone()),
+            warmup_review: Box::new(loaded.clone()),
+        };
+        assert!(matches!(
+            policy_unpinned.verify_pre_claim_inputs(&instruments, &registry),
+            Err(StrategyRecoveryError::LaunchPolicyMismatch)
+        ));
+
+        // 4. Provenance mismatch (selection digest, source digest, or non-authority flags) refuses.
+        let mut wrong_selection_review = loaded.clone();
+        wrong_selection_review.selection_sha256 = "0".repeat(64);
+        assert!(matches!(
+            StrategyStartup::RestoreWithWarmupReview {
+                active: build_strategy(),
+                candidate: build_strategy(),
+                selection: Box::new(selection.clone()),
+                warmup_review: Box::new(wrong_selection_review),
+            }
+            .verify_pre_claim_inputs(&instruments, &registry),
+            Err(StrategyRecoveryError::WarmupReviewMismatch)
+        ));
+
+        let mut authority_tampered = loaded.clone();
+        authority_tampered.startup_authorized = true;
+        assert!(matches!(
+            StrategyStartup::RestoreWithWarmupReview {
+                active: build_strategy(),
+                candidate: build_strategy(),
+                selection: Box::new(selection.clone()),
+                warmup_review: Box::new(authority_tampered),
+            }
+            .verify_pre_claim_inputs(&instruments, &registry),
+            Err(StrategyRecoveryError::WarmupReviewMismatch)
+        ));
+
+        // 5. Missing, non-canonical, or symlinked receipt files refuse.
+        let missing_path = fixture.path("missing-warmup-review.json");
+        assert!(WarmupReviewReceipt::read(&missing_path).is_err());
+        let mut noncanonical = review_bytes.clone();
+        noncanonical.push(b'\n');
+        let noncanonical_path = fixture.path("noncanonical-warmup-review.json");
+        std::fs::write(&noncanonical_path, noncanonical).unwrap();
+        assert!(WarmupReviewReceipt::read(&noncanonical_path).is_err());
+        let mut tampered_json: serde_json::Value = serde_json::from_slice(&review_bytes).unwrap();
+        tampered_json["startup_authorized"] = serde_json::json!(true);
+        let tampered_path = fixture.path("tampered-warmup-review.json");
+        std::fs::write(&tampered_path, serde_json::to_vec(&tampered_json).unwrap()).unwrap();
+        assert!(WarmupReviewReceipt::read(&tampered_path).is_err());
+        #[cfg(unix)]
+        {
+            let link_path = fixture.path("warmup-review-link.json");
+            std::os::unix::fs::symlink(&review_path, &link_path).unwrap();
+            assert!(WarmupReviewReceipt::read(&link_path).is_err());
+        }
+        assert!(encode_instruments(&instruments).is_ok());
+    }
+}

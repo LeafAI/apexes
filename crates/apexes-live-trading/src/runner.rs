@@ -422,7 +422,9 @@ pub async fn run_live_trading_with_risk_boundary_handoffs_on_stop<S: Strategy>(
     ),
     ApexesError,
 > {
-    let StrategyStartup::Restore { selection, .. } = &startup else {
+    let (StrategyStartup::Restore { selection, .. }
+    | StrategyStartup::RestoreWithWarmupReview { selection, .. }) = &startup
+    else {
         return Err(ApexesError::InvalidBacktestConfig {
             reason: "risk handoffs require explicit restored startup".into(),
         });
@@ -520,7 +522,8 @@ async fn run_checkpoint_on_stop<S: Strategy>(
         });
     }
     let (previous, previous_boundary, opening_risk_handoff) = match &startup {
-        StrategyStartup::Restore { selection, .. } => (
+        StrategyStartup::Restore { selection, .. }
+        | StrategyStartup::RestoreWithWarmupReview { selection, .. } => (
             selection.receipt().clone(),
             None,
             handoff.map(|handoff| (selection.as_ref().clone(), handoff)),

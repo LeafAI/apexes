@@ -201,6 +201,7 @@ async fn run_startup(
     let observed = match &startup {
         StrategyStartup::Legacy(probe) => probe.observed.clone(),
         StrategyStartup::Restore { candidate, .. }
+        | StrategyStartup::RestoreWithWarmupReview { candidate, .. }
         | StrategyStartup::RestoreCoherent { candidate, .. } => candidate.observed.clone(),
     };
     let (stop, receiver) = oneshot::channel();
