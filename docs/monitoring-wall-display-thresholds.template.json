@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "reference": "",
+  "apexes_commit": "",
+  "approved_by": "",
+  "approval_record": "",
+  "approved_at_utc": "",
+  "limits": {
+    "minimum_observation_seconds": null,
+    "minimum_engine_instances": null,
+    "minimum_gateway_instances": null,
+    "minimum_observed_samples": null,
+    "maximum_observation_gaps": null,
+    "maximum_order_submit_p99_ms": null,
+    "maximum_technical_error_percent": null,
+    "maximum_nonaccepted_percent": null,
+    "maximum_prometheus_query_p95_ms": null,
+    "maximum_dashboard_refresh_p95_ms": null,
+    "maximum_scrape_failures": null,
+    "maximum_scrape_gaps": null,
+    "maximum_cpu_percent": null,
+    "maximum_memory_bytes": null
+  }
+}

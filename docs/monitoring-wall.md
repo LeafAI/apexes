@@ -104,9 +104,11 @@ remote-access qualification gates.
 Remaining qualification: real Grafana rendering and multi-display
 kiosk review, sustained actual feed load/latency and error coverage,
 deployment-specific thresholds, alert routing and remote access
-qualification. Follow `docs/monitoring-wall-display-qualification.md` and
-complete the evidence template before marking 9.6 done. This increment does
-not mark 9.6 done.
+qualification. Follow `docs/monitoring-wall-display-qualification.md`,
+complete the schema-v2 evidence and approved-threshold templates, and run
+`scripts/verify_monitoring_wall_display_qualification.py` before independent
+operations review. The verifier checks receipt integrity only and never marks
+production qualified. This increment does not mark 9.6 done.
 
 ### Histogram integrity (#497)
 

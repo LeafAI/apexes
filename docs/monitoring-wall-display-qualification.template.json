@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "status": "not-run",
   "production_qualified": false,
   "source": {
@@ -13,6 +13,7 @@
     "recording_rules_sha256": "",
     "deployment_config_sha256": ""
   },
+  "approved_thresholds_sha256": "",
   "deployment": {
     "grafana_version": "",
     "prometheus_version": "",
@@ -21,36 +22,86 @@
     "anonymous_access_denied": false,
     "remote_access_uses_approved_tunnel": false
   },
+  "layout_exception": {
+    "fewer_than_three_physical_displays": false,
+    "intended_layout": "",
+    "reviewed_by": ""
+  },
   "displays": [
     {
       "dashboard_uid": "apexes-wall-execution",
       "display_id": "",
-      "resolution": "",
-      "browser_zoom_percent": 100,
-      "kiosk_mode": false,
-      "screenshot_path": "",
-      "screenshot_sha256": "",
-      "review_status": "not-run"
+      "native_resolution": "",
+      "captures": [
+        {
+          "role": "reference_1920x1080",
+          "resolution": "1920x1080",
+          "browser_zoom_percent": 100,
+          "kiosk_mode": true,
+          "screenshot_path": "",
+          "screenshot_sha256": "",
+          "review_status": "not-run"
+        },
+        {
+          "role": "deployment_native",
+          "resolution": "",
+          "browser_zoom_percent": 100,
+          "kiosk_mode": true,
+          "screenshot_path": "",
+          "screenshot_sha256": "",
+          "review_status": "not-run"
+        }
+      ]
     },
     {
       "dashboard_uid": "apexes-wall-gateway",
       "display_id": "",
-      "resolution": "",
-      "browser_zoom_percent": 100,
-      "kiosk_mode": false,
-      "screenshot_path": "",
-      "screenshot_sha256": "",
-      "review_status": "not-run"
+      "native_resolution": "",
+      "captures": [
+        {
+          "role": "reference_1920x1080",
+          "resolution": "1920x1080",
+          "browser_zoom_percent": 100,
+          "kiosk_mode": true,
+          "screenshot_path": "",
+          "screenshot_sha256": "",
+          "review_status": "not-run"
+        },
+        {
+          "role": "deployment_native",
+          "resolution": "",
+          "browser_zoom_percent": 100,
+          "kiosk_mode": true,
+          "screenshot_path": "",
+          "screenshot_sha256": "",
+          "review_status": "not-run"
+        }
+      ]
     },
     {
       "dashboard_uid": "apexes-wall-risk",
       "display_id": "",
-      "resolution": "",
-      "browser_zoom_percent": 100,
-      "kiosk_mode": false,
-      "screenshot_path": "",
-      "screenshot_sha256": "",
-      "review_status": "not-run"
+      "native_resolution": "",
+      "captures": [
+        {
+          "role": "reference_1920x1080",
+          "resolution": "1920x1080",
+          "browser_zoom_percent": 100,
+          "kiosk_mode": true,
+          "screenshot_path": "",
+          "screenshot_sha256": "",
+          "review_status": "not-run"
+        },
+        {
+          "role": "deployment_native",
+          "resolution": "",
+          "browser_zoom_percent": 100,
+          "kiosk_mode": true,
+          "screenshot_path": "",
+          "screenshot_sha256": "",
+          "review_status": "not-run"
+        }
+      ]
     }
   ],
   "real_feed_observation": {
