@@ -732,3 +732,8 @@ The qualification suite exercises real disposable Ed25519 keys,
 malformed projections and changed evidence. The restricted PostgreSQL
 export integration also prepares and verifies the exact actual producer
 bytes, including unknown and local refusal rows, using disposable keys.
+
+The [exact-version S3 refusal retention workflow](superpowers/specs/2026-12-08-apexes-refusal-object-retention.md)
+retains the independently selected signed preimages through conditional
+COMPLIANCE creation and verifies an independently pinned immutable version
+on retrieval. Provider-reported retention is not independent custody attestation.
