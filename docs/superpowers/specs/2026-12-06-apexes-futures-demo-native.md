@@ -65,7 +65,8 @@ launcher itself or write to the install directory.
 See the plan, setup confirmation, runtime preflight and execute
 specifications for the exact role/credential pins and explicit flags.
 Provision must still use a separately verified migration principal.
-Native v2 installations also include the [portable initial grants workflow](2026-12-08-apexes-futures-demo-portable-grants.md);
+Native v3 installations include [fresh schema preparation](2026-12-08-apexes-futures-demo-portable-schema.md)
+and retain the [portable initial grants workflow](2026-12-08-apexes-futures-demo-portable-grants.md);
 its administrator action remains separate from the native operator.
 runtime and observation require their own dedicated role and account.
 Before any order-capable execution, first qualify offline plan and

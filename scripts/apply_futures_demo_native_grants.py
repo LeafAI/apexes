@@ -50,7 +50,7 @@ def local_host(host):
     return address.is_loopback
 
 
-def selected(args, install):
+def validate_connection(args):
     for name in ("database_name", "migration_role", "runtime_role", "admin_role"):
         identifier(getattr(args, name))
     r.require(len({args.migration_role, args.runtime_role, args.admin_role}) == 3,
@@ -60,6 +60,9 @@ def selected(args, install):
     is_local = local_host(args.host)
     r.require(args.connection == ("local" if is_local else "tls"),
               "remote connections require explicit verified TLS; local requires socket or loopback")
+
+
+def selected_sql(args, install, name):
     root = os.lstat(install)
     r.require(stat.S_ISDIR(root.st_mode) and root.st_uid == os.geteuid()
               and root.st_mode & 0o077 == 0, "private installation directory required")
@@ -78,10 +81,16 @@ def selected(args, install):
     r.require(set(os.listdir(install)) == set(manifest["files"]) | {"manifest.json"},
               "installation membership mismatch")
     r.digest(manifest["native_binary_sha256"], "manifest binary digest")
-    sql = r.read_pinned_bytes(install / SQL, args.sql_sha256, private=True)
-    r.require(manifest["files"][SQL] == {"sha256": args.sql_sha256, "bytes": len(sql)},
+    sql = r.read_pinned_bytes(install / name, args.sql_sha256, private=True)
+    r.require(manifest["files"][name] == {"sha256": args.sql_sha256, "bytes": len(sql)},
               "packaged SQL identity mismatch")
 
+    return sql
+
+
+def selected(args, install):
+    validate_connection(args)
+    sql = selected_sql(args, install, SQL)
     provision = argparse.Namespace(
         action="provision", product=args.product, plan_sha256=args.plan_sha256,
         owner_sha256=args.owner_sha256, runtime_database_sha256=args.runtime_database_sha256,
@@ -136,26 +145,30 @@ def command(args, pins):
     return result + ["-f", "-"]
 
 
+def apply_sql(args, pins, sql, environ):
+    argv = command(args, pins)
+    # The SQL owns the transaction, lock and full catalog/ACL checks.
+    # No stdout or stderr is retained: errors may contain server-side
+    # connection details. A timeout or failure is not proof of rollback.
+    try:
+        completed = subprocess.run(argv, input=sql, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=TIMEOUT,
+                                   env=admin_environment(os.environ if environ is None else environ,
+                                                         args.connection),
+                                   check=False)
+    except (OSError, subprocess.SubprocessError):
+        raise r.Refusal("administrator process unavailable or uncertain; inspect original database") from None
+    r.require(completed.returncode == 0,
+              "administrator process refused or uncertain; inspect original database")
+
+
 def perform(args, install, environ=None):
     sql, pins = selected(args, install)
     applied = False
     if args.action == "apply":
         r.require(args.confirm == "initial-demo-runtime-grants" and args.psql is not None,
                   "explicit initial grants administrator confirmation required")
-        argv = command(args, pins)
-        # The SQL owns the transaction, lock and full catalog/ACL checks.
-        # No stdout or stderr is retained: errors may contain server-side
-        # connection details. A timeout or failure is not proof of rollback.
-        try:
-            completed = subprocess.run(argv, input=sql, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL, timeout=TIMEOUT,
-                                       env=admin_environment(os.environ if environ is None else environ,
-                                                             args.connection),
-                                       check=False)
-        except (OSError, subprocess.SubprocessError):
-            raise r.Refusal("administrator process unavailable or uncertain; inspect original database") from None
-        r.require(completed.returncode == 0,
-                  "administrator process refused or uncertain; inspect original database")
+        apply_sql(args, pins, sql, environ)
         applied = True
     else:
         r.require(args.confirm is None and args.psql is None,

@@ -88,7 +88,7 @@ class Fixture:
                 "unexpected PostgreSQL fixture status: " + run.stderr[-800:])
         return run.stdout.strip()
 
-    def create(self):
+    def create(self, prepare_schema=True):
         for role in (self.migration, self.runtime):
             self.psql(f"CREATE ROLE {ident(role)} LOGIN PASSWORD '{PASSWORD}' "
                       "NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS",
@@ -96,9 +96,132 @@ class Fixture:
             self.created_roles.append(role)
         self.psql(f"CREATE DATABASE {ident(self.db)}", database=self.admin_db)
         self.created_db = True
-        self.psql(f"CREATE SCHEMA {ident(SCHEMA)} AUTHORIZATION {ident(self.migration)}; "
-                  f"GRANT USAGE ON SCHEMA {ident(SCHEMA)} TO {ident(self.runtime)}")
         self.oid = self.psql("SELECT oid FROM pg_database WHERE datname=current_database()")
+        if prepare_schema:
+            self.psql(f"CREATE SCHEMA {ident(SCHEMA)} AUTHORIZATION {ident(self.migration)}; "
+                      f"GRANT USAGE ON SCHEMA {ident(SCHEMA)} TO {ident(self.runtime)}")
+
+    def bootstrap(self, binary, directory):
+        # Actual packaged pre-provision administration against the disposable
+        # database. The local minimal fixture uses a nonexecuted stub binary.
+        install = directory / "bootstrap-install"
+        staged = native_stage.stage(binary, reviewer.sha(binary.read_bytes()), install,
+                                    SCRIPT.parent)
+        sql = "prepare_futures_demo_schema.sql"
+        role_ids = {}
+        for field, role in (("admin", self.admin), ("migration", self.migration),
+                            ("runtime", self.runtime)):
+            role_ids[field] = self.psql(f"SELECT oid FROM pg_roles WHERE rolname='{role}'")
+        selection = {
+            "manifest-sha256": staged["manifest_sha256"],
+            "sql-sha256": reviewer.sha((SCRIPT.parent / sql).read_bytes()),
+            "product": q.PRODUCT, "credential-sha256": CREDENTIAL,
+            "database-name": self.db, "database-oid": self.oid,
+            "admin-role": self.admin, "admin-role-oid": role_ids["admin"],
+            "migration-role": self.migration, "migration-role-oid": role_ids["migration"],
+            "runtime-role": self.runtime, "runtime-role-oid": role_ids["runtime"],
+            "host": self.host, "port": str(self.port), "connection": "local",
+        }
+
+        def invoke(action="apply", success=True, **changes):
+            args = {**selection, **changes}
+            if action == "apply":
+                args.update(psql=shutil.which("psql"), confirm="fresh-demo-schema-only")
+            cmd = [sys.executable, "-B", str(install / "prepare_futures_demo_native_schema.py"), action]
+            for key, value in args.items():
+                cmd.extend(["--" + key, value])
+            process = subprocess.run(cmd, env=self.environment(), capture_output=True,
+                                     timeout=60, check=False)
+            require((process.returncode == 0) == success, "packaged schema admission status")
+            if success:
+                result = reviewer.decode_artifact(process.stdout)
+                require(result["schema_creation_reported"] is (action == "apply")
+                        and result["owner_provisioned"] is False
+                        and result["independent_role_connection_inspection_required"] is True
+                        and result["authenticated_demo_qualification_claimed"] is False,
+                        "packaged schema receipt")
+                require(not process.stderr, "packaged schema receipt stderr")
+            else:
+                require(not process.stdout, "failed bootstrap emitted a success receipt")
+
+        def inventory():
+            return self.psql("""SELECT json_build_array(
+                (SELECT json_agg(json_build_array(nspname,nspowner,nspacl::text) ORDER BY nspname)
+                 FROM pg_namespace WHERE left(nspname,3)<>'pg_'),
+                (SELECT json_agg(json_build_array(rolname,rolconfig) ORDER BY rolname)
+                 FROM pg_roles WHERE rolname IN ('""" + self.migration + "','" + self.runtime + """')),
+                (SELECT json_agg(setconfig ORDER BY setrole,setdatabase)
+                 FROM pg_db_role_setting))""")
+
+        def refused(**changes):
+            before = inventory()
+            invoke(success=False, **changes)
+            require(inventory() == before, "bootstrap refusal changed schema or role defaults")
+
+        before = inventory()
+        invoke("review")
+        require(inventory() == before, "offline schema review changed catalog")
+        for changes in (
+            {"database-name": "postgres"}, {"database-oid": "1"},
+            {"migration-role-oid": role_ids["admin"]},
+            {"runtime-role-oid": role_ids["migration"]},
+            {"migration-role": "missing_role"},
+            {"admin-role-oid": "1"},
+        ):
+            refused(**changes)
+
+        # Refuse preexisting objects, any other application schema, unsafe
+        # effective privileges or defaults, and never revoke or adopt them.
+        mutations = [
+            ("CREATE SCHEMA foreign_fixture", "DROP SCHEMA foreign_fixture"),
+            ("CREATE TABLE public.foreign_fixture(id integer)", "DROP TABLE public.foreign_fixture"),
+            (f"GRANT CREATE ON DATABASE {ident(self.db)} TO {ident(self.runtime)}",
+             f"REVOKE CREATE ON DATABASE {ident(self.db)} FROM {ident(self.runtime)}"),
+            (f"GRANT CREATE ON SCHEMA public TO {ident(self.runtime)}",
+             f"REVOKE CREATE ON SCHEMA public FROM {ident(self.runtime)}"),
+            (f"GRANT {ident(self.migration)} TO {ident(self.runtime)}",
+             f"REVOKE {ident(self.migration)} FROM {ident(self.runtime)}"),
+            (f"ALTER DEFAULT PRIVILEGES FOR ROLE {ident(self.migration)} GRANT SELECT ON TABLES TO PUBLIC",
+             f"ALTER DEFAULT PRIVILEGES FOR ROLE {ident(self.migration)} REVOKE SELECT ON TABLES FROM PUBLIC"),
+        ]
+        for grant, revoke in mutations:
+            self.psql(grant)
+            refused()
+            self.psql(revoke)
+        for lock_key, namespace in ((20261208, self.db), (20261126, SCHEMA)):
+            command = self.command() + ["-c",
+                f"SELECT pg_advisory_lock(hashtext('{namespace}'),{lock_key}); SELECT pg_sleep(20)"]
+            lock = subprocess.Popen(command, env=self.environment(),
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            try:
+                for _ in range(30):
+                    if self.psql("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' "
+                                 f"AND database={self.oid} AND objid={lock_key} AND granted)") == "t":
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise q.Refusal("fixture bootstrap lock unavailable")
+                refused()
+            finally:
+                lock.terminate()
+                lock.wait(timeout=5)
+                self.psql(f"SELECT pg_terminate_backend(pid) FROM pg_locks "
+                          f"WHERE locktype='advisory' AND database={self.oid} "
+                          f"AND objid={lock_key} AND pid<>pg_backend_pid()")
+        invoke()
+        require(self.psql(f"""SELECT n.nspowner=(SELECT oid FROM pg_roles WHERE rolname='{self.migration}')
+              AND has_schema_privilege('{self.runtime}',n.oid,'USAGE')
+              AND NOT has_schema_privilege('{self.runtime}',n.oid,'CREATE')
+              AND NOT EXISTS(SELECT 1 FROM pg_class WHERE relnamespace=n.oid)
+              FROM pg_namespace n WHERE n.nspname='{SCHEMA}'""") == "t",
+                "fresh schema ownership, privilege or inventory mismatch")
+        refused()
+        # Another credential must not create another application schema in
+        # the now selected dedicated database.
+        refused(**{"credential-sha256": "b" * 64})
+        # The fixture owns this staged copy; release it before the next stage.
+        shutil.rmtree(install)
 
     def cleanup(self):
         if self.created_db:
@@ -412,6 +535,7 @@ class Fixture:
                 and result["ownership_reserved"] is False
                 and result["authenticated_demo_qualification_claimed"] is False,
                 "portable grants receipt flags")
+        shutil.rmtree(install)
 
     def grant_sql(self, command):
         self.psql(command)
@@ -593,13 +717,22 @@ def main():
                 "explicit isolated Unix socket and non-default port required")
         f = Fixture(str(args.isolated_socket), args.port, "postgres", "postgres", "")
     try:
-        f.create()
+        f.create(prepare_schema=False)
         with tempfile.TemporaryDirectory(prefix="futures-demo-grant-") as temp:
+            directory = Path(temp)
             if real:
-                f.real_schema(args.ci_binary.resolve(strict=True), Path(temp))
+                binary = args.ci_binary.resolve(strict=True)
+            else:
+                binary = directory / "nonexecuted-fixture"
+                binary.write_bytes(b"synthetic nonexecuted binary")
+                binary.chmod(0o700)
+            f.bootstrap(binary, directory)
+            if real:
+                f.real_schema(binary, directory)
             else:
                 f.fixture_schema()
             result = exercise(f, real)
+            result["packaged_fresh_schema_preparation_verified"] = True
     except (q.Refusal, reviewer.Refusal, OSError, subprocess.SubprocessError) as exc:
         print("Futures demo grant qualification refused: " + str(exc), file=sys.stderr)
         return 1
