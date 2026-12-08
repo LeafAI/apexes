@@ -270,6 +270,160 @@ class AuthorizedReleaseTests(unittest.TestCase):
             coordinator.execute(args, now=210)
         self.assertEqual(self.database.read_bytes(), before)
 
+    def selection(self):
+        return {"namespace": self.registry["namespace"], "registry_sha256": self.pin}
+
+    def selected_read(self, selection=None):
+        return policy.Journal.inspect_existing_with_stable_change(
+            self.database, self.stable,
+            selected_approval=self.selection() if selection is None else selection)
+
+    def test_independent_registry_selection_admits_actual_signed_policy(self):
+        args = self.args()
+        promoted = coordinator.execute(args, now=210)
+        before = self.database.read_bytes()
+        state, event = self.selected_read()
+        self.assertEqual(state, promoted["decision_state"])
+        self.assertEqual(event["operation"], args.operation)
+        self.assertEqual(event["command"]["approval_verification"], promoted["approval_verification"])
+        self.assertEqual(self.database.read_bytes(), before)
+        for selection in (
+            dict(self.selection(), registry_sha256="0" * 64),
+            dict(self.selection(), namespace="different"),
+            dict(self.selection(), registry_sha256="F" * 64),
+            {"namespace": "shadow-eu"},
+        ):
+            with self.subTest(selection=selection), self.assertRaises(ValueError):
+                self.selected_read(selection)
+        self.assertEqual(self.database.read_bytes(), before)
+
+    def test_unsigned_policy_cannot_later_be_upgraded_by_retry(self):
+        args = self.args()
+        intent = coordinator.request_intent(args)
+        self.journal.apply_intent(args.operation, intent, 210)
+        before = self.database.read_bytes()
+        with self.assertRaisesRegex(ValueError, "historical operation lacks"):
+            coordinator.execute(args, now=211)
+        with self.assertRaisesRegex(ValueError, "lacks independently verified approval"):
+            self.selected_read()
+        self.assertEqual(self.database.read_bytes(), before)
+
+    def test_signed_rollback_to_genesis_is_checked_on_cold_start(self):
+        coordinator.execute(self.args(), now=210)
+        rollback = self.args("rollback")
+        result = coordinator.execute(rollback, now=220)
+        state, event = self.selected_read()
+        self.assertEqual(state["stable"], self.stable)
+        self.assertEqual(event["operation"], rollback.operation)
+        self.assertEqual(event["command"]["approval_verification"], result["approval_verification"])
+        # Historical exact retries are admitted even after the window expires
+        # and there is no longer a new rollback target.
+        before = self.database.read_bytes()
+        retry = coordinator.execute(rollback, now=900)
+        self.assertTrue(retry["historical_retry"])
+        self.assertEqual(retry["decision_state"], result["decision_state"])
+        self.assertEqual(self.database.read_bytes(), before)
+        with self.assertRaisesRegex(ValueError, "trust root"):
+            self.selected_read(dict(self.selection(), namespace="wrong"))
+
+    def test_unsigned_rollback_to_genesis_is_not_a_clean_genesis(self):
+        coordinator.execute(self.args(), now=210)
+        self.journal.apply_intent("unsigned-rollback", {
+            "kind": "rollback", "actor": "alice", "reviewer": "bob",
+        }, 220)
+        state, change = policy.Journal.inspect_existing_with_stable_change(
+            self.database, self.stable)
+        self.assertEqual(state["stable"], self.stable)
+        self.assertEqual(change["operation"], "unsigned-rollback")
+        with self.assertRaisesRegex(ValueError, "lacks independently verified approval"):
+            self.selected_read()
+
+    def test_unsigned_candidate_abort_remains_visible_in_complete_policy_chain(self):
+        self.journal.apply_intent("unsigned-abort", {
+            "kind": "rollback", "actor": "alice", "reviewer": "bob",
+        }, 110)
+        state, change = policy.Journal.inspect_existing_with_stable_change(
+            self.database, self.stable)
+        self.assertEqual(state["stable"], self.stable)
+        self.assertIsNone(change)
+        # An unsigned event cannot be hidden by leaving stable unchanged.
+        with self.assertRaisesRegex(ValueError, "lacks independently verified approval"):
+            self.selected_read()
+
+    def test_old_signed_retry_rechecks_exact_signature_and_statement_bytes(self):
+        args = self.args()
+        original = coordinator.execute(args, now=210)
+        before = self.database.read_bytes()
+        retry = coordinator.execute(args, now=900)
+        self.assertTrue(retry["historical_retry"])
+        self.assertEqual(retry["approval_verification"], original["approval_verification"])
+        original_signature = args.actor_signature.read_bytes()
+        args.actor_signature.write_bytes(bytes([original_signature[0] ^ 1]) + original_signature[1:])
+        with self.assertRaises(ValueError):
+            coordinator.execute(args, now=900)
+        args.actor_signature.write_bytes(original_signature)
+        original_statement = args.statement.read_bytes()
+        changed = json.loads(original_statement)
+        changed["expires_at"] -= 1
+        args.statement.write_bytes(audit.canonical(changed))
+        with self.assertRaises(ValueError):
+            coordinator.execute(args, now=900)
+        args.statement.write_bytes(original_statement)
+        args.registry_sha256 = "0" * 64
+        with self.assertRaisesRegex(ValueError, "registry digest mismatch"):
+            coordinator.execute(args, now=900)
+        self.assertEqual(self.database.read_bytes(), before)
+
+    def test_signed_retry_does_not_claim_current_artifacts_or_policy(self):
+        args = self.args()
+        decision = coordinator.execute(args, now=210)
+        coordinator.execute(self.args("rollback"), now=220)
+        # args() uses shared bundle names, so reconstruct original exact
+        # signed files from the retained pre-promotion state.
+        statement = approval.prepare(self.state, self.registry, "promote-op",
+                                     coordinator.build_intent(self.state, args), 200, 250)
+        args.statement.write_bytes(audit.canonical(statement))
+        self.sign("actor", statement)
+        self.sign("reviewer", statement)
+        artifact = self.artifacts / policy.identity(self.candidate) / "artifact"
+        artifact.write_bytes(b"changed after historical decision")
+        before = self.database.read_bytes()
+        retry = coordinator.execute(args, now=900)
+        self.assertTrue(retry["historical_retry"])
+        self.assertEqual(retry["decision_state"], decision["decision_state"])
+        self.assertEqual(retry["current_state"]["stable"], self.stable)
+        self.assertFalse(retry["deployment_authorized"])
+        self.assertEqual(self.database.read_bytes(), before)
+
+    def test_receipt_signer_cannot_be_substituted_while_preserving_state(self):
+        coordinator.execute(self.args(), now=210)
+        with sqlite3.connect(self.database) as db:
+            command = json.loads(db.execute(
+                "SELECT command FROM events WHERE operation='promote-op'").fetchone()[0])
+            command["approval_verification"]["signatures"]["actor"]["identity"] = "mallory"
+            db.execute("UPDATE events SET command=? WHERE operation='promote-op'",
+                       (policy.canonical(command),))
+        with self.assertRaisesRegex(ValueError, "signer does not bind"):
+            policy.Journal.inspect_existing(self.database, self.stable)
+        with self.assertRaisesRegex(ValueError, "signer does not bind"):
+            audit.audit_snapshot(self.database, self.stable, 220)
+
+    def test_mixed_registry_history_is_not_admitted_even_when_last_change_matches(self):
+        coordinator.execute(self.args(), now=210)
+        # A new signed rollback under a different independently supplied
+        # namespace is valid in the legacy journal, but not in a selected
+        # single-root policy chain.
+        self.registry["namespace"] = "rotated-namespace"
+        self.registry_path.write_bytes(audit.canonical(self.registry))
+        self.pin = approval.digest(self.registry)
+        coordinator.execute(self.args("rollback"), now=220)
+        state, event = policy.Journal.inspect_existing_with_stable_change(
+            self.database, self.stable)
+        self.assertEqual(state["stable"], self.stable)
+        self.assertEqual(event["command"]["approval_verification"]["registry_sha256"], self.pin)
+        with self.assertRaisesRegex(ValueError, "trust root"):
+            self.selected_read()
+
 
 if __name__ == "__main__":
     unittest.main()

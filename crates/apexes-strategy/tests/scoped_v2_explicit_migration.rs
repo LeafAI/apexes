@@ -675,3 +675,63 @@ fn shared_benchmark_v2_retained_source_matches_original_global_constructor() {
         assert_eq!(saved(&modern, 3), saved(&restored, 3));
     });
 }
+
+#[test]
+fn shared_benchmark_v2_refuses_v1_cross_version_restore_and_isolates_symbols() {
+    with_runtime(|| {
+        let u = universe();
+        let mut modern = v2(SHARED, &u, HashMap::new());
+        let mut legacy_v1 = v1(SHARED, &u, HashMap::new());
+        assert_ne!(identity(&modern), identity(&legacy_v1));
+
+        for (index, price) in [(0, dec!(1000)), (1, dec!(100)), (2, dec!(200))] {
+            let e = bar(&u[index], 1, price);
+            assert!(step(&mut modern, &u, &e, 1).is_empty());
+        }
+        let v2_bytes = saved(&modern, 1);
+        let v2_id = identity(&modern);
+        let v1_bytes = saved(&legacy_v1, 1);
+        let v1_id = identity(&legacy_v1);
+
+        // Cross-version restore is refused in both directions (V2 <-> V1).
+        assert!(matches!(
+            restore(
+                &mut legacy_v1,
+                v1(SHARED, &u, HashMap::new()),
+                &v2_bytes,
+                &v2_id,
+                1
+            ),
+            Err(CheckpointError::Identity)
+        ));
+        let mut v2_target = v2(SHARED, &u, HashMap::new());
+        assert!(matches!(
+            restore(
+                &mut v2_target,
+                v2(SHARED, &u, HashMap::new()),
+                &v1_bytes,
+                &v1_id,
+                1
+            ),
+            Err(CheckpointError::Identity)
+        ));
+
+        // Per-symbol state and indicators remain isolated across BTCUSDT/ETHUSDT/SOLUSDT.
+        let entry_for = |root: &Value, symbol: &str| {
+            root["state"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["instrument"]["symbol"] == symbol)
+                .cloned()
+                .unwrap()
+        };
+        let before = payload(&modern);
+        let eth_only = bar(&u[1], 2, dec!(105));
+        assert!(step(&mut modern, &u, &eth_only, 2).is_empty());
+        let after = payload(&modern);
+        assert_eq!(entry_for(&before, "BTCUSDT"), entry_for(&after, "BTCUSDT"));
+        assert_eq!(entry_for(&before, "SOLUSDT"), entry_for(&after, "SOLUSDT"));
+        assert_ne!(entry_for(&before, "ETHUSDT"), entry_for(&after, "ETHUSDT"));
+    });
+}

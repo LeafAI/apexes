@@ -399,12 +399,18 @@ def launch_shadow(artifact, config, workdir, fence, release_id, workload_id=None
         raise
 
 
+def inspect_policy(database, genesis, selected_approval=None):
+    if selected_approval is None:
+        return Journal.inspect_existing(database, genesis)
+    return Journal.inspect_existing(database, genesis, selected_approval=selected_approval)
+
+
 def start_locked(database, genesis, artifact_root, state_path, workdir, role, state,
-                 workload_id=None, expected_policy=None, *, before_release=None):
+                 workload_id=None, expected_policy=None, *, before_release=None, selected_approval=None):
     require(state["phase"] == "stopped", "a supervised shadow process is already recorded")
     if before_release is not None:
         require(state == initial_state(), "cohort startup requires unused supervisor state")
-    policy = Journal.inspect_existing(database, genesis)
+    policy = inspect_policy(database, genesis, selected_approval)
     if expected_policy is not None:
         require(policy == expected_policy,
                 "canary policy changed before fenced shadow switch")
@@ -424,7 +430,7 @@ def start_locked(database, genesis, artifact_root, state_path, workdir, role, st
         # the child can exec. Never pass the mutable supervisor state itself.
         if before_release is not None:
             before_release(dict(running))
-        require(Journal.inspect_existing(database, genesis) == policy,
+        require(inspect_policy(database, genesis, selected_approval) == policy,
                 "canary policy changed before shadow process start")
         require(os.write(gate_fd, b"G") == 1, "shadow gate release failed")
         os.close(gate_fd)
@@ -455,11 +461,11 @@ def start_locked(database, genesis, artifact_root, state_path, workdir, role, st
 
 
 def start(database, genesis, artifact_root, state_path, lock_path, workdir,
-          role="candidate", workload_id=None, expected_policy=None, *, before_release=None):
+          role="candidate", workload_id=None, expected_policy=None, *, before_release=None, selected_approval=None):
     with SupervisorLock(lock_path):
         return start_locked(database, genesis, artifact_root, state_path, workdir,
                             role, read_state(state_path), workload_id, expected_policy,
-                            before_release=before_release)
+                            before_release=before_release, selected_approval=selected_approval)
 
 
 PROCESS_SELECTION_FIELDS = ("fence", "release_id", "pid", "process_start", "process_group")
@@ -523,16 +529,18 @@ def decode_selection(pinned):
 
 
 def switch_shadow(database, genesis, artifact_root, state_path, lock_path, workdir,
-                  role, workload_id=None, expected_policy=None, expected_process=None):
+                  role, workload_id=None, expected_policy=None, expected_process=None, *, selected_approval=None):
     """Stop the fenced shadow and start the selected role under one lock.
 
     When expected_policy is supplied, the exact journal snapshot is checked
     before stopping the old process and again by start_locked before launch.
     """
     with SupervisorLock(lock_path):
-        if expected_policy is not None:
-            require(Journal.inspect_existing(database, genesis) == expected_policy,
-                    "canary policy changed before fenced shadow switch")
+        if expected_policy is not None or selected_approval is not None:
+            observed_policy = inspect_policy(database, genesis, selected_approval)
+            if expected_policy is not None:
+                require(observed_policy == expected_policy,
+                        "canary policy changed before fenced shadow switch")
         state = read_state(state_path)
         require_selected_process(state, expected_process)
         if state["phase"] != "stopped":
@@ -545,7 +553,7 @@ def switch_shadow(database, genesis, artifact_root, state_path, lock_path, workd
             write_state(state_path, stopped)
             state = stopped
         return start_locked(database, genesis, artifact_root, state_path, workdir,
-                            role, state, workload_id, expected_policy)
+                            role, state, workload_id, expected_policy, selected_approval=selected_approval)
 
 
 def stop(state_path, lock_path, *, expected_process=None):
