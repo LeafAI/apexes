@@ -21,7 +21,7 @@ use apexes_backtest::{BacktestReport, CostModel, LatencyModel, MatchingEngine, R
 use apexes_core::registry::Registry;
 use apexes_core::{ApexesError, Instrument, MarketEvent};
 use apexes_ems::Ems;
-use apexes_message_bus::{MarketEventBus, receiver_into_stream};
+use apexes_message_bus::{MarketEventBus, MarketEventScope};
 use apexes_risk::CompositeRiskChecker;
 use apexes_strategy::{MarginTierTable, OrderExecutor, Strategy, VenueScorer};
 use futures::StreamExt;
@@ -49,21 +49,11 @@ pub struct PaperTradingConfig {
     pub control: Option<apexes_backtest::ControlHandle>,
 }
 
-/// Runs paper trading: subscribes to `bus` for `config.instruments`,
-/// drives the shared event-loop core against the resulting live stream,
-/// applying `config.latency_model`'s delay before each `OrderIntent`
-/// that passes its `PreTradeCheck` reaches the matching engine. Exits
-/// gracefully (returning the `BacktestReport` accumulated so far, not an
-/// error) once `stop_signal` fires or its sender is dropped -- the event
-/// stream itself is explicitly gated on `stop_signal` via `take_until`
-/// (see the comment at its construction site below) rather than relying
-/// on the stream ending on its own, since `MarketEventBus` holds its
-/// broadcast sender open for its whole connected lifetime and therefore
-/// does not end its stream merely because the real upstream provider's
-/// own connection dropped -- a provider-level disconnect during paper
-/// trading is currently only visible via a log line from
-/// `MarketEventBus`'s internal forwarding task, not by this function
-/// returning on its own.
+/// Runs simulated paper trading against a scoped local bus subscription.
+/// Explicit stop or clean EOF returns the admitted prefix report; a detected
+/// lag or out-of-scope event is terminal and never returns a success report.
+/// Earlier simulated callbacks are not rolled back. This is not a durable
+/// upstream replay or completeness proof.
 ///
 /// `registry` (sub-project #9's registry retrofit) is used to resolve
 /// an optional `CompositeRiskChecker` via
@@ -80,10 +70,10 @@ pub async fn run_paper_trading(
     stop_signal: oneshot::Receiver<()>,
 ) -> Result<BacktestReport, ApexesError> {
     let instruments = config.instruments.clone();
-    run_paper_source(
+    run_fallible_paper_source(
         config,
         registry,
-        async { Ok(receiver_into_stream(bus.subscribe(&instruments).await?)) },
+        async { Ok(bus.subscribe_scoped(&instruments).await?.into_stream()) },
         strategy,
         stop_signal,
         None,
@@ -101,14 +91,8 @@ pub async fn run_paper_trading_from_events(
     strategy: impl Strategy,
     stop_signal: oneshot::Receiver<()>,
 ) -> Result<BacktestReport, ApexesError> {
-    if events.is_empty()
-        || events.len() > 1024
-        || events.iter().any(|event| {
-            !config.instruments.iter().any(|instrument| {
-                instrument.symbol == event.symbol() && instrument.venue == event.venue()
-            })
-        })
-    {
+    let scope = MarketEventScope::new(&config.instruments)?;
+    if events.is_empty() || events.len() > 1024 || events.iter().any(|event| !scope.admits(event)) {
         return Err(ApexesError::InvalidBacktestConfig {
             reason: "invalid finite paper observation prefix".into(),
         });
@@ -134,12 +118,20 @@ pub async fn run_paper_trading_from_stream(
     strategy: impl Strategy,
     stop_signal: oneshot::Receiver<()>,
 ) -> Result<BacktestReport, ApexesError> {
-    run_fallible_paper_source(config, registry, stream, strategy, stop_signal, None).await
+    run_fallible_paper_source(
+        config,
+        registry,
+        async { Ok(stream) },
+        strategy,
+        stop_signal,
+        None,
+    )
+    .await
 }
 
 /// Explicit fresh-session timer mode over a selected fallible live source.
 /// The caller owns the direct stream and explicit stop sender. This does
-/// not use the broadcast bus (which can mask upstream EOF). No control,
+/// not use the broadcast bus (no queued transport observations). No control,
 /// latency, historical replay or managed recovery policy is admitted.
 /// The capture is returned only after a successful acknowledged stop.
 pub async fn run_paper_trading_with_timer_capture(
@@ -153,7 +145,7 @@ pub async fn run_paper_trading_with_timer_capture(
     let report = run_fallible_paper_source(
         config,
         registry,
-        stream,
+        async { Ok(stream) },
         strategy,
         stop_signal,
         Some(&mut capture),
@@ -165,47 +157,45 @@ pub async fn run_paper_trading_with_timer_capture(
     Ok((report, capture))
 }
 
-async fn run_fallible_paper_source(
+async fn run_fallible_paper_source<S: futures::Stream<Item = Result<MarketEvent, ApexesError>>>(
     config: PaperTradingConfig,
     registry: &Registry,
-    stream: impl futures::Stream<Item = Result<MarketEvent, ApexesError>>,
+    source: impl std::future::Future<Output = Result<S, ApexesError>>,
     strategy: impl Strategy,
     stop_signal: oneshot::Receiver<()>,
     capture: Option<&mut Option<CapturedPendingTimers>>,
 ) -> Result<BacktestReport, ApexesError> {
-    let instruments = config.instruments.clone();
+    let scope = MarketEventScope::new(&config.instruments)?;
     let mut failure = None;
-    let events = stream
-        .scan((), |_, result| {
-            let result = result.and_then(|event| {
-                if instruments.iter().any(|instrument| {
-                    instrument.symbol == event.symbol() && instrument.venue == event.venue()
-                }) {
-                    Ok(event)
-                } else {
-                    Err(ApexesError::InvalidBacktestConfig {
-                        reason: "paper source instrument mismatch".into(),
+    let failure_slot = &mut failure;
+    // Defer provider subscription until the common runner has admitted
+    // the configuration and registry. Keep the adapter pull-driven.
+    let events = async move {
+        let stream = source.await?;
+        Ok(Box::pin(
+            stream
+                .scan((), move |_, result| {
+                    let result = result.and_then(|event| {
+                        if scope.admits(&event) {
+                            Ok(event)
+                        } else {
+                            Err(ApexesError::InvalidBacktestConfig {
+                                reason: "paper source instrument mismatch".into(),
+                            })
+                        }
+                    });
+                    futures::future::ready(match result {
+                        Ok(event) => Some(event),
+                        Err(error) => {
+                            *failure_slot = Some(error);
+                            None
+                        }
                     })
-                }
-            });
-            futures::future::ready(match result {
-                Ok(event) => Some(event),
-                Err(error) => {
-                    failure = Some(error);
-                    None
-                }
-            })
-        })
-        .fuse();
-    let report = run_paper_source(
-        config,
-        registry,
-        async { Ok(Box::pin(events)) },
-        strategy,
-        stop_signal,
-        capture,
-    )
-    .await;
+                })
+                .fuse(),
+        ))
+    };
+    let report = run_paper_source(config, registry, events, strategy, stop_signal, capture).await;
     match failure {
         Some(error) => Err(error),
         None => report,
@@ -1031,6 +1021,7 @@ mod tests {
         )
         .unwrap()
     }
+    include!("runner/scoped_tests.rs");
 }
 
 #[cfg(test)]
