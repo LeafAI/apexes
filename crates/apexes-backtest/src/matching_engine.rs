@@ -1,5 +1,6 @@
 use crate::cost_model::{CostModel, FillLiquidity};
 use crate::order_book::ReplayOrderBook;
+use crate::print_admission::{PrintAdmission, TradePrintAdmissionReport};
 use crate::replay_identity::{MatchingIds, ReplayIdentityPolicy};
 use apexes_core::{
     ApexesError, DepthUpdate, Fill, Order, OrderId, OrderStatus, OrderType, PriceLevel, Side, Venue,
@@ -86,6 +87,7 @@ pub struct MatchingEngine {
     event_time: Option<DateTime<Utc>>,
     execution: crate::SimulatedExecution,
     depth_policy: Option<crate::SimulatedDepthPolicy>,
+    print_admission: PrintAdmission,
     trade_references: HashMap<(Venue, String), (DateTime<Utc>, Decimal)>,
     cost_model: CostModel,
     /// 0.0 (optimistic) .. 1.0 (pessimistic), see design spec §7.3.
@@ -148,6 +150,7 @@ impl MatchingEngine {
             event_time: None,
             execution: crate::SimulatedExecution::default(),
             depth_policy: None,
+            print_admission: PrintAdmission::default(),
             trade_references: HashMap::new(),
             cost_model,
             queue_position_factor,
@@ -874,6 +877,11 @@ impl MatchingEngine {
         Ok(order)
     }
 
+    /// Local matching admission diagnostics, not source coverage evidence.
+    pub fn trade_print_admission_report(&self) -> TradePrintAdmissionReport {
+        self.print_admission.report()
+    }
+
     /// Processes a real executed `TradeEvent`: triggers any pending
     /// Stop/StopLimit orders at `trade.symbol` whose stop price was
     /// crossed, then fills any eligible resting limit orders. A resting
@@ -906,22 +914,22 @@ impl MatchingEngine {
         // against causal opposite-side depth only after that maker pass;
         // their remainder cannot receive the print that triggered them.
         self.advance_time(now);
-        if trade.price > Decimal::ZERO && trade.timestamp <= now {
-            let key = (trade.venue, trade.symbol.clone());
-            if self
-                .trade_references
-                .get(&key)
-                .is_none_or(|(at, _)| trade.timestamp >= *at)
-            {
-                self.trade_references
-                    .insert(key, (trade.timestamp, trade.price));
-            }
-        }
-        if !self.depth_available(trade.venue, &trade.symbol, now)
-            || trade.timestamp > now
-            || trade.price <= Decimal::ZERO
-            || trade.quantity <= Decimal::ZERO
+        if !self
+            .print_admission
+            .admit(trade, now, self.event_time.unwrap_or(now))
         {
+            return Vec::new();
+        }
+        let key = (trade.venue, trade.symbol.clone());
+        if self
+            .trade_references
+            .get(&key)
+            .is_none_or(|(at, _)| trade.timestamp >= *at)
+        {
+            self.trade_references
+                .insert(key, (trade.timestamp, trade.price));
+        }
+        if !self.depth_available(trade.venue, &trade.symbol, now) {
             return Vec::new();
         }
         let trigger_result = self.check_pending_triggers(trade, now, &mut check);
@@ -2322,4 +2330,5 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1[0].price, dec!(66050)); // fills at the StopLimit's own limit price
     }
+    include!("matching_engine/print_tests.rs");
 }

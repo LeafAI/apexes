@@ -458,6 +458,12 @@ pub async fn run_backtest(
     report.replay_identity = replay_identity;
     report.simulated_fees = Some(simulated_fees);
     report.simulated_execution = Some(execution);
+    report.trade_print_admission = Some(
+        matching_engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .trade_print_admission_report(),
+    );
     report.historical_rule_selection = historical_rule_selection;
     report.simulated_depth = depth;
     if let Some(report) = &mut report.event_latency {

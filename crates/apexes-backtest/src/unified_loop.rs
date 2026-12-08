@@ -2800,6 +2800,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
         spot_pnl: ledger.spot_pnl(),
         simulated_fees: None,
         simulated_execution: None,
+        trade_print_admission: None,
         historical_rule_selection: None,
         simulated_depth: None,
         event_latency: arrivals.map(|q| q.finish()),

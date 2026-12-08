@@ -349,6 +349,12 @@ async fn run_paper_source<S: futures::Stream<Item = MarketEvent> + Unpin>(
     };
     report.simulated_fees = Some(simulated_fees);
     report.simulated_execution = Some(execution);
+    report.trade_print_admission = Some(
+        matching_engine
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .trade_print_admission_report(),
+    );
     report.simulated_depth = depth;
     if let Some(report) = &mut report.event_latency {
         report.child_orders = child_order_sink.finish_child_latency();
@@ -520,6 +526,30 @@ mod tests {
         );
         drop(tx);
         assert!(result.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn paper_report_records_matching_print_admission_not_source_completeness() {
+        let mut events = sample_events();
+        let MarketEvent::Trade(trade) = &mut events[1] else {
+            unreachable!()
+        };
+        trade.trade_id = Some("selected-print".into());
+        events.push(events[1].clone());
+        let (_stop, rx) = oneshot::channel();
+        let report = run_paper_trading_from_events(
+            base_config(),
+            &Registry::new(),
+            events,
+            BuyOnceStrategy { bought: false },
+            rx,
+        )
+        .await
+        .unwrap();
+        let counts = report.trade_print_admission.unwrap();
+        assert_eq!(counts.identified_admitted, 1);
+        assert_eq!(counts.duplicate_refused, 1);
+        assert_eq!(counts.anonymous_admitted, 0);
     }
 
     #[tokio::test]

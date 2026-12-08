@@ -375,6 +375,7 @@ mod tests {
             spot_pnl: Default::default(),
             simulated_fees: None,
             simulated_execution: None,
+            trade_print_admission: None,
             historical_rule_selection: None,
             simulated_depth: None,
             event_latency: None,
