@@ -66,6 +66,9 @@ class PartitionReplayTests(unittest.TestCase):
             "sys.stdout.write(raw)\n"
             "sys.exit(code)\n"
         )
+        # Repeated fixture setup must work for an ordinary user as well as
+        # root: the preceding test executable was deliberately read-only.
+        args.exporter.unlink(missing_ok=True)
         args.exporter.write_text(script)
         args.exporter.chmod(0o500)
         args.exporter_sha256 = self.pin(args.exporter)["sha256"]
