@@ -206,12 +206,13 @@ def read_response(sock, deadline):
     return int(status.group(1)), headers, bytes(body)
 
 
-def request(binding, token, expect_denied=False):
+def attributed_request(binding, token, path):
     """Never send the bearer until the selected candidate owns the connection.
 
     A persistent connection is mandatory so the accepted socket can be checked
     again after the complete response. No redirect, proxy or DNS resolution.
     """
+    require(path in ("/canary/healthz", "/canary/shadow-receipt"), "unsupported read-only endpoint")
     start = time.monotonic_ns()
     deadline = time.monotonic() + DEADLINE
     port = binding.selected["port"]
@@ -221,7 +222,7 @@ def request(binding, token, expect_denied=False):
         # Wait for the server accept, without sending credentials.
         while not binding.owns_connection(sock):
             time.sleep(min(0.01, remaining(deadline)))
-        headers = ["GET /canary/healthz HTTP/1.1", f"Host: 127.0.0.1:{port}",
+        headers = [f"GET {path} HTTP/1.1", f"Host: 127.0.0.1:{port}",
                    "Accept: application/json", "Accept-Encoding: identity", "Connection: keep-alive"]
         if token is not None:
             require(type(token) is str and 16 <= len(token) <= health.TOKEN_LIMIT
@@ -232,28 +233,33 @@ def request(binding, token, expect_denied=False):
         status, headers, raw = read_response(sock, deadline)
         require(binding.owns_connection(sock), "candidate lost response connection")
         remaining(deadline)
-        if token is None or expect_denied:
-            require(status in (401, 403), "endpoint did not refuse invalid authentication")
-            return None
-        require(status in (200, 503)
-                and headers.get("content-type", "").split(";", 1)[0].strip() == "application/json",
-                "authenticated health response refused")
-        body = audit.parse(raw, MAX_BODY)
-        exact(body, ("status", "managed", "ready", "halted", "health_state",
-                     "reconciled", "feed_fresh"))
-        for flag in ("managed", "ready", "halted", "reconciled", "feed_fresh"):
-            require(type(body[flag]) is bool, "invalid health flag")
-        require(body["health_state"] is None or
-                body["health_state"] in ("Initializing", "Reconciling", "Running", "Degraded", "Halted"),
-                "unknown health state")
-        ready = body["managed"] and not body["halted"] and body["health_state"] == "Running"
-        require(body["ready"] == ready and body["reconciled"] == ready
-                and body["feed_fresh"] == ready
-                and (status, body["status"]) == ((200, "ok") if ready else (503, "not_ready")),
-                "inconsistent engine health projection")
-        return {"received_at_ns": time.time_ns(),
-                "latency_ms": (time.monotonic_ns() - start) // 1_000_000,
-                "http_status": status, "ready": ready, "response_sha256": digest(raw)}
+        return status, headers, raw, (time.monotonic_ns() - start) // 1_000_000
+
+
+def request(binding, token, expect_denied=False):
+    status, headers, raw, latency_ms = attributed_request(binding, token, "/canary/healthz")
+    if token is None or expect_denied:
+        require(status in (401, 403), "endpoint did not refuse invalid authentication")
+        return None
+    require(status in (200, 503)
+            and headers.get("content-type", "").split(";", 1)[0].strip() == "application/json",
+            "authenticated health response refused")
+    body = audit.parse(raw, MAX_BODY)
+    exact(body, ("status", "managed", "ready", "halted", "health_state",
+                 "reconciled", "feed_fresh"))
+    for flag in ("managed", "ready", "halted", "reconciled", "feed_fresh"):
+        require(type(body[flag]) is bool, "invalid health flag")
+    require(body["health_state"] is None or
+            body["health_state"] in ("Initializing", "Reconciling", "Running", "Degraded", "Halted"),
+            "unknown health state")
+    ready = body["managed"] and not body["halted"] and body["health_state"] == "Running"
+    require(body["ready"] == ready and body["reconciled"] == ready
+            and body["feed_fresh"] == ready
+            and (status, body["status"]) == ((200, "ok") if ready else (503, "not_ready")),
+            "inconsistent engine health projection")
+    return {"received_at_ns": time.time_ns(),
+            "latency_ms": latency_ms,
+            "http_status": status, "ready": ready, "response_sha256": digest(raw)}
 
 
 def collect(binding, token, duration, interval_ms, sampler=request):

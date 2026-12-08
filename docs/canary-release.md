@@ -1005,3 +1005,7 @@ implements the fenced supervisor launch contract with a real offline
 paper/Drift evaluation, exclusive bound report and read-only receipt.
 Its health remains explicitly non-promotable; live routing and
 deployment qualification remain separate.
+
+The [process-attributed native shadow result reviewer](superpowers/specs/2026-12-08-apexes-bound-native-shadow-result.md)
+compares the running selected candidate’s authenticated receipt with its private
+retained finite report; this remains explicitly non-promotable.

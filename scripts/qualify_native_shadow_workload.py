@@ -212,4 +212,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True)
     args = parser.parse_args()
-    print(json.dumps(qualify(args.binary), sort_keys=True))
+    from qualify_bound_native_shadow import qualify_bound
+    result = qualify(args.binary)
+    result["bound_candidate"] = qualify_bound(args.binary)
+    print(json.dumps(result, sort_keys=True))
