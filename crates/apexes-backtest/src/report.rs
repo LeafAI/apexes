@@ -32,6 +32,9 @@ pub struct BacktestReport {
     pub simulated_fees: Option<crate::SimulatedFeeReport>,
     #[serde(default)]
     pub simulated_execution: Option<crate::SimulatedExecution>,
+    /// None means local print admission diagnostics were not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trade_print_admission: Option<crate::TradePrintAdmissionReport>,
     /// Optional caller-selected rule evidence, checked against loaded observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub historical_rule_selection: Option<crate::historical_rule_evidence::HistoricalRuleSelection>,
@@ -140,6 +143,7 @@ mod schema_tests {
             spot_pnl: HashMap::new(),
             simulated_fees: None,
             simulated_execution: None,
+            trade_print_admission: None,
             historical_rule_selection: None,
             simulated_depth: None,
             event_latency: None,
@@ -155,5 +159,18 @@ mod schema_tests {
         assert_eq!(value["producer"], REPORT_PRODUCER);
         assert_eq!(value["schema_version"], REPORT_SCHEMA_VERSION);
         assert!(value["overall"].is_object());
+        assert!(value.get("trade_print_admission").is_none());
+        let legacy: BacktestReport = serde_json::from_value(value).unwrap();
+        assert!(legacy.trade_print_admission.is_none());
+        let mut report = report;
+        report.trade_print_admission = Some(crate::TradePrintAdmissionReport {
+            identified_admitted: 3,
+            duplicate_refused: 1,
+            ..Default::default()
+        });
+        let wire = report.versioned_output_value().unwrap();
+        assert_eq!(wire["trade_print_admission"]["duplicate_refused"], 1);
+        let decoded: BacktestReport = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.trade_print_admission, report.trade_print_admission);
     }
 }

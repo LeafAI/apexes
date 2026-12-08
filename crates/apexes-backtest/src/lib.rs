@@ -63,6 +63,8 @@ pub mod spot_accounting;
 
 // Populated in Tasks 8-11 (walk_book, MatchingEngine core, limit orders, Stop/StopLimit).
 pub mod matching_engine;
+mod print_admission;
+pub use print_admission::TradePrintAdmissionReport;
 pub mod queue_calibration;
 
 // Populated in Task 12.
