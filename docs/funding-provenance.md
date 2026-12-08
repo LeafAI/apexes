@@ -52,3 +52,46 @@ review receipt for 30 days. The authoritative F03.05 feature remains In
 Progress until stronger contemporaneous publication evidence or a separately
 approved availability methodology closes the remaining no-lookahead question
 and the broader performance methodology is reconciled.
+
+
+## Independent OKX cross-venue review
+
+A second independently retained public source now covers BTC-USDT-SWAP funding
+settlements on 2026-12-01. The fixture
+`crates/apexes-backtest/tests/fixtures/okx-funding-2026-12-01` retains the exact
+OKX `/api/v5/public/funding-rate-history` response and three confirmed
+one-minute `/api/v5/market/history-mark-price-candles` responses. Its manifest
+pins the exact HTTPS request URLs, retrieval windows, byte counts and SHA-256
+digests. The three selected settlements include both a negative and positive
+funding rate.
+
+The separate `scripts/verify_okx_funding_provenance.py` verifier does not import
+or call the Rust backtest implementation. It securely opens only the selected
+regular fixture files, rejects duplicate JSON fields and unselected content,
+checks the official OKX host/path/query, recomputes every raw digest, requires
+exact settlement-boundary coverage, checks `fundingRate` against
+`realizedRate`, and requires confirmed boundary mark-price candles. It then
+independently recomputes signed long/short funding cash for fixed quote
+notional and a fixed-unit 2x reference using the retained one-minute mark-candle
+open prices as explicitly labeled boundary proxies. The benchmark is a
+reproducible cross-venue accounting cross-check, not a claim about exact
+settlement marks or executable performance.
+
+Run:
+
+```sh
+python3 -B -W error::ResourceWarning -m unittest discover \
+  -s scripts -p test_verify_okx_funding_provenance.py -v
+python3 -B scripts/verify_okx_funding_provenance.py \
+  > okx-funding-provenance-review.json
+```
+
+CI retains the independent JSON review for 30 days. Important limitations
+remain: OKX's historical endpoint also exposes settlement time but no separate
+final-rate publication timestamp; retrieval time is not publication time;
+SHA-256 detects local changes but is not an OKX signature. The verifier
+therefore models availability at the settlement boundary only and explicitly
+leaves source-signature verification, publication-time verification and
+production qualification false. This second venue adds authentic independent
+historical rate evidence and a separate accounting/benchmark calculation, but
+does not close the historical no-lookahead publication-time question.

@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "source": "OKX public REST API",
+  "instrument_id": "BTC-USDT-SWAP",
+  "settlement_date_utc": "2026-12-01",
+  "funding_rate_endpoint": "https://www.okx.com/api/v5/public/funding-rate-history?instId=BTC-USDT-SWAP&after=1796169600000&limit=3",
+  "mark_price_candle_endpoints": [
+    "https://www.okx.com/api/v5/market/history-mark-price-candles?instId=BTC-USDT-SWAP&bar=1m&after=1796083260000&limit=1",
+    "https://www.okx.com/api/v5/market/history-mark-price-candles?instId=BTC-USDT-SWAP&bar=1m&after=1796112060000&limit=1",
+    "https://www.okx.com/api/v5/market/history-mark-price-candles?instId=BTC-USDT-SWAP&bar=1m&after=1796140860000&limit=1"
+  ],
+  "selected_funding_boundaries_utc": [
+    "2026-12-01T00:00:00Z",
+    "2026-12-01T08:00:00Z",
+    "2026-12-01T16:00:00Z"
+  ],
+  "publication_time_note": "The historical funding-rate endpoint exposes the settlement fundingTime but no separate final-rate publication timestamp. This fixture models the final rate as available at the settlement boundary only and makes no pre-boundary availability claim.",
+  "files": {
+    "funding-rate.json": {
+      "bytes": 623,
+      "sha256": "1f2b6fc92eee0441f2b375c87cf8da021ec58bbc7e90175c462c899ad67b3117"
+    },
+    "mark-price-1796083200000.json": {
+      "bytes": 92,
+      "sha256": "35ce28a68b549cd4b1ec7c9cd6886f2efee7c92432daf5ede0b445722f6cfaf7"
+    },
+    "mark-price-1796112000000.json": {
+      "bytes": 92,
+      "sha256": "542398946534b44b68a7a2b3d96d23afd7c92ed867f0f9e29f105334540aa828"
+    },
+    "mark-price-1796140800000.json": {
+      "bytes": 92,
+      "sha256": "91240090eb69c6f840bc808c598b1d549437a45763629c4b6edd8f0e1335f339"
+    }
+  },
+  "retrieval_window_by_file_utc": {
+    "funding-rate.json": {
+      "started_at_utc": "2026-12-08T09:58:51.275232Z",
+      "completed_at_utc": "2026-12-08T09:58:51.846848Z"
+    },
+    "mark-price-1796083200000.json": {
+      "started_at_utc": "2026-12-08T09:58:51.847969Z",
+      "completed_at_utc": "2026-12-08T09:58:52.448940Z"
+    },
+    "mark-price-1796112000000.json": {
+      "started_at_utc": "2026-12-08T09:58:52.449888Z",
+      "completed_at_utc": "2026-12-08T09:58:53.048786Z"
+    },
+    "mark-price-1796140800000.json": {
+      "started_at_utc": "2026-12-08T09:58:53.049607Z",
+      "completed_at_utc": "2026-12-08T09:58:53.666663Z"
+    }
+  }
+}
