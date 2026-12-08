@@ -6,6 +6,7 @@
 //! not statistical similarity or live-trading qualification.
 
 mod artifact;
+mod byte_wire;
 mod closure;
 mod experiment;
 mod result_wire;
