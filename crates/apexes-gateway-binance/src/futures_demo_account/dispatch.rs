@@ -12,7 +12,7 @@ use apexes_core::{MarkPriceUpdate, Order, OrderId, OrderStatus, OrderType, Side,
 use apexes_oms::store::futures_demo_order_evidence::{
     FuturesDemoDurableFill, FuturesDemoOrderEvidence,
 };
-use apexes_strategy::OrderIntent;
+use apexes_strategy::{DemoAccountAmounts, DemoAccountObservation, DemoAccountSource, OrderIntent};
 use chrono::{DateTime, TimeZone};
 use tokio::{
     sync::{mpsc, watch},
@@ -550,6 +550,7 @@ pub struct DemoDispatchSession {
     pump: PrivatePump,
     inventory: DemoFlatInventory,
     startup_observed_ms: i64,
+    last_account_observation: Option<DemoAccountObservation>,
     projection: DemoSettledProjection,
     pending: Option<PendingOrder>,
     last_settled: Option<(OrderId, i64)>,
@@ -611,6 +612,7 @@ impl DemoDispatchSession {
         mut lease: FuturesDemoOwnershipLease,
         pump: PrivatePump,
     ) -> Result<Self, DemoDispatchError> {
+        let requested_at = Utc::now();
         let inventory = account
             .observe_flat_start_owned(&policy, &configuration_sha256, &mut lease)
             .await
@@ -621,6 +623,19 @@ impl DemoDispatchSession {
         pump.quiet()?;
         let projection = DemoSettledProjection::from_flat(inventory.clone())
             .map_err(DemoDispatchError::Settled)?;
+        let received_at = Utc::now();
+        let last_account_observation = DemoAccountObservation::new(
+            inventory.symbol.clone(),
+            DemoAccountSource::FlatStartup,
+            requested_at,
+            received_at,
+            DemoAccountAmounts {
+                wallet_usdt: inventory.wallet_usdt,
+                available_usdt: inventory.available_usdt,
+                isolated_wallet_usdt: Decimal::ZERO,
+                position_quantity: Decimal::ZERO,
+            },
+        );
         Ok(Self {
             account,
             policy,
@@ -629,6 +644,7 @@ impl DemoDispatchSession {
             lease,
             pump,
             inventory,
+            last_account_observation,
             startup_observed_ms: Utc::now().timestamp_millis(),
             projection,
             pending: None,
@@ -660,6 +676,20 @@ impl DemoDispatchSession {
             self.projection.wallet_usdt(),
             self.projection.position_quantity(),
         ))
+    }
+
+    /// The bounded last reconciled account, not a fresh REST request or
+    /// spendable collateral. Quiet/owned state is required even when absent.
+    pub fn strategy_quiescent_account(
+        &self,
+        at: DateTime<Utc>,
+    ) -> Result<Option<DemoAccountObservation>, DemoDispatchError> {
+        let (wallet, quantity) = self.strategy_quiescent_projection()?;
+        Ok(self
+            .last_account_observation
+            .as_ref()
+            .filter(|value| value.fresh_at(at) && value.matches_projection(wallet, quantity))
+            .cloned())
     }
 
     /// The selected perpetual instrument from startup-verified symbol rules.
@@ -1019,6 +1049,7 @@ impl DemoDispatchSession {
                     .map_err(DemoDispatchError::Settled)?;
             }
         }
+        let requested_at = Utc::now();
         let account = self
             .account
             .observe_settled_account_owned(
@@ -1032,6 +1063,18 @@ impl DemoDispatchSession {
         if self.pump.task.is_finished() || self.pump.events.is_closed() {
             return Err(DemoDispatchError::Stream);
         }
+        self.last_account_observation = DemoAccountObservation::new(
+            self.policy.symbol.clone(),
+            DemoAccountSource::TerminalReconciliation,
+            requested_at,
+            Utc::now(),
+            DemoAccountAmounts {
+                wallet_usdt: account.wallet_usdt,
+                available_usdt: account.available_usdt,
+                isolated_wallet_usdt: account.isolated_wallet,
+                position_quantity: account.position_quantity,
+            },
+        );
         let terminal = Box::new(DemoTerminalReceipt {
             binding: self.strategy_binding(),
             evidence,

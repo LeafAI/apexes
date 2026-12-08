@@ -49,6 +49,7 @@ pub struct InstrumentContext<'a> {
     margin_input_coverage: Option<crate::MarginInputCoverage>,
     observed_funding: Option<&'a crate::ObservedFundingContext>,
     spot_wallet: Option<apexes_core::SpotWalletObservation>,
+    demo_account: Option<&'a crate::DemoAccountObservation>,
 }
 
 impl<'a> InstrumentContext<'a> {
@@ -71,6 +72,7 @@ impl<'a> InstrumentContext<'a> {
             margin_input_coverage: None,
             observed_funding: None,
             spot_wallet: None,
+            demo_account: None,
             rules: rules.get(&instrument.symbol),
             rules_source: rules
                 .get(&instrument.symbol)
@@ -176,6 +178,21 @@ impl<'a> InstrumentContext<'a> {
         self.spot_wallet
     }
 
+    /// Only the owned demo executor attaches this reconciled snapshot.
+    pub fn with_demo_account(
+        mut self,
+        account: Option<&'a crate::DemoAccountObservation>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        self.demo_account = account.filter(|a| a.matches_at(self.instrument, now));
+        self
+    }
+
+    pub fn demo_account(self, now: DateTime<Utc>) -> Option<&'a crate::DemoAccountObservation> {
+        self.demo_account
+            .filter(|a| a.matches_at(self.instrument, now))
+    }
+
     pub fn matches(self, event: &MarketEvent) -> bool {
         self.instrument.symbol == event.symbol() && self.instrument.venue == event.venue()
     }
@@ -268,6 +285,7 @@ mod tests {
             margin_input_coverage: None,
             observed_funding: None,
             spot_wallet: None,
+            demo_account: None,
         };
         let selected = base.with_historical_ioc_evidence(&evidence, start);
         assert_eq!(selected.historical_rules(), Some(&evidence));

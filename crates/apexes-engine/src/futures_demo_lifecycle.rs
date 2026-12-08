@@ -18,9 +18,9 @@ use apexes_oms::store::futures_demo_order_evidence::{
     FuturesDemoDurableFill, MAX_FUTURES_DEMO_TRADES,
 };
 use apexes_strategy::{
-    AttemptStage, FillOutcome, FillSource, InstrumentContext, IntentId, LiveTerminalStatus,
-    OrderIntent, OrderOutcome, OrderOutcomeKind, OrderRouting, Position, Strategy, StrategyContext,
-    TerminalKind, TerminalOutcome,
+    AttemptStage, DemoAccountObservation, FillOutcome, FillSource, InstrumentContext, IntentId,
+    LiveTerminalStatus, OrderIntent, OrderOutcome, OrderOutcomeKind, OrderRouting, Position,
+    Strategy, StrategyContext, TerminalKind, TerminalOutcome,
 };
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -475,6 +475,7 @@ fn settled_decision<S: Strategy>(
     event: &MarketEvent,
     wallet: Decimal,
     position: Option<Position>,
+    demo_account: Option<&DemoAccountObservation>,
     at: DateTime<Utc>,
 ) -> Result<Vec<OrderIntent>, DemoLifecycleError> {
     if !matches!(
@@ -487,6 +488,8 @@ fn settled_decision<S: Strategy>(
     {
         return Err(DemoLifecycleError::Market);
     }
+    let quantity = position.as_ref().map_or(Decimal::ZERO, |p| p.quantity);
+    let demo_account = demo_account.filter(|value| value.matches_projection(wallet, quantity));
     let mut positions = HashMap::new();
     if let Some(position) = position {
         if position.symbol != instrument.symbol
@@ -508,7 +511,8 @@ fn settled_decision<S: Strategy>(
     let margin = HashMap::new();
     let rules = HashMap::new();
     let market = InstrumentContext::for_event(event, std::slice::from_ref(instrument), &rules)
-        .ok_or(DemoLifecycleError::Market)?;
+        .ok_or(DemoLifecycleError::Market)?
+        .with_demo_account(demo_account, at);
     // The position is the local terminal-fill entry/margin model; the
     // wallet is the last reconciled exchange wallet, not spendable capital.
     // No exchange margin status, tiers, authenticated fees, executable
@@ -651,13 +655,27 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
                 return Err(error);
             }
         };
+        let demo_account = match session.strategy_quiescent_account(at) {
+            Ok(value) => value,
+            Err(_) => {
+                self.stop();
+                return Err(DemoLifecycleError::Account);
+            }
+        };
         let instrument = observation.instrument().clone();
         let event = observation.event().clone();
         let wallet = self.state.wallet;
         let mut strategy = self.strategy.take().ok_or(DemoLifecycleError::Stopped)?;
         let (strategy, intents) = tokio::task::spawn_blocking(move || {
-            let intents =
-                settled_decision(&mut strategy, &instrument, &event, wallet, position, at);
+            let intents = settled_decision(
+                &mut strategy,
+                &instrument,
+                &event,
+                wallet,
+                position,
+                demo_account.as_ref(),
+                at,
+            );
             (strategy, intents)
         })
         .await
@@ -1345,23 +1363,145 @@ mod tests {
     }
 
     #[test]
+    fn demo_account_callback_requires_matching_local_wallet_and_quantity() {
+        use apexes_strategy::{DemoAccountAmounts, DemoAccountSource};
+        #[derive(Default)]
+        struct Probe(Option<DemoAccountAmounts>);
+        impl Strategy for Probe {
+            fn on_market_event(
+                &mut self,
+                _event: &MarketEvent,
+                ctx: &StrategyContext<'_>,
+            ) -> Vec<OrderIntent> {
+                self.0 = ctx
+                    .market
+                    .and_then(|m| m.demo_account(ctx.now))
+                    .map(DemoAccountObservation::amounts);
+                assert!(
+                    ctx.capital.is_none() && ctx.health.is_none() && ctx.margin_status.is_empty()
+                );
+                Vec::new()
+            }
+        }
+        let (instrument, event) = market_fixture();
+        let mut probe = Probe::default();
+        let at = now();
+        let amounts = DemoAccountAmounts {
+            wallet_usdt: dec!(100),
+            available_usdt: dec!(99),
+            isolated_wallet_usdt: Decimal::ZERO,
+            position_quantity: Decimal::ZERO,
+        };
+        let account = DemoAccountObservation::new(
+            instrument.symbol.clone(),
+            DemoAccountSource::FlatStartup,
+            at - Duration::seconds(1),
+            at,
+            amounts,
+        )
+        .unwrap();
+        settled_decision(
+            &mut probe,
+            &instrument,
+            &event,
+            dec!(100),
+            None,
+            Some(&account),
+            at,
+        )
+        .unwrap();
+        assert_eq!(probe.0, Some(amounts));
+        settled_decision(
+            &mut probe,
+            &instrument,
+            &event,
+            dec!(101),
+            None,
+            Some(&account),
+            at,
+        )
+        .unwrap();
+        assert_eq!(probe.0, None);
+        let nonflat = DemoAccountObservation::new(
+            instrument.symbol.clone(),
+            DemoAccountSource::TerminalReconciliation,
+            at,
+            at,
+            DemoAccountAmounts {
+                position_quantity: dec!(-1),
+                ..amounts
+            },
+        )
+        .unwrap();
+        settled_decision(
+            &mut probe,
+            &instrument,
+            &event,
+            dec!(100),
+            None,
+            Some(&nonflat),
+            at,
+        )
+        .unwrap();
+        assert_eq!(probe.0, None);
+        let foreign = DemoAccountObservation::new(
+            "ETHUSDT".into(),
+            DemoAccountSource::FlatStartup,
+            at,
+            at,
+            amounts,
+        )
+        .unwrap();
+        settled_decision(
+            &mut probe,
+            &instrument,
+            &event,
+            dec!(100),
+            None,
+            Some(&foreign),
+            at,
+        )
+        .unwrap();
+        assert_eq!(probe.0, None);
+        settled_decision(
+            &mut probe,
+            &instrument,
+            &event,
+            dec!(100),
+            None,
+            Some(&account),
+            at + Duration::seconds(30),
+        )
+        .unwrap();
+        assert_eq!(probe.0, None);
+    }
+
+    #[test]
     fn flat_callback_only_exposes_known_wallet_and_contract_metadata() {
         let (instrument, event) = market_fixture();
         let mut probe = MarketProbe::default();
-        let result =
-            settled_decision(&mut probe, &instrument, &event, dec!(100), None, now()).unwrap();
+        let result = settled_decision(
+            &mut probe,
+            &instrument,
+            &event,
+            dec!(100),
+            None,
+            None,
+            now(),
+        )
+        .unwrap();
         assert_eq!(probe.seen, 1);
         assert_eq!(result.len(), 1);
         let mut wrong = instrument.clone();
         wrong.asset_class = AssetClass::Spot;
         assert!(matches!(
-            settled_decision(&mut probe, &wrong, &event, dec!(100), None, now()),
+            settled_decision(&mut probe, &wrong, &event, dec!(100), None, None, now()),
             Err(DemoLifecycleError::Market)
         ));
         let mut wrong = instrument.clone();
         wrong.symbol = "ETHUSDT".into();
         assert!(matches!(
-            settled_decision(&mut probe, &wrong, &event, dec!(100), None, now()),
+            settled_decision(&mut probe, &wrong, &event, dec!(100), None, None, now()),
             Err(DemoLifecycleError::Market)
         ));
         assert!(matches!(
@@ -1371,12 +1511,13 @@ mod tests {
                 &event,
                 dec!(100),
                 None,
+                None,
                 now() - Duration::milliseconds(1)
             ),
             Err(DemoLifecycleError::Market)
         ));
         assert!(matches!(
-            settled_decision(&mut probe, &instrument, &event, dec!(-1), None, now()),
+            settled_decision(&mut probe, &instrument, &event, dec!(-1), None, None, now()),
             Err(DemoLifecycleError::Market)
         ));
         assert_eq!(probe.seen, 1);
@@ -1397,7 +1538,16 @@ mod tests {
                     &digest,
                 )
                 .unwrap();
-            settled_decision(&mut strategy, &instrument, &event, dec!(100), None, now()).unwrap()
+            settled_decision(
+                &mut strategy,
+                &instrument,
+                &event,
+                dec!(100),
+                None,
+                None,
+                now(),
+            )
+            .unwrap()
         })
         .await
         .unwrap();
@@ -1450,6 +1600,7 @@ mod tests {
                     &event,
                     state.wallet,
                     state.sdk_position().unwrap(),
+                    None,
                     now(),
                 )
                 .unwrap();
@@ -1487,6 +1638,7 @@ mod tests {
                     &event,
                     state.wallet,
                     state.sdk_position().unwrap(),
+                    None,
                     now(),
                 )
                 .unwrap();
@@ -1523,6 +1675,7 @@ mod tests {
                         &event,
                         state.wallet,
                         state.sdk_position().unwrap(),
+                        None,
                         now()
                     )
                     .unwrap()
@@ -1748,6 +1901,7 @@ mod tests {
                 &event,
                 state.wallet,
                 Some(p.clone()),
+                None,
                 now(),
             )
             .unwrap();
@@ -1798,7 +1952,15 @@ mod tests {
         variants.push(p);
         for p in variants {
             assert!(matches!(
-                settled_decision(&mut probe, &instrument, &event, dec!(100), Some(p), now()),
+                settled_decision(
+                    &mut probe,
+                    &instrument,
+                    &event,
+                    dec!(100),
+                    Some(p),
+                    None,
+                    now()
+                ),
                 Err(DemoLifecycleError::Account)
             ));
         }

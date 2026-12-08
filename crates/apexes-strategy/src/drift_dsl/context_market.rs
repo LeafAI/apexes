@@ -629,6 +629,25 @@ fn spot_wallet_value(wallet: apexes_core::SpotWalletObservation) -> DriftValue {
     ])
 }
 
+fn demo_account_value(account: &crate::DemoAccountObservation) -> DriftValue {
+    let amounts = account.amounts();
+    let source = match account.source() {
+        crate::DemoAccountSource::FlatStartup => "demo_flat_startup",
+        crate::DemoAccountSource::TerminalReconciliation => "demo_terminal_reconciliation",
+    };
+    object([
+        ("source", string(source)),
+        ("symbol", string(account.symbol())),
+        ("quote_currency", string("USDT")),
+        ("requested_at", string(&account.requested_at().to_rfc3339())),
+        ("received_at", string(&account.received_at().to_rfc3339())),
+        ("wallet_usdt", number(amounts.wallet_usdt)),
+        ("available_usdt", number(amounts.available_usdt)),
+        ("isolated_wallet_usdt", number(amounts.isolated_wallet_usdt)),
+        ("position_quantity", number(amounts.position_quantity)),
+    ])
+}
+
 fn capital_value(capital: &HashMap<String, crate::CapitalObservation>) -> DriftValue {
     let snapshot = Arc::new(capital.clone());
     let lookup: drift_script::NativeFn = Arc::new(move |args| {
@@ -760,6 +779,12 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
             market
                 .and_then(|m| m.spot_wallet())
                 .map_or(DriftValue::Null, spot_wallet_value),
+        );
+        fields.insert(
+            "demo_account".into(),
+            market
+                .and_then(|m| m.demo_account(context.now))
+                .map_or(DriftValue::Null, demo_account_value),
         );
         fields.insert(
             "margin".into(),
@@ -940,6 +965,110 @@ mod tests {
             other_market
                 .with_spot_wallet(snapshot.observation(&instrument, now), now)
                 .spot_wallet()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn demo_account_callback_keeps_reconciled_amounts_separate_and_expires() {
+        use crate::{DemoAccountAmounts, DemoAccountObservation, DemoAccountSource};
+        use apexes_core::{AssetClass, Instrument, MarketType};
+        let now = Utc::now();
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Perpetual,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.1),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let event = MarketEvent::Tick(apexes_core::Tick {
+            symbol: instrument.symbol.clone(),
+            venue: Venue::Binance,
+            timestamp: now,
+            bid_price: dec!(100),
+            bid_size: dec!(1),
+            ask_price: dec!(101),
+            ask_size: dec!(1),
+        });
+        let rules = HashMap::new();
+        let market =
+            InstrumentContext::for_event(&event, std::slice::from_ref(&instrument), &rules)
+                .unwrap();
+        let account = DemoAccountObservation::new(
+            instrument.symbol.clone(),
+            DemoAccountSource::TerminalReconciliation,
+            now - TimeDelta::seconds(2),
+            now,
+            DemoAccountAmounts {
+                wallet_usdt: dec!(100),
+                available_usdt: dec!(110),
+                isolated_wallet_usdt: Decimal::ZERO,
+                position_quantity: dec!(-2),
+            },
+        )
+        .unwrap();
+        let mut context = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &HashMap::new(),
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now,
+            market: Some(market),
+            book: None,
+            depth_book: None,
+            costs: None,
+            capital: None,
+            health: None,
+        };
+        let project = |ctx: &StrategyContext<'_>| {
+            let mut value = DriftValue::Object(HashMap::new());
+            attach(&mut value, &event, ctx);
+            let DriftValue::Object(fields) = value else {
+                panic!("context object")
+            };
+            assert!(matches!(fields.get("capital"), Some(DriftValue::Null)));
+            assert!(matches!(fields.get("margin"), Some(DriftValue::Null)));
+            assert!(matches!(fields.get("spot_wallet"), Some(DriftValue::Null)));
+            fields.get("demo_account").unwrap().clone()
+        };
+        assert!(matches!(project(&context), DriftValue::Null));
+        context.market = Some(market.with_demo_account(Some(&account), now));
+        let DriftValue::Object(fields) = project(&context) else {
+            panic!("account object")
+        };
+        assert!(
+            matches!(fields.get("source"), Some(DriftValue::String(s)) if s.as_str()=="demo_terminal_reconciliation")
+        );
+        for (key, expected) in [
+            ("wallet_usdt", 100.0),
+            ("available_usdt", 110.0),
+            ("isolated_wallet_usdt", 0.0),
+            ("position_quantity", -2.0),
+        ] {
+            assert!(matches!(fields.get(key), Some(DriftValue::Number(n)) if *n == expected));
+        }
+        assert!(
+            matches!(fields.get("quote_currency"), Some(DriftValue::String(s)) if s.as_str()=="USDT")
+        );
+        context.now = now + TimeDelta::seconds(28) + TimeDelta::nanoseconds(1);
+        assert!(matches!(project(&context), DriftValue::Null));
+        context.now = now - TimeDelta::nanoseconds(1);
+        assert!(matches!(project(&context), DriftValue::Null));
+        let spot = Instrument {
+            asset_class: AssetClass::Spot,
+            ..instrument.clone()
+        };
+        assert!(
+            InstrumentContext::for_event(&event, std::slice::from_ref(&spot), &rules)
+                .unwrap()
+                .with_demo_account(Some(&account), now)
+                .demo_account(now)
                 .is_none()
         );
     }
