@@ -87,6 +87,7 @@ async fn run_backtest_auto_liquidates_leveraged_position_when_margin_tiers_suppl
     let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
     let events = vec![
         MarketEvent::Depth(DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
@@ -240,6 +241,7 @@ async fn run_backtest_with_empty_margin_tiers_never_liquidates() {
     let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
     let events = vec![
         MarketEvent::Depth(DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
@@ -343,6 +345,7 @@ async fn simultaneous_cross_liquidations_reproduce_execution_and_report() {
     let at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
     let events = vec![
         MarketEvent::Depth(DepthUpdate {
+            asset_class: None,
             symbol: "ETHUSDT".into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
@@ -359,6 +362,7 @@ async fn simultaneous_cross_liquidations_reproduce_execution_and_report() {
             timestamp: at,
         }),
         MarketEvent::Depth(DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {

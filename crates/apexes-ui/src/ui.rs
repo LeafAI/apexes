@@ -440,6 +440,7 @@ mod tests {
 
     fn depth_event(symbol: &str, price: rust_decimal::Decimal, sequence: u64) -> MarketEvent {
         MarketEvent::Depth(DepthUpdate {
+            asset_class: None,
             symbol: symbol.to_string(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
@@ -660,6 +661,7 @@ mod feed_health_integration_tests {
         let mut app = DashboardApp::new(&symbols, event_rx, status_rx);
         let make_update = |snapshot: bool, sequence: u64, first: u64, bid: Decimal| {
             MarketEvent::Depth(DepthUpdate {
+                asset_class: None,
                 symbol: "BTCUSDT".into(),
                 venue: Venue::Binance,
                 bids: vec![PriceLevel {

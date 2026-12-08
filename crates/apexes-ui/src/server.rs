@@ -82,6 +82,7 @@ async fn handle_socket(
         // misses intermediate watch status changes during rapid reconnect.
         for i in instruments.iter() {
             let reset = MarketEvent::Depth(DepthUpdate {
+                asset_class: None,
                 symbol: i.symbol.clone(),
                 venue: i.venue,
                 bids: Vec::new(),

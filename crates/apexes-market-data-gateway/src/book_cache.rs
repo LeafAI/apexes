@@ -1,7 +1,7 @@
 //! F01.03: reconstruct the latest validated book for new relay clients.
 //! Upstream adapters validate exchange sequence ranges; a final update ID
 //! alone is not enough to infer a missing Binance delta.
-use apexes_core::{DepthUpdate, MarketEvent, PriceLevel, Venue};
+use apexes_core::{AssetClass, DepthUpdate, MarketEvent, PriceLevel, Venue};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -80,7 +80,7 @@ pub(crate) struct SnapshotWork {
 }
 
 pub(crate) struct BookCache {
-    books: HashMap<(Venue, String), Book>,
+    books: HashMap<(Venue, String, Option<AssetClass>), Book>,
     limits: CacheLimits,
     levels: usize,
 }
@@ -111,6 +111,7 @@ fn apply_levels(side: &mut BTreeMap<Decimal, Decimal>, levels: &[PriceLevel]) {
 // Keep only metadata alongside the maps: no second copy of the last event.
 fn metadata(update: &DepthUpdate) -> DepthUpdate {
     DepthUpdate {
+        asset_class: update.asset_class,
         symbol: update.symbol.clone(),
         venue: update.venue,
         bids: Vec::new(),
@@ -144,7 +145,7 @@ impl BookCache {
         (self.books.len(), self.levels)
     }
 
-    fn remove(&mut self, key: &(Venue, String)) {
+    fn remove(&mut self, key: &(Venue, String, Option<AssetClass>)) {
         if let Some(book) = self.books.remove(key) {
             self.levels -= book.bids.len() + book.asks.len();
         }
@@ -157,7 +158,7 @@ impl BookCache {
         if update.symbol.is_empty() || update.symbol.len() > MAX_SYMBOL_BYTES {
             return CacheOutcome::Reject;
         }
-        let key = (update.venue, update.symbol.clone());
+        let key = (update.venue, update.symbol.clone(), update.asset_class);
         if update.is_invalidation() {
             self.remove(&key);
             return CacheOutcome::Forward;
@@ -279,6 +280,7 @@ mod tests {
     use rust_decimal_macros::dec;
     fn depth(seq: u64, snapshot: bool, bids: Vec<PriceLevel>) -> DepthUpdate {
         DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             sequence: Some(seq),
@@ -298,6 +300,46 @@ mod tests {
 
     fn accepted(cache: &mut BookCache, update: &DepthUpdate) -> bool {
         cache.apply(update) == CacheOutcome::Forward
+    }
+
+    #[test]
+    fn same_symbol_products_keep_separate_snapshots_and_invalidation() {
+        let mut cache = BookCache::default();
+        let mut spot = depth(10, true, vec![level(dec!(100), dec!(1))]);
+        spot.asset_class = Some(AssetClass::Spot);
+        let mut future = depth(100, true, vec![level(dec!(100), dec!(4))]);
+        future.asset_class = Some(AssetClass::Perpetual);
+        assert!(accepted(&mut cache, &spot));
+        assert!(accepted(&mut cache, &future));
+        let mut delta = depth(101, false, vec![level(dec!(100), dec!(5))]);
+        delta.asset_class = Some(AssetClass::Perpetual);
+        assert!(accepted(&mut cache, &delta));
+        let (snapshots, _) = cache.snapshots();
+        assert_eq!(snapshots.len(), 2);
+        for snapshot in snapshots {
+            let MarketEvent::Depth(update) = snapshot.as_ref() else {
+                panic!("depth")
+            };
+            match update.asset_class {
+                Some(AssetClass::Spot) => {
+                    assert_eq!(update.sequence, Some(10));
+                    assert_eq!(update.bids[0].quantity, dec!(1));
+                }
+                Some(AssetClass::Perpetual) => {
+                    assert_eq!(update.sequence, Some(101));
+                    assert_eq!(update.bids[0].quantity, dec!(5));
+                }
+                _ => panic!("unexpected product"),
+            }
+        }
+        assert!(accepted(&mut cache, &invalidation(&spot)));
+        let (snapshots, _) = cache.snapshots();
+        assert_eq!(snapshots.len(), 1);
+        assert!(matches!(snapshots[0].as_ref(), MarketEvent::Depth(d)
+            if d.asset_class == Some(AssetClass::Perpetual)));
+        delta.asset_class = None;
+        assert_eq!(cache.apply(&delta), CacheOutcome::Reject);
+        assert_eq!(cache.occupancy().0, 1);
     }
 
     #[test]

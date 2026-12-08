@@ -405,6 +405,7 @@ mod tests {
         let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
         let events = vec![
             MarketEvent::Depth(DepthUpdate {
+                asset_class: None,
                 symbol: "BTCUSDT".into(),
                 venue: Venue::Binance,
                 bids: Vec::new(),
