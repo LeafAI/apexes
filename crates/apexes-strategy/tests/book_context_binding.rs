@@ -65,6 +65,8 @@ fn trade() -> MarketEvent {
 
 fn depth(snapshot: bool) -> MarketEvent {
     MarketEvent::Depth(DepthUpdate {
+        source: None,
+        asset_class: None,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         bids: vec![PriceLevel {

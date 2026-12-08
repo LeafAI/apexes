@@ -92,6 +92,8 @@ pub fn decode_delta(
         return Err("previous-final field differs from declared source market".into());
     }
     let update = DepthUpdate {
+        source: None,
+        asset_class: None,
         symbol: symbol.into(),
         venue: Venue::Binance,
         bids: levels(frame.bids, true, false)?,
@@ -144,6 +146,8 @@ pub fn decode_snapshot(
         return Err("crossed depth snapshot".into());
     }
     Ok(DepthUpdate {
+        source: None,
+        asset_class: None,
         symbol: symbol.into(),
         venue: Venue::Binance,
         bids,

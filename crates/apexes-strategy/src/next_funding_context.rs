@@ -1,7 +1,7 @@
 //! Prospective funding from the current retained Binance USD-M mark event.
-//! No carry-forward, final settlement inference or execution authority.
+//! Bounded live continuity is separately admitted; never final settlement or authority.
 use crate::StrategyContext;
-use apexes_core::{AssetClass, MarkPriceUpdate, MarketEvent, Venue};
+use apexes_core::{FuturesFeeSchedule, Instrument, MarkPriceUpdate, MarketEvent, Venue};
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -37,8 +37,7 @@ struct WireMark {
 /// The raw digest binds locally retained bytes, not an exchange signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NextFundingContext {
-    symbol: String,
-    quote_currency: String,
+    instrument: Instrument,
     event_at: DateTime<Utc>,
     received_at: DateTime<Utc>,
     decision_at: DateTime<Utc>,
@@ -46,37 +45,76 @@ pub struct NextFundingContext {
     mark_price: Decimal,
     rate: Decimal,
     payload_sha256: String,
+    retained_live: bool,
 }
 
 impl NextFundingContext {
     pub fn for_event(event: &MarketEvent, context: &StrategyContext<'_>) -> Option<Self> {
+        let market = context.market.filter(|market| market.matches(event))?;
+        let instrument = market.instrument();
+        if !FuturesFeeSchedule::supports(instrument) {
+            return None;
+        }
+        // The owned live executor may have admitted an observation for this
+        // callback, or explicitly refused one. Never bypass that refusal by
+        // independently decoding the same out-of-order mark event.
+        if let Some(observation) = market.live_next_funding() {
+            return observation
+                .filter(|snapshot| snapshot.matches_at(instrument, context.now))
+                .cloned();
+        }
         let MarketEvent::MarkPrice(update) = event else {
             return None;
         };
-        let market = context.market.filter(|market| market.matches(event))?;
-        let instrument = market.instrument();
-        if instrument.venue != Venue::Binance
-            || instrument.asset_class != AssetClass::Perpetual
-            || instrument.multiplier != Decimal::ONE
-        {
-            return None;
-        }
-        let quote = instrument.quote_currency.as_deref()?;
-        let base = instrument.base_currency.as_deref()?;
-        // Admit only explicitly configured linear USD-M instruments with
-        // a matching native perpetual symbol. Never infer missing assets.
-        if !matches!(quote, "USDT" | "USDC")
-            || base.is_empty()
-            || instrument.symbol != format!("{base}{quote}")
-        {
-            return None;
-        }
-        Self::from_mark(update, quote, context.now)
+        Self::from_mark(update, instrument, context.now)
     }
 
-    fn from_mark(update: &MarkPriceUpdate, quote: &str, now: DateTime<Utc>) -> Option<Self> {
+    pub fn matches_at(&self, instrument: &Instrument, now: DateTime<Utc>) -> bool {
+        FuturesFeeSchedule::supports(instrument)
+            && &self.instrument == instrument
+            && self.decision_at == now
+            && self.fresh_at(now)
+    }
+
+    /// Independent observation age and settlement fence. Does not alter
+    /// the decision timestamp or claim a new observation.
+    pub(crate) fn fresh_at(&self, now: DateTime<Utc>) -> bool {
+        self.event_at <= self.received_at
+            && self.received_at <= now
+            && now - self.event_at <= MAX_AGE
+            && now < self.next_boundary
+    }
+
+    pub(crate) fn at_decision(&self, instrument: &Instrument, now: DateTime<Utc>) -> Option<Self> {
+        if now < self.decision_at {
+            return None;
+        }
+        let mut snapshot = self.clone();
+        snapshot.decision_at = now;
+        snapshot.retained_live = true;
+        snapshot.matches_at(instrument, now).then_some(snapshot)
+    }
+
+    pub(crate) fn from_live_mark(
+        update: &MarkPriceUpdate,
+        instrument: &Instrument,
+        now: DateTime<Utc>,
+    ) -> Option<Self> {
+        if !FuturesFeeSchedule::supports(instrument) || update.symbol != instrument.symbol {
+            return None;
+        }
+        Self::from_mark(update, instrument, now)
+    }
+
+    fn from_mark(
+        update: &MarkPriceUpdate,
+        instrument: &Instrument,
+        now: DateTime<Utc>,
+    ) -> Option<Self> {
         let funding = update.funding.as_ref()?;
-        if update.venue != Venue::Binance
+        if !FuturesFeeSchedule::supports(instrument)
+            || update.venue != Venue::Binance
+            || update.symbol != instrument.symbol
             || update.symbol.is_empty()
             || update.symbol.len() > 128
             || !update
@@ -112,8 +150,7 @@ impl NextFundingContext {
             return None;
         }
         Some(Self {
-            symbol: update.symbol.clone(),
-            quote_currency: quote.to_owned(),
+            instrument: instrument.clone(),
             event_at: update.timestamp,
             received_at: funding.received_at,
             decision_at: now,
@@ -121,14 +158,24 @@ impl NextFundingContext {
             mark_price: update.mark_price,
             rate: funding.rate,
             payload_sha256: funding.source_payload_sha256.clone(),
+            retained_live: false,
         })
     }
 
+    /// True when admitted by the owned live cache, not when directly
+    /// decoded from a historical/synthetic mark-price callback.
+    pub fn retained_live(&self) -> bool {
+        self.retained_live
+    }
+
     pub fn symbol(&self) -> &str {
-        &self.symbol
+        &self.instrument.symbol
     }
     pub fn quote_currency(&self) -> &str {
-        &self.quote_currency
+        self.instrument
+            .quote_currency
+            .as_deref()
+            .unwrap_or_default()
     }
     pub fn source_id(&self) -> &'static str {
         SOURCE
@@ -177,7 +224,7 @@ impl NextFundingContext {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use apexes_core::{FundingRateObservation, Instrument, MarketType};
+    use apexes_core::{AssetClass, FundingRateObservation, Instrument, MarketType};
     use rust_decimal_macros::dec;
     use std::collections::HashMap;
 
@@ -216,7 +263,7 @@ pub(crate) mod tests {
         rebind(&mut update);
         update
     }
-    fn rebind(update: &mut MarkPriceUpdate) {
+    pub(crate) fn rebind(update: &mut MarkPriceUpdate) {
         let funding = update.funding.as_mut().unwrap();
         funding.source_payload = serde_json::json!({
             "stream": format!("{}@markPrice@1s", update.symbol.to_ascii_lowercase()),

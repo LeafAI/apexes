@@ -351,6 +351,8 @@ mod tests {
 
     fn depth(symbol: &str, timestamp: DateTime<Utc>, invalidation: bool) -> MarketEvent {
         let mut update = DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: symbol.into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {

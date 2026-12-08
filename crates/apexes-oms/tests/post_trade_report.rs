@@ -835,12 +835,56 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
             .unwrap()
     );
     check_export_attestation(&path, &output.stdout, 0);
-    check_spot_trade_review(&path, &output.stdout, &trade_bytes, 0);
+    check_spot_trade_review(&path, &output.stdout, &trade_bytes, 0, &reader_url);
     let mut complete = selection.clone();
     complete.as_object_mut().unwrap().remove("window");
     let output = run(&complete);
     assert_eq!(output.status.code(), Some(0));
     check_export_attestation(&path, &output.stdout, 0);
+
+    // Actual PostgreSQL producer -> signed complete/window reports -> native
+    // replay and partition review. The fill is exactly on the shared boundary.
+    let native = NativeSignedReplay {
+        directory: directory.join("native-reconciled"),
+        reader_url: &reader_url,
+        identity: identity.sha256(),
+        order_id: order.id.0,
+        fill_id: fill.id.0,
+        first: window.start_inclusive,
+        split: at,
+        last: window.end_exclusive,
+    };
+    native.capture(&full.journal_sha256, 0);
+    native.refuse("wrong-principal", &url);
+    sqlx::query("GRANT UPDATE (quantity) ON orders TO execution_report_reader")
+        .execute(&pool)
+        .await
+        .unwrap();
+    native.refuse("write-grant", &reader_url);
+    sqlx::query("REVOKE UPDATE (quantity) ON orders FROM execution_report_reader")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE orders ENABLE ROW LEVEL SECURITY")
+        .execute(&pool)
+        .await
+        .unwrap();
+    native.refuse("rls", &reader_url);
+    sqlx::query("ALTER TABLE orders DISABLE ROW LEVEL SECURITY")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("REVOKE SELECT ON fills FROM execution_report_reader")
+        .execute(&pool)
+        .await
+        .unwrap();
+    native.refuse("missing-grant", &reader_url);
+    sqlx::query("GRANT SELECT ON fills TO execution_report_reader")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(store.post_trade_execution_report().await.unwrap(), full);
+
     selection["expected_journal_sha256"] = serde_json::json!("f".repeat(64));
     let output = run_trades(&selection);
     assert_eq!(output.status.code(), Some(1));
@@ -869,6 +913,12 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
         serde_json::from_slice(&output.stdout).unwrap();
     assert!(!decoded.reconciled());
     check_export_attestation(&path, &output.stdout, 2);
+    native.refuse("journal-drift", &reader_url);
+    let warning = NativeSignedReplay {
+        directory: directory.join("native-warning"),
+        ..native
+    };
+    warning.capture(decoded.journal_sha256(), 2);
     selection["expected_journal_sha256"] = serde_json::json!(decoded.journal_sha256());
     let output = run_trades(&selection);
     assert_eq!(output.status.code(), Some(2));
@@ -878,7 +928,7 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     assert_eq!(evidence.report, decoded);
     let report_bytes = run(&selection);
     assert_eq!(report_bytes.status.code(), Some(2));
-    check_spot_trade_review(&path, &report_bytes.stdout, &output.stdout, 2);
+    check_spot_trade_review(&path, &report_bytes.stdout, &output.stdout, 2, &reader_url);
     evidence.validate().unwrap();
     assert_eq!(evidence.trades.len(), 1);
 
@@ -955,6 +1005,98 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     wrong = selection.clone();
     wrong["window"] = serde_json::json!(window);
     assert_eq!(run_refusals(&wrong).status.code(), Some(1));
+}
+
+/// Disposable native producer contract exercised only inside the private
+/// socket-only cluster. The expected journal and identity come from the
+/// Rust store/connection, not from the report returned by the replay tool.
+struct NativeSignedReplay<'a> {
+    directory: std::path::PathBuf,
+    reader_url: &'a str,
+    identity: &'a str,
+    order_id: Uuid,
+    fill_id: Uuid,
+    first: chrono::DateTime<chrono::Utc>,
+    split: chrono::DateTime<chrono::Utc>,
+    last: chrono::DateTime<chrono::Utc>,
+}
+
+impl NativeSignedReplay<'_> {
+    fn command(&self, phase: &str, url: &str) -> std::process::Command {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/qualify_signed_execution_replay.py");
+        let mut command = std::process::Command::new("python3");
+        command
+            .arg("-B")
+            .arg(script)
+            .arg(phase)
+            .arg("--directory")
+            .arg(&self.directory)
+            .env("APEXES_EXECUTION_REPORT_POSTGRES_URL", url);
+        command
+    }
+
+    fn receipt(mut command: std::process::Command) -> serde_json::Value {
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "native signed replay fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let receipt: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(receipt["kind"], "native_signed_execution_replay_fixture");
+        receipt
+    }
+
+    fn capture(&self, journal: &str, code: u32) {
+        let mut command = self.command("capture", self.reader_url);
+        command
+            .arg("--exporter")
+            .arg(env!("CARGO_BIN_EXE_export-execution-report"))
+            .arg("--identity")
+            .arg(self.identity)
+            .arg("--journal")
+            .arg(journal)
+            .arg("--expected-code")
+            .arg(code.to_string())
+            .arg("--order-id")
+            .arg(self.order_id.to_string())
+            .arg("--fill-id")
+            .arg(self.fill_id.to_string())
+            .arg("--first")
+            .arg(self.first.to_rfc3339())
+            .arg("--split")
+            .arg(self.split.to_rfc3339())
+            .arg("--last")
+            .arg(self.last.to_rfc3339());
+        let receipt = Self::receipt(command);
+        assert_eq!(receipt["journal_sha256"], journal);
+        assert_eq!(receipt["replayed_exports"], 3);
+        assert_eq!(receipt["partitioned_order_count"], 1);
+        assert_eq!(receipt["partitioned_fill_count"], 1);
+        assert_eq!(receipt["reported_exit_code"], code);
+        assert_eq!(receipt["database_replayed"], true);
+        assert_eq!(receipt["synthetic_fixture"], true);
+        assert_eq!(receipt["validly_signed_altered_report_refused"], true);
+        assert_eq!(receipt["external_venue_qualified"], false);
+        assert!(!self.directory.join("disposable-private.pem").exists());
+    }
+
+    fn refuse(&self, label: &str, url: &str) {
+        let mut command = self.command("refuse", url);
+        command.arg("--label").arg(label);
+        let receipt = Self::receipt(command);
+        assert_eq!(receipt["refusal"], label);
+        assert_eq!(receipt["refused_exports"], 3);
+        for index in 0..3 {
+            assert!(
+                !self
+                    .directory
+                    .join(format!("refused-{label}-{index}.json"))
+                    .exists()
+            );
+        }
+    }
 }
 
 /// Exercise the exact restricted refusal producer bytes with the independent
@@ -1143,6 +1285,7 @@ fn check_spot_trade_review(
     report: &[u8],
     evidence: &[u8],
     status: u32,
+    reader_url: &str,
 ) {
     let directory = std::env::temp_dir().join(format!("apexes-spot-review-{}", Uuid::new_v4()));
     std::fs::create_dir(&directory).unwrap();
@@ -1172,6 +1315,9 @@ fn check_spot_trade_review(
         .arg(evidence_path)
         .arg("--expected-status")
         .arg(status.to_string())
+        .arg("--exporter")
+        .arg(env!("CARGO_BIN_EXE_export-execution-report"))
+        .env("APEXES_EXECUTION_REPORT_POSTGRES_URL", reader_url)
         .output()
         .unwrap();
     assert!(

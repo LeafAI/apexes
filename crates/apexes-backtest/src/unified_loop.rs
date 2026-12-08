@@ -1787,14 +1787,21 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
                 let market = market.map(|m| m.with_margin_input_coverage(ledger.margin_input_coverage(&m.instrument().symbol, &mark_prices, &config.margin_tiers)));
                 let observed_funding = market.and_then(|m| funding_report.as_ref()?.observed_policy.as_ref()?.callback_observation(m.instrument(), timestamp));
                 let market = market.map(|m| m.with_observed_funding(observed_funding.as_ref(), timestamp));
+                let live_funding = market.and_then(|m| executor.live_next_funding_observation(&event, m.instrument(), timestamp));
+                let market = market.map(|m| match live_funding.as_ref() {
+                    Some(observation) => m.with_live_next_funding(observation.as_ref(), timestamp),
+                    None => m,
+                });
                 let market = market.map(|m| m.with_spot_wallet(executor.spot_wallet_observation(m.instrument(), timestamp), timestamp));
+                let modeled_depth = market.and_then(|m| executor.modeled_depth_cost_observation(&event, m.instrument(), timestamp));
+                let market = market.map(|m| m.with_modeled_depth_cost(modeled_depth.as_ref(), &event, timestamp));
                 let ctx = StrategyContext {
                     health: executor.health_observation(),
                     capital: arrivals.as_ref().and_then(|q| q.capital_snapshot(&config.instruments, ledger.positions(), ledger.balances())),
                     market,
                     costs: market.and_then(|m| executor.cost_observation(m.instrument())).filter(|costs| market.is_some_and(|m| costs.matches_at(&event, m.instrument(), timestamp))).map(|costs| costs.with_frozen_funding_rate(funding_cost_model.funding_rate_bps)),
                     book: market.and_then(|_| executor.book_observation(&event, timestamp)).filter(|book| book.matches_at(&event, timestamp)),
-                    depth_book: market.and_then(|_| executor.depth_book_observation(&event, timestamp)).filter(|book| book.matches_at(&event, timestamp)),
+                    depth_book: market.and_then(|m| executor.depth_book_observation(&event, timestamp).filter(|book| book.matches_at(&event, timestamp) && book.matches_instrument(m.instrument()))),
                     positions: ledger.positions(),
                     balances: ledger.balances(),
                     open_orders: &open_orders,
@@ -3763,6 +3770,8 @@ mod tests {
 
     fn depth_snapshot(timestamp: chrono::DateTime<Utc>) -> MarketEvent {
         MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: apexes_core::Venue::Binance,
             bids: vec![PriceLevel {

@@ -192,6 +192,16 @@ pub trait OrderExecutor: Send + Sync {
         None
     }
 
+    /// Strict simulator-only multi-level remaining depth plus frozen fees.
+    fn modeled_depth_cost_observation(
+        &self,
+        _event: &MarketEvent,
+        _instrument: &apexes_core::Instrument,
+        _now: DateTime<Utc>,
+    ) -> Option<crate::ModeledDepthCostContext> {
+        None
+    }
+
     /// Read-only synchronized live L2 depth. Simulated executors and live
     /// sources without validated depth continuity return unavailable.
     fn depth_book_observation(
@@ -199,6 +209,17 @@ pub trait OrderExecutor: Send + Sync {
         _event: &MarketEvent,
         _now: DateTime<Utc>,
     ) -> Option<crate::DepthBookObservation> {
+        None
+    }
+
+    /// None means not a live funding provider. Some(None) is an explicit
+    /// unavailable observation, including invalidated or stale evidence.
+    fn live_next_funding_observation(
+        &self,
+        _event: &MarketEvent,
+        _instrument: &apexes_core::Instrument,
+        _now: DateTime<Utc>,
+    ) -> Option<Option<crate::NextFundingContext>> {
         None
     }
 

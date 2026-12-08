@@ -70,6 +70,8 @@ async fn full_backtest_produces_a_report_with_the_expected_trade() {
 
     let events = vec![
         MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             bids: vec![],
@@ -218,6 +220,8 @@ async fn triggered_buy_stop_fill_reaches_report_trades_and_ledger() {
     let events = vec![
         // Seed the book: 10 units of ask liquidity at 66100.
         MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             bids: vec![],
@@ -388,6 +392,8 @@ async fn full_backtest_with_execution_algo_applies_child_order_fills_to_the_ledg
         // strategy submits its single-slice TWAP parent order while
         // processing this event.
         MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             bids: vec![],
@@ -404,6 +410,8 @@ async fn full_backtest_with_execution_algo_applies_child_order_fills_to_the_ledg
         // slice due and submits the child Market order, which fills
         // immediately against the seeded book.
         MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             bids: vec![],
@@ -535,6 +543,8 @@ async fn full_backtest_with_iceberg_execution_algo_completes_all_slices() {
     let events: Vec<MarketEvent> = (0i64..5)
         .map(|i| {
             MarketEvent::Depth(DepthUpdate {
+                source: None,
+                asset_class: None,
                 symbol: "BTCUSDT".to_string(),
                 venue: Venue::Binance,
                 bids: vec![],

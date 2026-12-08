@@ -69,6 +69,58 @@ duration of checking; these reads do not constitute an atomic filesystem
 snapshot or protect against privileged concurrent writers.
 Retain the checker output with the independently reviewed evidence.
 
+### Selected hosted CI attempt evidence
+
+For the workspace_ci gate, retain the exact GitHub Actions run-attempt
+response and its complete attempt-specific job inventory, not only a
+screenshot or an aggregate success label. Select the repository name
+and immutable numeric ID, workflow ID, full PR head SHA, run ID, exact
+attempt, event, and required native policy independently. For an approved
+read-only GitHub CLI session, collect the original response bytes:
+
+    umask 077
+    gh api "repos/$REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT" > run.json
+    gh api "repos/$REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" > jobs.json
+
+Review and retain the exact response SHA-256 pins through an independent
+channel. Do not commit private repository metadata or credentials.
+
+    python3 scripts/review_hosted_ci.py \
+      --repository "$REPOSITORY" --repository-id "$REPOSITORY_ID" \
+      --workflow-id "$WORKFLOW_ID" --head "$HEAD_SHA" --run-id "$RUN" \
+      --attempt "$ATTEMPT" --event pull_request --native "$NATIVE_POLICY" \
+      --run-sha256 "$RUN_PIN" --jobs-sha256 "$JOBS_PIN" retain \
+      --run-response run.json --jobs-response jobs.json --output ci-evidence.json
+
+Select native policy as required (both ARM64 and x86_64 must succeed)
+or not-required (the native matrix placeholder must be skipped).
+A successful aggregate is insufficient: the complete same-attempt
+inventory, expected job statuses, exact run/head identity, successful
+native-selection and aggregate gate steps, and causal job timestamps
+are checked. A partially rerun attempt that contains only failed-job
+retries cannot borrow earlier attempt jobs; select a complete successful
+attempt instead. Unexpected or paginated inventories refuse.
+
+The private receipt embeds exact API response bytes, not a rewritten
+JSON projection; its emitted SHA-256 is a separate independent pin.
+The offline review subcommand uses the same selection arguments and
+pins plus --receipt ci-evidence.json --receipt-sha256 "$RECEIPT_PIN"
+--output ci-review.json. It replays the evidence and byte-compares the
+canonical receipt. There is no network access or GitHub credential
+requirement in either command. Bounds are 512 KiB run, 4 MiB jobs,
+7 MiB receipt, and 512 steps per job.
+
+This verifier checks a selected local GitHub response's integrity and
+the current Apexes CI job contract, not GitHub-origin cryptographic
+attestation, latest-attempt status, workflow definition authenticity,
+or the actual tested checkout tree. A PR workflow may checkout a
+synthetic merge commit different from the API head_sha. The evidence
+does not independently establish the release binary's build identity;
+retain release provenance and reviewer selection separately. Native
+CI success is not physical production GPU or live venue qualification.
+No production, deployment or trading authority is granted.
+
+
 ## Synthetic PostgreSQL recovery
 
 The standard CI runs an unprivileged local-only drill using actual OMS
@@ -421,3 +473,137 @@ The [gate-scoped signed dossier review](superpowers/specs/2026-12-08-apexes-sign
 optionally verifies every gate against the independently pinned reviewer
 registry, release, dossier and signature bundle. This authenticates
 selected signatures, not production qualification or deployment authority.
+
+### Portable exact signed dossier review
+
+The portable production dossier exports the complete exact signed
+release-gate selection to one private, bounded file. It includes the
+original manifest, reviewer registry, signature bundle and all 15
+selected evidence preimages. It does not include private signing keys
+or credentials as separate inputs; evidence itself may be sensitive,
+so review and protect it before transfer.
+
+Export (the selected digests must be retained independently):
+
+    python3 scripts/portable_production_dossier.py \
+      --commit "$COMMIT" --release-sha256 "$RELEASE_PIN" \
+      --manifest-sha256 "$MANIFEST_PIN" --registry-sha256 "$REGISTRY_PIN" \
+      --bundle-sha256 "$SIGNATURE_PIN" export \
+      --manifest /private/dossier/manifest.json \
+      --registry /private/registry.json --bundle /private/signatures.json \
+      --output /private/selected-dossier.bin
+
+The export verifies the copied preimages and all gate signatures before
+exclusive publication. Retain the emitted archive_sha256 independently.
+The recipient needs only the archive, original selection pins and archive
+pin; no source file access, exchange connection or signing keys:
+
+    python3 scripts/portable_production_dossier.py \
+      --commit "$COMMIT" --release-sha256 "$RELEASE_PIN" \
+      --manifest-sha256 "$MANIFEST_PIN" --registry-sha256 "$REGISTRY_PIN" \
+      --bundle-sha256 "$SIGNATURE_PIN" review \
+      --archive /private/selected-dossier.bin --archive-sha256 "$ARCHIVE_PIN" \
+      --output /private/portable-review.json
+
+The format starts with the APEXES-PRODUCTION-DOSSIER-V1 magic line.
+Each subsequent frame is a nonempty unsigned 64-bit big-endian length
+and exact bytes: manifest, registry, signature bundle, then evidence
+in the fixed production_release_gate.GATES order. There are no archive
+member names, compression or trailing data. The total bound is 256 MiB,
+including framing; existing individual metadata/evidence limits still
+apply. Larger dossiers require an independently selected alternate
+retention mechanism and are not silently truncated.
+
+Verification stages evidence in a temporary private directory using
+only the pinned manifest's strictly validated relative paths; the
+manifest.json path is reserved. Path traversal, conflicting paths,
+symlinks/hard links at source and archive admission, missing/extra frames,
+mismatched pins, and invalid signatures refuse. Files are streamed
+in 64 KiB blocks, with no large evidence in memory. Verification needs
+temporary storage for the evidence in addition to the archive. Use
+trusted parent directories, sufficient disk, and restricted access
+to both archive and staging location. Exclusive output is not an
+external immutable custody system; a host crash can leave a private
+temporary file requiring operator cleanup.
+
+The resulting report establishes exact selected preimage integrity and
+gate-specific Ed25519 signature verification only. It cannot establish
+the truth of the evidence, independent human review, external custody,
+production qualification, deployment permission or trading authority.
+Actual authorized testnet, GPU, live-network and recovery drills remain
+outstanding.
+
+## Runner-macos safe qualification snapshot (2026-12-09)
+
+The following are repeatable local observations from source commit
+`8a8436ca3939b83b4b1b9999f0186abb9c652216`. They are deliberately not
+substitutes for an independently reviewed release dossier or any of the
+15 production gates. All synthetic recovery receipts keep their explicit
+non-authorizing fields; no dossier gate is changed by this snapshot.
+
+| Area | Local observation | Qualification boundary |
+| --- | --- | --- |
+| Physical GPU | Apple M5 Pro, 16-core integrated GPU, Metal 4; `physical_metal_operator_chart_render` passed light/dark 1500x1250 and narrow light 760x1700 readback cases | The built-in display was online but asleep. This is synthetic headless Metal rendering, not physical-screen visual review or exact-release hardware qualification |
+| PostgreSQL backup/restore | PostgreSQL 16.15; synthetic dump/restore, exact retained rows, EMS/OMS relationships and constraint-refusal matrix passed | Receipt reports `deployment_recovery_qualified=false` |
+| PostgreSQL named PITR | Base-backup manifest verified; 4 WAL segments archived; named target reached; 2 synthetic rows restored; one local startup observation was 223.09 ms | Receipt reports `deployment_rpo_qualified=false` and `deployment_rto_qualified=false`; one synthetic local run does not set deployment objectives |
+| PostgreSQL runtime role | Restricted runtime positive and refusal matrix passed, including DDL/truncate/sequence mutation and migration-owner boundaries | Receipt reports `production_qualified=false`; real supervisor/engine lifecycle is separate |
+| PostgreSQL EMS restart | Three synthetic restart regressions passed for retained child ordering, missing-child refusal and non-contiguous journal refusal | Receipt reports `exchange_account_reconciled=false`, `live_execution_authorized=false` and `production_qualified=false` |
+| Spot Testnet network | Read-only `/api/v3/time` probe returned a midpoint offset observation of -236 ms | No credentials, account query, user stream, order submission or cancellation occurred; this does not qualify execution or exchange reconciliation |
+
+The selected offline Python suites passed 311 tests on this runner:
+
+- Production release dossier, signed gates, initializer and portable transfer: 55 tests.
+- Spot Testnet preflight and user-stream fixture contract: 26 tests.
+- PostgreSQL fixture, PITR/runtime-role and recovery receipt verification: 64 tests.
+- ClickHouse recovery, archive and bounded process harness: 23 tests.
+- Futures demo launcher, native package, offline recovery and macOS package tests: 143 tests.
+
+On the current `4d9041a8`-based tree, `cargo test --locked -p
+apexes-supervisor` also passed: 46 supervisor library tests, 34 launch
+integration tests, 2 non-ignored `real_binaries` authorization/loopback-WebSocket
+tests, and 7 new Spot Testnet read-only observer tests. The observer mocks
+verify the HMAC signature and GET-only request surface, and exercise account,
+open-order, trade-history and lifecycle-reconciliation refusal paths. Strict
+`cargo clippy --locked -p apexes-supervisor --all-targets -- -D warnings`
+passed. The opt-in network lifecycle remains ignored and was not executed.
+
+The test run includes local-only mocked and fixture paths. It is not a testnet
+order lifecycle run. The two macOS portability adjustments are confined to
+test fixtures: preserve the selected OpenSSL 3 executable when the portable
+Ed25519 dossier test clears other environment variables (system
+`/usr/bin/openssl` is LibreSSL on this host), and resolve the temporary root
+used by the native Futures product-launcher test before comparing child cwd
+and argv. Neither change modifies runtime trading or authorization behavior.
+
+The runner has Docker and Podman clients but neither a running Colima Docker
+daemon nor a running Podman machine. Therefore the container-backed native
+ClickHouse restore was not run locally; its offline archive/process tests do
+not replace that drill. No actual Binance Testnet lifecycle was run because
+there is no recorded operator approval and no isolated account credential
+set was supplied. The opt-in Rust lifecycle test is now strengthened with a
+separate Spot Testnet observer pinned to the Testnet REST endpoint. Its only
+operations are public server-time GET and signed account, account-wide open-
+orders, and configured-symbol trade-history GET requests. Before launch it
+requires `canTrade=true`, captures every returned balance, confirms that the
+entire account has no open orders, and fixes a bounded trade-history start
+window. It repeats those observations after startup, authenticated reconnect,
+halt, graceful stop, same-ID restart, `Halt(flatten=true)` and final stop.
+Reconciliation fails closed on balance drift, any open order, a new or missing
+trade ID, changed history coverage, permission loss, saturated trade-history
+pages, malformed/duplicate account data, or clock regression. The observer
+contains no order/cancel operation. Its local mock suite verifies the HMAC
+signatures and that every captured request is GET-only. This is code and mock
+coverage only: the ignored real Testnet lifecycle has not been run, and no
+exchange-side reconciliation result is claimed. The observation is limited to
+trade history for the exact configured strategy symbols; account balances and
+open orders are account-wide.
+
+No mainnet credential, order, cancellation or Spot unwind was used. The
+existing Spot-preserving halt/flatten defaults were not changed.
+
+F07.03 remains **In Progress**. Remaining external acceptance includes an
+explicitly approved dedicated Testnet lifecycle drill with independent
+exchange-side order/balance reconciliation, container/deployment-specific
+ClickHouse recovery, independent physical-screen review against the intended
+release, and signed release/policy review. Do not infer that any production
+or deployment gate passed from this workstation snapshot.

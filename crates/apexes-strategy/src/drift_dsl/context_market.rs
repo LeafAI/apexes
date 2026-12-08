@@ -36,6 +36,18 @@ fn rules_value(rules: &SymbolRules) -> DriftValue {
 
 fn historical_rules_value(evidence: &crate::HistoricalRuleContext) -> DriftValue {
     object([
+        (
+            "instrument_scope_bound",
+            DriftValue::Bool(evidence.instrument_scope.is_some()),
+        ),
+        (
+            "evidence_version",
+            DriftValue::Number(if evidence.instrument_scope.is_some() {
+                2.0
+            } else {
+                1.0
+            }),
+        ),
         ("source_id", string(&evidence.source_id)),
         ("expected_sha256", string(&evidence.expected_sha256)),
         ("published_at", string(&evidence.published_at.to_rfc3339())),
@@ -100,6 +112,7 @@ fn next_funding_value(context: crate::NextFundingContext) -> DriftValue {
     });
     object([
         ("source", string("indicative_mark_price_funding")),
+        ("retained_live", DriftValue::Bool(context.retained_live())),
         ("source_id", string(context.source_id())),
         ("symbol", string(context.symbol())),
         ("venue", string("binance")),
@@ -344,6 +357,78 @@ fn crossing_value(crossing: crate::ModeledCrossingContext) -> DriftValue {
     ])
 }
 
+fn modeled_depth_cost_value(context: &crate::ModeledDepthCostContext) -> DriftValue {
+    let snapshot = Arc::new(context.clone());
+    let estimate: drift_script::NativeFn = Arc::new(move |args| {
+        let snapshot = Arc::clone(&snapshot);
+        Box::pin(async move {
+            let [DriftValue::String(side), DriftValue::Number(quantity)] = args.as_slice() else {
+                return DriftValue::Undefined;
+            };
+            let side = match side.as_str() {
+                "buy" => apexes_core::Side::Buy,
+                "sell" => apexes_core::Side::Sell,
+                _ => return DriftValue::Undefined,
+            };
+            Decimal::try_from(*quantity)
+                .ok()
+                .and_then(|q| snapshot.estimate(side, q))
+                .map_or(DriftValue::Null, |result| {
+                    object([
+                        ("quantity", number(result.quantity)),
+                        ("levels_used", DriftValue::Number(result.levels_used as f64)),
+                        ("vwap", number(result.vwap)),
+                        ("midpoint", number(result.midpoint)),
+                        ("quote_notional", number(result.quote_notional)),
+                        (
+                            "midpoint_crossing_cost",
+                            number(result.midpoint_crossing_cost),
+                        ),
+                        ("slippage_bps", number(result.slippage_bps)),
+                        ("taker_fee", number(result.taker_fee)),
+                        ("combined_cost", number(result.combined_cost)),
+                    ])
+                })
+        })
+    });
+    let book = context.book();
+    object([
+        (
+            "source",
+            string("simulated_remaining_depth_and_frozen_taker_fee"),
+        ),
+        ("symbol", string(&book.symbol)),
+        ("venue", string(super::convert::venue_to_str(book.venue))),
+        ("quote_currency", string(context.quote_currency())),
+        ("observed_at", string(&book.observed_at.to_rfc3339())),
+        ("decision_at", string(&book.decision_at.to_rfc3339())),
+        (
+            "sequence",
+            book.sequence
+                .map_or(DriftValue::Null, |seq| string(&seq.to_string())),
+        ),
+        (
+            "integrity",
+            string(match book.integrity {
+                BookIntegrity::SnapshotOnly => "snapshot_only",
+                BookIntegrity::Contiguous => "contiguous",
+                BookIntegrity::VerifiedRanges => "verified_ranges",
+                BookIntegrity::TopOfBookQuote => "top_of_book_quote",
+            }),
+        ),
+        (
+            "bid_levels",
+            DriftValue::Number(context.bid_levels() as f64),
+        ),
+        (
+            "ask_levels",
+            DriftValue::Number(context.ask_levels() as f64),
+        ),
+        ("taker_fee_bps", number(context.taker_fee_bps())),
+        ("estimate", DriftValue::NativeFunction(estimate)),
+    ])
+}
+
 fn live_depth_cost_value(context: crate::LiveDepthCostContext) -> DriftValue {
     let snapshot = context.clone();
     let estimate: drift_script::NativeFn = Arc::new(move |args| {
@@ -387,7 +472,20 @@ fn live_depth_cost_value(context: crate::LiveDepthCostContext) -> DriftValue {
     object([
         (
             "source",
-            string("live_depth_and_undiscounted_account_commission"),
+            string(match context.fee_source() {
+                crate::CostSource::LiveBinanceUsdmCommission => {
+                    "live_usdm_depth_and_account_commission"
+                }
+                _ => "live_depth_and_undiscounted_account_commission",
+            }),
+        ),
+        (
+            "asset_class",
+            match book.asset_class {
+                Some(apexes_core::AssetClass::Spot) => string("spot"),
+                Some(apexes_core::AssetClass::Perpetual) => string("perpetual"),
+                _ => DriftValue::Null,
+            },
         ),
         ("symbol", string(&book.symbol)),
         ("venue", string(super::convert::venue_to_str(book.venue))),
@@ -459,6 +557,14 @@ fn depth_book_value(book: &crate::DepthBookObservation) -> DriftValue {
         })
     });
     object([
+        (
+            "asset_class",
+            match book.asset_class {
+                Some(apexes_core::AssetClass::Spot) => string("spot"),
+                Some(apexes_core::AssetClass::Perpetual) => string("perpetual"),
+                _ => DriftValue::Null,
+            },
+        ),
         ("symbol", string(&book.symbol)),
         ("venue", string(super::convert::venue_to_str(book.venue))),
         (
@@ -740,6 +846,18 @@ fn margin_capital_value(capital: crate::MarginCapitalObservation) -> DriftValue 
         ("source", string("local_ledger_margin_allocation")),
         ("quote_currency", string(&capital.quote_currency)),
         (
+            "allocation_scope",
+            string("configured_ledger_quote_currency"),
+        ),
+        (
+            "scoped_positions",
+            DriftValue::Number(capital.scoped_positions as f64),
+        ),
+        (
+            "other_quote_positions",
+            DriftValue::Number(capital.other_quote_positions as f64),
+        ),
+        (
             "ledger_balance",
             capital.ledger_balance.map_or(DriftValue::Null, number),
         ),
@@ -766,6 +884,35 @@ fn margin_capital_value(capital: crate::MarginCapitalObservation) -> DriftValue 
             capital
                 .input_coverage
                 .map_or(DriftValue::Null, margin_coverage_value),
+        ),
+    ])
+}
+
+fn open_order_query_value(observation: crate::OpenOrderQueryObservation) -> DriftValue {
+    use crate::OpenOrderQueryOutcome;
+    object([
+        (
+            "outcome",
+            string(match observation.outcome {
+                OpenOrderQueryOutcome::Pending => "pending",
+                OpenOrderQueryOutcome::Succeeded => "succeeded",
+                OpenOrderQueryOutcome::Failed => "failed",
+                OpenOrderQueryOutcome::Cancelled => "cancelled",
+            }),
+        ),
+        ("started_at", string(&observation.started_at.to_rfc3339())),
+        (
+            "completed_at",
+            observation
+                .completed_at
+                .map_or(DriftValue::Null, |at| string(&at.to_rfc3339())),
+        ),
+        ("sampled_at", string(&observation.sampled_at.to_rfc3339())),
+        ("age_ms", DriftValue::Number(f64::from(observation.age_ms))),
+        ("elapsed_ms", number(Decimal::from(observation.elapsed_ms))),
+        (
+            "max_age_ms",
+            DriftValue::Number(f64::from(crate::OPEN_ORDER_QUERY_MAX_AGE_MS)),
         ),
     ])
 }
@@ -797,6 +944,28 @@ fn health_value(health: &crate::HealthObservation) -> DriftValue {
         (
             "blocks_submissions",
             DriftValue::Bool(health.blocks_submissions),
+        ),
+        (
+            "open_order_queries",
+            health
+                .open_order_queries
+                .map_or(DriftValue::Null, |queries| {
+                    object([
+                        ("source", string("oms_gateway_open_orders_query")),
+                        (
+                            "spot",
+                            queries
+                                .spot
+                                .map_or(DriftValue::Null, open_order_query_value),
+                        ),
+                        (
+                            "perpetual",
+                            queries
+                                .perpetual
+                                .map_or(DriftValue::Null, open_order_query_value),
+                        ),
+                    ])
+                }),
         ),
     ])
 }
@@ -844,10 +1013,11 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
             .as_ref()
             .filter(|book| market.is_some() && book.matches_at(event, context.now));
         fields.insert("book".into(), book.map_or(DriftValue::Null, book_value));
-        let depth_book = context
-            .depth_book
-            .as_ref()
-            .filter(|book| market.is_some() && book.matches_at(event, context.now));
+        let depth_book = context.depth_book.as_ref().filter(|book| {
+            market.is_some_and(|m| {
+                book.matches_at(event, context.now) && book.matches_instrument(m.instrument())
+            })
+        });
         fields.insert(
             "depth_book".into(),
             depth_book.map_or(DriftValue::Null, depth_book_value),
@@ -861,6 +1031,11 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
             "modeled_crossing".into(),
             crate::ModeledCrossingContext::for_event(event, context)
                 .map_or(DriftValue::Null, crossing_value),
+        );
+        fields.insert(
+            "modeled_depth_cost".into(),
+            crate::ModeledDepthCostContext::for_event(event, context)
+                .map_or(DriftValue::Null, modeled_depth_cost_value),
         );
         fields.insert(
             "live_depth_cost".into(),
@@ -1117,6 +1292,88 @@ mod tests {
     }
 
     #[test]
+    fn live_funding_projection_retains_source_time_and_honors_explicit_refusal() {
+        use crate::next_funding_context::tests::{at, instrument, update};
+        let instrument = instrument();
+        let mark = MarketEvent::MarkPrice(update(dec!(0.001)));
+        let mut cache = crate::LiveFundingCache::default();
+        let first = cache.observe(&mark, &instrument, at()).unwrap();
+        let now = at() + TimeDelta::milliseconds(100);
+        let event = MarketEvent::Tick(apexes_core::Tick {
+            symbol: instrument.symbol.clone(),
+            venue: Venue::Binance,
+            bid_price: dec!(999),
+            bid_size: Decimal::ONE,
+            ask_price: dec!(1001),
+            ask_size: Decimal::ONE,
+            timestamp: now,
+        });
+        let retained = cache.observe(&event, &instrument, now).unwrap();
+        let rules = HashMap::new();
+        let market =
+            InstrumentContext::for_event(&event, std::slice::from_ref(&instrument), &rules)
+                .unwrap();
+        let mut base = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &HashMap::new(),
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now,
+            market: Some(market),
+            book: None,
+            depth_book: None,
+            costs: None,
+            capital: None,
+            health: None,
+        };
+        assert!(crate::NextFundingContext::for_event(&event, &base).is_none());
+        assert!(first.retained_live());
+        assert!(retained.retained_live());
+        base.market = Some(market.with_live_next_funding(Some(&retained), now));
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &event, &base);
+        let DriftValue::Object(fields) = value else {
+            panic!("context")
+        };
+        let Some(DriftValue::Object(funding)) = fields.get("next_funding") else {
+            panic!("funding")
+        };
+        assert!(
+            matches!(funding.get("event_at"), Some(DriftValue::String(v)) if v.as_str() == first.event_at().to_rfc3339())
+        );
+        assert!(
+            matches!(funding.get("decision_at"), Some(DriftValue::String(v)) if v.as_str() == now.to_rfc3339())
+        );
+        assert!(
+            matches!(funding.get("payload_sha256"), Some(DriftValue::String(v)) if v.as_str() == first.payload_sha256())
+        );
+        assert!(matches!(
+            funding.get("retained_live"),
+            Some(DriftValue::Bool(true))
+        ));
+        let Some(DriftValue::NativeFunction(estimate)) = funding.get("estimate_payment") else {
+            panic!("estimate")
+        };
+        assert!(
+            matches!(futures::executor::block_on(estimate(vec![DriftValue::Number(2.0)])), DriftValue::Number(n) if (n - 2.0).abs() < f64::EPSILON)
+        );
+
+        base.market = Some(market.with_live_next_funding(Some(&first), now));
+        assert!(crate::NextFundingContext::for_event(&event, &base).is_none());
+        let mark_market =
+            InstrumentContext::for_event(&mark, std::slice::from_ref(&instrument), &rules).unwrap();
+        base.market = Some(mark_market.with_live_next_funding(None, now));
+        assert!(crate::NextFundingContext::for_event(&mark, &base).is_none());
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &mark, &base);
+        let DriftValue::Object(fields) = value else {
+            panic!("context")
+        };
+        assert!(matches!(fields.get("next_funding"), Some(DriftValue::Null)));
+    }
+
+    #[test]
     fn next_funding_callback_exposes_detached_estimator_and_refuses_noncausal_events() {
         use crate::next_funding_context::tests::{at, instrument, update};
         use std::collections::HashMap;
@@ -1357,6 +1614,7 @@ mod tests {
         let open_parent_orders = HashMap::new();
         let margin_status = HashMap::new();
         let depth_book = DepthBookObservation {
+            asset_class: Some(apexes_core::AssetClass::Spot),
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             observed_at: at,
@@ -1462,9 +1720,90 @@ mod tests {
     }
 
     #[test]
+    fn modeled_depth_projection_has_distinct_source_and_null_refusal_semantics() {
+        use crate::modeled_depth_cost::tests::{at, book, costs, event, fixture, instrument};
+        let event = event();
+        let instrument = instrument();
+        let rules = HashMap::new();
+        let modeled = fixture(dec!(10));
+        let market =
+            InstrumentContext::for_event(&event, std::slice::from_ref(&instrument), &rules)
+                .unwrap()
+                .with_modeled_depth_cost(Some(&modeled), &event, at());
+        let mut context = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &HashMap::new(),
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now: at(),
+            market: Some(market),
+            book: Some(book()),
+            depth_book: None,
+            costs: Some(costs(dec!(10))),
+            capital: None,
+            health: None,
+        };
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &event, &context);
+        let DriftValue::Object(fields) = value else {
+            panic!("context object")
+        };
+        assert!(matches!(
+            fields.get("live_depth_cost"),
+            Some(DriftValue::Null)
+        ));
+        let Some(DriftValue::Object(depth)) = fields.get("modeled_depth_cost") else {
+            panic!("modeled depth context")
+        };
+        assert!(
+            matches!(depth.get("source"), Some(DriftValue::String(value))
+            if value.as_str() == "simulated_remaining_depth_and_frozen_taker_fee")
+        );
+        assert!(
+            matches!(depth.get("sequence"), Some(DriftValue::String(value)) if value.as_str() == "42")
+        );
+        let Some(DriftValue::NativeFunction(estimate)) = depth.get("estimate") else {
+            panic!("estimate function")
+        };
+        let result = futures::executor::block_on(estimate(vec![string("buy"), number(dec!(4))]));
+        let DriftValue::Object(result) = result else {
+            panic!("estimate object")
+        };
+        assert!(matches!(result.get("vwap"), Some(DriftValue::Number(v)) if *v == 102.0));
+        assert!(matches!(result.get("levels_used"), Some(DriftValue::Number(v)) if *v == 2.0));
+        assert!(
+            matches!(result.get("taker_fee"), Some(DriftValue::Number(v)) if (*v - 0.408).abs() < 1e-12)
+        );
+        assert!(matches!(
+            futures::executor::block_on(estimate(vec![string("sell"), number(dec!(6))])),
+            DriftValue::Null
+        ));
+        assert!(matches!(
+            futures::executor::block_on(estimate(vec![string("short"), number(dec!(1))])),
+            DriftValue::Undefined
+        ));
+        assert!(matches!(
+            futures::executor::block_on(estimate(vec![])),
+            DriftValue::Undefined
+        ));
+        context.costs = None;
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &event, &context);
+        let DriftValue::Object(fields) = value else {
+            panic!("context object")
+        };
+        assert!(matches!(
+            fields.get("modeled_depth_cost"),
+            Some(DriftValue::Null)
+        ));
+    }
+
+    #[test]
     fn depth_book_value_exposes_verified_source_levels_and_walk_estimators() {
         let at = Utc::now();
         let book = DepthBookObservation {
+            asset_class: Some(apexes_core::AssetClass::Spot),
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             observed_at: at,
@@ -1568,6 +1907,8 @@ mod tests {
             quote_currency: "USDT".into(),
             ledger_balance: Some(dec!(10000)),
             total_allocated_margin: dec!(6200),
+            scoped_positions: 2,
+            other_quote_positions: 1,
             event_allocated_margin: dec!(5000),
             unallocated_quote: Some(dec!(3800)),
             allocation_shortfall: Some(Decimal::ZERO),
@@ -1597,10 +1938,25 @@ mod tests {
             Some(DriftValue::Number(v)) if *v == 0.0
         ));
 
+        assert!(matches!(
+            fields.get("allocation_scope"),
+            Some(DriftValue::String(s)) if s.as_str() == "configured_ledger_quote_currency"
+        ));
+        assert!(matches!(
+            fields.get("scoped_positions"),
+            Some(DriftValue::Number(v)) if *v == 2.0
+        ));
+        assert!(matches!(
+            fields.get("other_quote_positions"),
+            Some(DriftValue::Number(v)) if *v == 1.0
+        ));
+
         let missing = crate::MarginCapitalObservation {
             quote_currency: "USDT".into(),
             ledger_balance: None,
             total_allocated_margin: dec!(1000),
+            scoped_positions: 1,
+            other_quote_positions: 0,
             event_allocated_margin: dec!(1000),
             unallocated_quote: None,
             allocation_shortfall: None,
@@ -1621,5 +1977,78 @@ mod tests {
             missing_fields.get("allocation_shortfall"),
             Some(DriftValue::Null)
         ));
+    }
+}
+
+#[cfg(test)]
+mod open_order_query_tests {
+    use super::*;
+    use crate::{
+        HealthObservation, HealthPhase, OpenOrderQueryHealth, OpenOrderQueryObservation,
+        OpenOrderQueryOutcome,
+    };
+
+    #[test]
+    fn health_projection_distinguishes_unmanaged_unobserved_and_query_outcomes() {
+        let mut health = HealthObservation {
+            phase: None,
+            kill_switch_engaged: false,
+            blocks_submissions: false,
+            open_order_queries: None,
+        };
+        let DriftValue::Object(fields) = health_value(&health) else {
+            panic!("health object")
+        };
+        assert!(matches!(
+            fields.get("open_order_queries"),
+            Some(DriftValue::Null)
+        ));
+        health.phase = Some(HealthPhase::Running);
+        health.open_order_queries = Some(OpenOrderQueryHealth::default());
+        let DriftValue::Object(fields) = health_value(&health) else {
+            panic!("health object")
+        };
+        let Some(DriftValue::Object(queries)) = fields.get("open_order_queries") else {
+            panic!("queries")
+        };
+        assert!(matches!(queries.get("spot"), Some(DriftValue::Null)));
+        assert!(matches!(queries.get("perpetual"), Some(DriftValue::Null)));
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        for (outcome, label) in [
+            (OpenOrderQueryOutcome::Pending, "pending"),
+            (OpenOrderQueryOutcome::Succeeded, "succeeded"),
+            (OpenOrderQueryOutcome::Failed, "failed"),
+            (OpenOrderQueryOutcome::Cancelled, "cancelled"),
+        ] {
+            let observation = OpenOrderQueryObservation {
+                outcome,
+                started_at: at,
+                completed_at: (outcome != OpenOrderQueryOutcome::Pending).then_some(at),
+                sampled_at: at,
+                age_ms: 0,
+                elapsed_ms: 0,
+            };
+            health.open_order_queries = Some(OpenOrderQueryHealth {
+                spot: Some(observation),
+                perpetual: None,
+            });
+            let DriftValue::Object(fields) = health_value(&health) else {
+                panic!("health object")
+            };
+            let Some(DriftValue::Object(queries)) = fields.get("open_order_queries") else {
+                panic!("queries")
+            };
+            let Some(DriftValue::Object(spot)) = queries.get("spot") else {
+                panic!("spot")
+            };
+            assert_eq!(spot.get("outcome"), Some(&string(label)));
+            assert_eq!(spot.get("age_ms"), Some(&DriftValue::Number(0.0)));
+            assert_eq!(spot.get("max_age_ms"), Some(&DriftValue::Number(30_000.0)));
+            assert!(matches!(queries.get("perpetual"), Some(DriftValue::Null)));
+            assert_eq!(
+                fields.get("managed_gate_ready"),
+                Some(&DriftValue::Bool(true))
+            );
+        }
     }
 }

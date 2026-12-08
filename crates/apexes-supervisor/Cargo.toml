@@ -33,6 +33,8 @@ path = "src/bin/fake-gateway.rs"
 test = false
 
 [dev-dependencies]
+apexes-gateway-binance = { path = "../apexes-gateway-binance" }
+wiremock = "0.6"
 uuid = { workspace = true }
 rust_decimal_macros = "1.40"
 sha2 = { workspace = true }

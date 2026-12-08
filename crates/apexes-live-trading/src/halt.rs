@@ -332,6 +332,8 @@ mod tests {
             funding: None,
         }));
         clock.observe(&MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: Vec::new(),

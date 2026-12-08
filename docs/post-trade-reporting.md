@@ -746,3 +746,385 @@ window using disjoint subintervals and exact raw response digests.
 Legacy single-page capture remains the default. Unsplittable saturation,
 budget exhaustion or inconsistent observations refuse the capture;
 neither partition coverage nor a matching review proves venue completeness.
+
+### Exact-version retention for signed Spot trade reviews
+
+The offline review attestation can be retained with every selected
+preimage and all selected raw response pages, including schema-v2
+partitioned captures, using scripts/retain_spot_trade_review.py.
+Use only an explicitly authorized destination with Object Lock and
+versioning enabled and independently reviewed credentials and TLS trust.
+The combined decoded preimage budget is 70 MiB; the canonical archive
+limit is 96 MiB. Individual source and review bounds still apply.
+The archive uses its own content-addressed namespace and refuses missing,
+extra, altered or misnamed selected pages. It reconstructs the full
+comparison and verifies the detached Ed25519 signature before writing.
+
+Example invocation (all pins must be independently selected):
+
+    python3 scripts/retain_spot_trade_review.py \
+      --endpoint "$ENDPOINT" --region "$REGION" --bucket "$BUCKET" \
+      --namespace "$NAMESPACE" --retain-until "$UTC_DEADLINE" \
+      --credentials-file s3-credentials.json --receipt retained.json \
+      --selection-sha256 "$SELECTION_PIN" --report-sha256 "$REPORT_PIN" \
+      --trade-evidence-sha256 "$TRADE_PIN" --manifest-sha256 "$MANIFEST_PIN" \
+      --review-sha256 "$REVIEW_PIN" --signer-key-sha256 "$SIGNER_PIN" \
+      archive --selection selection.json --report report.json \
+      --trade-evidence trade-evidence.json --manifest manifest.json \
+      --review review.json --capture-dir captures \
+      --public-key reviewer.pem --signature signature.bin
+
+With the same independently selected pins, destination and minimum
+future retention deadline, a receiver can use a separate read-only
+credential identity and a fresh receipt path. Replace the archive
+subcommand and its arguments with:
+
+    retrieve --archive-sha256 "$ARCHIVE_PIN" --version-id "$VERSION"
+
+The receiver needs neither source files nor private key. It verifies
+the exact immutable version, COMPLIANCE retention, archive bytes,
+replayed comparison and signature again. Conditional creation does not
+overwrite an existing object; a collision succeeds only if the bytes
+and retention agree. A failed verification may leave a retained object,
+but issues no success receipt. Preserve the version ID and archive pin
+independently. These receipts preserve mismatches and OMS exception
+counts and are not external source authentication, independent custody,
+venue completeness, regulatory certification or production approval.
+No external destination was accessed during the qualification tests.
+
+### Exact-version retention for signed restricted execution exports
+
+The ordinary complete or recorded-window execution export now supports
+independently selected immutable retention via
+scripts/retain_execution_export.py. Unlike the detached attestation
+alone, retention requires the exact selection to include a non-null
+expected_journal_sha256. Select this snapshot commitment, exact selection
+and report digests, and the reviewer's Ed25519 public-key fingerprint
+through independent trusted channels. Use the preceding ordinary
+attestation preparation and verification workflow; refusal and Spot
+comparison signatures have separate domains and cannot substitute.
+
+The archive contains the original selection and report bytes, the
+public key, and detached signature; no private key is accepted.
+The 4 KiB selection, 64 MiB report and 96 MiB canonical archive bounds
+apply. The private receipt binds database identity, selected journal,
+complete/window producer kind and version, exact nanosecond window,
+snapshot counts, signature, signed-message digest, archive digest,
+destination and exact version. Exception exports retain reported exit
+code 2 and never become a reconciled result through retention.
+
+Use only an approved destination, independently reviewed credentials
+and TLS trust. Creation is conditional, content-addressed and
+COMPLIANCE-locked. The client requires bucket versioning and Object Lock
+before the write, then rechecks the exact version and retention, digest,
+signature, and all selected source bytes. A conditional collision is
+accepted only for identical bytes with sufficient retention.
+
+    python3 scripts/retain_execution_export.py \
+      --endpoint "$ENDPOINT" --region "$REGION" --bucket "$BUCKET" \
+      --namespace "$NAMESPACE" --retain-until "$UTC_DEADLINE" \
+      --credentials-file s3-credentials.json --receipt retained.json \
+      --selection-sha256 "$SELECTION_PIN" --report-sha256 "$REPORT_PIN" \
+      --signer-key-sha256 "$SIGNER_PIN" archive \
+      --selection selection.json --report report.json \
+      --public-key signer.pem --signature signature.bin
+
+With the same independent pins and destination, a read-only receiver
+can use its own credential identity, receipt path, and minimum future
+retention deadline. Replace the archive subcommand and its arguments
+with:
+
+    retrieve --archive-sha256 "$ARCHIVE_PIN" --version-id "$VERSION"
+
+No original files or signing key are required. Retain the archive and
+version pins independently from the provider; retrieval does not use
+the latest unpinned object version. Expired or insufficient retention,
+missing or wrong versions, invalid signatures, noncanonical archives,
+changed source bytes and mismatched pins refuse. A failed readback can
+leave a locked object, but no success receipt is issued.
+
+Verification proves consistency with the selected signed bytes and
+provider-reported retention only, not independent custody, database
+replay, exchange reconciliation, financial accuracy or authorization.
+The tests exercise real disposable Ed25519 signatures and local
+HTTPS/SigV4 S3 requests, not a production bucket or account.
+
+### Review a signed complete export and its window partition
+
+`scripts/review_execution_windows.py` checks one independently selected
+complete restricted export and an ordered series of 1–32 signed window exports
+from the **same** journal snapshot. Obtain each export and detached signature
+using the existing restricted export and attestation workflow. The reviewer
+must select the journal, signer, complete and window preimages, and intended
+half-open coverage interval independently of the archive being reviewed.
+
+Place the manifest, exact selection/report/signature files and public key in
+one controlled directory. Each file reference is an object with a simple
+relative leaf name and the exact SHA-256 of its bytes:
+`{"name":"complete-report.json","sha256":"<64 lowercase hex digits>"}`.
+The manifest has precisely these fields:
+
+- `schema_version`: 1.
+- `database_identity_sha256`, `journal_sha256`, `signer_key_sha256`:
+  independently selected database identity, journal digest and Ed25519
+  public key DER fingerprint.
+- `public_key`: file reference for the selected PEM public key.
+- `coverage`: the selected `start_inclusive` and `end_exclusive` RFC3339
+  timestamps (up to nanosecond precision).
+- `complete`: an object containing `selection`, `report` and `signature`
+  file references for the complete export.
+- `windows`: ordered array of objects with the same three file references,
+  each selecting its own half-open interval and the independent journal digest.
+
+Run the reviewer with a separately retained exact manifest SHA-256:
+
+```sh
+python3 scripts/review_execution_windows.py \
+  --manifest /private/review/manifest.json \
+  --manifest-sha256 "$SELECTED_MANIFEST_SHA256" \
+  --output /private/review/partition-receipt.json
+```
+
+The reviewer authenticates every export, refuses gaps, overlap, duplicate
+activity IDs and inconsistent snapshots, and compares unique created-order,
+fill and refusal inventories to complete snapshot counts. Refusal rows must
+match the complete snapshot and occur inside the selected window; repeated
+codes within one refusal count once. When the producer permits native
+amounts, the reviewer checks window fill counts and reconciles exact decimal
+quantities (collapsed only to the complete report's symbol/side keys) and
+native fee assets. Structural exceptions require all window amounts to remain
+suppressed; reservation/submission warnings alone do not suppress them.
+Filled order identities may recur across windows.
+
+A private receipt (exclusive creation) records the selected hashes, coverage,
+counts, signatures and whether amount totals matched. Exit 0 indicates a
+consistent reconciled snapshot; exit 2 indicates a consistent partition with
+reported snapshot exceptions; exit 1 refuses review without publishing a
+receipt. The verifier bounds cumulative report bytes and inventory sizes.
+The receipt does not prove order/fill membership beyond the reported counts
+and identities, reconstruct the journal, authenticate exchange observations,
+prove upstream completeness or certify regulatory compliance. It is not
+permission to trade or deploy.
+
+### Recompute a signed export against a restricted PostgreSQL snapshot
+
+The offline signature and partition reviewers cannot establish that the
+reported values actually match a local journal. On Linux, an authorized
+operator may use `scripts/replay_execution_export.py` with the independently
+selected native `export-execution-report` executable to obtain a new restricted
+report and compare it to a previously signed complete or window export.
+
+Use a separately trusted build of the exporter; record its SHA-256 through an
+independent build/release process, not from the untrusted evidence directory.
+Copy the executable into a controlled location (a singly linked regular
+executable owned by the operator or root, without group/other write or set-ID
+bits). The reviewer hashes the selected file and executes a sealed Linux
+memfd copy of the exact selected bytes. Linux procfs and executable memfd
+support are required; there is no less secure path-based fallback. Protect
+the host, interpreter/runtime libraries, input directory and operator
+environment separately. A digest pin is not proof of build provenance or a
+sandbox for arbitrary executables.
+
+Provide the existing restricted read-only PostgreSQL URL through
+`APEXES_EXECUTION_REPORT_POSTGRES_URL` in the operator environment. Use a
+separately authorized read-only principal and the correct database/schema
+identity, preferably on an isolated restored copy of the selected snapshot.
+The original selection must contain the independently known journal digest.
+If the database has changed since the signed snapshot, replay must refuse;
+do not replace the pin to make it pass.
+
+```sh
+python3 scripts/replay_execution_export.py \
+  --selection /private/review/selection.json \
+  --selection-sha256 "$SELECTED_SELECTION_SHA256" \
+  --report /private/review/report.json \
+  --report-sha256 "$SELECTED_REPORT_SHA256" \
+  --public-key /private/review/signer.pem \
+  --signature /private/review/signature.bin \
+  --signer-key-sha256 "$SELECTED_SIGNER_SHA256" \
+  --exporter /private/bin/export-execution-report \
+  --exporter-sha256 "$SELECTED_EXPORTER_SHA256" \
+  --output /private/review/replay-receipt.json
+```
+
+Signature and selection admission precede subprocess execution. The original
+selection is passed through an exact private temporary copy. The exporter
+receives only the restricted database URL, fixed PATH and locale; unrelated
+credentials and PostgreSQL environment defaults are not inherited. Runtime
+is limited to 120 seconds and stdout to the existing report byte cap. On
+timeout or oversized output the process group is killed. Stderr is discarded;
+the reviewer emits a generic refusal without leaking the connection URL.
+
+The replay must match the independently selected journal, report kind,
+window, identity and every typed JSON field (including decimal strings and
+array order). Whitespace and object-key order can differ; the receipt
+separately records exact byte equality and the recomputed report hash.
+The exporter exit code must agree with the signed reconciliation status.
+Exit 0 means the selected exporter reproduced a reconciled report; exit 2
+means it reproduced a report with exceptions; exit 1 refuses and does not
+publish a receipt. The receipt is exclusively created with mode 0600.
+
+This establishes a matching replay **conditional on the selected exporter
+and authorized database connection being genuine**. It does not independently
+authenticate the executable build, qualify real venue completeness, prove
+external retention, authorize trading or establish regulatory compliance.
+The new automated regressions use disposable signed reports and a fixture
+exporter; real database acceptance is a separate restricted-export
+qualification and deployment-specific exercise.
+
+### Native signed replay qualification (synthetic private PostgreSQL)
+
+The existing restricted-export qualification now exercises the actual Rust
+exporter, Ed25519 signatures, window partition review and replay wrapper
+against a disposable PostgreSQL cluster with only a private Unix socket:
+
+```sh
+python3 -B scripts/qualify_execution_report_export.py --pg-bindir "$(pg_config --bindir)"
+```
+
+Run this qualification as an unprivileged Linux user with PostgreSQL server
+binaries, the pinned Rust toolchain, Python and OpenSSL available. The Rust
+fixture independently selects the journal digest and restricted database
+identity before signing. A synthetic order is created in the first window
+and its fill occurs exactly at the next window's inclusive boundary. The
+complete and both window reports are signed and replayed with the actual
+native binary. All three must match byte-for-byte and the signed partition
+must reconcile native amounts and identities. A persisted reservation breach
+then produces the expected exit-2 warning on all three new reports without
+suppressing their valid amounts.
+
+The original signed reports are also replayed with the wrong principal,
+column UPDATE grant, row-level security, revoked SELECT grant, and changed
+journal. All fifteen replay attempts must refuse without a receipt. In both
+snapshot states a genuinely signed altered fee amount must independently
+verify as a signature but fail actual replay. Temporary keys, test binaries
+and evidence are removed with the fixture directory. These tests are part
+of the hosted private-cluster qualification, with additional standalone
+Python orchestration regressions in the lint job.
+
+This qualifies a real local database and native producer on synthetic data;
+it does not qualify an actual account, production database, external source
+or retention custody, or establish regulatory approval.
+
+### Replay signed Spot trade evidence against the selected native journal
+
+The offline Spot attester verifies an independently reconstructed comparison
+of retained local trade evidence and selected captured venue pages. It cannot
+on its own prove that the retained price, trade identity, fee or timestamp
+came from the selected OMS database. On Linux, use the separate native
+replay command for that additional check:
+
+```sh
+python3 scripts/replay_spot_trade_review.py \
+  --selection /private/spot/selection.json --selection-sha256 "$SELECTION_SHA256" \
+  --report /private/spot/report.json --report-sha256 "$REPORT_SHA256" \
+  --trade-evidence /private/spot/trades.json --trade-evidence-sha256 "$TRADES_SHA256" \
+  --manifest /private/spot/manifest.json --manifest-sha256 "$MANIFEST_SHA256" \
+  --review /private/spot/review.json --review-sha256 "$REVIEW_SHA256" \
+  --capture-dir /private/spot/captures \
+  --public-key /private/spot/signer.pem --signature /private/spot/signature.bin \
+  --signer-key-sha256 "$SIGNER_SHA256" \
+  --database-identity-sha256 "$DATABASE_SHA256" --journal-sha256 "$JOURNAL_SHA256" \
+  --account-scope-sha256 "$ACCOUNT_SCOPE_SHA256" \
+  --exporter /private/bin/export-execution-report --exporter-sha256 "$EXPORTER_SHA256" \
+  --output /private/spot/native-replay.json
+```
+
+Select all digest pins independently of an untrusted evidence bundle. Use
+the separately authorized restricted database URL in
+`APEXES_EXECUTION_REPORT_POSTGRES_URL`. As for the report replay, the
+trusted executable is copied into a sealed Linux memfd; unrelated environment
+settings and credentials are not forwarded. No signing key or network
+venue API credentials are needed. All signatures, raw selected capture
+digests and reconstructed review fields must pass before database access.
+
+The native producer uses its explicit `--trade-evidence` mode and the
+exact independently pinned selection. It must return the entire typed
+trade evidence object including the same embedded report, ordered fill
+identities, decimal strings, fees, exchange IDs and timestamps. A changed
+identity or price fails even when aggregate amounts and the report digest
+remain the same. JSON formatting differences are allowed but recorded
+separately with original and replayed byte digests. Output is bounded to
+64 MiB and runtime to 120 seconds. All pinned inputs are rechecked before
+exclusive mode-0600 receipt publication. No receipt is published on
+refusal or when the output already exists.
+
+Exit 0 means a clean native replay and matched selected trade comparison.
+Exit 2 means a successful native replay with the original OMS warning
+status or a genuine selected venue difference; that difference remains
+visible rather than being treated as a replay failure or successful
+external reconciliation. Exit 1 refuses replay without a new receipt.
+The original signed offline statement stays unchanged in the new receipt;
+the replay status is a separate field.
+
+The account-scope pin identifies the selected capture scope, not proof
+that it belongs to the OMS journal: the schema-wide journal still has no
+account foreign key. This procedure does not authenticate venue captures,
+verify external completeness, prove executable build provenance, establish
+external custody or authorize trading or regulatory approval. The hosted
+private PostgreSQL fixture exercises clean and reservation-warning
+exports, wrong-principal refusal, and changed-capture refusal using the
+actual native binary and synthetic venue pages.
+
+### Reproduce the entire selected signed window partition
+
+For an operator-authorized restricted snapshot, the Linux-only
+`scripts/replay_execution_partition.py` combines signature admission,
+partition reconciliation and native report reproduction in one bounded
+operation. The manifest is the same version-1 manifest used by the
+offline window partition reviewer. Independently establish the expected
+manifest, exporter, signer public-key fingerprint, database identity and
+journal digests. Do not derive these trust pins from a destination that
+supplies untrusted evidence.
+
+```sh
+python3 scripts/replay_execution_partition.py \
+  --manifest /private/review/manifest.json \
+  --manifest-sha256 "$SELECTED_MANIFEST_SHA256" \
+  --signer-key-sha256 "$SELECTED_SIGNER_SHA256" \
+  --database-identity-sha256 "$SELECTED_DATABASE_SHA256" \
+  --journal-sha256 "$SELECTED_JOURNAL_SHA256" \
+  --exporter /private/bin/export-execution-report \
+  --exporter-sha256 "$SELECTED_EXPORTER_SHA256" \
+  --output /private/review/partition-replay.json
+```
+
+Use the same authorized read-only database URL environment variable and
+exporter ownership, permissions and independently selected executable
+requirements as single-report replay. All complete/window signatures,
+selections, exact journal pins, partition boundaries, counts and native
+amounts are admitted before any database-connected executable starts.
+The selected exporter is copied and sealed once, and the same sealed
+bytes and restricted environment are used for every member in manifest
+order. Each export must independently reproduce all typed fields and
+its expected exit status. Reports with equivalent JSON formatting may
+pass typed comparison but their byte differences are recorded.
+
+The campaign permits at most 32 windows plus one complete report, with
+128 MiB cumulative retained and replayed report bytes separately. Each
+export has at most 120 seconds and the whole campaign has a 600-second
+monotonic budget, including admission and final checks. These bounds
+are not a hard external OS watchdog for signature verification or file
+I/O. All original evidence descriptors stay open and are rechecked
+before the one exclusive 0600 receipt is published. A failed later
+window, mutated input, timeout, oversized result or conflicting pin
+refuses without publishing a partial receipt. Existing outputs are
+never overwritten.
+
+The receipt binds every member's selection, signature and retained and
+recomputed report hashes, window, index and status, and retains the
+partition reconciliation facts. Exit 0 means a fully reproduced clean
+partition; exit 2 means every member reproduced the same exception
+state. Structural exceptions preserve unavailable amounts; warning-only
+states retain reconciled native totals. Exit 1 means no new receipt.
+
+This is not one shared SQL transaction across all members. The native
+exporter independently checks the same selected journal digest in each
+restricted snapshot; the operator should use an isolated restored copy
+to prevent concurrent changes. The receipt does not prove continuous
+database immutability, executable build provenance, exchange completeness,
+external custody or regulatory compliance. The qualification fixture
+replays clean and reservation-warning partitions against disposable
+PostgreSQL and refuses the aggregate replay under each existing wrong
+principal, grant, row-level security, revoked SELECT and journal drift
+drill. No production account or service is used by these tests.

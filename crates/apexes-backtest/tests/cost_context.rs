@@ -78,6 +78,8 @@ fn frozen_cost_context_matches_actual_maker_and_taker_fills_including_zero_fees(
     };
     let events = vec![
         MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {

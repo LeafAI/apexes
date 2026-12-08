@@ -12305,6 +12305,8 @@ fn reference_depth_events(at: chrono::DateTime<chrono::Utc>) -> Vec<MarketEvent>
     use apexes_core::{DepthSourceRange, DepthUpdate, PriceLevel};
     vec![
         MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
@@ -12321,6 +12323,8 @@ fn reference_depth_events(at: chrono::DateTime<chrono::Utc>) -> Vec<MarketEvent>
             timestamp: at + chrono::TimeDelta::seconds(1),
         }),
         MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
@@ -18185,6 +18189,8 @@ async fn managed_startup_feed_faults_and_mark_only_coverage() {
                     event
                 } else {
                     MarketEvent::Depth(DepthUpdate {
+                        source: None,
+                        asset_class: None,
                         symbol: "BTCUSDT".into(),
                         venue: Venue::Binance,
                         bids: vec![],

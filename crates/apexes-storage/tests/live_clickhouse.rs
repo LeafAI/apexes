@@ -121,6 +121,8 @@ async fn write_and_read_back_depth_with_nested_levels() {
     let now = Utc::now();
     let symbol = unique_symbol("TESTDEPTH", now);
     let mut events = vec![MarketEvent::Depth(DepthUpdate {
+        source: None,
+        asset_class: None,
         symbol: symbol.clone(),
         venue: Venue::Binance,
         bids: vec![
@@ -420,6 +422,8 @@ async fn isolated_raw_depth_batch_preserves_payload_and_rejects_duplicates() {
     let now = Utc::now();
     let run = unique_symbol("raw-run-", now);
     let event = MarketEvent::Depth(DepthUpdate {
+        source: None,
+        asset_class: None,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         bids: vec![PriceLevel {

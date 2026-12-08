@@ -463,6 +463,8 @@ mod tests {
             journal: "{}".into(),
         };
         let event = MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![],
@@ -593,6 +595,8 @@ mod tests {
         };
         let snapshot = |seconds, sequence| {
             MarketEvent::Depth(DepthUpdate {
+                source: None,
+                asset_class: None,
                 symbol: "BTCUSDT".into(),
                 venue: Venue::Binance,
                 bids: vec![PriceLevel {
@@ -617,6 +621,8 @@ mod tests {
             previous_final: None,
         });
         let invalidation = MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![],

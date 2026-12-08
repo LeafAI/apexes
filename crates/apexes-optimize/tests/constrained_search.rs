@@ -90,6 +90,8 @@ fn trade(seconds: i64, price: Decimal) -> MarketEvent {
 
 fn training_events() -> Vec<MarketEvent> {
     let mut events = vec![MarketEvent::Depth(DepthUpdate {
+        source: None,
+        asset_class: None,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,
         bids: vec![PriceLevel {

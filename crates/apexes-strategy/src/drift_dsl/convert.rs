@@ -90,6 +90,8 @@ pub fn market_event_to_drift_value(event: &MarketEvent) -> DriftValue {
             );
         }
         MarketEvent::Depth(DepthUpdate {
+            source,
+            asset_class,
             symbol,
             venue,
             bids,
@@ -100,6 +102,26 @@ pub fn market_event_to_drift_value(event: &MarketEvent) -> DriftValue {
             timestamp,
         }) => {
             obj.insert("type".to_string(), string_value("depth"));
+            obj.insert(
+                "depth_source".to_string(),
+                match source {
+                    Some(apexes_core::DepthSource::BinanceBarterFullBook) => {
+                        string_value("binance_barter_full_book")
+                    }
+                    Some(apexes_core::DepthSource::BinanceNativeSpotRange) => {
+                        string_value("binance_native_spot_range")
+                    }
+                    None => DriftValue::Null,
+                },
+            );
+            obj.insert(
+                "asset_class".to_string(),
+                match asset_class {
+                    Some(apexes_core::AssetClass::Spot) => string_value("spot"),
+                    Some(apexes_core::AssetClass::Perpetual) => string_value("perpetual"),
+                    _ => DriftValue::Null,
+                },
+            );
             obj.insert("symbol".to_string(), string_value(symbol.clone()));
             obj.insert("venue".to_string(), string_value(venue_to_str(*venue)));
             obj.insert(
@@ -654,6 +676,8 @@ mod tests {
     #[test]
     fn depth_converts_bids_and_asks_as_arrays_of_price_levels() {
         let event = MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {

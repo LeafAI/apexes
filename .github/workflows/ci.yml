@@ -53,6 +53,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_fleet_ack_portable.py -v
       - name: Test selected-fleet incident webhook delivery
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_deliver_fleet_incidents.py -v
+      - name: Verify selected fleet delivery inventory
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_fleet_delivery.py -v
       - name: Verify bounded fleet incident delivery workers
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_fleet_delivery_worker.py -v
       - name: Test private fleet receipt archive and offline review
@@ -212,12 +214,16 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_verify_s3_object_lock_retention.py -v
       - name: Test paired recovery capture coverage
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_recovery_coverage.py -v
+      - name: Verify selected hosted CI attempt evidence
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_hosted_ci.py -v
       - name: Test production release evidence gate
         run: |
           python3 -m unittest discover -s scripts -p test_production_release_gate.py -v
           python3 -m unittest discover -s scripts -p test_signed_production_gates.py -v
           python3 -m unittest discover -s scripts -p test_initialize_production_dossier.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_verify_postgres_recovery_objectives.py -v
+      - name: Verify portable signed production dossier
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_portable_production_dossier.py -v
       - name: Test offline gateway audit review
         run: |
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_gateway_audit.py -v
@@ -236,8 +242,18 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_replay_post_trade_export.py -v
       - name: Test detached restricted execution export signatures
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_attest_execution_export.py -v
+      - name: Test signed execution window partition review
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_execution_windows.py -v
+      - name: Test restricted signed execution export replay
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_replay_execution_export.py -v
+      - name: Verify signed execution partition replay
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_replay_execution_partition.py -v
+      - name: Test native signed replay fixture orchestration
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_signed_execution_replay.py -v
       - name: Test detached submission refusal evidence attestation
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_attest_submission_refusals.py -v
+      - name: Test exact-version execution export retention
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_retain_execution_export.py -v
       - name: Test exact-version submission refusal retention
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_retain_submission_refusals.py -v
       - name: Test retained Binance Spot trade aggregate review
@@ -246,12 +262,16 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_capture_spot_trade_history.py -v
       - name: Test exact partitioned Spot trade capture and review
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_spot_partitioned_capture.py -v
+      - name: Verify immutable signed Spot trade review retention
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_retain_spot_trade_review.py -v
       - name: Test pinned Ed25519 agent Spot capture
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_spot_capture_agent.py -v
       - name: Test retained Binance Spot trade identity review
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_spot_trade_identities.py -v
       - name: Test replay-bound Spot trade review signatures
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_attest_spot_trade_review.py -v
+      - name: Verify native Spot trade review replay
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_replay_spot_trade_review.py -v
       - name: Verify fixed-cadence equity evaluation
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_evaluate_periodic_equity.py -v
       - name: Verify fixed-cadence empirical tail risk
@@ -310,6 +330,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_cohort_executor.py -v
       - name: Test durable cohort startup handoff and crash recovery
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_cohort_handoff.py -v
+      - name: Verify systemd shadow sandbox contract
+        run: python3 -B scripts/canary_sandbox.py
       - name: Qualify systemd shadow canary service
         timeout-minutes: 3
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_canary_systemd_service.py -v

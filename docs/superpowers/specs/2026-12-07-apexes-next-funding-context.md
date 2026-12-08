@@ -11,8 +11,10 @@ historical final settlement observation or the fixed simulated funding rate.
 
 The callback must resolve a unique explicitly configured Binance linear
 perpetual, with unit multiplier, nonempty base and explicit USDT/USDC quote
-asset matching the native symbol. Only a MarkPrice callback can admit the
-context: no forward fill into trades, ticks, timers or other symbols.
+asset matching the native symbol. Only a MarkPrice callback can initially admit the context. Historical
+callbacks do not forward-fill into trades, ticks, timers or other symbols.
+The owned live cache permits bounded continuity on subsequent callbacks
+for the exact configured instrument, subject to the live fences below.
 The exchange event timestamp must be at or before local receipt time;
 receipt must be at or before the actual callback decision timestamp.
 Event age is at most five seconds, inclusive. The next funding boundary
@@ -56,3 +58,29 @@ and external funding provenance remain outstanding.
 `cargo test --locked -p apexes-strategy --lib` covers exact wire binding,
 causality, freshness boundaries, signed and zero rates, invalid products,
 overflow, missing/duplicate payload fields and Drift invocation/null semantics.
+
+## Independent live freshness fence
+
+The live executor samples the wall clock independently of the callback
+clock. Both must remain before the advertised settlement boundary and
+within the original five-second event-age budget. A callback cannot
+qualify a future receipt, nor can it move ahead of the wall clock.
+The native observation binds the full instrument, including tick and
+lot increments; changing scope invalidates cached context without
+resetting its causal event watermark.
+
+The cache keeps a session-wide wall-time high-water mark even after
+expired slots are reclaimed. Regressed wall time invalidates retained
+observations without lowering that fence. Per-symbol decision regression
+invalidates the selected observation. A duplicate, reordered, stale or
+future mark cannot prolong a slot's lifetime. Only a newer causal mark
+can extend its retention; malformed newer marks preserve a bounded
+tombstone. No later callback alters the source timestamp, received time,
+rate or payload digest. At most 32 slots are retained, and no fresh slot
+is evicted to admit another symbol.
+
+This deliberately fails closed during local clock regression and is not
+a substitute for clock synchronization, exchange feed qualification, or
+actual settlement reconciliation. Deterministic dual-clock tests cover
+lag, exact expiry, settlement boundaries, eviction, regression, scope
+changes and invalid marks.

@@ -40,13 +40,17 @@ pub use context_market::{HistoricalRuleContext, InstrumentContext, RuleContextSo
 pub mod book_context;
 pub use book_context::{BookIntegrity, BookObservation, BookSource};
 pub mod depth_book_context;
+pub mod live_depth_cache;
 pub use depth_book_context::{
     DepthBookIntegrity, DepthBookObservation, DepthBookSource, LiveDepthBook,
 };
+pub use live_depth_cache::LiveDepthCache;
 
 pub mod funding_context;
 pub use funding_context::ObservedFundingContext;
+mod live_funding_cache;
 pub mod next_funding_context;
+pub use live_funding_cache::LiveFundingCache;
 pub use next_funding_context::NextFundingContext;
 
 pub mod cost_context;
@@ -56,7 +60,9 @@ pub mod live_depth_cost;
 pub use live_depth_cost::{LiveDepthCostContext, LiveDepthCostEstimate};
 
 pub mod crossing_context;
+pub mod modeled_depth_cost;
 pub use crossing_context::{ModeledCrossingContext, ModeledCrossingEstimate};
+pub use modeled_depth_cost::{ModeledDepthCostContext, ModeledDepthCostEstimate};
 
 pub mod demo_account_context;
 pub use demo_account_context::{DemoAccountAmounts, DemoAccountObservation, DemoAccountSource};
@@ -65,7 +71,10 @@ pub mod capital_context;
 pub use capital_context::CapitalObservation;
 
 pub mod health_context;
-pub use health_context::{HealthObservation, HealthPhase};
+pub use health_context::{
+    HealthObservation, HealthPhase, OPEN_ORDER_QUERY_MAX_AGE_MS, OpenOrderQueryHealth,
+    OpenOrderQueryObservation, OpenOrderQueryOutcome,
+};
 
 pub mod order_outcome;
 pub use order_outcome::{AttemptStage, OrderOutcome, OrderOutcomeKind};

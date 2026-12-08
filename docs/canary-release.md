@@ -720,6 +720,76 @@ CI exercises the S3 API contract against a local HTTPS fixture, including
 SigV4 request validation, private credentials, Object Lock preflight,
 conditional writes, retention enforcement and exact-version readback. CI does
 not contact a real cloud bucket or use production credentials.
+## Enforceable systemd shadow execution boundary (#274)
+
+The local supervisor's PID/start-token/process-group fence is a lifecycle
+control, not an operating-system sandbox. The optional systemd service now
+adds a kernel-enforced boundary around the wrapper and every child in its
+service cgroup:
+
+- `PrivateNetwork=yes` gives the service a network namespace separate from the
+  host. `RestrictAddressFamilies=AF_UNIX` additionally prevents creation of
+  IPv4 and IPv6 sockets, so the shadow workload cannot open exchange, feed,
+  remote database or Internet connections. Unix-domain sockets remain
+  available for the systemd notification channel and local IPC.
+- `CPUQuota=200%`, `MemoryMax=2G`, `MemorySwapMax=0`, `TasksMax=128`, and
+  `LimitNOFILE=4096` bound CPU consumption, resident memory, swap, process
+  count and open descriptors for the complete service cgroup. Memory, CPU and
+  task accounting are enabled; `OOMPolicy=stop` makes an out-of-memory event
+  fail the service rather than leave a partially healthy cohort member.
+- The unit retains the unprivileged `apexes` identity, an empty capability
+  bounding/ambient set, `NoNewPrivileges`, a read-only system filesystem,
+  protected home/kernel/clock/hostname/control-group views, private temporary
+  and device namespaces, restricted namespace creation, non-executable
+  writable memory, SUID/SGID restrictions and native syscall architecture.
+- The supervisor creates the child with an explicit environment allowlist
+  rather than copying the service environment. Proxy variables, exchange API
+  credentials, cloud credentials and ambient operator secrets are not passed
+  to the executable. Shadow-only/order-disabled flags, release identity,
+  workload identity and the monotonically increasing fence remain explicit.
+
+Before it creates workload directories or starts a child, the systemd wrapper
+actively attempts to create both IPv4 and IPv6 stream sockets. It proceeds only
+when both families are denied with an address-family or permission error; an
+unexpected error or a successfully created Internet socket refuses startup.
+This is an in-context check of the active address-family restriction, not a
+substitute for the separate network namespace: both controls are required.
+The normal Unix-domain `sd_notify` path remains supported.
+
+Run the offline static contract verifier before installing the unit:
+
+```sh
+python3 -B scripts/canary_sandbox.py
+python3 -B -W error::ResourceWarning -m unittest discover \
+  -s scripts -p test_canary_systemd_service.py -v
+python3 -B -W error::ResourceWarning -m unittest discover \
+  -s scripts -p test_canary_supervisor.py -v
+```
+
+The verifier rejects symlink/hard-linked, replaced, oversized, malformed or
+duplicate-directive unit files; checks every required network/resource and
+systemd hardening directive; and emits a deterministic JSON summary with
+`static_contract_verified=true`, but always keeps
+`deployment_authorized=false` and `production_qualified=false`. CI runs this
+verifier on every test workflow. On the target Linux host, additionally run
+`systemd-analyze verify` against the installed unit and inspect the loaded
+manager properties after a controlled shadow instance has started, for
+example `PrivateNetwork`, `RestrictAddressFamilies`, `CPUQuotaPerSecUSec`,
+`MemoryMax`, `MemorySwapMax`, `TasksMax`, `LimitNOFILE`, `CapabilityBoundingSet`
+and `NoNewPrivileges`. A static receipt does not prove that a host loaded the
+unit or that a runtime cgroup/namespace was established.
+
+These limits apply only when the workload is launched beneath the supplied
+systemd unit. Direct invocation of `canary_supervisor.py` outside that service
+has process fencing and a minimal environment but does not receive the
+systemd network namespace or cgroup resource limits; it is not a production
+sandbox. The isolated service deliberately cannot fetch live feeds or contact
+an exchange. This increment hardens **shadow-only** execution; it is not a
+live deployment, live cohort router, exchange reconciliation or trading
+authorization. Multi-host fencing, atomic live-service switching and an
+independent production rollback/recovery drill remain open, so #274 stays In
+Progress.
+
 ## systemd-managed shadow canary service (#274)
 
 `deploy/systemd/apexes-canary-shadow@.service` is an optional Linux service

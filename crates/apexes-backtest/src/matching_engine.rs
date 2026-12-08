@@ -247,6 +247,26 @@ impl MatchingEngine {
             .observation(event, now, policy)
     }
 
+    pub(crate) fn modeled_depth_cost_observation(
+        &self,
+        event: &apexes_core::MarketEvent,
+        instrument: &apexes_core::Instrument,
+        now: DateTime<Utc>,
+    ) -> Option<apexes_strategy::ModeledDepthCostContext> {
+        if instrument.asset_class != apexes_core::AssetClass::Spot
+            || instrument.multiplier != Decimal::ONE
+        {
+            return None;
+        }
+        let book = self.book_observation(event, now)?;
+        let costs = self.cost_observation(instrument)?;
+        let (bids, asks) = self
+            .books
+            .get(&(event.venue(), event.symbol().to_owned()))?
+            .bounded_remaining_levels()?;
+        apexes_strategy::ModeledDepthCostContext::new(instrument, book, costs, bids, asks, event)
+    }
+
     pub(crate) fn cost_observation(
         &self,
         instrument: &apexes_core::Instrument,
@@ -1234,6 +1254,8 @@ mod tests {
 
     fn snapshot(symbol: &str, bids: Vec<PriceLevel>, asks: Vec<PriceLevel>) -> DepthUpdate {
         DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: symbol.to_string(),
             venue: Venue::Binance,
             bids,

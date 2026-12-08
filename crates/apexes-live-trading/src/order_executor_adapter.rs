@@ -10,17 +10,19 @@
 //! unified loop and switches `run_live_trading` over to it. This module
 //! has zero behavioral impact on any existing code path today.
 
+use crate::live_fee_cache::LiveFeeCache;
+use crate::live_wallet_cache::LiveWalletCache;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use apexes_core::{ApexesError, AssetClass, Fill, Instrument, MarketEvent, Order, OrderId, Venue};
+use apexes_core::{ApexesError, AssetClass, Fill, Instrument, MarketEvent, Order, OrderId};
 use apexes_oms::{ExchangeUpdate, OrderManager};
 use apexes_strategy::{
     BookObservation, CostObservation, DepthBookObservation, LiquidationPolicy, LiquidationReason,
-    LiveDepthBook, OrderExecutor, OrderIntent, ParentCallbackCheckpoint, Position,
+    LiveDepthCache, OrderExecutor, OrderIntent, ParentCallbackCheckpoint, Position,
     SupplementalFillSource,
 };
 use async_trait::async_trait;
@@ -30,11 +32,6 @@ use rust_decimal::Decimal;
 
 type LiveFeeRequest =
     Pin<Box<dyn Future<Output = Result<CostObservation, String>> + Send + 'static>>;
-
-fn fee_supported(instrument: &Instrument) -> bool {
-    (instrument.venue == Venue::Binance && instrument.asset_class == AssetClass::Spot)
-        || apexes_core::FuturesFeeSchedule::supports(instrument)
-}
 
 async fn resolve_fee_schedule(
     instrument: Instrument,
@@ -56,30 +53,6 @@ pub(crate) struct StopCheckpoint {
         std::sync::Mutex<Option<(crate::RecoverySelection, crate::OpeningRiskHandoff)>>,
 }
 
-struct WalletCache {
-    instruments: Vec<Instrument>,
-    snapshot: apexes_core::SpotWalletSnapshot,
-}
-
-impl WalletCache {
-    fn observation(
-        &self,
-        instrument: &Instrument,
-        decision: DateTime<Utc>,
-        wall_clock: DateTime<Utc>,
-    ) -> Option<apexes_core::SpotWalletObservation> {
-        if !self
-            .instruments
-            .iter()
-            .any(|selected| selected == instrument)
-        {
-            return None;
-        }
-        self.snapshot.observation(instrument, wall_clock)?;
-        self.snapshot.observation(instrument, decision)
-    }
-}
-
 /// Adapts `OrderManager` (live trading's real, asynchronous order
 /// submission/tracking backend) to `OrderExecutor`. Wraps the SAME
 /// `Arc<tokio::sync::Mutex<OrderManager>>` `run_live_trading` already
@@ -95,10 +68,10 @@ pub struct OrderManagerExecutor {
     /// Served when the lock is busy, so the trading loop never stalls behind a
     /// slow exchange query (see [`OrderManagerExecutor::open_orders`]).
     last_open_orders: std::sync::Mutex<HashMap<OrderId, Order>>,
-    spot_wallet: std::sync::RwLock<Option<WalletCache>>,
-    wallet_refresh: tokio::sync::Mutex<()>,
-    live_costs: Arc<std::sync::RwLock<HashMap<String, CostObservation>>>,
-    live_depth_books: std::sync::Mutex<HashMap<(Venue, String), LiveDepthBook>>,
+    spot_wallet: LiveWalletCache,
+    live_costs: LiveFeeCache,
+    live_depth_books: std::sync::Mutex<LiveDepthCache>,
+    live_funding: std::sync::Mutex<apexes_strategy::LiveFundingCache>,
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
     recovered_parent_callbacks: Vec<ParentCallbackCheckpoint>,
     recovered_last_intent: u64,
@@ -162,6 +135,21 @@ impl OrderManagerExecutor {
         Ok(())
     }
 
+    // Sample the clock only after acquiring the cache lock. A clock provider
+    // also lets the adapter contract test exercise exact boundaries without
+    // relying on real time advancing by a particular number of milliseconds.
+    fn depth_book_with_clock(
+        &self,
+        event: &MarketEvent,
+        now: DateTime<Utc>,
+        clock: impl FnOnce() -> DateTime<Utc>,
+    ) -> Option<DepthBookObservation> {
+        self.live_depth_books
+            .lock()
+            .ok()?
+            .observe(event, now, clock())
+    }
+
     pub fn new(order_manager: Arc<tokio::sync::Mutex<OrderManager>>) -> Self {
         let submission_gate = order_manager
             .try_lock()
@@ -172,10 +160,10 @@ impl OrderManagerExecutor {
             submission_gate,
             intent_scope: uuid::Uuid::new_v4(),
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
-            spot_wallet: std::sync::RwLock::new(None),
-            wallet_refresh: tokio::sync::Mutex::new(()),
-            live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
-            live_depth_books: std::sync::Mutex::new(HashMap::new()),
+            spot_wallet: LiveWalletCache::default(),
+            live_costs: LiveFeeCache::default(),
+            live_depth_books: std::sync::Mutex::new(LiveDepthCache::default()),
+            live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
             stop_checkpoint: None,
             recovered_parent_callbacks: Vec::new(),
             recovered_last_intent: 0,
@@ -186,14 +174,14 @@ impl OrderManagerExecutor {
     /// refresh. Any failed refresh removes the old observation. No callback
     /// waits for the network or obtains a manager lock to read the cache.
     pub async fn refresh_spot_wallet(&self, instruments: &[Instrument]) -> bool {
-        let Ok(_refresh) = self.wallet_refresh.try_lock() else {
+        let Some(refresh) = self.spot_wallet.begin(instruments, Utc::now()) else {
             return false;
         };
         let request = tokio::time::timeout(Duration::from_secs(2), async {
             self.order_manager
                 .lock()
                 .await
-                .spot_wallet_request(instruments)
+                .spot_wallet_request(refresh.scope())
         })
         .await
         .ok()
@@ -205,68 +193,27 @@ impl OrderManagerExecutor {
                 .and_then(Result::ok),
             None => None,
         };
-        if let Ok(mut cache) = self.spot_wallet.write() {
-            *cache = result
-                .filter(|snapshot| {
-                    instruments
-                        .iter()
-                        .any(|instrument| snapshot.observation(instrument, Utc::now()).is_some())
-                })
-                .map(|snapshot| WalletCache {
-                    instruments: instruments.to_vec(),
-                    snapshot,
-                });
-            cache.is_some()
-        } else {
-            false
-        }
+        refresh.finish(result, Utc::now())
     }
 
     /// Refresh the bounded live Spot/USD-M fee cache from authenticated gateway
     /// observations. Network calls run outside the OMS lock and are bounded
     /// so a slow exchange cannot stall order submission or the market loop.
     pub async fn refresh_live_cost_observations(&self, instruments: &[Instrument]) -> usize {
-        const MAX_SYMBOLS: usize = 32;
         const MAX_PARALLEL: usize = 4;
-        let selected: Vec<Instrument> = instruments
-            .iter()
-            .filter(|instrument| fee_supported(instrument))
-            .cloned()
-            .collect();
-        if selected.len() > MAX_SYMBOLS {
-            tracing::warn!(
-                count = selected.len(),
-                max = MAX_SYMBOLS,
-                "live fee context exceeds bounded symbol scope; keeping prior observations"
-            );
+        let Some(refresh) = self.live_costs.begin(instruments) else {
+            tracing::warn!("live fee context scope refused");
             return 0;
-        }
-        // Market callbacks are symbol-keyed. Do not choose an arbitrary
-        // product when the configured symbol is ambiguous across products.
-        let selected: Vec<_> = selected
-            .into_iter()
-            .filter(|instrument| {
-                instruments
-                    .iter()
-                    .filter(|candidate| candidate.symbol == instrument.symbol)
-                    .count()
-                    == 1
-            })
-            .collect();
-        if let Ok(mut cache) = self.live_costs.write() {
-            cache.retain(|_, cost| {
-                selected
-                    .iter()
-                    .any(|instrument| cost.matches_instrument(instrument))
-            });
-        }
-        if selected.is_empty() {
-            return 0;
+        };
+        if refresh.scope().is_empty() {
+            return refresh.finish(Vec::new(), Utc::now());
         }
         let requests = match tokio::time::timeout(Duration::from_secs(2), async {
             let manager = self.order_manager.lock().await;
-            selected
-                .into_iter()
+            refresh
+                .scope()
+                .iter()
+                .cloned()
                 .map(|instrument| {
                     let selected = instrument.clone();
                     let request: LiveFeeRequest = if instrument.asset_class == AssetClass::Spot {
@@ -313,21 +260,12 @@ impl OrderManagerExecutor {
                 tasks.spawn(resolve_fee_schedule(instrument, request));
             }
         }
-        let mut refreshed = 0;
-        if let Ok(mut cache) = self.live_costs.write() {
-            for (symbol, result) in results {
-                match result {
-                    Ok(observation) => {
-                        cache.insert(symbol, observation);
-                        refreshed += 1;
-                    }
-                    Err(reason) => {
-                        tracing::warn!(%symbol, %reason, "live fee context unavailable");
-                    }
-                }
+        for (symbol, result) in &results {
+            if let Err(reason) = result {
+                tracing::warn!(%symbol, %reason, "live fee context unavailable");
             }
         }
-        refreshed
+        refresh.finish(results, Utc::now())
     }
 
     pub(crate) fn with_stop_checkpoint(mut self, checkpoint: Option<Arc<StopCheckpoint>>) -> Self {
@@ -365,10 +303,10 @@ impl OrderManagerExecutor {
             submission_gate,
             intent_scope: uuid::Uuid::new_v4(),
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
-            spot_wallet: std::sync::RwLock::new(None),
-            wallet_refresh: tokio::sync::Mutex::new(()),
-            live_costs: Arc::new(std::sync::RwLock::new(HashMap::new())),
-            live_depth_books: std::sync::Mutex::new(HashMap::new()),
+            spot_wallet: LiveWalletCache::default(),
+            live_costs: LiveFeeCache::default(),
+            live_depth_books: std::sync::Mutex::new(LiveDepthCache::default()),
+            live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
             stop_checkpoint: None,
             recovered_parent_callbacks: Vec::new(),
             recovered_last_intent: 0,
@@ -412,6 +350,7 @@ where
 /// Live callbacks expose only the validated quote carried by the current
 /// live market-data Tick event. A ticker is not a synchronized depth book,
 /// so no depth levels or sequence guarantees are inferred from it.
+#[cfg(test)]
 fn live_book_observation(event: &MarketEvent, now: DateTime<Utc>) -> Option<BookObservation> {
     BookObservation::from_live_tick(event, now)
 }
@@ -601,23 +540,11 @@ impl OrderExecutor for OrderManagerExecutor {
         instrument: &Instrument,
         now: DateTime<Utc>,
     ) -> Option<apexes_core::SpotWalletObservation> {
-        self.spot_wallet
-            .try_read()
-            .ok()?
-            .as_ref()?
-            .observation(instrument, now, Utc::now())
+        self.spot_wallet.observation(instrument, now, Utc::now())
     }
 
     fn cost_observation(&self, instrument: &Instrument) -> Option<CostObservation> {
-        if !fee_supported(instrument) {
-            return None;
-        }
-        self.live_costs
-            .read()
-            .ok()?
-            .get(&instrument.symbol)
-            .filter(|cost| cost.matches_instrument(instrument))
-            .cloned()
+        self.live_costs.observation(instrument, Utc::now())
     }
 
     fn health_observation(&self) -> Option<apexes_strategy::HealthObservation> {
@@ -634,7 +561,18 @@ impl OrderExecutor for OrderManagerExecutor {
     }
 
     fn book_observation(&self, event: &MarketEvent, now: DateTime<Utc>) -> Option<BookObservation> {
-        live_book_observation(event, now)
+        BookObservation::from_live_tick_with_wall_clock(event, now, Utc::now())
+    }
+
+    fn live_next_funding_observation(
+        &self,
+        event: &MarketEvent,
+        instrument: &Instrument,
+        now: DateTime<Utc>,
+    ) -> Option<Option<apexes_strategy::NextFundingContext>> {
+        Some(self.live_funding.lock().ok().and_then(|mut cache| {
+            cache.observe_with_wall_clock(event, instrument, now, Utc::now())
+        }))
     }
 
     fn depth_book_observation(
@@ -642,14 +580,7 @@ impl OrderExecutor for OrderManagerExecutor {
         event: &MarketEvent,
         now: DateTime<Utc>,
     ) -> Option<DepthBookObservation> {
-        const MAX_SYMBOL_BOOKS: usize = 32;
-        let key = (event.venue(), event.symbol().to_owned());
-        let mut books = self.live_depth_books.lock().ok()?;
-        books.retain(|_, book| !book.is_stale_at(now));
-        if !books.contains_key(&key) && books.len() >= MAX_SYMBOL_BOOKS {
-            return None;
-        }
-        books.entry(key).or_default().observe_barter(event, now)
+        self.depth_book_with_clock(event, now, Utc::now)
     }
 
     async fn submit(
@@ -1179,10 +1110,13 @@ mod tests {
             ],
         )
         .unwrap();
-        let cache = WalletCache {
-            instruments: vec![pair.clone()],
-            snapshot,
-        };
+        let cache = LiveWalletCache::default();
+        assert!(
+            cache
+                .begin(std::slice::from_ref(&pair), at)
+                .unwrap()
+                .finish(Some(snapshot), at)
+        );
         let view = cache.observation(&pair, at, at).unwrap();
         assert_eq!(view.base.free, Decimal::ZERO);
         assert_eq!(view.base.locked, dec!(2));
@@ -1266,6 +1200,8 @@ mod tests {
             funding: None,
         });
         let depth_delta = MarketEvent::Depth(apexes_core::DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: apexes_core::Venue::Binance,
             bids: vec![PriceLevel {
@@ -1677,10 +1613,22 @@ mod tests {
     #[tokio::test]
     async fn order_manager_executor_exposes_only_fresh_synchronized_depth() {
         let gateway = Arc::new(MockExecutionGateway::new());
-        let manager = fresh_order_manager(gateway).await;
-        let executor = OrderManagerExecutor::new(Arc::new(tokio::sync::Mutex::new(manager)));
+        // Allow this test alone to run against a disposable private cluster;
+        // it submits no orders and does not need to truncate existing tables.
+        let manager = if let Ok(url) = std::env::var("APEXES_DEPTH_TEST_POSTGRES_URL") {
+            let store = OrderStore::new(&url).await.unwrap();
+            OrderManager::new(store, &registry_with_gateway(gateway))
+                .await
+                .unwrap()
+        } else {
+            fresh_order_manager(gateway).await
+        };
+        let manager = Arc::new(tokio::sync::Mutex::new(manager));
+        let executor = OrderManagerExecutor::new(manager.clone());
         let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let snapshot = MarketEvent::Depth(apexes_core::DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![
@@ -1709,7 +1657,9 @@ mod tests {
             timestamp: at,
         });
         let first = executor
-            .depth_book_observation(&snapshot, at + chrono::TimeDelta::milliseconds(1))
+            .depth_book_with_clock(&snapshot, at + chrono::TimeDelta::milliseconds(1), || {
+                at + chrono::TimeDelta::milliseconds(2)
+            })
             .expect("synchronized snapshot");
         assert_eq!(
             first.integrity,
@@ -1723,6 +1673,8 @@ mod tests {
         // Barter sends a fully materialized current book, not raw deltas. The
         // adapter must replace both sides so the removed 100 bid disappears.
         let update = MarketEvent::Depth(apexes_core::DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![apexes_core::PriceLevel {
@@ -1745,7 +1697,9 @@ mod tests {
             timestamp: at + chrono::TimeDelta::milliseconds(10),
         });
         let current = executor
-            .depth_book_observation(&update, at + chrono::TimeDelta::milliseconds(11))
+            .depth_book_with_clock(&update, at + chrono::TimeDelta::milliseconds(11), || {
+                at + chrono::TimeDelta::milliseconds(12)
+            })
             .expect("contiguous Barter update");
         assert_eq!(
             current.integrity,
@@ -1759,6 +1713,8 @@ mod tests {
         );
 
         let invalidation = MarketEvent::Depth(apexes_core::DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![],
@@ -1770,7 +1726,27 @@ mod tests {
         });
         assert!(
             executor
-                .depth_book_observation(&invalidation, at + chrono::TimeDelta::milliseconds(13))
+                .depth_book_with_clock(
+                    &invalidation,
+                    at + chrono::TimeDelta::milliseconds(13),
+                    || at + chrono::TimeDelta::milliseconds(14)
+                )
+                .is_none()
+        );
+        // Production trait dispatch must sample actual wall time rather than
+        // reuse the callback's deliberately delayed decision clock.
+        let live = OrderManagerExecutor::new(manager);
+        let stale_at = Utc::now() - chrono::TimeDelta::seconds(3);
+        let MarketEvent::Depth(mut delayed) = snapshot else {
+            unreachable!()
+        };
+        delayed.timestamp = stale_at;
+        assert!(
+            live.depth_book_observation(&MarketEvent::Depth(delayed), stale_at)
+                .is_none()
+        );
+        assert!(
+            live.book_observation(&live_tick(stale_at), stale_at)
                 .is_none()
         );
     }

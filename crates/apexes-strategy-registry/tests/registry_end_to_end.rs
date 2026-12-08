@@ -57,6 +57,8 @@ fn sample_events() -> Vec<MarketEvent> {
     let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
 
     let depth_snapshot = MarketEvent::Depth(DepthUpdate {
+        source: None,
+        asset_class: None,
         symbol: "BTCUSDT".to_string(),
         venue: Venue::Binance,
         bids: vec![],

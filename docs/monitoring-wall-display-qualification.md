@@ -108,14 +108,71 @@ trading controls. Verify anonymous access is denied and remote access is only
 through the approved tunnel/gateway. Record the tested route and policy hash,
 not credentials or private connection strings.
 
+## Offline evidence verifier (schema v2)
+
+The template is `monitoring-wall-display-qualification.template.json` (schema
+version 2). Keep the completed receipt, approved threshold manifest and
+screenshots in an access-controlled evidence directory outside this Git
+worktree. Do not commit production screenshots, private deployment values,
+account identifiers, viewer tokens or receiver details.
+
+For each execution, gateway and risk dashboard entry, record the physical
+display identifier and native resolution, then retain exactly two reviewed
+captures: `reference_1920x1080` and `deployment_native`. Both captures must be
+PNG or JPEG files beneath the evidence root, at 100% browser zoom and kiosk or
+full-screen mode, with their SHA-256 digests. Paths are relative to the evidence
+root; the verifier refuses absolute paths, traversal and symlinks. When fewer
+than three physical displays are available, complete the explicit
+`layout_exception` with the intended review layout and reviewer instead of
+reusing a display silently.
+
+Copy `monitoring-wall-display-thresholds.template.json` into the private
+evidence directory and have the operations owner approve its limits before the
+observation starts. The manifest must bind to the exact Apexes commit and
+include an approval reference, approving owner, approval timestamp and every
+required minimum/maximum. The receipt records the manifest file's SHA-256 and
+reference. Do not use synthetic CI values as deployment thresholds.
+
+Run the verifier from a checkout of the exact deployed Apexes commit:
+
+```sh
+python3 -B scripts/verify_monitoring_wall_display_qualification.py \
+  --receipt /secure/evidence/monitoring-wall-display-qualification.json \
+  --thresholds /secure/evidence/approved-thresholds.json \
+  --evidence-root /secure/evidence/screenshots \
+  --repo-root /path/to/apexes-at-deployed-commit
+```
+
+Exit code `0` means the declared evidence bundle is complete for independent
+review; exit code `2` means one or more checks are missing or failed. The JSON
+summary lists check names but does not echo screenshot paths, display IDs or
+reviewer/owner names. The verifier binds all four dashboard JSON files, the
+recording rules and the monitoring Compose overlay to the exact source commit;
+checks pinned Prometheus/Grafana image digests and authenticated access mode;
+validates screenshot hashes and resolutions; and checks the post-warm-up
+observation duration, instance/sample counts, approved metric limits, degraded
+recovery results, alert-route observations and independent sign-off.
+
+This is a structural and integrity check of the submitted receipt, not an
+attestation that screenshots depict the real deployment or that metric sources
+are authentic. The threshold approval and human sign-off fields are not
+cryptographically authenticated. The verifier always emits
+`production_qualified=false`, `deployment_authorized=false` and
+`trading_authorized=false`, even when all evidence checks pass. Independent
+operations review and the actual deployment decision remain external gates.
+The regular monitoring CI runs the verifier's adversarial unit tests; it does
+not supply production evidence or run this verifier against a real receipt.
+
 ## Evidence and decision
 
-Fill `monitoring-wall-display-qualification.template.json` with the exact
-versions/hashes, display resolutions, screenshot hashes, observation window,
-real-feed source class, approved thresholds, measurements, degraded-state
-results, alert-route observations and reviewer signoff. Store the completed
-receipt and screenshots in the approved private evidence location; do not
-commit production screenshots or sensitive deployment details to this repo.
+Fill the schema-v2 `monitoring-wall-display-qualification.template.json` with
+the exact versions/hashes, physical display IDs, native and 1920x1080 screenshot
+hashes, observation window, real-feed source class, threshold-manifest digest,
+measurements, degraded-state results, alert-route observations and reviewer
+signoff. Store the completed receipt, threshold manifest and screenshots in
+the approved private evidence location; do not commit production screenshots
+or sensitive deployment details to this repo. Run the offline verifier above
+before submitting the evidence for independent review.
 
 A pass requires every applicable screen, real-feed load, degraded/recovery,
 alert-route and remote-access check to pass against pre-approved thresholds.

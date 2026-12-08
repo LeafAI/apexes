@@ -5,8 +5,9 @@ use apexes_core::{Side, Venue};
 use apexes_research::{Experiment, ResearchStore};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const MAX_POINTS: usize = 100_000;
@@ -125,6 +126,25 @@ impl FillWindow {
     }
 }
 
+/// Timings and exact shape counts for one read-only report load.
+///
+/// `receipt_verification_nanos` includes reading, hashing and validating the
+/// result artifact plus every typed experiment input. `output_decode_nanos`
+/// measures only decoding the retained backtest JSON. The final phase includes
+/// schema admission, series validation and derived equity projections. These
+/// durations are observations of this invocation; they are not a disk-cache
+/// classification or a production latency guarantee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportLoadProfile {
+    pub receipt_verification_nanos: u64,
+    pub output_decode_nanos: u64,
+    pub validation_projection_nanos: u64,
+    pub total_nanos: u64,
+    pub output_bytes: usize,
+    pub equity_samples: usize,
+    pub fill_rows: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReportModel {
     id: String,
@@ -139,16 +159,54 @@ pub struct ReportModel {
     portfolio_benchmark: Option<PortfolioBenchmarkEvidence>,
 }
 
+fn elapsed_nanos(started: Option<Instant>) -> u64 {
+    started
+        .map(|started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
 impl ReportModel {
+    /// Load one exact retained result and measure the three main read stages.
+    /// This API is read-only and never invokes an experiment executor.
+    pub fn load_with_profile(
+        store: &ResearchStore,
+        id: &str,
+    ) -> Result<(Self, ReportLoadProfile), ReportError> {
+        let (model, profile) = Self::load_inner(store, id, true)?;
+        Ok((model, profile.expect("profile requested")))
+    }
+
+    /// Backwards-compatible, unprofiled entry point used by the viewer worker.
+    /// It does not create timers or collect measurement data.
     pub fn load(store: &ResearchStore, id: &str) -> Result<Self, ReportError> {
+        Self::load_inner(store, id, false).map(|(model, _)| model)
+    }
+
+    fn load_inner(
+        store: &ResearchStore,
+        id: &str,
+        measure: bool,
+    ) -> Result<(Self, Option<ReportLoadProfile>), ReportError> {
+        let total_started = measure.then(Instant::now);
+
+        let verification_started = measure.then(Instant::now);
         let receipt = store
             .inspect_result(id)
             .map_err(|_| ReportError::Evidence)?;
-        if receipt.output().len() > MAX_OUTPUT {
+        let receipt_verification_nanos = elapsed_nanos(verification_started);
+        let output_bytes = receipt.output().len();
+        if output_bytes > MAX_OUTPUT {
             return Err(ReportError::UnsupportedOutput);
         }
+
+        let decode_started = measure.then(Instant::now);
         let report: ReportOutput =
             serde_json::from_slice(receipt.output()).map_err(|_| ReportError::UnsupportedOutput)?;
+        let output_decode_nanos = elapsed_nanos(decode_started);
+        let equity_samples = report.equity_curve.len();
+        let fill_rows = report.trades.len();
+
+        let projection_started = measure.then(Instant::now);
         let producer_schema = match (report.producer.as_deref(), report.schema_version) {
             (None, None) => "legacy unversioned (compatibility)".into(),
             (Some(producer), Some(version))
@@ -160,8 +218,8 @@ impl ReportModel {
             _ => return Err(ReportError::UnsupportedOutput),
         };
         if report.equity_curve.is_empty()
-            || report.equity_curve.len() > MAX_POINTS
-            || report.trades.len() > MAX_TRADES
+            || equity_samples > MAX_POINTS
+            || fill_rows > MAX_TRADES
             || report.equity_curve.windows(2).any(|w| w[0].0 > w[1].0)
             || report
                 .trades
@@ -185,8 +243,8 @@ impl ReportModel {
             return Err(ReportError::InvalidSeries);
         }
         let mut peak = initial;
-        let mut drawdown = Vec::with_capacity(report.equity_curve.len());
-        let mut returns = Vec::with_capacity(report.equity_curve.len());
+        let mut drawdown = Vec::with_capacity(equity_samples);
+        let mut returns = Vec::with_capacity(equity_samples);
         for &(_, equity) in &report.equity_curve {
             peak = peak.max(equity);
             let ratio = |base: Decimal| {
@@ -199,7 +257,7 @@ impl ReportModel {
             drawdown.push(ratio(peak)?);
             returns.push(ratio(initial)?);
         }
-        Ok(Self {
+        let model = Self {
             id: id.into(),
             experiment: receipt.experiment().clone(),
             producer_schema,
@@ -210,7 +268,17 @@ impl ReportModel {
             overall: report.overall,
             benchmark: report.benchmark,
             portfolio_benchmark: report.portfolio_benchmark,
-        })
+        };
+        let profile = total_started.map(|total_started| ReportLoadProfile {
+            receipt_verification_nanos,
+            output_decode_nanos,
+            validation_projection_nanos: elapsed_nanos(projection_started),
+            total_nanos: elapsed_nanos(Some(total_started)),
+            output_bytes,
+            equity_samples,
+            fill_rows,
+        });
+        Ok((model, profile))
     }
 
     pub fn id(&self) -> &str {

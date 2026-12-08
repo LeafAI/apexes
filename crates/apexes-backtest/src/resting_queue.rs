@@ -194,6 +194,8 @@ mod tests {
 
     fn snapshot(engine: &mut MatchingEngine, at: DateTime<Utc>, quantity: Decimal, sequence: u64) {
         engine.on_depth_update(&DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
@@ -460,6 +462,8 @@ mod tests {
             (opposite, levels)
         };
         engine.on_depth_update(&DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids,
@@ -640,6 +644,8 @@ mod tests {
                 .unwrap();
             let t = at + TimeDelta::seconds(1);
             let mut delta = DepthUpdate {
+                source: None,
+                asset_class: None,
                 symbol: "BTCUSDT".into(),
                 venue: Venue::Binance,
                 bids: vec![],

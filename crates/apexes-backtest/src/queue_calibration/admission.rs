@@ -170,6 +170,8 @@ struct SnapshotWire {
 impl From<SnapshotWire> for DepthUpdate {
     fn from(wire: SnapshotWire) -> Self {
         Self {
+            source: None,
+            asset_class: None,
             symbol: wire.symbol,
             venue: wire.venue,
             bids: wire.bids.into_iter().map(Into::into).collect(),

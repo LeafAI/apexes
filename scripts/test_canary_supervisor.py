@@ -77,7 +77,7 @@ class ShadowSupervisorTests(unittest.TestCase):
             "#!/usr/bin/python3\n"
             "import json,os,subprocess,sys,time\n"
             "descendant=subprocess.Popen(['/bin/sleep','60'])\n"
-            "open('observed.json','w').write(json.dumps({'descendant_pid':descendant.pid,'argv':sys.argv,'env':{k:os.environ.get(k) for k in ('APEXES_CANARY_SHADOW_ONLY','APEXES_ORDERS_DISABLED','APEXES_LIVE_TRADING_DISABLED','APEXES_CANARY_FENCE','APEXES_CANARY_RELEASE_ID','APEXES_CANARY_WORKLOAD_ID')}}))\n"
+            "open('observed.json','w').write(json.dumps({'descendant_pid':descendant.pid,'argv':sys.argv,'env':{k:os.environ.get(k) for k in ('APEXES_CANARY_SHADOW_ONLY','APEXES_ORDERS_DISABLED','APEXES_LIVE_TRADING_DISABLED','APEXES_CANARY_FENCE','APEXES_CANARY_RELEASE_ID','APEXES_CANARY_WORKLOAD_ID')},'env_names':sorted(os.environ)}))\n"
             "while True: time.sleep(1)\n"
         )
         source.chmod(0o700)
@@ -197,6 +197,41 @@ class ShadowSupervisorTests(unittest.TestCase):
                 )
             launch.assert_not_called()
         self.assertEqual(supervisor.read_state(self.state), supervisor.initial_state())
+
+    def test_shadow_child_uses_a_minimal_environment_without_inherited_credentials_or_proxies(self):
+        injected = {
+            "HTTP_PROXY": "http://proxy.invalid:8080",
+            "HTTPS_PROXY": "http://proxy.invalid:8080",
+            "ALL_PROXY": "socks5://proxy.invalid:1080",
+            "APEXES_BINANCE_TESTNET_API_KEY": "testnet-key-must-not-leak",
+            "APEXES_BINANCE_TESTNET_API_SECRET": "testnet-secret-must-not-leak",
+            "AWS_SECRET_ACCESS_KEY": "cloud-secret-must-not-leak",
+        }
+        with patch.dict(os.environ, injected, clear=False):
+            result = self.start()
+        self.running = result["state"]
+        observed = self.workdir / "observed.json"
+        deadline = time.monotonic() + 2
+        while not observed.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        value = json.loads(observed.read_text())
+        names = set(value["env_names"])
+        required = {
+            "PATH",
+            "HOME",
+            "LANG",
+            "APEXES_CANARY_SHADOW_ONLY",
+            "APEXES_ORDERS_DISABLED",
+            "APEXES_LIVE_TRADING_DISABLED",
+            "APEXES_CANARY_FENCE",
+            "APEXES_CANARY_RELEASE_ID",
+            "APEXES_CANARY_CONFIG",
+        }
+        self.assertTrue(required.issubset(names))
+        for name in injected:
+            self.assertNotIn(name, names)
+        self.assertEqual(value["env"]["APEXES_ORDERS_DISABLED"], "1")
+        self.assertEqual(value["env"]["APEXES_LIVE_TRADING_DISABLED"], "1")
 
     def test_start_binds_a_valid_workload_identity_to_the_shadow_child(self):
         result = supervisor.start(

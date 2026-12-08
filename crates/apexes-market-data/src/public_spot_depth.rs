@@ -2,7 +2,7 @@
 //! owns each symbol's snapshot, source ranges, invalidations and reconnects.
 //! A terminal capture error must invalidate that symbol on the shared feed.
 use crate::{provider::BinanceExchangeKind, raw_depth_capture};
-use apexes_core::MarketEvent;
+use apexes_core::{AssetClass, DepthSource, MarketEvent};
 use chrono::Utc;
 use std::{collections::HashSet, future::Future};
 use tokio::sync::mpsc;
@@ -20,7 +20,7 @@ pub(crate) fn run(symbols: Vec<String>, tx: mpsc::UnboundedSender<MarketEvent>) 
         Err(error) => {
             tracing::error!(?error, "public Spot depth runtime failed");
             for symbol in symbols {
-                let _ = tx.send(raw_depth_capture::invalidation(&symbol, Utc::now()));
+                let _ = tx.send(spot_invalidation(&symbol, Utc::now()));
             }
             return;
         }
@@ -59,7 +59,12 @@ async fn relay(
                 Err(reason) => reason,
             },
             event = rx.recv() => match event {
-                Some(MarketEvent::Depth(depth)) if depth.symbol == symbol => {
+                Some(MarketEvent::Depth(mut depth)) if depth.symbol == symbol
+                    && depth.asset_class.is_none_or(|product| product == AssetClass::Spot)
+                    && depth.source.is_none_or(|source| source == DepthSource::BinanceNativeSpotRange) => {
+                    depth.asset_class = Some(AssetClass::Spot);
+                    depth.source = Some(DepthSource::BinanceNativeSpotRange);
+                    if depth.validate_live_source().is_err() { break "invalid native depth source contract".to_owned(); }
                     last_published = Some(depth.timestamp);
                     if tx.send(MarketEvent::Depth(depth)).is_err() {
                         return;
@@ -75,7 +80,16 @@ async fn relay(
     tracing::error!(%symbol, %reason, "public Spot depth terminated; invalidating book");
     let now = Utc::now();
     let at = now.max(last_published.unwrap_or(now));
-    let _ = tx.send(raw_depth_capture::invalidation(symbol, at));
+    let _ = tx.send(spot_invalidation(symbol, at));
+}
+
+fn spot_invalidation(symbol: &str, at: chrono::DateTime<Utc>) -> MarketEvent {
+    let mut event = raw_depth_capture::invalidation(symbol, at);
+    if let MarketEvent::Depth(depth) = &mut event {
+        depth.asset_class = Some(AssetClass::Spot);
+        depth.source = Some(DepthSource::BinanceNativeSpotRange);
+    }
+    event
 }
 
 #[cfg(test)]
@@ -92,6 +106,8 @@ mod tests {
         let (tx, mut output) = mpsc::unbounded_channel();
         let (fail, wait) = oneshot::channel();
         let snapshot = MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {
@@ -107,7 +123,11 @@ mod tests {
             is_snapshot: true,
             timestamp: Utc::now(),
         });
-        let expected = snapshot.clone();
+        let mut expected = snapshot.clone();
+        if let MarketEvent::Depth(depth) = &mut expected {
+            depth.asset_class = Some(AssetClass::Spot);
+            depth.source = Some(DepthSource::BinanceNativeSpotRange);
+        }
         let capture = async move {
             source.send(snapshot).await.unwrap();
             wait.await.unwrap();
@@ -121,6 +141,11 @@ mod tests {
                     panic!("expected depth invalidation");
                 };
                 assert_eq!(invalidation.symbol, "BTCUSDT");
+                assert_eq!(invalidation.asset_class, Some(AssetClass::Spot));
+                assert_eq!(
+                    invalidation.source,
+                    Some(DepthSource::BinanceNativeSpotRange)
+                );
                 assert!(invalidation.is_invalidation());
                 assert!(output.recv().await.is_none());
             });

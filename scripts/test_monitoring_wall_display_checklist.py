@@ -11,14 +11,22 @@ class DisplayQualificationChecklistTests(unittest.TestCase):
         template = json.loads(
             (ROOT / "docs/monitoring-wall-display-qualification.template.json").read_text()
         )
-        self.assertEqual(template["schema_version"], 1)
+        self.assertEqual(template["schema_version"], 2)
         self.assertEqual(template["status"], "not-run")
         self.assertIs(template["production_qualified"], False)
         self.assertEqual(
             [screen["dashboard_uid"] for screen in template["displays"]],
             ["apexes-wall-execution", "apexes-wall-gateway", "apexes-wall-risk"],
         )
-        self.assertTrue(all(screen["review_status"] == "not-run" for screen in template["displays"]))
+        self.assertTrue(all(
+            {capture["role"] for capture in screen["captures"]}
+            == {"reference_1920x1080", "deployment_native"}
+            for screen in template["displays"]
+        ))
+        self.assertTrue(all(
+            all(capture["review_status"] == "not-run" for capture in screen["captures"])
+            for screen in template["displays"]
+        ))
 
     def test_receipt_requires_hashes_real_feed_measurements_and_operator_signoff(self):
         template = json.loads(
@@ -27,12 +35,30 @@ class DisplayQualificationChecklistTests(unittest.TestCase):
         self.assertEqual(set(template["source"]["dashboard_sha256"]), {
             "execution", "gateway", "risk", "snapshot_work"
         })
+        self.assertTrue(template["approved_thresholds_sha256"] == "")
+        self.assertIn("captures", template["displays"][0])
         self.assertIn("order_submit_p99_ms", template["real_feed_observation"]["measurements"])
         self.assertIn("technical_error_percent", template["real_feed_observation"]["measurements"])
         self.assertIn("unauthorized_engine_scrape", template["degraded_and_recovery"])
         self.assertIn("process_restart_and_recovery", template["degraded_and_recovery"])
         self.assertIn("page_route", template["alert_routing"])
         self.assertIn("operations_owner", template["review"])
+
+    def test_threshold_template_requires_approval_and_complete_limits_without_defaulting_thresholds(self):
+        template = json.loads(
+            (ROOT / "docs/monitoring-wall-display-thresholds.template.json").read_text()
+        )
+        self.assertEqual(template["schema_version"], 1)
+        self.assertEqual(template["reference"], "")
+        self.assertEqual(template["approved_by"], "")
+        self.assertEqual(template["approval_record"], "")
+        self.assertTrue(all(value is None for value in template["limits"].values()))
+        self.assertIn("maximum_order_submit_p99_ms", template["limits"])
+        self.assertIn("minimum_observation_seconds", template["limits"])
+
+    def test_ci_runs_the_adversarial_evidence_verifier_tests(self):
+        script = (ROOT / "scripts/check_monitoring.sh").read_text()
+        self.assertIn("test_verify_monitoring_wall_display_qualification.py", script)
 
     def test_retained_runtime_receipt_is_synthetic_and_never_claims_production(self):
         receipt = json.loads(
@@ -88,7 +114,7 @@ class DisplayQualificationChecklistTests(unittest.TestCase):
         for required in (
             "Physical display review", "Real-feed and multi-process observation",
             "Degraded-state and recovery review", "Alert routing and remote access",
-            "Missing evidence", "production_qualified=false",
+            "Offline evidence verifier (schema v2)", "production_qualified=false",
         ):
             with self.subTest(required=required):
                 self.assertIn(required, runbook)

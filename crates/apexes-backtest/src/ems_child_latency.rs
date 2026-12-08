@@ -240,6 +240,8 @@ mod tests {
 
     fn depth(at: DateTime<Utc>, price: Decimal, quantity: Decimal) -> DepthUpdate {
         DepthUpdate {
+            source: None,
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![],

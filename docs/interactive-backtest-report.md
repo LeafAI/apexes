@@ -275,6 +275,33 @@ artifacts. The measured retention and admission cost remains substantial
 and is distinct from repeated frame cost. Physical display, real
 historical receipts and the full retained fill ceiling remain unqualified.
 
+2026-12-09 runner-macos, unoptimized test build, one unmeasured warm-up
+and three profiled loads per receipt. Values below are p50 / maximum of
+three sequential samples in milliseconds (the maximum is also the nearest-rank
+p95 for this three-sample set). The test emits exact raw nanosecond samples for
+reproducibility; these measurements are local observations, not a cold-cache
+benchmark or production SLA.
+
+| Scenario / receipt | Output bytes | Receipt verification p50 / max | Output decode p50 / max | Validation + projection p50 / max | Total load p50 / max |
+|---|---:|---:|---:|---:|---:|
+| 100k samples + 20k fills / primary | 6,060,190 | 2,669.1 / 2,670.4 | 251.7 / 252.2 | 17.1 / 17.2 | 2,938.0 / 2,939.7 |
+| 100k samples + 20k fills / comparison | 6,060,190 | 2,671.3 / 2,676.2 | 251.3 / 252.2 | 17.1 / 17.1 | 2,939.8 / 2,943.9 |
+| 4 samples + 40k fills / primary | 5,020,332 | 2,352.6 / 2,363.3 | 136.3 / 138.0 | 2.2 / 2.3 | 2,491.1 / 2,503.7 |
+| 4 samples + 40k fills / comparison | 5,020,332 | 2,359.4 / 2,373.9 | 135.6 / 139.9 | 2.2 / 2.4 | 2,497.2 / 2,516.2 |
+
+For the same run, both aligned reports together took 96ms to initialize and
+render the first headless frame plus 51ms for twenty unchanged frames in the
+100k-sample case; the 40k-fill case took 68ms and 43ms respectively. Switching
+the displayed receipt to comparison fills took 13.042ms / 11.178ms and enabling
+the inclusive equity-sample-window filter took 12.960ms / 11.246ms for the two
+cases. Pair retention was 6,953ms / 6,148ms and the subsequent ordinary pair
+load was 5,915ms / 4,974ms. Receipt verification dominates both load cases;
+these numbers include full result and typed-input artifact verification and do
+not justify bypassing immutable evidence checks. The synthetic fixtures stay
+under the 16 MiB output cap and do not qualify real historical data, physical
+display presentation, release-build latency, or the upstream 100k-fill
+encoded-artifact ceiling.
+
 The [selected-period exact summary](superpowers/specs/2026-12-08-apexes-exact-report-period.md)
 computes local return, local running-peak drawdown and extrema from the
 full inclusive plot-range samples, not chart reductions. It also counts
@@ -288,3 +315,39 @@ display request; a previous completion cannot reappear as the new result.
 A failed reload does not leave earlier evidence visible. Discarding a
 pending load does not interrupt filesystem verification; the single
 worker slot remains occupied until the completion is consumed.
+
+## Profiling exact receipt verification and report loading
+
+A selected retained result can be profiled without generating a new report or
+running a strategy:
+
+```sh
+cargo run --locked -p apexes-ui --bin apexes-report-profile -- \\
+  --store /path/to/research-artifacts \\
+  --result <64-character-result-id> \\
+  --warmup-loads 1 --samples 7
+```
+
+The command opens an existing store (it does not create one) and measures the
+exact selected result repeatedly. An optional `--compare` profiles a second
+distinct exact result and applies the same dataset/runtime/seed/timestamp
+compatibility guard used by the interactive viewer. It emits JSON with the raw
+per-load samples and nearest-rank minimum, p50, p95 and maximum timings for
+each receipt. `receipt_verification`
+includes reading, hashing and validating the result artifact and all typed
+experiment input artifacts. `output_decode` measures decoding the retained
+backtest output JSON. `validation_projection` includes producer/schema
+admission, series bounds and chronology checks, and the derived equity-return
+and drawdown arrays. Store-open time and exact output/sample/fill counts are
+reported separately.
+
+Warmups are bounded to 0–10 and measured loads to 1–100 per receipt. Each result
+ID must be an exact lowercase SHA-256 digest, and primary/comparison IDs must be
+distinct. Every sample must have identical decoded output size, equity-sample
+count and fill-row count; a shape change aborts the profile. The command is
+read-only: it does not publish artifacts, rewrite
+receipts, execute the experiment, or connect to an exchange. Its timings cover
+the `ReportModel` load path, not the GUI worker queue, headless frame rendering
+or physical display. Sequential samples have uncontrolled OS/filesystem cache
+state; the first measured sample is not guaranteed to be a cold-disk read.
+These local observations are diagnostic evidence, not a production SLA.

@@ -35,9 +35,25 @@ availability boundary, not an exchange publication timestamp.
 
 The shared 32-symbol cap applies to both products together. Ambiguous
 symbol selections are not queried or retained, and every cached
-observation must match the exact instrument's venue, asset class,
-base/quote currency and multiplier. A failed refresh may retain its
-prior matching observation only within its existing freshness window.
+observation must match the exact configured instrument (including product,
+currency, multiplier and trading increments). An oversized selection clears
+prior scope rather than silently using an old configuration.
+
+A new refresh fences every older in-flight refresh. While it is pending, a
+previous observation can still be read for an unchanged instrument within its
+original freshness window. On completion, only fresh authenticated successes
+for that generation are admitted; failed, missing or conflicting results are
+unavailable. Cancelling the active refresh or failing to obtain request handles
+invalidates its observations. An older generation cannot publish or invalidate
+a newer one. For unchanged scope, an invalidated observation cannot be
+resurrected by the same or an earlier observation timestamp; a strictly newer
+authenticated result is required. Identical observations at the same timestamp
+are idempotent only while still valid.
+
+The cache uses nonblocking reads and checks freshness against both the local
+wall clock and the callback decision time. No callback waits for an OMS lock
+or a fee-refresh network request. These rules affect strategy observations
+only; they do not change the order admission or commission reservation path.
 
 ## Context fields
 
@@ -86,3 +102,100 @@ historical-rule qualification.
 - Live adapter tests verify that only configured gateway evidence enters the
   cache and an unsupported source remains unavailable. Those adapter tests use
   the isolated PostgreSQL service provided by CI.
+- Pure cache regressions cover concurrent generations, cancellation, partial
+  failures, duplicate results, exact scope changes, ambiguous products, cap
+  overflow, watermark conflicts, explicit zero and nanosecond freshness
+  boundaries; no database or network is needed.
+
+## Bounded live next-funding context
+
+Live sessions using the owned order-manager executor may expose the
+most recent validated indicative USD-M funding mark on intervening
+callbacks for the exact configured instrument. The original event time,
+receipt time, next funding boundary, mark, rate and payload digest are
+retained. The callback decision timestamp is updated; age is not
+refreshed by a tick, depth update, bar or trade. The original five-second
+event-age limit and strictly future settlement boundary remain mandatory.
+The Drift next_funding object has retained_live=true on the owned live
+cache path; a directly decoded mark callback in simulation has false.
+The estimate remains hypothetical, not a final settled payment.
+
+Only explicit unit-multiplier Binance Crypto perpetual instruments with
+canonical native USDT/USDC pair identities qualify. The cache admits
+at most 32 symbol/venue slots, never evicting fresh evidence to admit an
+extra symbol. Invalid, missing-rate, duplicate or reordered marks clear
+the snapshot; a newer causal mark is required. A clock regression clears
+the affected snapshot. The retained event watermark prevents an old
+frame from resurrecting an invalidated estimate within its freshness
+window. Unseen non-mark callbacks do not allocate a slot. No durable
+cache, replay forward fill, inferred zero, settlement inference,
+exchange signature, funding authority or trading authorization is
+introduced. Other executors keep their direct mark-only behavior.
+Real feed and service qualification remains outstanding.
+## Product-scoped live depth and combined cost
+
+Live Binance Barter depth events carry the selected subscription's asset
+class (Spot or Perpetual), including reconnect invalidations. The opt-in
+public Spot relay also labels its raw events as Spot. Legacy JSON without
+this optional field remains readable and serializes without a new field.
+Historical storage rows that lack product identity remain unscoped; the
+field is not inferred from a symbol or from its fee schedule. This does
+not migrate historical storage or prove exchange origin independently.
+
+The relay's snapshot cache separates products even when their native
+symbols coincide. The strategy depth accumulator refuses a delta from
+a different product; a new snapshot is required after invalidation.
+The current symbol-oriented strategy context continues to refuse
+ambiguous instrument selections. Do not configure overlapping Spot and
+USD-M symbols in a single strategy session and assume that all other
+market event types are product scoped.
+
+For a supported, explicitly scoped live book, the Drift
+ctx.live_depth_cost projection combines a bounded depth walk with fresh
+authenticated account taker commission from the same instrument.
+The source is live_usdm_depth_and_account_commission for USD-M, or the
+existing live_depth_and_undiscounted_account_commission for Spot.
+Both projections include asset_class. Missing product evidence, stale
+depth or fee, mismatched instrument, wrong fee source, insufficient
+liquidity or invalid arithmetic returns unavailable, not zero.
+For a linear unit-multiplier perpetual, quantity is base units and
+quote notional is the sum of price times filled quantity along the
+retained side. The hypothetical cost is midpoint crossing plus taker
+commission; funding, actual fee asset, liquidation, latency and future
+price movements are not included. Zero is retained only if the
+authenticated schedule explicitly reports zero. Nothing in this
+projection permits submission or guarantees execution.
+
+Tests cover product-separated snapshots and invalidations, exact
+legacy and scoped JSON roundtrip, wrong-product delta refusal, matching
+fee and depth evidence, stale/future/ambiguous context refusal, and
+read-only arithmetic. Actual venue qualification remains outstanding.
+
+## Selected live depth representation
+
+Live normalized Binance depth now carries an optional explicit source
+marker: BinanceBarterFullBook or BinanceNativeSpotRange. The former is
+the materialized book produced by the Barter synchronizer, the latter
+is the opt-in Spot stream retaining original update endpoints. The
+Drift depth event's depth_source field exposes these markers in
+snake_case; old untagged events report null. Legacy and historical
+storage encoding remains unchanged and does not infer either marker.
+No source marker independently authenticates the exchange.
+
+The relay preserves the selected source in its reconstructed snapshots
+and invalidations. A tagged Barter update replaces both sides; absent
+levels cannot survive as if the update were an incremental patch.
+Tagged native Spot updates retain their range checks, including gap
+and previous-final checks, and source changes require a new snapshot.
+A relay-reconstructed snapshot starts a new local sequence anchor;
+it is not the original exchange snapshot or delta.
+
+The live strategy executor dispatches by the explicit representation
+and keeps separate product-scoped depth slots. Scoped events without
+a selected source cannot authorize a scoped live cost observation;
+legacy unscoped events retain their limited display compatibility.
+Non-depth callbacks cannot select between multiple books for the same
+symbol. Missing, crossed, stale, unanchored, or malformed books remain
+unavailable. A reconnect clears the Barter provider's ready set until
+a fresh snapshot is received. The bounded observation remains read-only;
+actual exchange feed qualification is still outstanding.
