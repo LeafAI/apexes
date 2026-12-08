@@ -121,3 +121,236 @@ async fn quiet_closed_bar_crosses_real_gateway_and_stale_close_halts_engine() {
     drop(events);
     service.abort();
 }
+
+// Guarded and terminal subscribers share the same bar admission rules.
+// Exercise the real WebSocket frame boundary, including a second
+// connection with the same per-subscription cursor.
+fn closed_fixture(symbol: &str, interval: BarInterval) -> apexes_core::Bar {
+    let seconds = match interval {
+        BarInterval::OneSecond => 1,
+        BarInterval::OneMinute => 60,
+        BarInterval::FiveMinutes => 300,
+        BarInterval::FifteenMinutes => 900,
+        BarInterval::OneHour => 3600,
+        BarInterval::OneDay => 86400,
+    };
+    let close = Utc::now().timestamp().div_euclid(seconds) * seconds;
+    apexes_core::Bar {
+        symbol: symbol.into(),
+        venue: Venue::Binance,
+        interval,
+        open: dec!(100),
+        high: dec!(103),
+        low: dec!(99),
+        close: dec!(102),
+        volume: dec!(3),
+        open_time: chrono::DateTime::from_timestamp(close - seconds, 0).unwrap(),
+        close_time: chrono::DateTime::from_timestamp(close, 0).unwrap(),
+    }
+}
+
+async fn send_bar(
+    server: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    bar: apexes_core::Bar,
+) {
+    server
+        .send(Message::Text(
+            serde_json::to_string(&MarketEvent::Bar(bar))
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn guarded_closed_bar_duplicate_never_reaches_consumer_across_reconnect() {
+    let (mut client, mut server) = socket_pair().await;
+    let filter = SymbolFilter::for_instruments(&[instrument("ETHUSDT")]);
+    let (tx, mut rx) = mpsc::channel(8);
+    let guard = LiveGuard {
+        kill_switch: Arc::new(KillSwitch::new()),
+        max_event_age: Duration::from_secs(180),
+    };
+    let mut cursor = ClosedBarAdmission::default();
+    let mut backoff = BackoffState::new();
+    let bar = closed_fixture("ETHUSDT", BarInterval::OneMinute);
+    // Another symbol and another venue with the same name must neither
+    // become callbacks nor consume the selected symbol's cursor.
+    let mut other = bar.clone();
+    other.venue = Venue::Okx;
+    send_bar(&mut server, other).await;
+    send_bar(
+        &mut server,
+        closed_fixture("BTCUSDT", BarInterval::OneMinute),
+    )
+    .await;
+    send_bar(&mut server, bar.clone()).await;
+    server.close(None).await.unwrap();
+    let reason = tokio::time::timeout(
+        Duration::from_secs(3),
+        receive_connection(
+            &mut client,
+            &filter,
+            Some(&guard),
+            &tx,
+            &mut backoff,
+            &mut cursor,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(!reason.contains("closed bar"));
+    assert_eq!(rx.try_recv().unwrap(), MarketEvent::Bar(bar.clone()));
+    assert!(rx.try_recv().is_err());
+    let (mut client, mut server) = socket_pair().await;
+    send_bar(&mut server, bar).await;
+    let reason = tokio::time::timeout(
+        Duration::from_secs(3),
+        receive_connection(
+            &mut client,
+            &filter,
+            Some(&guard),
+            &tx,
+            &mut backoff,
+            &mut cursor,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(reason.contains("duplicate or regressing"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn guarded_not_yet_closed_bar_faults_before_delivery() {
+    let (client, mut server) = socket_pair().await;
+    let (tx, mut rx) = mpsc::channel(8);
+    let kill = Arc::new(KillSwitch::new());
+    let guard = LiveGuard {
+        kill_switch: kill.clone(),
+        max_event_age: Duration::from_secs(180),
+    };
+    // Choose a close 2–3 seconds ahead, deliberately inside the ordinary
+    // event freshness tolerance, so the closed-bar rule is what refuses.
+    let mut bar = closed_fixture("ETHUSDT", BarInterval::OneSecond);
+    bar.open_time += TimeDelta::seconds(3);
+    bar.close_time += TimeDelta::seconds(3);
+    let task = tokio::spawn(run_connection_loop(
+        "ws://127.0.0.1:1".into(),
+        None,
+        None,
+        Some(client),
+        SymbolFilter::for_instruments(&[instrument("ETHUSDT")]),
+        Some(guard),
+        tx,
+    ));
+    send_bar(&mut server, bar).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !kill.is_engaged() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(kill.reason().unwrap().contains("not-yet-closed"));
+    assert!(!kill.flatten_requested());
+    assert!(rx.try_recv().is_err());
+    task.abort();
+}
+
+fn terminal_state(socket: GatewaySocket) -> TerminalConnection {
+    TerminalConnection {
+        socket,
+        filter: SymbolFilter::for_instruments(&[instrument("ETHUSDT")]),
+        closed_bars: ClosedBarAdmission::default(),
+        max_event_age: Duration::from_secs(180),
+        heartbeat: tokio::time::interval_at(
+            tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+            HEARTBEAT_INTERVAL,
+        ),
+        deadline: tokio::time::Instant::now() + HEARTBEAT_TIMEOUT,
+    }
+}
+
+#[tokio::test]
+async fn terminal_evidence_does_not_mask_duplicate_or_malformed_bar() {
+    for malformed in [false, true] {
+        let (client, mut server) = socket_pair().await;
+        let original = closed_fixture("ETHUSDT", BarInterval::OneMinute);
+        let mut second = original.clone();
+        if malformed {
+            second.close_time -= TimeDelta::milliseconds(1);
+        }
+        send_bar(&mut server, original.clone()).await;
+        send_bar(&mut server, second).await;
+        let (event, state) = tokio::time::timeout(
+            Duration::from_secs(3),
+            terminal_next(terminal_state(client)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(event, MarketEvent::Bar(original));
+        let result = tokio::time::timeout(Duration::from_secs(3), terminal_next(state))
+            .await
+            .unwrap();
+        let Err(error) = result else {
+            panic!("terminal bar refusal must not be masked")
+        };
+        let message = error.to_string();
+        assert!(message.contains(if malformed {
+            "invalid closed bar"
+        } else {
+            "duplicate or regressing"
+        }));
+    }
+}
+
+#[tokio::test]
+async fn terminal_accepts_distinct_intervals_without_inventing_empty_buckets() {
+    let (client, mut server) = socket_pair().await;
+    let latest = closed_fixture("ETHUSDT", BarInterval::OneMinute);
+    let older = apexes_core::Bar {
+        open_time: latest.open_time - TimeDelta::minutes(2),
+        close_time: latest.close_time - TimeDelta::minutes(2),
+        ..latest.clone()
+    };
+    let second = closed_fixture("ETHUSDT", BarInterval::OneSecond);
+    for bar in [&older, &second, &latest] {
+        send_bar(&mut server, bar.clone()).await;
+    }
+    let mut state = terminal_state(client);
+    for expected in [older, second, latest] {
+        let (event, next) = tokio::time::timeout(Duration::from_secs(3), terminal_next(state))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(event, MarketEvent::Bar(expected));
+        state = next;
+    }
+}
+
+#[tokio::test]
+async fn terminal_refuses_foreign_venue_for_selected_native_symbol() {
+    let (client, mut server) = socket_pair().await;
+    let mut foreign = closed_fixture("ETHUSDT", BarInterval::OneMinute);
+    foreign.venue = Venue::Okx;
+    send_bar(&mut server, foreign).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        terminal_next(terminal_state(client)),
+    )
+    .await
+    .unwrap();
+    let Err(error) = result else {
+        panic!("foreign venue must refuse terminal capture")
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("scope, freshness or depth refused")
+    );
+}
