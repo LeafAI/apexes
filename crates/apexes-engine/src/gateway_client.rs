@@ -51,17 +51,20 @@ impl LiveGuard {
     }
 
     fn fresh(&self, event: &MarketEvent) -> bool {
-        let timestamp = match event {
-            MarketEvent::Trade(e) => e.timestamp,
-            MarketEvent::Tick(e) => e.timestamp,
-            MarketEvent::Depth(e) => e.timestamp,
-            MarketEvent::Bar(e) => e.close_time,
-            MarketEvent::MarkPrice(e) => e.timestamp,
-        };
-        let age = chrono::Utc::now().signed_duration_since(timestamp);
-        age >= -chrono::Duration::seconds(5)
-            && age.to_std().map_or(true, |age| age <= self.max_event_age)
+        event_fresh(event, self.max_event_age)
     }
+}
+
+fn event_fresh(event: &MarketEvent, max_event_age: Duration) -> bool {
+    let timestamp = match event {
+        MarketEvent::Trade(e) => e.timestamp,
+        MarketEvent::Tick(e) => e.timestamp,
+        MarketEvent::Depth(e) => e.timestamp,
+        MarketEvent::Bar(e) => e.close_time,
+        MarketEvent::MarkPrice(e) => e.timestamp,
+    };
+    let age = chrono::Utc::now().signed_duration_since(timestamp);
+    age >= -chrono::Duration::seconds(5) && age.to_std().map_or(true, |age| age <= max_event_age)
 }
 
 /// Tracks the exponential-backoff delay across reconnect attempts,
@@ -207,6 +210,50 @@ impl GatewayMarketDataProvider {
         self
     }
 
+    /// Single selected authenticated connection for closed paper evidence.
+    /// A transport gap is terminal, not a reason to reconnect. The direct
+    /// stream does not buffer events in a forwarding task or mask EOF.
+    pub async fn subscribe_terminal(
+        &self,
+        instruments: &[Instrument],
+        max_event_age: Duration,
+    ) -> Result<BoxStream<'static, Result<MarketEvent, ApexesError>>, ApexesError> {
+        let expected = self
+            .expected_network
+            .ok_or_else(|| terminal_error("explicit gateway network required"))?;
+        let token = self
+            .token
+            .as_deref()
+            .ok_or_else(|| terminal_error("gateway token required"))?;
+        if instruments.is_empty()
+            || instruments.len() > 64
+            || instruments.iter().any(|i| {
+                i.venue != Venue::Binance
+                    || i.asset_class != apexes_core::AssetClass::Spot
+                    || i.symbol.is_empty()
+            })
+            || max_event_age.is_zero()
+        {
+            return Err(terminal_error("invalid terminal gateway selection"));
+        }
+        let socket = connect_checked(&self.gateway_url, Some(token), expected)
+            .await
+            .map_err(|_| terminal_error("terminal gateway handshake refused"))?;
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+            HEARTBEAT_INTERVAL,
+        );
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let state = TerminalConnection {
+            socket,
+            filter: SymbolFilter::for_instruments(instruments),
+            max_event_age,
+            heartbeat,
+            deadline: tokio::time::Instant::now() + HEARTBEAT_TIMEOUT,
+        };
+        Ok(Box::pin(stream::try_unfold(state, terminal_next).fuse()))
+    }
+
     /// Sends `Authorization: Bearer <token>` when connecting (for
     /// gateways started with `APEXES_GATEWAY_TOKEN`). `None`/empty: no header.
     pub fn with_token(mut self, token: Option<String>) -> Self {
@@ -259,6 +306,61 @@ impl MarketDataProvider for GatewayMarketDataProvider {
     }
 }
 
+fn terminal_error(reason: &'static str) -> ApexesError {
+    ApexesError::ConnectionFailed {
+        reason: reason.into(),
+        source_detail: None,
+    }
+}
+
+struct TerminalConnection {
+    socket: GatewaySocket,
+    filter: SymbolFilter,
+    max_event_age: Duration,
+    heartbeat: tokio::time::Interval,
+    deadline: tokio::time::Instant,
+}
+
+async fn terminal_next(
+    mut state: TerminalConnection,
+) -> Result<Option<(MarketEvent, TerminalConnection)>, ApexesError> {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(state.deadline) => return Err(terminal_error("terminal gateway heartbeat expired")),
+            _ = state.heartbeat.tick() => {
+                if !matches!(tokio::time::timeout(IO_TIMEOUT, state.socket.send(Message::Ping(Vec::new().into()))).await, Ok(Ok(()))) {
+                    return Err(terminal_error("terminal gateway heartbeat failed"));
+                }
+            }
+            frame = state.socket.next() => {
+                match frame {
+                    Some(Ok(Message::Text(text))) => {
+                        state.deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
+                        let event: MarketEvent = serde_json::from_str(&text)
+                            .map_err(|_| terminal_error("terminal gateway malformed event"))?;
+                        if !state.filter.allows(&event) { continue; }
+                        if event.venue() != Venue::Binance || matches!(&event, MarketEvent::MarkPrice(_)) || !event_fresh(&event, state.max_event_age)
+                            || matches!(&event, MarketEvent::Depth(depth) if depth.is_invalidation()) {
+                            return Err(terminal_error("terminal gateway scope, freshness or depth refused"));
+                        }
+                        return Ok(Some((event, state)));
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        state.deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
+                    }
+                    Some(Ok(Message::Ping(_))) => {
+                        state.deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
+                        if !matches!(tokio::time::timeout(IO_TIMEOUT, state.socket.flush()).await, Ok(Ok(()))) {
+                            return Err(terminal_error("terminal gateway pong failed"));
+                        }
+                    }
+                    _ => return Err(terminal_error("terminal gateway disconnected or invalid frame")),
+                }
+            }
+        }
+    }
+}
+
 /// Connects, attaching the bearer token header when configured. The error is
 /// a plain string: callers only log it, and `tungstenite::Error` is large
 /// enough to trip `clippy::result_large_err`.
@@ -303,10 +405,11 @@ async fn connect_with_headers(
         .await
         .map_err(|_| "gateway handshake timed out".to_string())?
         .map(|(socket, response)| {
-            let announced = response
-                .headers()
-                .get(GATEWAY_NETWORK_HEADER)
+            let mut values = response.headers().get_all(GATEWAY_NETWORK_HEADER).iter();
+            let announced = values
+                .next()
                 .and_then(|value| value.to_str().ok())
+                .filter(|_| values.next().is_none())
                 .map(str::to_string);
             (socket, announced)
         })
