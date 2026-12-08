@@ -12,11 +12,66 @@ pub struct WallSession {
     pub metrics: MetricsState,
 }
 
+#[path = "monitoring_wall/summary.rs"]
+mod summary;
+use summary::{Exclusion, Filter, Measure, Page, Summary};
+
 pub fn show(ui: &mut egui::Ui, sessions: &[WallSession]) {
+    show_at(ui, sessions, std::time::Instant::now());
+}
+
+pub fn show_at(ui: &mut egui::Ui, sessions: &[WallSession], now: std::time::Instant) {
     ui.heading("System monitoring wall");
     ui.label("Read-only engine telemetry. Missing or stale samples are not treated as zero.");
     if sessions.is_empty() {
         ui.weak("No open engine sessions. Launch or open a session to populate the wall.");
+        return;
+    }
+    let summary = summary::summarize(sessions, now);
+    show_summary(ui, &summary);
+    let id = ui.make_persistent_id("apexes-monitoring-wall-page");
+    let mut page = ui
+        .data_mut(|data| data.get_temp::<Page>(id))
+        .unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        for (filter, label) in [
+            (Filter::All, "All sessions"),
+            (Filter::Attention, "Needs attention"),
+            (Filter::Current, "No flagged condition"),
+        ] {
+            if ui.selectable_label(page.filter == filter, label).clicked() {
+                page.change_filter(filter);
+            }
+        }
+    });
+    let selected = summary::selected_indices(sessions, &summary, page.filter, now);
+    let (_, _, pages) = page.bounds(selected.len());
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(page.index > 0, egui::Button::new("Previous"))
+            .clicked()
+        {
+            page.index -= 1;
+        }
+        if ui
+            .add_enabled(page.index + 1 < pages, egui::Button::new("Next"))
+            .clicked()
+        {
+            page.index += 1;
+        }
+        let (start, end, _) = page.bounds(selected.len());
+        ui.label(format!(
+            "Page {} / {} · {} of {} sessions",
+            page.index + 1,
+            pages,
+            end.saturating_sub(start),
+            selected.len()
+        ));
+    });
+    let (start, end, _) = page.bounds(selected.len());
+    ui.data_mut(|data| data.insert_temp(id, page));
+    if selected.is_empty() {
+        ui.weak("No sessions match this filter.");
         return;
     }
     let columns = ((ui.available_width() / 360.0).floor() as usize).clamp(1, 4);
@@ -24,8 +79,10 @@ pub fn show(ui: &mut egui::Ui, sessions: &[WallSession]) {
         .num_columns(columns)
         .spacing([12.0, 12.0])
         .show(ui, |ui| {
-            for (index, session) in sessions.iter().enumerate() {
-                session_card(ui, session);
+            for (index, source) in selected[start..end].iter().copied().enumerate() {
+                ui.push_id(&sessions[source].id, |ui| {
+                    session_card(ui, &sessions[source], summary.excluded[source], now);
+                });
                 if (index + 1) % columns == 0 {
                     ui.end_row();
                 }
@@ -33,11 +90,63 @@ pub fn show(ui: &mut egui::Ui, sessions: &[WallSession]) {
         });
 }
 
-fn session_card(ui: &mut egui::Ui, session: &WallSession) {
-    let now = std::time::Instant::now();
-    let freshness = session.metrics.freshness(now);
-    let sample = session.metrics.last_success.as_ref();
-    let age = session.metrics.sample_age(now);
+fn coverage(value: Measure, count: usize, suffix: &str) -> String {
+    let shown = value
+        .value
+        .map_or_else(|| "—".into(), |v| format_number(v, suffix));
+    format!("{shown} ({} / {count})", value.contributors)
+}
+
+fn show_summary(ui: &mut egui::Ui, summary: &Summary<'_>) {
+    ui.label(format!(
+        "Current scoped observations: {} / {} tabs",
+        summary.eligible, summary.selected
+    ));
+    ui.weak(format!(
+        "Excluded: {} unknown identity/scope · {} duplicate engine identity · {} unavailable",
+        summary.missing_identity, summary.duplicate_identity, summary.unavailable
+    ));
+    ui.collapsing("Current scope metrics and coverage", |ui| {
+        ui.weak("Observed per-session rate subtotals only. Coverage is metric contributors / scoped tabs. Worst session statistics are not pooled rates or percentiles.");
+        for (name, scope) in &summary.scopes {
+            ui.strong(format!("{name} · {} / {} current", scope.eligible, scope.sessions));
+            egui::Grid::new(("wall-scope-coverage", *name)).num_columns(2).show(ui, |ui| {
+                for (label, measure, suffix) in [
+                    ("Observed orders / sec", scope.orders, " /s"),
+                    ("Observed fills / sec", scope.fills, " /s"),
+                    ("Worst session submit p95", scope.worst_submit_p95, " ms"),
+                    ("Worst session order error", scope.worst_order_error, "%"),
+                    ("Worst session REST error", scope.worst_rest_error, "%"),
+                ] {
+                    metric_row(ui, label, Some(coverage(measure, scope.sessions, suffix)));
+                }
+            });
+        }
+    });
+}
+
+fn session_card(
+    ui: &mut egui::Ui,
+    session: &WallSession,
+    excluded: Option<Exclusion>,
+    now: std::time::Instant,
+) {
+    let future = session
+        .metrics
+        .last_success
+        .as_ref()
+        .is_some_and(|s| s.scraped_at > now);
+    let freshness = if future {
+        MetricsFreshness::Degraded
+    } else {
+        session.metrics.freshness(now)
+    };
+    let sample = summary::current_sample(session, now);
+    let age = session
+        .metrics
+        .last_success
+        .as_ref()
+        .and_then(|s| now.checked_duration_since(s.scraped_at));
     ui.group(|ui| {
         ui.set_min_width(320.0);
         ui.horizontal(|ui| {
@@ -55,6 +164,23 @@ fn session_card(ui: &mut egui::Ui, session: &WallSession) {
             session.overview.heartbeat_label(),
             session.overview.freshness_label()
         ));
+        if let Some(reason) = excluded {
+            ui.weak(match reason {
+                Exclusion::MissingIdentity => "Excluded from scope metrics: unknown identity/scope",
+                Exclusion::DuplicateIdentity => {
+                    "Excluded from scope metrics: duplicate engine identity"
+                }
+                Exclusion::UnavailableObservation => {
+                    "Excluded from scope metrics: observation unavailable"
+                }
+            });
+        }
+        if future {
+            ui.weak("Scrape timestamp is in the future.");
+        }
+        if sample.is_none() && session.metrics.last_success.is_some() {
+            ui.weak("Retained scrape is historical; current metric values unavailable.");
+        }
         ui.separator();
         egui::Grid::new(format!("metrics-{}", session.id))
             .num_columns(2)
@@ -347,6 +473,101 @@ mod tests {
                 .is_some()
         );
         assert!(harness.query_all_by_label_contains("—").next().is_some());
+    }
+
+    #[test]
+    fn stale_values_are_not_displayed_as_current() {
+        let now = Instant::now();
+        let mut harness = egui_kittest::Harness::builder().build_ui(|ui| {
+            let sessions = [WallSession {
+                id: "stale-engine".into(),
+                overview: overview("stale-engine"),
+                metrics: MetricsState {
+                    last_success: Some(MetricsSnapshot {
+                        scraped_at: now - Duration::from_secs(8),
+                        orders_per_second: Some(789.0),
+                        fills_per_second: Some(321.0),
+                        order_error_rate_percent: Some(11.0),
+                        rest_error_rate_percent: Some(12.0),
+                        p95_submit_latency_ms: Some(987.0),
+                        market_data_idle_seconds: Some(99.0),
+                        user_stream_status: Some(UserStreamStatus::Partial),
+                        user_stream_reconnects: Some(123.0),
+                        rest_rate_limited: Some(321.0),
+                        open_orders: Some(456.0),
+                        open_positions: Some(654.0),
+                        kill_switch_engaged: Some(true),
+                    }),
+                    last_error: None,
+                },
+            }];
+            show_at(ui, &sessions, now);
+        });
+        harness.step();
+        assert!(
+            harness
+                .query_all_by_label_contains("Retained scrape is historical")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("Metrics stale")
+                .next()
+                .is_some()
+        );
+        assert!(harness.query_all_by_label_contains("789").next().is_none());
+        assert!(harness.query_all_by_label_contains("987").next().is_none());
+        assert!(
+            harness
+                .query_all_by_label_contains("Kill switch engaged")
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bounded_page_keeps_all_selected_tabs_in_summary() {
+        let now = Instant::now();
+        let mut harness = egui_kittest::Harness::builder().build_ui(|ui| {
+            let rows: Vec<_> = (0..25)
+                .rev()
+                .map(|index| {
+                    let id = format!("wall-tab-{index:02}");
+                    WallSession {
+                        overview: overview(&id),
+                        id,
+                        metrics: MetricsState::default(),
+                    }
+                })
+                .collect();
+            show_at(ui, &rows, now);
+        });
+        harness.step();
+        assert!(
+            harness
+                .query_all_by_label_contains("Current scoped observations: 0 / 25 tabs")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("Page 1 / 3")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("wall-tab-00")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("wall-tab-24")
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
