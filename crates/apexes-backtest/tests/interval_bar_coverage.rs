@@ -616,3 +616,83 @@ fn cli_seals_and_verifies_interval_receipts_then_refuses_tampering() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn incomplete_interval_window_and_cross_venue_bar_leakage_fail() {
+    let btc_binance = stream(Venue::Binance, "BTCUSDT", StreamKind::Bar);
+    let btc_okx = stream(Venue::Okx, "BTCUSDT", StreamKind::Bar);
+    let bar_for = |venue: Venue, symbol: &str, open: i64, close: i64, interval: BarInterval| {
+        MarketEvent::Bar(Bar {
+            symbol: symbol.into(),
+            venue,
+            open: dec!(100),
+            high: dec!(101),
+            low: dec!(99),
+            close: dec!(100),
+            volume: dec!(1),
+            interval,
+            open_time: at(open),
+            close_time: at(close),
+        })
+    };
+    let events = vec![
+        bar_for(Venue::Binance, "BTCUSDT", 0, 60, BarInterval::OneMinute),
+        bar_for(Venue::Okx, "BTCUSDT", 0, 60, BarInterval::OneMinute),
+        bar_for(Venue::Binance, "BTCUSDT", 0, 300, BarInterval::FiveMinutes),
+    ];
+    let manifest = seal_observation_dataset(
+        definition(vec![btc_binance.clone(), btc_okx.clone()]),
+        &events,
+    )
+    .unwrap();
+    let valid = receipts(
+        &manifest,
+        2,
+        vec![
+            plain(
+                &btc_binance,
+                Some(BarInterval::OneMinute),
+                vec![
+                    window("bin-1m-d0", 0, DAY, 1),
+                    window("bin-1m-d1", DAY, 2 * DAY, 0),
+                ],
+            ),
+            plain(
+                &btc_binance,
+                Some(BarInterval::FiveMinutes),
+                vec![
+                    window("bin-5m-d0", 0, DAY, 1),
+                    window("bin-5m-d1", DAY, 2 * DAY, 0),
+                ],
+            ),
+            plain(
+                &btc_okx,
+                Some(BarInterval::OneMinute),
+                vec![
+                    window("okx-1m-d0", 0, DAY, 1),
+                    window("okx-1m-d1", DAY, 2 * DAY, 0),
+                ],
+            ),
+        ],
+    );
+    valid.verify_dataset(&manifest, &events).unwrap();
+
+    // 1. Incomplete window (gap): an uncovered bar outside the declared source window fails.
+    let mut gapped = valid.clone();
+    gapped.streams[0].windows = vec![
+        window("bin-1m-gapped", 60, DAY, 1),
+        window("bin-1m-d1", DAY, 2 * DAY, 0),
+    ];
+    assert!(gapped.verify_dataset(&manifest, &events).is_err());
+
+    // 2. Incomplete window flag (`complete: false`) refuses dataset verification.
+    let mut incomplete = valid.clone();
+    incomplete.streams[0].windows[0].complete = false;
+    assert!(incomplete.verify_dataset(&manifest, &events).is_err());
+
+    // 3. Cross-venue leakage: moving the OKX bar into Binance (same total count 3) fails.
+    let mut cross_venue = valid;
+    cross_venue.streams[0].windows[0].expected_count = 2;
+    cross_venue.streams[2].windows[0].expected_count = 0;
+    assert!(cross_venue.verify_dataset(&manifest, &events).is_err());
+}
