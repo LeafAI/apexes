@@ -446,3 +446,70 @@ async fn isolated_raw_depth_batch_preserves_payload_and_rejects_duplicates() {
     store.write_batch(&batch).await.unwrap();
     assert!(store.read_batch(&run, 0).await.is_err());
 }
+
+// Isolated session IDs; do not truncate any shared historical table.
+#[tokio::test]
+#[ignore]
+async fn timer_archive_round_trip_and_duplicate_refusal() {
+    use apexes_storage::timer_evidence_archive::{
+        TimerEvidenceArchive, TimerEvidenceRecord, TimerPublishOutcome,
+    };
+    let url = "http://127.0.0.1:8123";
+    let writer = TimerEvidenceArchive::open(url, "default", "default", "", false);
+    writer.provision().await.unwrap();
+    let reader = TimerEvidenceArchive::open(url, "default", "default", "", true);
+    let session = unique_symbol("timer_archive_", Utc::now());
+    let row = TimerEvidenceRecord {
+        session_id: session.clone(),
+        evidence_kind: "pending".into(),
+        receipt_sha256: "a".repeat(64),
+        capture_json: "{\"canonical\":\"opaque bytes, not validated by storage\"}".into(),
+    };
+    assert!(reader.read(&session, "pending").await.unwrap().is_none());
+    assert!(reader.publish(&row).await.is_err());
+    assert!(reader.provision().await.is_err());
+    assert_eq!(
+        writer.publish(&row).await.unwrap(),
+        TimerPublishOutcome::Inserted
+    );
+    assert_eq!(
+        writer.publish(&row).await.unwrap(),
+        TimerPublishOutcome::AlreadyPresent
+    );
+    assert_eq!(
+        reader.read(&session, "pending").await.unwrap(),
+        Some(row.clone())
+    );
+    assert!(reader.read(&session, "turns").await.unwrap().is_none());
+    let mut conflict = row.clone();
+    conflict.capture_json.push(' ');
+    assert!(writer.publish(&conflict).await.is_err());
+    assert_eq!(
+        reader.read(&session, "pending").await.unwrap(),
+        Some(row.clone())
+    );
+
+    // Deliberately inject an exact physical duplicate in our isolated key.
+    // The archive must not hide it with DISTINCT or FINAL.
+    let client = clickhouse::Client::default()
+        .with_url(url)
+        .with_database("default")
+        .with_setting("async_insert", "0")
+        .with_setting("insert_deduplicate", "0");
+    let mut insert = client
+        .insert::<TimerEvidenceRecord>("timer_evidence_archive")
+        .await
+        .unwrap();
+    insert.write(&row).await.unwrap();
+    insert.end().await.unwrap();
+    assert!(reader.read(&session, "pending").await.is_err());
+    assert!(writer.publish(&row).await.is_err());
+    // A distinct evidence kind is independent of the ambiguous pending key.
+    let mut other = row.clone();
+    other.evidence_kind = "turns".into();
+    assert_eq!(
+        writer.publish(&other).await.unwrap(),
+        TimerPublishOutcome::Inserted
+    );
+    assert_eq!(reader.read(&session, "turns").await.unwrap(), Some(other));
+}

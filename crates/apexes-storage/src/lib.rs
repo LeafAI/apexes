@@ -9,6 +9,7 @@ pub mod finalized_dex_store;
 pub mod raw_depth_store;
 pub mod reader;
 pub mod schema;
+pub mod timer_evidence_archive;
 pub mod writer;
 
 pub use error::StorageError;
