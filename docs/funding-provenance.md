@@ -18,6 +18,15 @@ the scheduled eight-hour settlement boundary only. They do not claim that the
 final rate was knowable before that boundary; strategies cannot observe it in
 advance.
 
+The runtime contract now enforces this conservative model instead of merely
+documenting it: every retained `FundingObservation` and strategy-facing
+`ObservedFundingContext` must set `published_at` exactly equal to `boundary`.
+A caller cannot claim an earlier publication time without a future, separately
+qualified evidence model; both earlier and later timestamps fail closed during
+policy admission and retained-evidence qualification. This equality is a
+backtest availability assumption, not proof that the exchange actually
+published the final rate at that instant.
+
 ## Independent verifier
 
 Run:
