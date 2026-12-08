@@ -32,6 +32,7 @@ SCRIPT_NAMES = {
     b"test_futures_demo_native_environment.py",
     b"run_futures_demo_relay.py", b"qualify_futures_demo_relay.py",
     b"test_futures_demo_native_relay.py",
+    b"test_futures_demo_relay_readiness.py",
     b"test_package_futures_demo_macos.py", b"select_futures_demo_macos_ci.py",
     b"test_select_futures_demo_macos_ci.py",
     b"qualify_futures_demo_binary_evidence.py",
