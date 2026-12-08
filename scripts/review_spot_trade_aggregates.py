@@ -17,7 +17,10 @@ import canary_audit as audit
 MAX_SYMBOLS = 64
 PAGE_LIMIT = 1000
 MAX_PAGE_BYTES = 2 * 1024 * 1024
-MAX_MANIFEST_BYTES = 32768
+MAX_MANIFEST_BYTES = 131072
+MAX_CAPTURES = 256
+MAX_CAPTURE_BYTES = 64 * 1024 * 1024
+MAX_RETAINED_TRADES = 50000
 DAY_MS = 86400000
 # Exact fixed-point units, independent of Python decimal context.
 SCALE = 10**28
@@ -72,7 +75,7 @@ def manifest(raw, statement):
     fields(value, ("schema_version", "kind", "account_scope_sha256",
                    "database_identity_sha256", "journal_sha256",
                    "report_sha256", "selection_sha256", "window", "captures"))
-    require(type(value["schema_version"]) is int and value["schema_version"] == 1
+    require(type(value["schema_version"]) is int and value["schema_version"] in (1, 2)
             and value["kind"] == "binance_spot_mytrades_selection",
             "unsupported capture selection")
     audit.sha(value["account_scope_sha256"])
@@ -82,22 +85,76 @@ def manifest(raw, statement):
     require(statement["report_kind"] == "window" and
             (first, last) == window_ms(statement["window"]), "window mismatch")
     captures = value["captures"]
-    require(type(captures) is list and 1 <= len(captures) <= MAX_SYMBOLS,
-            "invalid selected symbol count")
-    symbols = set()
+    partitioned = value["schema_version"] == 2
+    require(type(captures) is list and 1 <= len(captures) <=
+            (MAX_CAPTURES if partitioned else MAX_SYMBOLS), "invalid selected capture count")
+    ranges = {}
     for capture in captures:
         fields(capture, ("symbol", "endpoint", "start_time_ms",
                          "end_time_ms_inclusive", "limit", "response_sha256"))
         symbol = asset(capture["symbol"])
-        require(symbol not in symbols, "duplicate selected symbol")
-        symbols.add(symbol)
+        begin = integer(capture["start_time_ms"])
+        end = integer(capture["end_time_ms_inclusive"])
         require(capture["endpoint"] == "/api/v3/myTrades" and
-                integer(capture["start_time_ms"]) == first and
-                integer(capture["end_time_ms_inclusive"]) == last - 1 and
-                integer(capture["limit"]) == PAGE_LIMIT,
-                "capture query differs from exact half-open selection")
+                first <= begin <= end < last and integer(capture["limit"]) == PAGE_LIMIT,
+                "capture query differs from selected window")
+        if not partitioned:
+            require(symbol not in ranges and begin == first and end == last - 1,
+                    "duplicate symbol or partial legacy capture")
+        ranges.setdefault(symbol, []).append((begin, end + 1))
         audit.sha(capture["response_sha256"])
+    require(len(ranges) <= MAX_SYMBOLS, "invalid selected symbol count")
+    for intervals in ranges.values():
+        cursor = first
+        for begin, end in sorted(intervals):
+            require(begin == cursor, "partition gap or overlap")
+            cursor = end
+        require(cursor == last, "partition does not cover selected window")
     return value
+
+
+def capture_key(selected, capture):
+    """Legacy symbol basename or exact selected partition basename."""
+    symbol = asset(capture["symbol"])
+    if selected["schema_version"] == 1:
+        return symbol
+    return f"{symbol}.{integer(capture['start_time_ms'])}.{integer(capture['end_time_ms_inclusive'])}"
+
+
+def capture_filename(key):
+    require(type(key) is str and re.fullmatch(
+        r"[A-Z0-9]{1,32}(?:[.](?:0|[1-9][0-9]{0,18})[.](?:0|[1-9][0-9]{0,18}))?", key),
+        "invalid capture basename")
+    return key + ".json"
+
+
+def ordered_captures(selected):
+    return sorted(selected["captures"], key=lambda row: (row["symbol"], row["start_time_ms"]))
+
+
+def coverage_row(selected, capture, count):
+    result = {"symbol": capture["symbol"], "response_sha256": capture["response_sha256"],
+              "retained_rows": count}
+    if selected["schema_version"] == 2:
+        result.update(start_time_ms=capture["start_time_ms"],
+                      end_time_ms_inclusive=capture["end_time_ms_inclusive"])
+    return result
+
+
+class CaptureBudget:
+    """Shared review bounds and exact per-symbol trade-ID uniqueness."""
+    def __init__(self):
+        self.bytes = 0
+        self.rows = 0
+        self.identities = set()
+
+    def admit(self, raw, capture, quantities, fees):
+        self.bytes += len(raw)
+        require(self.bytes <= MAX_CAPTURE_BYTES, "selected capture bytes exceed capacity")
+        count = venue_page(raw, capture, quantities, fees, self.identities)
+        self.rows += count
+        require(self.rows <= MAX_RETAINED_TRADES, "selected trade count exceeds capacity")
+        return count
 
 
 TRADE_FIELDS = frozenset(("symbol", "id", "orderId", "orderListId", "price", "qty",
@@ -115,17 +172,20 @@ def add_fee(totals, key, units):
         totals[key] = totals.get(key, 0) + units
 
 
-def venue_page(raw, capture, quantities, fees):
+def venue_page(raw, capture, quantities, fees, seen=None, *, allow_saturated=False):
     page = audit.parse(raw, MAX_PAGE_BYTES)
-    require(type(page) is list and len(page) < PAGE_LIMIT,
+    require(type(page) is list and len(page) <= PAGE_LIMIT
+            and (allow_saturated or len(page) < PAGE_LIMIT),
             "invalid or saturated venue page; select a smaller window")
-    seen = set()
+    if seen is None:
+        seen = set()
     for trade in page:
         fields(trade, TRADE_FIELDS)
         require(trade["symbol"] == capture["symbol"], "unexpected venue symbol")
         trade_id = integer(trade["id"])
-        require(trade_id not in seen, "duplicate venue trade ID within symbol")
-        seen.add(trade_id)
+        key = (capture["symbol"], trade_id)
+        require(key not in seen, "duplicate venue trade ID within symbol")
+        seen.add(key)
         integer(trade["orderId"])
         integer(trade["orderListId"], -1)
         instant = integer(trade["time"])
@@ -185,12 +245,12 @@ def compare(selection_raw, report_raw, manifest_raw, capture_loader):
     local_qty, local_fees = oms_amounts(report_raw, symbols)
     venue_qty, venue_fees = {}, {}
     coverage = []
-    for capture in sorted(selected["captures"], key=lambda item: item["symbol"]):
-        raw = capture_loader(capture["symbol"], capture["response_sha256"])
+    budget = CaptureBudget()
+    for capture in ordered_captures(selected):
+        raw = capture_loader(capture_key(selected, capture), capture["response_sha256"])
         require(attestation.sha(raw) == capture["response_sha256"], "venue response digest mismatch")
-        count = venue_page(raw, capture, venue_qty, venue_fees)
-        coverage.append({"symbol": capture["symbol"], "response_sha256": capture["response_sha256"],
-                         "retained_rows": count})
+        count = budget.admit(raw, capture, venue_qty, venue_fees)
+        coverage.append(coverage_row(selected, capture, count))
     quantities = []
     for symbol, side in sorted(local_qty.keys() | venue_qty.keys()):
         local_count, local_units = local_qty.get((symbol, side), (0, 0))
@@ -236,7 +296,7 @@ def run(args):
         manifest_raw = read(args.manifest, MAX_MANIFEST_BYTES, args.manifest_sha256)
 
         def load(symbol, pin):
-            return read(args.capture_dir / (asset(symbol) + ".json"), MAX_PAGE_BYTES, pin)
+            return read(args.capture_dir / capture_filename(symbol), MAX_PAGE_BYTES, pin)
         receipt = compare(selection_raw, report_raw, manifest_raw, load)
     audit.write_exclusive(args.output, audit.canonical(receipt))
     return 0 if receipt["aggregate_match"] and receipt["oms_reported_exit_code"] == 0 else 2
