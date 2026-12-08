@@ -43,6 +43,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_relay_session_alerts.py -v
       - name: Test selected-session fleet observation collector
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_collect_fleet_observations.py -v
+      - name: Test bounded fleet observation workers
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_fleet_observation_workers.py -v
       - name: Test durable selected-fleet incident history
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_record_fleet_incidents.py -v
       - name: Test shared signed fleet incident acknowledgements
@@ -240,6 +242,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_spot_trade_aggregates.py -v
       - name: Test read-only Binance Spot trade history capture
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_capture_spot_trade_history.py -v
+      - name: Test exact partitioned Spot trade capture and review
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_spot_partitioned_capture.py -v
       - name: Test pinned Ed25519 agent Spot capture
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_spot_capture_agent.py -v
       - name: Test retained Binance Spot trade identity review
@@ -277,6 +281,19 @@ jobs:
         with:
           name: funding-provenance-review-${{ github.run_id }}-${{ github.run_attempt }}
           path: qualification-evidence/funding-provenance-review.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Independently verify retained OKX funding provenance and accounting
+        run: |
+          set -euo pipefail
+          mkdir -p qualification-evidence
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_verify_okx_funding_provenance.py -v
+          python3 -B scripts/verify_okx_funding_provenance.py > qualification-evidence/okx-funding-provenance-review.json
+      - name: Retain independent OKX funding provenance review
+        uses: actions/upload-artifact@v4
+        with:
+          name: okx-funding-provenance-review
+          path: qualification-evidence/okx-funding-provenance-review.json
           if-no-files-found: error
           retention-days: 30
       - name: Qualify offline shadow cohort routing

@@ -28,6 +28,7 @@ HOSTS = {"mainnet": "https://api.binance.com",
 MAX_CONFIG = 8192
 TIMEOUT = 8
 RECV_WINDOW = 5000
+MAX_CAPTURE_REQUESTS = 512
 KEY_ENV = "APEXES_SPOT_CAPTURE_API_KEY"
 SECRET_ENV = "APEXES_SPOT_CAPTURE_HMAC_SECRET"
 require = audit.require
@@ -51,6 +52,9 @@ def selection_config(raw, statement):
             "unsupported capture configuration")
     common = ("schema_version", "network", "account_scope_sha256",
               "api_key_sha256", "symbols", "window")
+    if "partition_saturated_pages" in config:
+        common += ("partition_saturated_pages",)
+        require(type(config["partition_saturated_pages"]) is bool, "invalid partition opt-in")
     if config["schema_version"] == 1:
         fields(config, common)
     elif config["schema_version"] == 2:
@@ -147,20 +151,77 @@ class AgentClient(Client):
             urllib.request.ProxyHandler({}), NoRedirect())
 
 
+class PartitionWitnesses:
+    """Reconcile every observed saturated-parent row to a retained leaf.
+
+    This is consistency evidence within one capture, not proof of venue
+    completeness. Exact canonical row digests preserve all wire fields.
+    """
+    def __init__(self):
+        self.pending = {}
+
+    @staticmethod
+    def digest(trade):
+        return attestation.sha(audit.canonical(trade))
+
+    def parent(self, rows, admitted):
+        for trade in rows:
+            key = (trade["symbol"], trade["id"])
+            require(key not in admitted, "saturated parent reuses retained trade identity")
+            digest = self.digest(trade)
+            require(self.pending.setdefault(key, digest) == digest,
+                    "saturated parent trade changed during subdivision")
+            require(len(self.pending) <= review.MAX_RETAINED_TRADES,
+                    "saturated parent witness capacity exhausted")
+
+    def leaf(self, rows):
+        for trade in rows:
+            key = (trade["symbol"], trade["id"])
+            if key in self.pending:
+                require(self.pending.pop(key) == self.digest(trade),
+                        "retained leaf differs from saturated parent trade")
+
+    def finish_symbol(self):
+        require(not self.pending, "saturated parent trade missing from retained partitions")
+
+
 def capture(config, statement, client):
     first, last = review.window_ms(config["window"])
     pages = {}
     captures = []
+    partitioned = config.get("partition_saturated_pages", False)
+    version = 2 if partitioned else 1
+    budget = review.CaptureBudget()
+    requests = 0
     for symbol in config["symbols"]:
-        raw = client.trades(symbol, first, last)
-        row = {"symbol": symbol, "endpoint": "/api/v3/myTrades",
-               "start_time_ms": first, "end_time_ms_inclusive": last - 1,
-               "limit": review.PAGE_LIMIT, "response_sha256": attestation.sha(raw)}
-        review.venue_page(raw, row, {}, {})
-        pages[symbol] = raw
-        captures.append(row)
+        witnesses = PartitionWitnesses()
+        pending = [(first, last)]
+        while pending:
+            begin, end = pending.pop()
+            requests += 1
+            require(requests <= MAX_CAPTURE_REQUESTS, "capture request budget exhausted")
+            raw = client.trades(symbol, begin, end)
+            row = {"symbol": symbol, "endpoint": "/api/v3/myTrades",
+                   "start_time_ms": begin, "end_time_ms_inclusive": end - 1,
+                   "limit": review.PAGE_LIMIT, "response_sha256": attestation.sha(raw)}
+            count = review.venue_page(raw, row, {}, {}, allow_saturated=partitioned)
+            if count == review.PAGE_LIMIT:
+                # A saturated response is never retained or treated as
+                # complete. Bisect exact integer-millisecond boundaries.
+                require(end - begin > 1, "saturated single-millisecond partition")
+                witnesses.parent(audit.parse(raw, review.MAX_PAGE_BYTES), budget.identities)
+                middle = begin + (end - begin) // 2
+                pending.extend(((middle, end), (begin, middle)))
+                continue
+            require(len(captures) < review.MAX_CAPTURES, "capture partition capacity exhausted")
+            budget.admit(raw, row, {}, {})
+            if partitioned:
+                witnesses.leaf(audit.parse(raw, review.MAX_PAGE_BYTES))
+            pages[review.capture_key({"schema_version": version}, row)] = raw
+            captures.append(row)
+        witnesses.finish_symbol()
     manifest = {
-        "schema_version": 1, "kind": "binance_spot_mytrades_selection",
+        "schema_version": version, "kind": "binance_spot_mytrades_selection",
         "account_scope_sha256": config["account_scope_sha256"],
         **{key: statement[key] for key in ("database_identity_sha256", "journal_sha256",
                                           "report_sha256", "selection_sha256")},
@@ -188,7 +249,7 @@ def publish(directory, config_raw, manifest, pages):
     written = []
     try:
         for symbol, raw in sorted(pages.items()):
-            path = directory / (review.asset(symbol) + ".json")
+            path = directory / review.capture_filename(symbol)
             audit.write_exclusive(path, raw)
             written.append(path)
         receipt = {

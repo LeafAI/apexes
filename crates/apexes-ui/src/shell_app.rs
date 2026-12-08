@@ -20,6 +20,7 @@ use crate::client::ConnectionStatus;
 use crate::metrics_monitor::{MetricsState, run_metrics_poller};
 use crate::operator_client::{COMMAND_CAPACITY, EVENT_CAPACITY, OperatorClientConfig, run};
 use crate::operator_view::OperatorApp;
+use crate::report_worker::ReportWorker;
 use crate::report_workspace::ReportWorkspace;
 use crate::shell::{
     Effect, JobKind, ShellState, Worker, WorkerJob, WorkerResult, read_sessions, refresh_due,
@@ -52,7 +53,7 @@ impl Drop for Console {
 pub struct ShellApp {
     supervisor: Supervisor,
     worker: Worker,
-    report_worker: Worker,
+    report_worker: ReportWorker,
     runtime: tokio::runtime::Handle,
     shell: ShellState,
     reports: ReportWorkspace,
@@ -73,9 +74,8 @@ impl ShellApp {
         chrome: Chrome,
     ) -> Self {
         let worker = Worker::spawn(supervisor.clone());
-        // Report loading can inspect up to 16 MiB of retained output. Keep it
-        // on a separate worker so it cannot delay launch/stop operations.
-        let report_worker = Worker::spawn(supervisor.clone());
+        // Report verification never occupies the supervisor job queue.
+        let report_worker = ReportWorker::spawn();
         let mut shell = ShellState::default();
         shell.launcher.refresh_strategies();
         Self {
@@ -207,14 +207,8 @@ impl ShellApp {
                 self.open_console(&launched);
             }
         }
-        for result in self.report_worker.try_results() {
-            match result {
-                WorkerResult::BacktestReportLoaded { report } => self.reports.loaded(*report),
-                WorkerResult::BacktestReportFailed(message) => self.reports.failed(message),
-                _ => self
-                    .reports
-                    .failed("Unexpected report-worker result".into()),
-            }
+        if let Some(completion) = self.report_worker.poll() {
+            self.reports.complete(completion);
         }
         if changed {
             self.refresh();
