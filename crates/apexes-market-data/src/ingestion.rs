@@ -398,4 +398,37 @@ mod tests {
         )
         .unwrap()
     }
+    struct InterruptedFeed(Vec<MarketEvent>);
+
+    #[async_trait::async_trait]
+    impl apexes_core::MarketDataProvider for InterruptedFeed {
+        async fn subscribe(
+            &self,
+            _: &[Instrument],
+        ) -> Result<futures::stream::BoxStream<'static, MarketEvent>, ApexesError> {
+            use futures::StreamExt;
+            Ok(futures::stream::iter(self.0.clone())
+                .chain(futures::stream::poll_fn(|_| {
+                    panic!("injected ingestion source interruption")
+                }))
+                .boxed())
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_feed_flushes_only_admitted_prefix_and_refuses_success() {
+        let events = vec![sample_trade(), sample_trade()];
+        let bus = MarketEventBus::new(Box::new(InterruptedFeed(events.clone())));
+        let writer = RecordingWriter::default();
+        let (_stop, receiver) = oneshot::channel();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_ingestion(&bus, &writer, &[sample_instrument_for_bus_test()], receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(error.to_string().contains("forwarding task interrupted"));
+        assert_eq!(*writer.batches.lock().unwrap(), vec![events]);
+    }
 }

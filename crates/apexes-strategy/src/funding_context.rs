@@ -1,4 +1,4 @@
-//! Exact-boundary historical final funding observation, not a forecast.
+//! Settlement-boundary historical final funding observation, not a forecast.
 use apexes_core::{AssetClass, Instrument, Venue};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -31,7 +31,7 @@ impl ObservedFundingContext {
             && !self.quote_currency.is_empty()
             && self.boundary.timestamp().rem_euclid(28800) == 0
             && self.boundary.timestamp_subsec_nanos() == 0
-            && self.published_at <= self.boundary
+            && self.published_at == self.boundary
             && self.settlement_price > Decimal::ZERO
             && self.rate_bps >= Decimal::from(-10000)
             && self.rate_bps <= Decimal::from(10000)
@@ -100,7 +100,7 @@ mod tests {
             venue: Venue::Binance,
             quote_currency: "USDT".into(),
             boundary,
-            published_at: boundary - TimeDelta::seconds(1),
+            published_at: boundary,
             rate_bps: dec!(10),
             settlement_price: dec!(120),
         };
@@ -117,6 +117,9 @@ mod tests {
         )
         .unwrap();
         assert!(context.matches_at(&instrument, boundary));
+        context.published_at = boundary - TimeDelta::nanoseconds(1);
+        assert!(!context.matches_at(&instrument, boundary));
+        context.published_at = boundary;
         assert!(!context.matches_at(&instrument, boundary - TimeDelta::nanoseconds(1)));
         assert!(!context.matches_at(&instrument, boundary + TimeDelta::nanoseconds(1)));
         instrument.multiplier = dec!(2);

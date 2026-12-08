@@ -12,7 +12,13 @@
 //! - **Nothing is sent while disconnected**, so a stale click can never be
 //!   replayed against a reconnected engine.
 
+use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+#[path = "operator/parameter_requests.rs"]
+mod parameter_requests;
+pub use parameter_requests::PendingParameter;
+use parameter_requests::{Admission, ParameterObservation};
 
 use apexes_backtest::{SessionCommand, SessionSnapshot};
 use apexes_core::{OrderType, Side};
@@ -157,7 +163,8 @@ pub struct OperatorState {
     pub param_edits: BTreeMap<String, String>,
     /// Values sent to the engine but not yet confirmed by a later snapshot.
     /// Enqueueing a command is not proof that the strategy accepted it.
-    pub pending_params: BTreeMap<String, Decimal>,
+    pub pending_params: BTreeMap<String, PendingParameter>,
+    parameter_observation: ParameterObservation,
     /// Which chart the card shows. Kept here so it survives tab switches.
     pub chart: crate::chart_view::ChartView,
     /// The engine this console talks to, for the connection's hover text.
@@ -182,7 +189,7 @@ impl OperatorState {
             // Whatever was awaiting confirmation belongs to a session we
             // can no longer vouch for; a stale status must not linger.
             self.pending = None;
-            self.pending_params.clear();
+            self.reset_parameters();
             self.status = None;
         }
     }
@@ -195,8 +202,7 @@ impl OperatorState {
         self.status = None;
         self.monitoring.reset();
         self.pending = None;
-        self.pending_params.clear();
-        self.param_edits.clear();
+        self.reset_parameters();
         self.risk_limit_edits.clear();
         self.risk_limits_last_snapshot = None;
         self.risk_limits_session_id = None;
@@ -206,6 +212,149 @@ impl OperatorState {
         self.manual_order_side.clear();
         self.manual_order_type.clear();
         self.notice = Some("connection changed; review current engine state before acting".into());
+    }
+
+    fn reset_parameters(&mut self) {
+        self.pending_params.clear();
+        self.param_edits.clear();
+        self.parameter_observation = ParameterObservation::default();
+    }
+
+    fn uncertain_parameters(&mut self) {
+        for pending in self.pending_params.values_mut() {
+            pending.mark_uncertain();
+        }
+    }
+
+    fn observe_parameters(
+        &mut self,
+        snapshot: &SessionSnapshot,
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|previous| previous.identity != snapshot.identity)
+        {
+            self.reset_parameters();
+        }
+        if !self.connected() {
+            self.reset_parameters();
+            return;
+        }
+        let admission =
+            self.parameter_observation
+                .admit(self.snapshot.as_ref(), snapshot, now, wall);
+        match admission {
+            Admission::Refused => {
+                self.param_edits.clear();
+                self.uncertain_parameters();
+            }
+            Admission::Duplicate => {}
+            Admission::New => {
+                // Preserve drafts only while their previously displayed value
+                // remains unchanged. Another operator's change invalidates it.
+                self.param_edits.retain(|name, _| {
+                    snapshot.params.get(name).is_some_and(|value| {
+                        self.snapshot
+                            .as_ref()
+                            .is_none_or(|prior| prior.params.get(name) == Some(value))
+                    })
+                });
+                self.pending_params
+                    .retain(|name, pending| !pending.observes(snapshot, name));
+                for (name, pending) in &mut self.pending_params {
+                    if !snapshot.params.contains_key(name) {
+                        pending.mark_uncertain();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn parameters_fresh(&self) -> bool {
+        self.parameters_fresh_at(Instant::now(), Utc::now())
+    }
+
+    fn parameters_fresh_at(&self, now: Instant, wall: DateTime<Utc>) -> bool {
+        self.can_command()
+            && self
+                .parameter_observation
+                .fresh(self.snapshot.as_ref(), now, wall)
+    }
+
+    pub fn can_review_parameter(&self, name: &str) -> bool {
+        self.can_review_parameter_at(name, Instant::now(), Utc::now())
+    }
+
+    fn can_review_parameter_at(&self, name: &str, now: Instant, wall: DateTime<Utc>) -> bool {
+        self.parameters_fresh_at(now, wall)
+            && self.snapshot.as_ref().is_some_and(|snapshot| {
+                self.pending_params
+                    .get(name)
+                    .is_some_and(|pending| pending.can_review(snapshot, now))
+            })
+    }
+
+    pub fn review_parameter(&mut self, name: &str) {
+        self.review_parameter_at(name, Instant::now(), Utc::now());
+    }
+
+    fn review_parameter_at(&mut self, name: &str, now: Instant, wall: DateTime<Utc>) {
+        if self.can_review_parameter_at(name, now, wall) {
+            self.pending_params.remove(name);
+            self.param_edits.remove(name);
+            self.notice = Some(
+                "Current parameter observation reviewed; previous command outcome is not proven."
+                    .into(),
+            );
+        }
+    }
+
+    /// A local queue rejection proves this command was not queued, unlike
+    /// an engine error or a lost transport after an accepted enqueue.
+    pub fn parameter_not_queued(&mut self, name: &str, value: Decimal) {
+        if self
+            .pending_params
+            .get(name)
+            .is_some_and(|pending| pending.value == value)
+        {
+            self.pending_params.remove(name);
+            self.param_edits.insert(name.to_owned(), value.to_string());
+        }
+    }
+
+    fn request_parameter_at(
+        &mut self,
+        name: String,
+        value: Decimal,
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) -> Requested {
+        if !self.parameters_fresh_at(now, wall) {
+            return self.refuse("strategy parameter tuning requires a fresh engine observation");
+        }
+        if self.pending_params.contains_key(&name) {
+            return self.refuse(
+                "previous parameter request remains unresolved; review its current value first",
+            );
+        }
+        let snapshot = self.snapshot.as_ref().expect("fresh snapshot");
+        let Some(current) = snapshot.params.get(&name) else {
+            return self.refuse("parameter is no longer present in the engine snapshot");
+        };
+        if *current == value {
+            return self.refuse("requested value already matches the current observation");
+        }
+        self.pending_params.insert(
+            name.clone(),
+            PendingParameter::new(value, snapshot.timestamp, now),
+        );
+        self.param_edits.remove(&name);
+        self.pending = None;
+        self.notice = None;
+        Requested::Send(SessionCommand::SetParam { name, value })
     }
 
     /// Folds one engine message into the state.
@@ -225,7 +374,7 @@ impl OperatorState {
                     // A confirmation belongs to the session on which it was
                     // reviewed. Never carry it across a multi-session switch.
                     self.pending = None;
-                    self.pending_params.clear();
+                    self.reset_parameters();
                     self.notice = Some("session changed; pending action was discarded".into());
                 }
                 if session_id != self.risk_limits_session_id
@@ -283,19 +432,7 @@ impl OperatorState {
                     self.risk_limits_last_snapshot = snapshot.risk_limits.clone();
                     self.risk_limits_session_id = session_id;
                 }
-                // Keep half-typed edits for params that still exist.
-                self.param_edits
-                    .retain(|name, _| snapshot.params.contains_key(name));
-                // A SetParam is confirmed only when a subsequent engine
-                // snapshot publishes the exact requested value. A stale
-                // value remains visibly pending; a removed parameter is no
-                // longer a valid confirmation target.
-                self.pending_params.retain(|name, expected| {
-                    snapshot
-                        .params
-                        .get(name)
-                        .is_some_and(|observed| observed != expected)
-                });
+                self.observe_parameters(&snapshot, Instant::now(), Utc::now());
                 if self.connected() {
                     self.monitoring.observe_snapshot(&snapshot);
                 }
@@ -305,9 +442,21 @@ impl OperatorState {
                 if self.connected() {
                     self.monitoring.observe_status(std::time::Instant::now());
                 }
+                if self.status.as_ref().is_some_and(|previous| {
+                    previous.actor != status.actor || previous.role != status.role
+                }) {
+                    self.parameter_observation.invalidate();
+                    self.param_edits.clear();
+                    self.uncertain_parameters();
+                }
                 self.status = Some(status);
             }
-            SessionMessage::Error { message } => self.notice = Some(message),
+            SessionMessage::Error { message } => {
+                // No command correlation on the legacy wire. Do not
+                // guess which in-flight request was refused.
+                self.uncertain_parameters();
+                self.notice = Some(message);
+            }
             SessionMessage::Command(_) => {} // never sent to clients
         }
     }
@@ -347,6 +496,9 @@ impl OperatorState {
         }
         if !self.can_command() {
             return self.refuse("read-only: your token is a viewer");
+        }
+        if let OperatorAction::SetParam { name, value } = action {
+            return self.request_parameter_at(name, value, Instant::now(), Utc::now());
         }
         if action.needs_confirmation() {
             self.pending = Some(action);
@@ -511,17 +663,10 @@ impl OperatorState {
             return self.refuse("parameter is no longer present in the engine snapshot");
         }
         match text.trim().parse::<Decimal>() {
-            Ok(value) => {
-                let result = self.request(OperatorAction::SetParam {
-                    name: name.to_string(),
-                    value,
-                });
-                if matches!(result, Requested::Send(_)) {
-                    self.param_edits.remove(name);
-                    self.pending_params.insert(name.to_string(), value);
-                }
-                result
-            }
+            Ok(value) => self.request(OperatorAction::SetParam {
+                name: name.to_string(),
+                value,
+            }),
             Err(_) => self.refuse(&format!("{text:?} is not a number")),
         }
     }
@@ -859,12 +1004,18 @@ mod tests {
             })
         );
         assert!(s.param_edits.is_empty(), "sent edit is cleared");
-        assert_eq!(s.pending_params.get("threshold"), Some(&dec!(7.5)));
+        assert_eq!(
+            s.pending_params.get("threshold").map(|p| p.value),
+            Some(dec!(7.5))
+        );
         s.apply(SessionMessage::Snapshot(snapshot(
             &[("threshold", dec!(5))],
             false,
         )));
-        assert_eq!(s.pending_params.get("threshold"), Some(&dec!(7.5)));
+        assert_eq!(
+            s.pending_params.get("threshold").map(|p| p.value),
+            Some(dec!(7.5))
+        );
         s.apply(SessionMessage::Snapshot(snapshot(
             &[("threshold", dec!(7.5))],
             false,
@@ -959,6 +1110,9 @@ mod tests {
             Requested::Refused(_)
         ));
         assert!(s.pending_params.is_empty());
+    }
+    mod parameter_tests {
+        include!("operator/parameter_tests.rs");
     }
 }
 

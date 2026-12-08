@@ -1134,7 +1134,7 @@ fn params(
         .iter()
         .map(|(k, v)| (k.clone(), number_format::amount(*v)))
         .collect();
-    if names.is_empty() {
+    if names.is_empty() && state.pending_params.is_empty() {
         return;
     }
     names.sort();
@@ -1143,16 +1143,38 @@ fn params(
         &palette,
         "Type a new value and press Set: it applies from the next market event, without a restart.",
     ));
+    let mut reviewed = None;
+    let now = std::time::Instant::now();
     for (name, requested) in &state.pending_params {
-        ui.colored_label(
-            palette.warn,
-            format!(
-                "{name}: waiting for engine confirmation of {requested}; sending a command is not proof it was applied"
-            ),
-        );
+        ui.horizontal_wrapped(|ui| {
+            let message = if requested.awaiting(now) {
+                format!("{name}: waiting to observe {}; a queued command is not proof of application", requested.value)
+            } else {
+                let observed = state.snapshot.as_ref().and_then(|snapshot| snapshot.params.get(name)).map_or_else(|| "not reported".to_owned(), |value| value.to_string());
+                format!("{name}: outcome uncertain for {}; latest observed: {observed}; review before another request", requested.value)
+            };
+            ui.colored_label(palette.warn, message);
+            if !requested.awaiting(now)
+                && ui.add_enabled(state.can_review_parameter(name), egui::Button::new("Review current value")).clicked()
+            {
+                reviewed = Some(name.clone());
+            }
+        });
+    }
+    if let Some(name) = reviewed {
+        state.review_parameter(&name);
+    }
+    if names.is_empty() {
+        return;
     }
     ui.add_space(6.0);
-    let can = state.can_command();
+    let can = state.parameters_fresh();
+    if !can && state.can_command() {
+        ui.colored_label(
+            palette.warn,
+            "Strategy tuning requires a fresh engine observation.",
+        );
+    }
     let mut to_set: Option<String> = None;
     let columns = columns.max(1);
     let per_column = names.len().div_ceil(columns);
@@ -1174,18 +1196,19 @@ fn params(
                             // with an outline, then Set touching it.
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
+                                let editable = can && !state.pending_params.contains_key(name);
                                 let edit = state.param_edits.entry(name.clone()).or_default();
                                 ui.add_enabled(
-                                    can,
+                                    editable,
                                     egui::TextEdit::singleline(edit)
                                         .hint_text(egui::RichText::new("new value").weak())
                                         .desired_width(88.0)
                                         .background_color(ui.visuals().extreme_bg_color),
                                 );
                                 if ui
-                                    .add_enabled(can, egui::Button::new("Set"))
+                                    .add_enabled(editable, egui::Button::new("Set"))
                                     .on_disabled_hover_text(
-                                        "needs a connection with an operator token",
+                                        "Requires a fresh operator observation and no unresolved request",
                                     )
                                     .clicked()
                                 {
@@ -1354,17 +1377,37 @@ impl OperatorApp {
             self.persist_monitoring_preferences();
         }
         if let Some(tx) = &self.commands {
-            for command in commands {
-                let tagged = crate::operator_client::LinkCommand::new(self.rendered_epoch, command);
-                if tx.try_send(tagged).is_err() {
-                    self.state.pending = None;
-                    self.state.pending_params.clear();
-                    self.state.notice = Some(
-                        "command queue unavailable; action not queued, review engine state".into(),
-                    );
-                    break;
-                }
+            enqueue_commands(&mut self.state, tx, self.rendered_epoch, commands);
+        }
+    }
+}
+
+/// A full or closed queue refuses the remainder of this frame. Only
+/// requests demonstrably not queued lose their pending observation fence.
+pub(crate) fn enqueue_commands(
+    state: &mut OperatorState,
+    tx: &mpsc::Sender<crate::operator_client::LinkCommand>,
+    epoch: u64,
+    commands: Vec<SessionCommand>,
+) {
+    let mut refused = false;
+    for command in commands {
+        let parameter = match &command {
+            SessionCommand::SetParam { name, value } => Some((name.clone(), *value)),
+            _ => None,
+        };
+        if refused
+            || tx
+                .try_send(crate::operator_client::LinkCommand::new(epoch, command))
+                .is_err()
+        {
+            refused = true;
+            state.pending = None;
+            if let Some((name, value)) = parameter {
+                state.parameter_not_queued(&name, value);
             }
+            state.notice =
+                Some("command queue unavailable; action not queued, review engine state".into());
         }
     }
 }

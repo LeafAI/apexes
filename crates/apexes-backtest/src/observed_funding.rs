@@ -15,9 +15,9 @@ pub struct FundingObservation {
     pub symbol: String,
     pub venue: Venue,
     pub boundary: DateTime<Utc>,
-    /// Earliest modeled availability of the final rate, not a prediction.
-    /// Sources without a separate publication timestamp must use the settlement
-    /// boundary and must not claim the rate was available before that boundary.
+    /// Conservative modeled availability of the final rate, not a prediction.
+    /// Historical sources without independently verified publication evidence
+    /// must use the settlement boundary exactly; earlier availability is refused.
     pub published_at: DateTime<Utc>,
     pub rate_bps: Decimal,
     pub settlement_price: Decimal,
@@ -916,12 +916,12 @@ impl ObservedFundingPolicy {
             if !scoped
                 || o.boundary.timestamp().rem_euclid(28800) != 0
                 || o.boundary.timestamp_subsec_nanos() != 0
-                || o.published_at > o.boundary
+                || o.published_at != o.boundary
                 || o.settlement_price <= Decimal::ZERO
                 || o.rate_bps.abs() > Decimal::from(10000)
             {
                 return Err(invalid(
-                    "invalid scope, boundary, publication time, price, rate or duplicate observation",
+                    "invalid scope, boundary, non-conservative publication time, price, rate or duplicate observation",
                 ));
             }
         }
@@ -1178,6 +1178,14 @@ mod tests {
         assert!(
             policy(vec![FundingObservation {
                 published_at: boundary() + TimeDelta::seconds(1),
+                ..observation()
+            }])
+            .validate(&[instrument()])
+            .is_err()
+        );
+        assert!(
+            policy(vec![FundingObservation {
+                published_at: boundary() - TimeDelta::nanoseconds(1),
                 ..observation()
             }])
             .validate(&[instrument()])

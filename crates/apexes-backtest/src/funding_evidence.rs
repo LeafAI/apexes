@@ -139,7 +139,7 @@ impl FundingSettlementEvidence {
                 })
                 || observation.boundary.timestamp().rem_euclid(28_800) != 0
                 || observation.boundary.timestamp_subsec_nanos() != 0
-                || observation.published_at > observation.boundary
+                || observation.published_at != observation.boundary
                 || observation.settlement_price <= rust_decimal::Decimal::ZERO
                 || observation.rate_bps.abs() > rust_decimal::Decimal::from(10_000)
                 || observations.insert(key, observation).is_some()
@@ -845,6 +845,20 @@ mod tests {
             late_evidence
                 .qualify_observed_policy(
                     &late_publication,
+                    settlement.observed_at,
+                    &[(Venue::Binance, "BTCUSDT".into())]
+                )
+                .is_err()
+        );
+
+        let mut unproven_early_publication = policy.clone();
+        unproven_early_publication.observations[0].published_at -=
+            chrono::TimeDelta::nanoseconds(1);
+        let early_evidence = policy_evidence(&unproven_early_publication, settlement.clone());
+        assert!(
+            early_evidence
+                .qualify_observed_policy(
+                    &unproven_early_publication,
                     settlement.observed_at,
                     &[(Venue::Binance, "BTCUSDT".into())]
                 )

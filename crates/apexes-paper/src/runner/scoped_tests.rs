@@ -295,3 +295,43 @@ async fn bus_stop_releases_scoped_receiver_without_secondary_task() {
     assert_eq!(handle.subscribe_call_count(), 1);
     assert_eq!(witness.sender_strong_count(), 1);
 }
+
+struct InterruptedPaperProvider(Vec<MarketEvent>);
+
+#[async_trait]
+impl MarketDataProvider for InterruptedPaperProvider {
+    async fn subscribe(
+        &self,
+        _: &[Instrument],
+    ) -> Result<futures::stream::BoxStream<'static, MarketEvent>, ApexesError> {
+        use futures::StreamExt;
+        Ok(futures::stream::iter(self.0.clone())
+            .chain(futures::stream::poll_fn(|_| {
+                panic!("injected paper source interruption")
+            }))
+            .boxed())
+    }
+}
+
+#[tokio::test]
+async fn paper_forwarding_interruption_cannot_return_a_success_report() {
+    let events = (0..2).map(trade_with_id).collect::<Vec<_>>();
+    let bus = MarketEventBus::new(Box::new(InterruptedPaperProvider(events.clone())));
+    let strategy = TraceStrategy::default();
+    let trace = strategy.0.clone();
+    let (_stop, rx) = oneshot::channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_paper_trading(base_config(), &Registry::new(), &bus, strategy, rx),
+    )
+    .await
+    .unwrap();
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("forwarding task interrupted")
+    );
+    assert_eq!(*trace.lock().unwrap(), events);
+}
