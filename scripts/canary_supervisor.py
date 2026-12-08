@@ -7,6 +7,7 @@ The selected release must be byte-verified and its child is always started with
 shadow-only/order-disabled flags and an isolated working directory.
 """
 import argparse
+from contextlib import nullcontext
 import fcntl
 import json
 import os
@@ -18,6 +19,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import canary_audit as audit
 
 from canary_artifacts import verify_release_root
 from canary_release import HEX, IDENT, Journal, canonical, identity, read_document, release, require
@@ -448,8 +451,68 @@ def start(database, genesis, artifact_root, state_path, lock_path, workdir,
                             role, read_state(state_path), workload_id, expected_policy)
 
 
+PROCESS_SELECTION_FIELDS = ("fence", "release_id", "pid", "process_start", "process_group")
+
+
+def selected_process(state):
+    """Copy a caller-observed identity; no later lookup may replace it."""
+    require(type(state) is dict and all(key in state for key in PROCESS_SELECTION_FIELDS),
+            "missing selected process identity")
+    value = {key: state[key] for key in PROCESS_SELECTION_FIELDS}
+    require(type(value["fence"]) is int and 0 < value["fence"] <= 2**63 - 1,
+            "invalid selected process fence")
+    require(type(value["release_id"]) is str and HEX.fullmatch(value["release_id"]),
+            "invalid selected process release")
+    require(type(value["pid"]) is int and value["pid"] > 1
+            and type(value["process_group"]) is int and value["process_group"] == value["pid"]
+            and type(value["process_start"]) is str and 0 < len(value["process_start"]) <= 256,
+            "invalid selected process identity")
+    return value
+
+
+def process_selection_matches(state, expected):
+    """Pure comparison; also used for service monitoring without signals."""
+    selection = selected_process(expected)
+    return all(type(state.get(key)) is type(value) and state.get(key) == value
+               for key, value in selection.items())
+
+
+def require_selected_process(state, expected, *, allow_stopped=False):
+    """Must run under the same supervisor lock as the mutation."""
+    if expected is None:
+        return
+    selection = selected_process(expected)
+    require(state["fence"] == selection["fence"], "selected shadow fence changed")
+    if state["phase"] == "stopped":
+        require(allow_stopped and not group_has_live_members(selection["process_group"]),
+                "selected shadow is stopped but its process group is not verified absent")
+    else:
+        require(process_selection_matches(state, selection), "selected shadow process identity changed")
+
+
+def selected_input(args):
+    """Read a separately pinned exact selection; never discover a new child."""
+    path = getattr(args, "expected_process", None)
+    pin = getattr(args, "expected_process_sha256", None)
+    require((path is None) == (pin is None), "complete process selection required")
+    if path is None:
+        return nullcontext(None)
+    return audit.pinned_regular(path, 4096, pin)
+
+
+def decode_selection(pinned):
+    if pinned is None:
+        return None
+    raw, _ = pinned
+    value = audit.parse(raw, 4096)
+    require(type(value) is dict and set(value) == set(PROCESS_SELECTION_FIELDS),
+            "unexpected process selection fields")
+    require(raw == audit.canonical(value), "noncanonical process selection")
+    return selected_process(value)
+
+
 def switch_shadow(database, genesis, artifact_root, state_path, lock_path, workdir,
-                  role, workload_id=None, expected_policy=None):
+                  role, workload_id=None, expected_policy=None, expected_process=None):
     """Stop the fenced shadow and start the selected role under one lock.
 
     When expected_policy is supplied, the exact journal snapshot is checked
@@ -460,6 +523,7 @@ def switch_shadow(database, genesis, artifact_root, state_path, lock_path, workd
             require(Journal.inspect_existing(database, genesis) == expected_policy,
                     "canary policy changed before fenced shadow switch")
         state = read_state(state_path)
+        require_selected_process(state, expected_process)
         if state["phase"] != "stopped":
             require(process_matches(state), "recorded shadow process is absent or has been replaced")
             stopping = dict(state, phase="stopping", updated_at=int(time.time()))
@@ -473,9 +537,10 @@ def switch_shadow(database, genesis, artifact_root, state_path, lock_path, workd
                             role, state, workload_id, expected_policy)
 
 
-def stop(state_path, lock_path):
+def stop(state_path, lock_path, *, expected_process=None):
     with SupervisorLock(lock_path):
         state = read_state(state_path)
+        require_selected_process(state, expected_process, allow_stopped=True)
         if state["phase"] == "stopped":
             return {"state": state, "already_stopped": True,
                     "shadow_only": True, "deployment_authorized": False}
@@ -526,11 +591,14 @@ def main():
     start_cmd = sub.add_parser("start-shadow")
     start_cmd.add_argument("--role", choices=("stable", "candidate"), default="candidate")
     start_cmd.add_argument("--workload-id")
-    sub.add_parser("stop-shadow")
+    stop_cmd = sub.add_parser("stop-shadow")
     sub.add_parser("recover-stale")
     switch_cmd = sub.add_parser("switch-shadow", help="fenced shadow-only process switch")
     switch_cmd.add_argument("--role", choices=("stable", "candidate"), required=True)
     switch_cmd.add_argument("--workload-id")
+    for command in (stop_cmd, switch_cmd):
+        command.add_argument("--expected-process", type=Path)
+        command.add_argument("--expected-process-sha256")
     sub.add_parser("status")
     args = parser.parse_args()
     try:
@@ -539,12 +607,17 @@ def main():
             result = start(args.database, genesis, args.artifact_root, args.state,
                            args.lock, args.workdir, args.role, args.workload_id)
         elif args.action == "stop-shadow":
-            result = stop(args.state, args.lock)
+            with selected_input(args) as pinned:
+                expected = decode_selection(pinned)
+            result = stop(args.state, args.lock, expected_process=expected)
         elif args.action == "recover-stale":
             result = recover(args.state, args.lock)
         elif args.action == "switch-shadow":
+            with selected_input(args) as pinned:
+                expected = decode_selection(pinned)
             result = switch_shadow(args.database, genesis, args.artifact_root,
-                                   args.state, args.lock, args.workdir, args.role, args.workload_id)
+                                   args.state, args.lock, args.workdir, args.role, args.workload_id,
+                                   expected_process=expected)
         else:
             result = status(args.state, args.lock)
         print(canonical(result))

@@ -1009,3 +1009,7 @@ deployment qualification remain separate.
 The [process-attributed native shadow result reviewer](superpowers/specs/2026-12-08-apexes-bound-native-shadow-result.md)
 compares the running selected candidate’s authenticated receipt with its private
 retained finite report; this remains explicitly non-promotable.
+
+The [selected local shadow fence](superpowers/specs/2026-12-08-apexes-selected-shadow-fence.md)
+requires cohort and systemd cleanup to compare the originally selected child
+under the mutation lock, so a stale controller cannot adopt a replacement.
