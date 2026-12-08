@@ -20,6 +20,7 @@ pub mod operator_view;
 pub mod order_inspection;
 pub mod orders_view;
 pub mod preferences;
+pub mod report_worker;
 pub mod report_workspace;
 pub mod server;
 pub mod session_overview;
