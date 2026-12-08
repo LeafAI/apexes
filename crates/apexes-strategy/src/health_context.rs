@@ -1,6 +1,39 @@
 //! F04.03 — Read-only OMS submission-gate observation, not an admission
 //! decision or a comprehensive exchange-health assessment.
 
+use chrono::{DateTime, Utc};
+
+/// The last observed outcome of the actual OMS gateway open-orders query.
+/// A successful response is not proof of account reconciliation or readiness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenOrderQueryOutcome {
+    Pending,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+pub const OPEN_ORDER_QUERY_MAX_AGE_MS: u32 = 30_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenOrderQueryObservation {
+    pub outcome: OpenOrderQueryOutcome,
+    pub started_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+    /// Wall-clock time at which the observation was sampled, not callback time.
+    pub sampled_at: DateTime<Utc>,
+    /// Maximum of monotonic and wall-clock elapsed time since the latest evidence.
+    pub age_ms: u32,
+    pub elapsed_ms: u64,
+}
+
+/// Explicit products only. No query or expired evidence remains unavailable.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OpenOrderQueryHealth {
+    pub spot: Option<OpenOrderQueryObservation>,
+    pub perpetual: Option<OpenOrderQueryObservation>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthPhase {
     Initializing,
@@ -16,6 +49,9 @@ pub struct HealthObservation {
     pub phase: Option<HealthPhase>,
     pub kill_switch_engaged: bool,
     pub blocks_submissions: bool,
+    /// None for unmanaged gates. Managed readiness is independent of this
+    /// bounded transport observation; no exchange health inference is made.
+    pub open_order_queries: Option<OpenOrderQueryHealth>,
 }
 
 impl HealthObservation {
@@ -49,6 +85,7 @@ mod tests {
                         phase,
                         kill_switch_engaged,
                         blocks_submissions,
+                        open_order_queries: None,
                     };
                     let expected = phase.map(|p| {
                         p == HealthPhase::Running && !kill_switch_engaged && !blocks_submissions
