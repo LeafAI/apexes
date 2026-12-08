@@ -233,6 +233,15 @@ pub trait OrderExecutor: Send + Sync {
         None
     }
 
+    /// Separate authenticated USD-M wallet, not strategy allocation.
+    fn usdm_wallet_observation(
+        &self,
+        _instrument: &apexes_core::Instrument,
+        _now: DateTime<Utc>,
+    ) -> Option<apexes_core::UsdmWalletObservation> {
+        None
+    }
+
     /// Read-only simulated or authenticated live fee observations. Unknown
     /// routes and unavailable live fee sources do not imply a zero rate.
     fn cost_observation(

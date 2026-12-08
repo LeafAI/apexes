@@ -158,6 +158,9 @@ pub struct OrderManager {
     unsent_order_grace: std::time::Duration,
 }
 
+pub type UsdmWalletRequest =
+    Pin<Box<dyn Future<Output = Result<apexes_core::UsdmWalletSnapshot, String>> + Send + 'static>>;
+
 pub type SpotWalletRequest =
     Pin<Box<dyn Future<Output = Result<apexes_core::SpotWalletSnapshot, String>> + Send + 'static>>;
 
@@ -182,6 +185,33 @@ impl OrderManager {
     > {
         let gateway = Arc::clone(&self.gateway);
         Box::pin(async move { gateway.futures_fee_schedule(&instrument).await })
+    }
+
+    /// An owned read-only USD-M request for the managed live executor.
+    /// No network await under the manager lock; no admission authority.
+    pub fn usdm_wallet_request(&self, instruments: &[Instrument]) -> Option<UsdmWalletRequest> {
+        let gate = self.kill_switch.as_ref()?;
+        if gate.phase() != Some(crate::SessionPhase::Running)
+            || gate.is_engaged()
+            || instruments.is_empty()
+            || instruments.len() > 32
+            || self.store.inventory_bound()
+        {
+            return None;
+        }
+        let mut symbols = std::collections::HashSet::new();
+        if !instruments.iter().all(|i| {
+            apexes_core::FuturesFeeSchedule::supports(i)
+                && i.tick_size > Decimal::ZERO
+                && i.lot_size > Decimal::ZERO
+                && symbols.insert(i.symbol.as_str())
+        }) {
+            return None;
+        }
+        let gateway = Arc::clone(&self.gateway);
+        Some(Box::pin(
+            async move { gateway.usdm_wallet_snapshot().await },
+        ))
     }
 
     /// The request is scoped to the exact inventory-bound Spot session.

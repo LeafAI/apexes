@@ -1793,6 +1793,8 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
                     None => m,
                 });
                 let market = market.map(|m| m.with_spot_wallet(executor.spot_wallet_observation(m.instrument(), timestamp), timestamp));
+                let usdm_wallet = market.and_then(|m| executor.usdm_wallet_observation(m.instrument(), timestamp));
+                let market = market.map(|m| m.with_usdm_wallet(usdm_wallet.as_ref(), timestamp));
                 let modeled_depth = market.and_then(|m| executor.modeled_depth_cost_observation(&event, m.instrument(), timestamp));
                 let market = market.map(|m| m.with_modeled_depth_cost(modeled_depth.as_ref(), &event, timestamp));
                 let ctx = StrategyContext {
