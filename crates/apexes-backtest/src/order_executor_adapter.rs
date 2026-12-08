@@ -62,6 +62,7 @@ impl MatchingEngineOrderExecutor {
         selection: Option<&crate::historical_rule_evidence::HistoricalRuleSelection>,
     ) -> Self {
         self.historical_rules = selection.map(|s| apexes_strategy::HistoricalRuleContext {
+            instrument_scope: s.evidence.instrument_scope.clone(),
             source_id: s.evidence.source_id.clone(),
             expected_sha256: s.expected_sha256.clone(),
             published_at: s.evidence.published_at,

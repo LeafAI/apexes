@@ -36,6 +36,18 @@ fn rules_value(rules: &SymbolRules) -> DriftValue {
 
 fn historical_rules_value(evidence: &crate::HistoricalRuleContext) -> DriftValue {
     object([
+        (
+            "instrument_scope_bound",
+            DriftValue::Bool(evidence.instrument_scope.is_some()),
+        ),
+        (
+            "evidence_version",
+            DriftValue::Number(if evidence.instrument_scope.is_some() {
+                2.0
+            } else {
+                1.0
+            }),
+        ),
         ("source_id", string(&evidence.source_id)),
         ("expected_sha256", string(&evidence.expected_sha256)),
         ("published_at", string(&evidence.published_at.to_rfc3339())),

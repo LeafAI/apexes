@@ -16,6 +16,8 @@ pub enum RuleContextSource {
 /// Independently selected local replay evidence, not exchange authentication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoricalRuleContext {
+    /// None is legacy policy-only evidence, not an instrument commitment.
+    pub instrument_scope: Option<Vec<Instrument>>,
     pub source_id: String,
     pub expected_sha256: String,
     pub published_at: DateTime<Utc>,
@@ -24,6 +26,38 @@ pub struct HistoricalRuleContext {
 }
 
 impl HistoricalRuleContext {
+    /// Verify the independently selected exact inventory against the callback
+    /// session, not merely a matching symbol. Legacy V1 remains policy-only.
+    pub fn matches_scope(&self, instruments: &[Instrument]) -> bool {
+        let Some(selected) = self.instrument_scope.as_ref() else {
+            return true;
+        };
+        if selected.is_empty()
+            || selected.len() > 128
+            || selected.len() != instruments.len()
+            || !selected
+                .windows(2)
+                .all(|pair| pair[0].symbol < pair[1].symbol)
+        {
+            return false;
+        }
+        // No allocation in the callback: a bounded bitset detects duplicate
+        // configured entries as well as missing or altered identities.
+        let mut seen = 0u128;
+        for configured in instruments {
+            let Ok(index) = selected.binary_search_by(|item| item.symbol.cmp(&configured.symbol))
+            else {
+                return false;
+            };
+            let bit = 1u128 << index;
+            if seen & bit != 0 || &selected[index] != configured {
+                return false;
+            }
+            seen |= bit;
+        }
+        true
+    }
+
     pub fn covers(&self, now: DateTime<Utc>) -> bool {
         !self.source_id.is_empty()
             && self.source_id.len() <= 256
@@ -137,7 +171,9 @@ impl<'a> InstrumentContext<'a> {
                     | RuleContextSource::SelectedHistoricalSimulatedIoc
             )
         ) {
-            self.historical_rules = evidence.covers(now).then_some(evidence);
+            self.historical_rules = (evidence.covers(now)
+                && evidence.matches_scope(self.instruments))
+            .then_some(evidence);
             self.rules_source = Some(if self.historical_rules.is_some() {
                 RuleContextSource::SelectedHistoricalSimulatedIoc
             } else {
@@ -239,6 +275,7 @@ mod tests {
     fn historical_provenance_requires_bounded_source_and_canonical_digest() {
         let start = DateTime::from_timestamp(100, 0).unwrap();
         let valid = HistoricalRuleContext {
+            instrument_scope: None,
             source_id: "fixture".into(),
             expected_sha256: "a".repeat(64),
             published_at: start,
@@ -284,6 +321,7 @@ mod tests {
         let start = DateTime::from_timestamp(100, 0).unwrap();
         let end = start + TimeDelta::seconds(1);
         let evidence = HistoricalRuleContext {
+            instrument_scope: None,
             source_id: "fixture".into(),
             expected_sha256: "a".repeat(64),
             published_at: start,
@@ -343,10 +381,97 @@ mod tests {
     }
 
     #[test]
+    fn bound_provenance_checks_full_configured_inventory_without_order_dependence() {
+        use apexes_core::{AssetClass, MarketType, Venue};
+        use rust_decimal_macros::dec;
+        let start = DateTime::from_timestamp(100, 0).unwrap();
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            dec!(1),
+        )
+        .unwrap();
+        let mut eth = instrument.clone();
+        eth.symbol = "ETHUSDT".into();
+        eth.base_currency = Some("ETH".into());
+        let evidence = HistoricalRuleContext {
+            instrument_scope: Some(vec![instrument.clone(), eth.clone()]),
+            source_id: "fixture".into(),
+            expected_sha256: "a".repeat(64),
+            published_at: start,
+            effective_from: start,
+            effective_until_exclusive: start + TimeDelta::seconds(1),
+        };
+        assert!(evidence.matches_scope(&[eth.clone(), instrument.clone()]));
+        assert!(!evidence.matches_scope(std::slice::from_ref(&instrument)));
+        assert!(!evidence.matches_scope(&[instrument.clone(), instrument.clone()]));
+        let mut changed = eth.clone();
+        changed.lot_size = dec!(0.002);
+        assert!(!evidence.matches_scope(&[instrument.clone(), changed]));
+        let mut reordered = evidence.clone();
+        reordered.instrument_scope.as_mut().unwrap().reverse();
+        assert!(!reordered.matches_scope(&[instrument.clone(), eth.clone()]));
+        let mut legacy = evidence;
+        legacy.instrument_scope = None;
+        assert!(legacy.matches_scope(&[instrument, eth]));
+    }
+
+    #[test]
+    fn bound_scope_capacity_handles_last_bit_and_rejects_extra_or_duplicate() {
+        use apexes_core::{AssetClass, MarketType, Venue};
+        use rust_decimal::Decimal;
+        let start = DateTime::from_timestamp(100, 0).unwrap();
+        let scope: Vec<_> = (0..128)
+            .map(|index| {
+                let base = format!("COIN{index:03}");
+                Instrument::new(
+                    format!("{base}USDT"),
+                    MarketType::Crypto,
+                    Venue::Binance,
+                    AssetClass::Spot,
+                    Some(base),
+                    Some("USDT".into()),
+                    Decimal::ONE,
+                    Decimal::ONE,
+                    Decimal::ONE,
+                )
+                .unwrap()
+            })
+            .collect();
+        let evidence = HistoricalRuleContext {
+            instrument_scope: Some(scope.clone()),
+            source_id: "fixture".into(),
+            expected_sha256: "a".repeat(64),
+            published_at: start,
+            effective_from: start,
+            effective_until_exclusive: start + TimeDelta::seconds(1),
+        };
+        let mut reversed = scope.clone();
+        reversed.reverse();
+        assert!(evidence.matches_scope(&reversed));
+        reversed[0] = reversed[1].clone();
+        assert!(!evidence.matches_scope(&reversed));
+        let mut oversized = evidence;
+        oversized
+            .instrument_scope
+            .as_mut()
+            .unwrap()
+            .push(scope[0].clone());
+        assert!(!oversized.matches_scope(&scope));
+    }
+
+    #[test]
     fn historical_provenance_interval_is_half_open_and_causal() {
         let start = DateTime::from_timestamp(100, 0).unwrap();
         let end = start + TimeDelta::seconds(1);
         let mut evidence = HistoricalRuleContext {
+            instrument_scope: None,
             source_id: "fixture".into(),
             expected_sha256: "a".repeat(64),
             published_at: start,

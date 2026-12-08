@@ -127,12 +127,18 @@ mod tests {
             max_reference_age_ms: 1000,
         };
         let evidence = HistoricalRuleEvidence {
+            instrument_scope: None,
             source_id: "synthetic".into(),
             published_at: at,
             effective_from: at,
             effective_until_exclusive: at + TimeDelta::days(1),
             execution: execution.clone(),
         };
+        config.instruments[0].lot_size = dec!(0.0001);
+        config.instruments[0].base_currency = Some("BTC".into());
+        config.instruments[0].quote_currency = Some("USDT".into());
+        config.instruments[0].tick_size = dec!(0.01);
+        let evidence = evidence.bind_instrument_scope(&config.instruments).unwrap();
         config.simulated_execution = Some(execution.clone());
         let manifest_bytes = manifest.encode_selected_manifest().unwrap();
         let rule_bytes = evidence
@@ -158,6 +164,9 @@ mod tests {
         let prepared = prepare(&config).unwrap().unwrap();
         assert_eq!(prepared.manifest, manifest);
         assert_eq!(prepared.rules.unwrap().evidence, evidence);
+        let mut altered_scope = config.clone();
+        altered_scope.instruments[0].tick_size = dec!(0.02);
+        assert!(prepare(&altered_scope).is_err());
         assert!(
             prepared
                 .manifest
