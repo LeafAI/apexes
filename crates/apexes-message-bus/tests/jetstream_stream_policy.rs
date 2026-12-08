@@ -1792,3 +1792,449 @@ mod ack_floor_audit {
         .unwrap();
     }
 }
+
+// Guarded operations are intentionally stricter than the legacy handle.
+// These tests observe the actual broker cursor, not a mocked pull result.
+mod interrupted_operations {
+    use super::*;
+    use async_nats::jetstream::consumer::PullConsumer;
+
+    async fn progress(
+        stream: &async_nats::jetstream::stream::Stream,
+    ) -> async_nats::jetstream::consumer::Info {
+        let worker: PullConsumer = stream.get_consumer("worker").await.unwrap();
+        worker.cached_info().clone()
+    }
+
+    async fn wait_for_waiting(stream: &async_nats::jetstream::stream::Stream, waiting: bool) {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if (progress(stream).await.num_waiting > 0) == waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("broker waiting state did not reach selected value");
+    }
+
+    // Observe the server's actual outstanding pull before dropping the
+    // future. An unpolled future does not count as an interrupted operation.
+    async fn cancel_pending_pull(
+        consumer: &mut JetStreamConsumer,
+        stream: &async_nats::jetstream::stream::Stream,
+    ) {
+        let mut pending = Box::pin(consumer.next());
+        tokio::select! {
+            result = &mut pending => panic!("unexpected completion: {}", result.is_ok()),
+            () = wait_for_waiting(stream, true) => {}
+        }
+        drop(pending);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn cancelled_broker_waiting_pull_latches_guard_and_never_acks() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (selected, stream, mut consumer) = guarded_fixture(&client, "FENCE_PULL").await;
+            let pin = consumer.observe_policy_sha256().await.unwrap();
+            cancel_pending_pull(&mut consumer, &stream).await;
+            assert_guard_refused(&mut consumer, "latched").await;
+            assert!(
+                consumer
+                    .observe_policy_sha256()
+                    .await
+                    .unwrap_err()
+                    .contains("latched")
+            );
+            let after = progress(&stream).await;
+            assert_eq!(after.ack_floor.stream_sequence, 0);
+            assert_eq!(after.delivered.stream_sequence, 0);
+            // Do not assume a locally cancelled request has been removed at
+            // the server. Wait for expiry before explicitly rebinding.
+            wait_for_waiting(&stream, false).await;
+            publish_guarded_fixture(&client, &selected, 1).await;
+            assert_guard_refused(&mut consumer, "latched").await;
+            drop(consumer);
+            let mut rebound = JetStreamConsumer::bind_guarded_pinned(
+                client.clone(),
+                selected.clone(),
+                "worker".into(),
+                Duration::from_secs(3),
+                &pin,
+            )
+            .await
+            .unwrap();
+            let delivery = rebound.next().await.unwrap().unwrap();
+            assert_eq!(delivery.sequence(), 1);
+            assert_eq!(delivery.stream_sequence(), 1);
+            assert_eq!(progress(&stream).await.ack_floor.stream_sequence, 0);
+            delivery.ack().await.unwrap();
+            assert_eq!(progress(&stream).await.ack_floor.stream_sequence, 1);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn dropping_unpolled_future_and_clean_empty_batch_leave_guard_usable() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (selected, stream, mut consumer) = guarded_fixture(&client, "FENCE_UNPOLLED").await;
+            let pin = consumer.observe_policy_sha256().await.unwrap();
+            drop(consumer.next());
+            assert_eq!(consumer.observe_policy_sha256().await.unwrap(), pin);
+            assert!(consumer.next().await.unwrap().is_none());
+            assert_eq!(consumer.observe_policy_sha256().await.unwrap(), pin);
+            publish_guarded_fixture(&client, &selected, 1).await;
+            let delivery = consumer.next().await.unwrap().unwrap();
+            assert_eq!(delivery.sequence(), 1);
+            // Merely constructing an ACK future does not send an ACK.
+            drop(delivery.ack_observed());
+            assert_eq!(progress(&stream).await.ack_floor.stream_sequence, 0);
+            assert_eq!(consumer.observe_policy_sha256().await.unwrap(), pin);
+            let delivery = consumer.next().await.unwrap().unwrap();
+            assert_eq!(delivery.sequence(), 1);
+            assert!(delivery.deliveries() >= 2);
+            delivery.ack().await.unwrap();
+            assert_eq!(progress(&stream).await.ack_floor.stream_sequence, 1);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn deliberately_dropped_delivery_remains_replayable_without_rebind() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (selected, stream, mut consumer) = guarded_fixture(&client, "FENCE_DROP").await;
+            let pin = consumer.observe_policy_sha256().await.unwrap();
+            publish_guarded_fixture(&client, &selected, 1).await;
+            let delivery = consumer.next().await.unwrap().unwrap();
+            let seq = delivery.stream_sequence();
+            drop(delivery);
+            assert_eq!(progress(&stream).await.ack_floor.stream_sequence, 0);
+            assert_eq!(consumer.observe_policy_sha256().await.unwrap(), pin);
+            let repeat = consumer.next().await.unwrap().unwrap();
+            assert_eq!(repeat.stream_sequence(), seq);
+            assert_eq!(repeat.sequence(), 1);
+            assert!(repeat.deliveries() >= 2);
+            repeat.ack().await.unwrap();
+            assert_eq!(progress(&stream).await.ack_floor.stream_sequence, seq);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn malformed_delivery_latches_without_ack_or_consuming_next_row() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (selected, stream, mut consumer) = guarded_fixture(&client, "FENCE_POISON").await;
+            let pin = consumer.observe_policy_sha256().await.unwrap();
+            let js = async_nats::jetstream::new(client.clone());
+            let ack = js
+                .publish(
+                    selected.subject(),
+                    b"not a durable envelope".as_slice().into(),
+                )
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(ack.sequence, 1);
+            let error = match consumer.next().await {
+                Err(error) => error,
+                Ok(_) => panic!("malformed row admitted"),
+            };
+            assert!(error.contains("missing durable event headers"), "{error}");
+            let cursor = progress(&stream).await;
+            assert_eq!(cursor.ack_floor.stream_sequence, 0);
+            assert_eq!(cursor.delivered.stream_sequence, 1);
+            assert_eq!(cursor.num_ack_pending, 1);
+            let good = selected.prepare(1, trade("good")).unwrap();
+            use apexes_message_bus::durable::DurablePublisher;
+            let ack = JetStreamPublisher::new(client.clone(), Duration::from_secs(3))
+                .unwrap()
+                .publish(&good)
+                .await
+                .unwrap();
+            assert_eq!(ack.stream_sequence, 2);
+            assert_guard_refused(&mut consumer, "latched").await;
+            let after = progress(&stream).await;
+            assert_eq!(after.ack_floor.stream_sequence, 0);
+            assert_eq!(
+                after.delivered.consumer_sequence,
+                cursor.delivered.consumer_sequence
+            );
+            assert_eq!(after.delivered.stream_sequence, 1);
+            assert_eq!(after.num_pending, 1);
+            // Explicit same-policy rebind must still refuse the poison, not
+            // infer it was acknowledged or skip to the valid later event.
+            drop(consumer);
+            let mut rebound = JetStreamConsumer::bind_guarded_pinned(
+                client.clone(),
+                selected,
+                "worker".into(),
+                Duration::from_secs(3),
+                &pin,
+            )
+            .await
+            .unwrap();
+            assert_guard_refused(&mut rebound, "missing durable event headers").await;
+            assert_guard_refused(&mut rebound, "latched").await;
+            assert_eq!(progress(&stream).await.ack_floor.stream_sequence, 0);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn legacy_unguarded_handle_preserves_retry_after_cancelled_empty_pull() {
+        let (_broker, client) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (selected, stream, guarded) = guarded_fixture(&client, "FENCE_LEGACY").await;
+            drop(guarded);
+            let mut consumer = JetStreamConsumer::bind(
+                client.clone(),
+                selected.clone(),
+                "worker".into(),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            cancel_pending_pull(&mut consumer, &stream).await;
+            wait_for_waiting(&stream, false).await;
+            publish_guarded_fixture(&client, &selected, 1).await;
+            let delivery = consumer.next().await.unwrap().unwrap();
+            assert_eq!(delivery.sequence(), 1);
+            delivery.ack().await.unwrap();
+            assert_eq!(progress(&stream).await.ack_floor.stream_sequence, 1);
+        })
+        .await
+        .unwrap();
+    }
+    // Transparent loopback test proxy. Once the selected client writes an
+    // ACK request, suppress server-to-client bytes without suppressing the
+    // ACK request itself. A separate direct admin client observes the real
+    // broker floor. No production transport or credential changes.
+    struct AckReplyCut {
+        port: u16,
+        seen: std::sync::Arc<tokio::sync::Notify>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for AckReplyCut {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl AckReplyCut {
+        async fn start(broker_port: u16) -> Self {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(tokio::sync::Notify::new());
+            let notification = seen.clone();
+            let task = tokio::spawn(async move {
+                let (client, _) = listener.accept().await.unwrap();
+                let server = tokio::net::TcpStream::connect(("127.0.0.1", broker_port))
+                    .await
+                    .unwrap();
+                let (from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                let cut = AtomicBool::new(false);
+                let outgoing = async {
+                    let mut reader = BufReader::new(from_client);
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        if reader.read_until(b'\n', &mut line).await? == 0 {
+                            return Ok::<(), std::io::Error>(());
+                        }
+                        let command = std::str::from_utf8(&line).unwrap();
+                        let payload = command.starts_with("PUB ") || command.starts_with("HPUB ");
+                        let ack = command.starts_with("PUB $JS.ACK.")
+                            || command.starts_with("HPUB $JS.ACK.");
+                        let body = if payload {
+                            let len: usize = command
+                                .split_ascii_whitespace()
+                                .last()
+                                .unwrap()
+                                .parse()
+                                .unwrap();
+                            assert!(len <= 1024 * 1024);
+                            let mut body = vec![0; len + 2];
+                            reader.read_exact(&mut body).await?;
+                            Some(body)
+                        } else {
+                            None
+                        };
+                        if ack {
+                            // This precedes forwarding the ACK, so no reply
+                            // to that ACK can already have reached the client.
+                            cut.store(true, Ordering::Release);
+                        }
+                        to_server.write_all(&line).await?;
+                        if let Some(body) = body {
+                            to_server.write_all(&body).await?;
+                        }
+                        if ack {
+                            notification.notify_one();
+                        }
+                    }
+                };
+                let incoming = async {
+                    let mut bytes = [0; 8192];
+                    loop {
+                        let n = from_server.read(&mut bytes).await?;
+                        if n == 0 {
+                            return Ok::<(), std::io::Error>(());
+                        }
+                        if !cut.load(Ordering::Acquire) {
+                            to_client.write_all(&bytes[..n]).await?;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = outgoing => {}
+                    _ = incoming => {}
+                }
+            });
+            Self { port, seen, task }
+        }
+
+        async fn client(&self, broker: &Broker) -> async_nats::Client {
+            let token = broker._root.path().file_name().unwrap().to_str().unwrap();
+            async_nats::ConnectOptions::with_token(token.to_owned())
+                .connection_timeout(Duration::from_secs(2))
+                .max_reconnects(1)
+                .ignore_discovered_servers()
+                .connect(format!("nats://127.0.0.1:{}", self.port))
+                .await
+                .unwrap()
+        }
+    }
+
+    async fn wait_for_ack_floor(stream: &async_nats::jetstream::stream::Stream, expected: u64) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if progress(stream).await.ack_floor.stream_sequence == expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("broker did not apply selected ACK");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn ack_applied_but_confirmation_cancelled_latches_guard() {
+        let (broker, admin) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (selected, stream, original) = guarded_fixture(&admin, "FENCE_ACK_CANCEL").await;
+            let pin = original.observe_policy_sha256().await.unwrap();
+            drop(original);
+            let proxy = AckReplyCut::start(broker.port).await;
+            let mut consumer = JetStreamConsumer::bind_guarded_pinned(
+                proxy.client(&broker).await,
+                selected.clone(),
+                "worker".into(),
+                Duration::from_secs(3),
+                &pin,
+            )
+            .await
+            .unwrap();
+            publish_guarded_fixture(&admin, &selected, 1).await;
+            let delivery = consumer.next().await.unwrap().unwrap();
+            let mut ack = Box::pin(delivery.ack_observed());
+            tokio::select! {
+                outcome = &mut ack => panic!("confirmation was not cut: {outcome:?}"),
+                () = async {
+                    proxy.seen.notified().await;
+                    wait_for_ack_floor(&stream, 1).await;
+                } => {}
+            }
+            drop(ack);
+            assert_guard_refused(&mut consumer, "latched").await;
+            assert_eq!(progress(&stream).await.ack_floor.stream_sequence, 1);
+            // The observed broker state proves this ACK happened; it does
+            // not turn the interrupted caller's outcome into a confirmation.
+            drop(consumer);
+            drop(proxy);
+            let mut rebound = JetStreamConsumer::bind_guarded_pinned(
+                admin.clone(),
+                selected.clone(),
+                "worker".into(),
+                Duration::from_secs(3),
+                &pin,
+            )
+            .await
+            .unwrap();
+            publish_guarded_fixture(&admin, &selected, 2).await;
+            let delivery = rebound.next().await.unwrap().unwrap();
+            assert_eq!(delivery.sequence(), 2);
+            delivery.ack().await.unwrap();
+            assert_eq!(progress(&stream).await.ack_floor.stream_sequence, 2);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned local NATS; scripts/check_jetstream.sh --rust"]
+    async fn ack_applied_but_confirmation_is_lost_remains_ambiguous() {
+        use apexes_message_bus::jetstream_consumer::AckFailure;
+        let (broker, admin) = Broker::start().await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (selected, stream, original) = guarded_fixture(&admin, "FENCE_ACK_TIMEOUT").await;
+            let pin = original.observe_policy_sha256().await.unwrap();
+            drop(original);
+            let proxy = AckReplyCut::start(broker.port).await;
+            let mut consumer = JetStreamConsumer::bind_guarded_pinned(
+                proxy.client(&broker).await,
+                selected.clone(),
+                "worker".into(),
+                Duration::from_secs(3),
+                &pin,
+            )
+            .await
+            .unwrap();
+            publish_guarded_fixture(&admin, &selected, 1).await;
+            let delivery = consumer.next().await.unwrap().unwrap();
+            let (result, ()) = tokio::join!(delivery.ack_observed(), async {
+                proxy.seen.notified().await;
+                wait_for_ack_floor(&stream, 1).await;
+            });
+            // The inner async-nats confirmation and outer deadline have
+            // the same budget. Either can report first; neither proves
+            // that the broker did not apply the ACK.
+            assert!(
+                matches!(
+                    result,
+                    Err(AckFailure::DeadlineElapsed | AckFailure::BrokerOrTransport)
+                ),
+                "{result:?}"
+            );
+            assert_guard_refused(&mut consumer, "latched").await;
+            assert_eq!(progress(&stream).await.ack_floor.stream_sequence, 1);
+        })
+        .await
+        .unwrap();
+    }
+}
