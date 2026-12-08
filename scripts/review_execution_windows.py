@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Review independently selected, signed OMS exports as one journal partition.
+
+This is consistency review of retained local reports, not database replay,
+exchange completeness, external custody, or regulatory certification.
+"""
+import argparse
+from collections import Counter
+from contextlib import ExitStack
+from decimal import Decimal, localcontext
+from pathlib import Path
+import re
+import subprocess
+import sys
+import uuid
+
+import attest_execution_export as attest
+import canary_audit as audit
+
+MAX_MANIFEST = 128 * 1024
+MAX_WINDOWS = 32
+MAX_TOTAL_REPORT_BYTES = 128 * 1024 * 1024
+MAX_ORDERS = 10_000
+MAX_FILLS = 50_000
+MAX_REFUSALS = 20_000
+WARNING_ONLY = {
+    "persisted_reservation_breach",
+    "submission_outcome_unresolved",
+    "working_order_without_exchange_identity",
+}
+MANIFEST_FIELDS = {
+    "schema_version", "database_identity_sha256", "journal_sha256",
+    "signer_key_sha256", "public_key", "coverage", "complete", "windows",
+}
+ENTRY_FIELDS = {"selection", "report", "signature"}
+require = audit.require
+fields = attest.exact_fields
+
+
+def leaf_name(value):
+    require(type(value) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value),
+            "invalid evidence leaf name")
+    return value
+
+
+def file_pin(value):
+    fields(value, ("name", "sha256"))
+    return leaf_name(value["name"]), audit.sha(value["sha256"])
+
+
+def manifest(data):
+    value = audit.parse(data, MAX_MANIFEST)
+    fields(value, MANIFEST_FIELDS)
+    require(type(value["schema_version"]) is int and value["schema_version"] == 1,
+            "unsupported review manifest")
+    for key in ("database_identity_sha256", "journal_sha256", "signer_key_sha256"):
+        audit.sha(value[key])
+    attest.interval(value["coverage"])
+    windows = value["windows"]
+    require(type(windows) is list and 1 <= len(windows) <= MAX_WINDOWS,
+            "window inventory outside bounds")
+    names = {file_pin(value["public_key"])[0]}
+    for entry in [value["complete"], *windows]:
+        fields(entry, ENTRY_FIELDS)
+        for pin in entry.values():
+            name, _ = file_pin(pin)
+            require(name not in names, "duplicate evidence leaf")
+            names.add(name)
+    return value
+
+
+def identifier(value):
+    require(type(value) is str, "invalid UUID")
+    require(str(uuid.UUID(value)) == value, "noncanonical UUID")
+    return value
+
+
+def ids(value, maximum):
+    require(type(value) is list and len(value) <= maximum, "invalid identity inventory")
+    parsed = [identifier(item) for item in value]
+    require(len(set(parsed)) == len(parsed), "duplicate activity identity")
+    return set(parsed)
+
+
+def native_decimal(value, positive=False):
+    require(type(value) is str and re.fullmatch(r"(0|[1-9][0-9]{0,28})(\.[0-9]{1,28})?", value),
+            "invalid native decimal")
+    require(int(value.replace(".", "")) <= 2**96 - 1, "native decimal coefficient overflow")
+    result = Decimal(value)
+    require(not positive or result > 0, "nonpositive native amount")
+    return result
+
+
+def amount_map(value):
+    require(type(value) is dict and len(value) <= MAX_FILLS, "invalid fee inventory")
+    return {attest.label(key): native_decimal(amount, positive=True)
+            for key, amount in value.items()}
+
+
+def counts(value):
+    require(type(value) is dict and len(value) <= MAX_ORDERS, "invalid count inventory")
+    result = {attest.label(k): attest.count(v) for k, v in value.items()}
+    require(all(result.values()), "zero count entry")
+    return result
+
+
+def refusal_index(rows):
+    require(type(rows) is list and len(rows) <= MAX_REFUSALS, "invalid refusal inventory")
+    result = {}
+    for row in rows:
+        require(type(row) is dict, "invalid refusal row")
+        base_fields = {
+            "id", "occurred_at", "symbol", "venue", "asset_class", "side",
+            "order_type", "quantity", "price", "stop_price", "leverage",
+            "margin_mode", "violations",
+        }
+        require(set(row) in (base_fields, base_fields | {"reduce_only"}),
+                "unsupported refusal fields")
+        if "reduce_only" in row:
+            require(row["reduce_only"] is True, "invalid optional reduce-only field")
+        for label_key in ("symbol", "venue", "asset_class", "side", "order_type"):
+            attest.label(row[label_key])
+        native_decimal(row["quantity"], positive=True)
+        # Refused intents may contain invalid optional signed prices or
+        # leverage; preserve the exact evidence rather than normalizing it.
+        for optional in ("price", "stop_price", "leverage"):
+            amount = row[optional]
+            if amount is not None:
+                require(type(amount) is str, "invalid refusal decimal")
+                native_decimal(amount.removeprefix("-"))
+        if row["margin_mode"] is not None:
+            attest.label(row["margin_mode"])
+        key = identifier(row.get("id"))
+        require(key not in result, "duplicate refusal identity")
+        attest.timestamp(row.get("occurred_at"))
+        violations = row.get("violations")
+        require(type(violations) is list and 1 <= len(violations) <= 32, "invalid violation inventory")
+        for violation in violations:
+            fields(violation, ("code", "detail"))
+            attest.label(violation["code"])
+            detail = violation["detail"]
+            require(type(detail) is str and 0 < len(detail.encode("utf-8")) <= 2048,
+                    "invalid violation detail")
+        result[key] = row
+    return result
+
+
+def refusal_counts(rows):
+    result = Counter()
+    for row in rows:
+        result.update({v["code"] for v in row["violations"]})
+    return dict(result)
+
+
+def complete_amounts(value):
+    result = {}
+    for item in value["filled_quantity_by_symbol_side"]:
+        fields(item, ("symbol", "side", "quantity"))
+        key = (attest.label(item["symbol"]), item["side"])
+        require(key[1] in ("Buy", "Sell") and key not in result, "invalid complete quantity identity")
+        result[key] = native_decimal(item["quantity"], positive=True)
+    return result, amount_map(value["fees_by_asset"])
+
+
+def window_amounts(value, fill_count):
+    fields(value, ("quantities", "fees_by_asset"))
+    require(type(value["quantities"]) is list and len(value["quantities"]) <= fill_count,
+            "invalid window quantity inventory")
+    amounts = Counter()
+    instruments = set()
+    total_count = 0
+    for row in value["quantities"]:
+        fields(row, ("instrument", "fill_count", "quantity"))
+        instrument = row["instrument"]
+        fields(instrument, ("venue", "asset_class", "symbol", "side"))
+        key = tuple(attest.label(instrument[k]) for k in ("venue", "asset_class", "symbol", "side"))
+        require(key not in instruments and key[-1] in ("Buy", "Sell"),
+                "duplicate or invalid window instrument")
+        instruments.add(key)
+        n = attest.count(row["fill_count"])
+        require(n > 0, "zero window fill count")
+        total_count += n
+        amounts[key[-2:]] += native_decimal(row["quantity"], positive=True)
+    require(total_count == fill_count, "window quantity fill count mismatch")
+    return amounts, amount_map(value["fees_by_asset"])
+
+
+def add_disjoint(target, current):
+    require(target.isdisjoint(current), "activity repeated across windows")
+    target.update(current)
+
+
+def review_partition(selection, full, windows):
+    """Check report projections without claiming source authentication from totals."""
+    expected = attest.interval(selection["coverage"])
+    require(len(windows) == len(selection["windows"]), "window inventory mismatch")
+    orders, fills, refusals = (full[k] for k in
+                               ("order_count", "fill_count", "pre_trade_risk_refusal_count"))
+    require(orders <= MAX_ORDERS and fills <= MAX_FILLS and refusals <= MAX_REFUSALS,
+            "snapshot exceeds review bounds")
+    statuses = counts(full["order_status_counts"])
+    submission = counts(full["submission_state_counts"])
+    require(sum(statuses.values()) == orders and sum(submission.values()) == orders,
+            "snapshot status counts mismatch")
+    require(statuses.get("New", 0) + statuses.get("PartiallyFilled", 0) == full["working_orders"],
+            "snapshot working order count mismatch")
+    refusal_rows = refusal_index(full["pre_trade_risk_refusals"])
+    require(len(refusal_rows) == refusals, "snapshot refusal count mismatch")
+    exceptions = full["exceptions"]
+    require(type(exceptions) is list and all(type(item) is dict and type(item.get("code")) is str
+                                            for item in exceptions), "invalid exception inventory")
+    require(full["reconciled"] == (not exceptions), "inconsistent snapshot reconciliation")
+    amounts_available = all(item["code"] in WARNING_ONLY for item in exceptions)
+    created, filled, filled_orders, refused = set(), set(), set(), set()
+    quantities, fees = Counter(), Counter()
+    previous = expected[0]
+    # Decimal's default precision (28) is too small for native 96-bit
+    # coefficients plus differing scales and multiple partitions.
+    with localcontext() as ctx:
+        ctx.prec = 100
+        for window in windows:
+            start, end = attest.interval(window["window"])
+            require(start == previous and end <= expected[1], "window gap, overlap or order mismatch")
+            previous = end
+            for target, source in (
+                ("database", "database"), ("schema", "schema"),
+                ("snapshot_journal_sha256", "journal_sha256"),
+                ("snapshot_reconciled", "reconciled"),
+                ("snapshot_order_count", "order_count"),
+                ("snapshot_fill_count", "fill_count"),
+                ("snapshot_refusal_count", "pre_trade_risk_refusal_count"),
+                ("snapshot_exceptions", "exceptions"),
+                ("snapshot_reservation_breaches", "reservation_breaches"),
+            ):
+                require(audit.canonical(window[target]) == audit.canonical(full[source]),
+                        "window snapshot differs from complete export")
+            current_fills = ids(window["fill_ids"], MAX_FILLS)
+            current_orders = ids(window["filled_order_ids"], MAX_ORDERS)
+            require(len(current_orders) <= len(current_fills), "too many filled orders")
+            require(bool(current_orders) == bool(current_fills), "missing filled order identity")
+            add_disjoint(created, ids(window["created_order_ids"], MAX_ORDERS))
+            add_disjoint(filled, current_fills)
+            filled_orders.update(current_orders)
+            current_refusals = refusal_index(window["risk_refusals"])
+            for key, row in current_refusals.items():
+                require(key in refusal_rows and audit.canonical(refusal_rows[key]) == audit.canonical(row),
+                        "window refusal differs from snapshot")
+                require(start <= attest.timestamp(row["occurred_at"]) < end,
+                        "refusal outside selected window")
+            add_disjoint(refused, set(current_refusals))
+            require(counts(window["risk_refusal_counts_by_code"]) == refusal_counts(current_refusals.values()),
+                    "window refusal code counts mismatch")
+            if amounts_available:
+                require(window["amounts"] is not None, "available window amounts missing")
+                q, f = window_amounts(window["amounts"], len(current_fills))
+                quantities.update(q)
+                fees.update(f)
+            else:
+                require(window["amounts"] is None, "structural exception requires amount suppression")
+        require(previous == expected[1], "window coverage does not reach selected end")
+        require(len(created) == orders and len(filled) == fills and refused == set(refusal_rows),
+                "window activity does not partition snapshot counts")
+        if amounts_available:
+            require(filled_orders <= created, "filled order absent from complete creation inventory")
+            q, f = complete_amounts(full)
+            require(dict(quantities) == q and dict(fees) == f, "window totals differ from complete export")
+    return {
+        "partitioned_order_count": len(created),
+        "partitioned_fill_count": len(filled),
+        "partitioned_refusal_count": len(refused),
+        "distinct_filled_order_count": len(filled_orders),
+        "native_amount_totals_matched": amounts_available,
+        "snapshot_reconciled": full["reconciled"],
+        "snapshot_exception_count": len(exceptions),
+    }
+
+
+def read_pin(stack, root, pin, maximum):
+    name, digest = file_pin(pin)
+    data, _ = stack.enter_context(audit.pinned_regular(root / name, maximum, digest))
+    return data
+
+
+def review(args):
+    root = args.manifest.absolute().parent
+    with ExitStack() as stack:
+        raw, _ = stack.enter_context(audit.pinned_regular(args.manifest, MAX_MANIFEST, args.manifest_sha256))
+        selected = manifest(raw)
+        require(args.manifest.name not in {file_pin(selected["public_key"])[0],
+                *(file_pin(pin)[0] for entry in [selected["complete"], *selected["windows"]]
+                  for pin in entry.values())}, "manifest aliases evidence")
+        key = read_pin(stack, root, selected["public_key"], audit.MAX_PUBLIC_KEY)
+        total_bytes = 0
+        values, receipts = [], []
+        for index, entry in enumerate([selected["complete"], *selected["windows"]]):
+            selection_bytes = read_pin(stack, root, entry["selection"], attest.MAX_SELECTION)
+            report_bytes = read_pin(stack, root, entry["report"], min(attest.MAX_REPORT,
+                                    MAX_TOTAL_REPORT_BYTES - total_bytes))
+            total_bytes += len(report_bytes)
+            signature = read_pin(stack, root, entry["signature"], audit.SIGNATURE_BYTES)
+            pin = attest.selected(selection_bytes)
+            require(pin.get("expected_journal_sha256") == selected["journal_sha256"],
+                    "missing or mismatched independent journal pin")
+            statement = attest.validate_export(selection_bytes, report_bytes)
+            require(statement["database_identity_sha256"] == selected["database_identity_sha256"]
+                    and statement["journal_sha256"] == selected["journal_sha256"],
+                    "export differs from selected snapshot")
+            require(statement["report_kind"] == ("complete" if index == 0 else "window"),
+                    "incorrect export kind in inventory")
+            verified = audit.verify_signature(attest.message(statement), key, signature,
+                                              selected["signer_key_sha256"])
+            values.append(audit.parse(report_bytes, attest.MAX_REPORT)["report"]["value"])
+            receipts.append({"report_sha256": statement["report_sha256"],
+                             "selection_sha256": statement["selection_sha256"],
+                             "signature_sha256": verified["reviewer_signature_sha256"],
+                             "window": statement["window"]})
+        result = review_partition(selected, values[0], values[1:])
+        receipt = {
+            "schema_version": 1,
+            "kind": "restricted_execution_window_partition_review",
+            "manifest_sha256": attest.sha(raw),
+            "database_identity_sha256": selected["database_identity_sha256"],
+            "journal_sha256": selected["journal_sha256"],
+            "signer_key_sha256": selected["signer_key_sha256"],
+            "coverage": selected["coverage"],
+            "exports": receipts,
+            **result,
+            "signatures_verified": True,
+            "database_replayed": False,
+            "exchange_reconciliation_verified": False,
+            "regulatory_certification": False,
+        }
+    audit.write_exclusive(args.output, audit.canonical(receipt))
+    return receipt
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args(argv)
+    try:
+        result = review(args)
+    except (ValueError, TypeError, KeyError, OSError, OverflowError, RecursionError,
+            subprocess.SubprocessError):
+        print("execution window partition review refused", file=sys.stderr)
+        return 1
+    print(audit.canonical(result).decode("ascii"), end="")
+    return 0 if result["snapshot_reconciled"] else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
