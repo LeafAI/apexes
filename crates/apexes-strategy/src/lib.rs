@@ -9,7 +9,7 @@ pub mod drift_dsl;
 pub mod error;
 pub mod margin_context;
 pub mod margin_tier;
-pub use margin_context::{MarginInputCoverage, MarginObservation};
+pub use margin_context::{MarginCapitalObservation, MarginInputCoverage, MarginObservation};
 pub mod mark_price_provider;
 pub mod order_executor;
 pub mod periodic_journal;
