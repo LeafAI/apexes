@@ -6,6 +6,7 @@ amounts. Never use this synthetic qualification as venue evidence.
 """
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +15,8 @@ import tempfile
 import attest_execution_export as attestation
 import canary_audit as audit
 import review_spot_trade_aggregates as aggregate
+import qualify_signed_execution_replay as native_fixture
+import replay_execution_export as replay
 
 ROOT = Path(__file__).resolve().parent
 FIRST = 1796601600000
@@ -34,7 +37,7 @@ def python_command(script, inputs, *extra):
     return command
 
 
-def qualify(selection, report, evidence, expected_status):
+def qualify(selection, report, evidence, expected_status, exporter):
     selected = attestation.validate_export(selection.read_bytes(), report.read_bytes())
     if selected["reported_exit_code"] != expected_status:
         raise RuntimeError("unexpected producer reconciliation status")
@@ -93,6 +96,40 @@ def qualify(selection, report, evidence, expected_status):
                 or proof["statement"]["oms_reported_exit_code"] != expected_status
                 or proof["statement"]["external_exchange_reconciled"]):
             raise RuntimeError("unexpected verification receipt")
+        # Copy the actual Rust producer into a private singly linked executable
+        # because Cargo may hardlink its binaries. Never use a fixture script
+        # as a substitute for the real restricted trade evidence path here.
+        producer = root / "native-exporter"
+        native_fixture.fixture_copy(exporter, producer)
+        native_args = python_command("replay_spot_trade_review.py", inputs)
+        native_args += ["--capture-dir", str(captures), "--public-key", str(public),
+                        "--signature", str(signature), "--signer-key-sha256", attestation.sha(der),
+                        "--database-identity-sha256", selected["database_identity_sha256"],
+                        "--journal-sha256", selected["journal_sha256"],
+                        "--account-scope-sha256", "c"*64,
+                        "--exporter", str(producer), "--exporter-sha256",
+                        attestation.sha(producer.read_bytes())]
+        native_path = root / "native-replay.json"
+        reproduced = audit.parse(checked(native_args + ["--output", str(native_path)], expected_status), 65536)
+        if (reproduced != audit.parse(native_path.read_bytes(), 65536)
+                or reproduced["statement"] != proof["statement"]
+                or not reproduced["database_replayed"]
+                or not reproduced["exact_trade_evidence_bytes_matched"]
+                or reproduced["replayed_trade_evidence_sha256"] != attestation.sha(evidence.read_bytes())
+                or reproduced["external_exchange_reconciled"]):
+            raise RuntimeError("unexpected native Spot replay result")
+        # The existing fixture uses a private PostgreSQL socket. Switching
+        # to the owner must fail restricted database admission (not signing).
+        restricted = os.environ[replay.URL_ENV]
+        owner = restricted.replace("execution_report_reader@", "qualification@", 1)
+        if owner == restricted:
+            raise RuntimeError("unexpected fixture principal")
+        denied = root / "native-refused.json"
+        result = subprocess.run(native_args + ["--output", str(denied)],
+                                env={**os.environ, replay.URL_ENV: owner},
+                                capture_output=True, timeout=15, check=False)
+        if result.returncode != 1 or result.stdout or denied.exists():
+            raise RuntimeError("wrong principal unexpectedly admitted")
         # A changed capture must not validate even when the old review is retained.
         page[0]["price"] = "101"
         (captures / "BTCUSDT.json").write_bytes(audit.canonical(page))
@@ -100,6 +137,9 @@ def qualify(selection, report, evidence, expected_status):
         checked(command + ["--capture-dir", str(captures), "--output", str(rejected)], 1)
         if rejected.exists():
             raise RuntimeError("unexpected output on refusal")
+        checked(native_args + ["--output", str(denied)], 1)
+        if denied.exists():
+            raise RuntimeError("native replay admitted changed capture")
 
 
 def main():
@@ -107,8 +147,9 @@ def main():
     for name in ("selection", "report", "evidence"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--expected-status", type=int, choices=(0, 2), required=True)
+    parser.add_argument("--exporter", type=Path, required=True)
     args = parser.parse_args()
-    qualify(args.selection, args.report, args.evidence, args.expected_status)
+    qualify(args.selection, args.report, args.evidence, args.expected_status, args.exporter)
     print("offline Spot producer/reviewer/attestation qualification passed")
 
 

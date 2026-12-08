@@ -54,7 +54,7 @@ def message(value):
     return DOMAIN + audit.canonical(value)
 
 
-def read_statement(stack, args):
+def read_inputs(stack, args):
     def read(path, maximum, pin):
         return stack.enter_context(audit.pinned_regular(path, maximum, pin))[0]
     selected = read(args.selection, attestation.MAX_SELECTION, args.selection_sha256)
@@ -66,7 +66,11 @@ def read_statement(stack, args):
     def load(symbol, pin):
         return read(args.capture_dir / aggregate.capture_filename(symbol),
                     aggregate.MAX_PAGE_BYTES, pin)
-    return statement(selected, report, evidence, manifest, receipt, load)
+    return selected, report, evidence, manifest, receipt, load
+
+
+def read_statement(stack, args):
+    return statement(*read_inputs(stack, args))
 
 
 def prepare(args):

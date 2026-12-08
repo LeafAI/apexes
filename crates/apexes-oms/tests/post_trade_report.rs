@@ -835,7 +835,7 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
             .unwrap()
     );
     check_export_attestation(&path, &output.stdout, 0);
-    check_spot_trade_review(&path, &output.stdout, &trade_bytes, 0);
+    check_spot_trade_review(&path, &output.stdout, &trade_bytes, 0, &reader_url);
     let mut complete = selection.clone();
     complete.as_object_mut().unwrap().remove("window");
     let output = run(&complete);
@@ -928,7 +928,7 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     assert_eq!(evidence.report, decoded);
     let report_bytes = run(&selection);
     assert_eq!(report_bytes.status.code(), Some(2));
-    check_spot_trade_review(&path, &report_bytes.stdout, &output.stdout, 2);
+    check_spot_trade_review(&path, &report_bytes.stdout, &output.stdout, 2, &reader_url);
     evidence.validate().unwrap();
     assert_eq!(evidence.trades.len(), 1);
 
@@ -1285,6 +1285,7 @@ fn check_spot_trade_review(
     report: &[u8],
     evidence: &[u8],
     status: u32,
+    reader_url: &str,
 ) {
     let directory = std::env::temp_dir().join(format!("apexes-spot-review-{}", Uuid::new_v4()));
     std::fs::create_dir(&directory).unwrap();
@@ -1314,6 +1315,9 @@ fn check_spot_trade_review(
         .arg(evidence_path)
         .arg("--expected-status")
         .arg(status.to_string())
+        .arg("--exporter")
+        .arg(env!("CARGO_BIN_EXE_export-execution-report"))
+        .env("APEXES_EXECUTION_REPORT_POSTGRES_URL", reader_url)
         .output()
         .unwrap();
     assert!(
