@@ -358,19 +358,23 @@ impl DashboardApp {
             }
         });
 
-        ui.collapsing("Level-2 depth observations", |ui| {
-            self.depth_view.show(
-                ui,
-                &self.selected_symbol,
-                connected,
-                chrono::Utc::now(),
-                &depth_health,
-            );
-        });
-        ui.collapsing("Tick-by-tick trade heatmap", |ui| {
-            self.trade_heatmap
-                .show(ui, &self.selected_symbol, &trade_health);
-        });
+        egui::CollapsingHeader::new("Level-2 depth observations")
+            .default_open(true)
+            .show(ui, |ui| {
+                self.depth_view.show(
+                    ui,
+                    &self.selected_symbol,
+                    connected,
+                    chrono::Utc::now(),
+                    &depth_health,
+                );
+            });
+        egui::CollapsingHeader::new("Tick-by-tick trade heatmap")
+            .default_open(true)
+            .show(ui, |ui| {
+                self.trade_heatmap
+                    .show(ui, &self.selected_symbol, &trade_health);
+            });
 
         let bars = self.bars_for_chart(&self.selected_symbol, self.selected_interval);
         if let Some(chart) = self.candlestick_chart.as_ref() {

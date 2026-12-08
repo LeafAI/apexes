@@ -32,9 +32,11 @@ level count, and stale/disconnected state.
 
 Depth input is bounded to 20,000 input levels per event before projection.
 Malformed prices/quantities, duplicate prices within a side, invalid source
-ranges, and non-increasing incremental sequences invalidate the current
-observation instead of leaving an apparently valid prior book on screen.
-Snapshots discard zero-size rows. Incremental events are displayed as received;
+ranges, non-increasing incremental sequences, and crossed two-sided snapshots
+are refused instead of leaving an apparently valid prior book on screen. A
+crossed-snapshot refusal is called out separately; incremental observations
+are not cross-checked because their bid/ask rows are only partial changes and
+are not a synchronized two-sided book. Snapshots discard zero-size rows. Incremental events are displayed as received;
 they are not merged into a locally reconstructed book. This is intentional:
 without a separately qualified snapshot/delta bridge and recovery protocol, a
 partial delta must never be represented as a complete book.
@@ -54,15 +56,22 @@ messages and exchange-side completeness cannot be inferred from this view.
 
 The transport indicator and market-data freshness are separate signals. For
 the selected symbol, the dashboard reports trade, ticker and depth receipt
-freshness independently. Age is measured with a local monotonic clock when the
+freshness independently. Depth receipt freshness is qualified by bounded
+event validation: invalid prices or quantities, duplicate side prices, invalid
+source ranges, non-advancing available sequences, oversized events, and crossed
+snapshots do not refresh the depth-health indicator. Invalid events retain
+receipt age and exchange timestamp as diagnostic context while the status
+returns to waiting for a valid observation. Age is measured with a local monotonic clock when the
 UI drains an event; exchange timestamps are retained for context but are not
 used to decide whether the local stream is fresh. The default thresholds are
 15 seconds for trades and 5 seconds for ticker and depth observations. These
 are operator visibility thresholds, not exchange latency guarantees.
 
-A transport reconnect invalidates the previous observation epoch. Retained
-trade/depth values remain visible as historical context, but each stream stays
-in a waiting state until a new event arrives. A depth invalidation specifically
+A transport reconnect invalidates the previous observation epoch and resets
+the remembered depth sequence boundary. Retained trade/depth values remain
+visible as historical context, but each stream stays in a waiting state until
+a new valid event arrives. A new snapshot can establish a fresh sequence
+boundary after reconnect. A depth invalidation specifically
 requires a subsequent depth observation before the depth stream is fresh. This
 prevents an open WebSocket or an old retained heatmap from being mistaken for
 current market data.
@@ -137,3 +146,21 @@ review confirmed fresh trade/ticker/depth receipt ages and the 256-trade
 heatmap; the Level-2 panel was collapsed in the captured frame. The hot-plug
 record also identified the distinction between an open transport and stale
 market events.
+
+The 2026-12-08 expanded native Level-2 review is retained in
+`docs/evidence/market-dashboard-display-reconnect-2026-12-08.md` and
+`docs/evidence/market-dashboard-level2-live-review-2026-12-08.png`. It shows a
+real BTCUSDT incremental depth observation, the explicit not-a-complete-book
+boundary, bid/ask levels and removals while all three selected-symbol streams
+are fresh. The companion native freshness/heatmap capture remains
+`docs/evidence/market-dashboard-feed-freshness-review-2026-12-08.jpg`.
+
+
+## Operator presentation defaults
+
+The Level-2 observation and tick-by-tick heatmap panels are expanded by default
+so the two primary feature-9.1 visualizations are visible on first launch.
+Operators can still collapse either panel to make room for the candlestick and
+tick charts. The Level-2 panel labels snapshot versus incremental observations
+and retains the explicit boundary that an incremental update is not a complete
+order book.

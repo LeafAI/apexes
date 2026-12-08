@@ -8,7 +8,8 @@
 
 use apexes_core::{MarketEvent, Venue};
 use chrono::{DateTime, Utc};
-use std::collections::BTreeMap;
+use rust_decimal::Decimal;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 pub const TRADE_STALE_AFTER: Duration = Duration::from_secs(15);
@@ -76,6 +77,7 @@ struct SymbolHealth {
     trade: Observation,
     tick: Observation,
     depth: Observation,
+    depth_sequence: Option<u64>,
 }
 
 /// Immutable status snapshot for one stream. `age` is based on local receipt
@@ -127,6 +129,44 @@ fn format_age(age: Duration) -> String {
     }
 }
 
+/// Reject malformed or obviously incoherent depth before it can refresh the
+/// operator-facing stream-health indicator. This is intentionally a bounded
+/// event-level check, not a local order-book reconstruction.
+fn valid_depth_update(update: &apexes_core::DepthUpdate, previous_sequence: Option<u64>) -> bool {
+    const MAX_LEVELS: usize = 20_000;
+    let count = update.bids.len().saturating_add(update.asks.len());
+    let valid_side = |levels: &[apexes_core::PriceLevel]| {
+        let mut prices = BTreeSet::new();
+        levels.iter().all(|level| {
+            level.price > Decimal::ZERO
+                && level.quantity >= Decimal::ZERO
+                && prices.insert(level.price)
+        })
+    };
+    count <= MAX_LEVELS
+        && update.validate_source_range().is_ok()
+        && valid_side(&update.bids)
+        && valid_side(&update.asks)
+        && (!update.is_snapshot
+            || !update
+                .bids
+                .iter()
+                .any(|bid| update.asks.iter().any(|ask| bid.price >= ask.price)))
+        && (update.is_snapshot
+            || update
+                .sequence
+                .zip(previous_sequence)
+                .is_none_or(|(next, previous)| next > previous))
+        && (update.is_snapshot
+            || update.source_range.is_none_or(|range| {
+                previous_sequence.is_none_or(|previous| {
+                    range
+                        .previous_final
+                        .is_none_or(|source_previous| source_previous == previous)
+                })
+            }))
+}
+
 /// Tracks independent trade, ticker and depth activity for configured symbols.
 #[derive(Debug, Clone, Default)]
 pub struct FeedHealth {
@@ -164,8 +204,18 @@ impl FeedHealth {
                         symbol.depth.received_at = Some(received_at);
                         symbol.depth.exchange_timestamp = Some(update.timestamp);
                         symbol.depth.invalidate();
-                    } else {
+                        symbol.depth_sequence = None;
+                    } else if valid_depth_update(update, symbol.depth_sequence) {
                         symbol.depth.record(received_at, update.timestamp);
+                        if update.sequence.is_some() || update.is_snapshot {
+                            symbol.depth_sequence = update.sequence;
+                        }
+                    } else {
+                        // Invalid market data is still useful diagnostic context,
+                        // but must never refresh the operator's depth indicator.
+                        symbol.depth.received_at = Some(received_at);
+                        symbol.depth.exchange_timestamp = Some(update.timestamp);
+                        symbol.depth.invalidate();
                     }
                 }
             }
@@ -185,6 +235,7 @@ impl FeedHealth {
             symbol.trade.invalidate();
             symbol.tick.invalidate();
             symbol.depth.invalidate();
+            symbol.depth_sequence = None;
         }
     }
 
@@ -480,6 +531,260 @@ mod tests {
                 .stream("DOGEUSDT", StreamKind::Trade, true, received)
                 .freshness,
             Freshness::Waiting
+        );
+    }
+
+    #[test]
+    fn malformed_depth_does_not_refresh_the_depth_health_indicator() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        let timestamp = Utc::now();
+        health.observe(&depth("BTCUSDT", timestamp, false), received);
+        let mut malformed = match depth("BTCUSDT", timestamp + ChronoDuration::seconds(1), false) {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        malformed.bids[0].price = malformed.asks[0].price;
+        health.observe(
+            &MarketEvent::Depth(malformed),
+            received + Duration::from_secs(1),
+        );
+        let status = health.stream(
+            "BTCUSDT",
+            StreamKind::Depth,
+            true,
+            received + Duration::from_secs(2),
+        );
+        assert_eq!(status.freshness, Freshness::Waiting);
+        assert_eq!(status.age, Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_valid_snapshot_recovers_depth_freshness_after_a_rejected_event() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        let timestamp = Utc::now();
+        let mut malformed = match depth("BTCUSDT", timestamp, false) {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        malformed.bids[0].quantity = Decimal::from(-1);
+        health.observe(&MarketEvent::Depth(malformed), received);
+        assert_eq!(
+            health
+                .stream("BTCUSDT", StreamKind::Depth, true, received)
+                .freshness,
+            Freshness::Waiting
+        );
+        health.observe(
+            &depth("BTCUSDT", timestamp + ChronoDuration::seconds(1), false),
+            received + Duration::from_secs(1),
+        );
+        assert_eq!(
+            health
+                .stream(
+                    "BTCUSDT",
+                    StreamKind::Depth,
+                    true,
+                    received + Duration::from_secs(1)
+                )
+                .freshness,
+            Freshness::Fresh
+        );
+    }
+
+    #[test]
+    fn invalid_source_range_does_not_refresh_depth_health() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        let timestamp = Utc::now();
+        let mut update = match depth("BTCUSDT", timestamp, false) {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        update.is_snapshot = false;
+        update.source_range = Some(apexes_core::DepthSourceRange {
+            first: 4,
+            last: 3,
+            previous_final: Some(2),
+        });
+        health.observe(&MarketEvent::Depth(update), received);
+        assert_eq!(
+            health
+                .stream("BTCUSDT", StreamKind::Depth, true, received)
+                .freshness,
+            Freshness::Waiting
+        );
+    }
+
+    #[test]
+    fn incremental_depth_sequence_must_advance_and_snapshot_starts_a_new_sequence() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        let timestamp = Utc::now();
+        health.observe(&depth("BTCUSDT", timestamp, false), received);
+        let mut stale = match depth("BTCUSDT", timestamp + ChronoDuration::seconds(1), false) {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        stale.is_snapshot = false;
+        stale.sequence = Some(1);
+        health.observe(
+            &MarketEvent::Depth(stale),
+            received + Duration::from_secs(1),
+        );
+        assert_eq!(
+            health
+                .stream(
+                    "BTCUSDT",
+                    StreamKind::Depth,
+                    true,
+                    received + Duration::from_secs(1)
+                )
+                .freshness,
+            Freshness::Waiting
+        );
+
+        let mut replacement = match depth("BTCUSDT", timestamp + ChronoDuration::seconds(2), false)
+        {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        replacement.sequence = Some(7);
+        health.observe(
+            &MarketEvent::Depth(replacement),
+            received + Duration::from_secs(2),
+        );
+        assert_eq!(
+            health
+                .stream(
+                    "BTCUSDT",
+                    StreamKind::Depth,
+                    true,
+                    received + Duration::from_secs(2)
+                )
+                .freshness,
+            Freshness::Fresh
+        );
+    }
+
+    #[test]
+    fn depth_health_validator_rejects_each_malformed_level_shape() {
+        let timestamp = Utc::now();
+        let mut cases = Vec::new();
+
+        let mut zero_price = match depth("BTCUSDT", timestamp, false) {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        zero_price.bids[0].price = Decimal::ZERO;
+        cases.push(("zero price", zero_price));
+
+        let mut negative_price = match depth("BTCUSDT", timestamp, false) {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        negative_price.asks[0].price = Decimal::from(-1);
+        cases.push(("negative price", negative_price));
+
+        let mut negative_quantity = match depth("BTCUSDT", timestamp, false) {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        negative_quantity.bids[0].quantity = Decimal::from(-1);
+        cases.push(("negative quantity", negative_quantity));
+
+        let mut duplicate_price = match depth("BTCUSDT", timestamp, false) {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        duplicate_price.bids.push(duplicate_price.bids[0]);
+        cases.push(("duplicate side price", duplicate_price));
+
+        let mut crossed = match depth("BTCUSDT", timestamp, false) {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        crossed.is_snapshot = true;
+        crossed.bids[0].price = crossed.asks[0].price;
+        cases.push(("crossed snapshot", crossed));
+
+        let mut oversized = match depth("BTCUSDT", timestamp, false) {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        oversized.bids.resize(20_001, oversized.bids[0]);
+        cases.push(("oversized event", oversized));
+
+        for (name, update) in cases {
+            assert!(
+                !valid_depth_update(&update, None),
+                "{name} must not qualify as fresh depth"
+            );
+        }
+    }
+
+    #[test]
+    fn source_range_gap_does_not_refresh_depth_health() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        let timestamp = Utc::now();
+        health.observe(&depth("BTCUSDT", timestamp, false), received);
+        let mut gap = match depth("BTCUSDT", timestamp + ChronoDuration::seconds(1), false) {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        gap.is_snapshot = false;
+        gap.sequence = Some(3);
+        gap.source_range = Some(apexes_core::DepthSourceRange {
+            first: 2,
+            last: 3,
+            previous_final: Some(0),
+        });
+        health.observe(&MarketEvent::Depth(gap), received + Duration::from_secs(1));
+        assert_eq!(
+            health
+                .stream(
+                    "BTCUSDT",
+                    StreamKind::Depth,
+                    true,
+                    received + Duration::from_secs(1)
+                )
+                .freshness,
+            Freshness::Waiting
+        );
+    }
+
+    #[test]
+    fn reconnect_epoch_resets_depth_sequence_before_accepting_new_incrementals() {
+        let mut health = FeedHealth::new(&symbols());
+        let received = Instant::now();
+        let timestamp = Utc::now();
+        health.observe(&depth("BTCUSDT", timestamp, false), received);
+        health.invalidate_connection_epoch();
+        let mut incremental = match depth("BTCUSDT", timestamp + ChronoDuration::seconds(1), false)
+        {
+            MarketEvent::Depth(update) => update,
+            _ => unreachable!(),
+        };
+        incremental.is_snapshot = false;
+        // The first event in the new epoch is accepted by the health projection
+        // even if the exchange's sequence restarts below its previous value.
+        incremental.sequence = Some(1);
+        health.observe(
+            &MarketEvent::Depth(incremental),
+            received + Duration::from_secs(1),
+        );
+        assert_eq!(
+            health
+                .stream(
+                    "BTCUSDT",
+                    StreamKind::Depth,
+                    true,
+                    received + Duration::from_secs(1)
+                )
+                .freshness,
+            Freshness::Fresh
         );
     }
 
