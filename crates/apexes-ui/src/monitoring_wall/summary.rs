@@ -3,6 +3,7 @@ use super::WallSession;
 use crate::{
     metrics_monitor::{MetricsFreshness, MetricsSnapshot, UserStreamStatus},
     operator_monitoring::{Heartbeat, SnapshotFreshness},
+    session_overview::IdentityCoverage,
 };
 use std::{collections::BTreeMap, time::Instant};
 
@@ -34,10 +35,6 @@ pub(super) fn current_sample(session: &WallSession, now: Instant) -> Option<&Met
 
 fn known(value: Option<&str>) -> Option<&str> {
     value.filter(|v| !v.trim().is_empty())
-}
-
-fn identity(session: &WallSession) -> Option<&str> {
-    known(session.overview.engine_identity.as_deref())
 }
 
 fn environment(session: &WallSession) -> Option<&str> {
@@ -122,12 +119,7 @@ pub(super) struct Summary<'a> {
 }
 
 pub(super) fn summarize(sessions: &[WallSession], now: Instant) -> Summary<'_> {
-    let mut identities = BTreeMap::new();
-    for session in sessions {
-        if let Some(id) = identity(session) {
-            *identities.entry(id).or_insert(0usize) += 1;
-        }
-    }
+    let identities = IdentityCoverage::new(sessions.iter().map(|session| &session.overview));
     let mut result = Summary {
         selected: sessions.len(),
         excluded: Vec::with_capacity(sessions.len()),
@@ -139,20 +131,26 @@ pub(super) fn summarize(sessions: &[WallSession], now: Instant) -> Summary<'_> {
         if let Some(row) = scope.as_mut() {
             row.sessions += 1;
         }
-        let reason = match (identity(session), scope) {
-            (Some(id), Some(row)) => {
-                if identities[id] != 1 {
-                    Some(Exclusion::DuplicateIdentity)
-                } else if let Some(sample) = current_sample(session, now) {
-                    row.observe(sample);
-                    result.eligible += 1;
-                    None
-                } else {
+        let reason = if identities.duplicate(&session.overview) {
+            Some(Exclusion::DuplicateIdentity)
+        } else if let Some(row) = scope {
+            if identities.current(&session.overview).is_none() {
+                // A known but unavailable observation is distinct from
+                // an unidentified console.
+                if session.overview.reported_engine_identity.is_some() {
                     Some(Exclusion::UnavailableObservation)
+                } else {
+                    Some(Exclusion::MissingIdentity)
                 }
+            } else if let Some(sample) = current_sample(session, now) {
+                row.observe(sample);
+                result.eligible += 1;
+                None
+            } else {
+                Some(Exclusion::UnavailableObservation)
             }
-            (Some(id), None) if identities[id] != 1 => Some(Exclusion::DuplicateIdentity),
-            _ => Some(Exclusion::MissingIdentity),
+        } else {
+            Some(Exclusion::MissingIdentity)
         };
         match reason {
             Some(Exclusion::MissingIdentity) => result.missing_identity += 1,
@@ -251,6 +249,7 @@ mod tests {
             overview: SessionOverview {
                 tab_id: id.into(),
                 engine_identity: engine.map(str::to_owned),
+                reported_engine_identity: engine.map(str::to_owned),
                 environment: scope.map(str::to_owned),
                 strategy: None,
                 equity_currency: None,
@@ -486,5 +485,51 @@ mod tests {
         page.change_filter(Filter::Attention);
         assert_eq!(page.index, 0);
         assert_eq!(page.bounds(37), (0, PAGE_SIZE, 4));
+    }
+    #[test]
+    fn retained_offline_alias_excludes_fresh_metrics_even_without_environment() {
+        let now = Instant::now();
+        let fresh = row("a", Some("engine"), Some("Live / Testnet"), now);
+        let mut stale = row("alias", Some("engine"), None, now);
+        stale.overview.engine_identity = None;
+        stale.overview.heartbeat = Heartbeat::Offline;
+        stale.overview.freshness = SnapshotFreshness::Offline;
+        let unique = row("unique", Some("unique"), Some("Live / Testnet"), now);
+        let first = [fresh.clone(), stale.clone(), unique.clone()];
+        let result = summarize(&first, now);
+        assert_eq!(result.duplicate_identity, 2);
+        assert_eq!(result.eligible, 1);
+        assert_eq!(result.scopes["Live / Testnet"].orders.value, Some(3.0));
+        assert_eq!(
+            result.excluded,
+            vec![
+                Some(Exclusion::DuplicateIdentity),
+                Some(Exclusion::DuplicateIdentity),
+                None
+            ]
+        );
+
+        stale.overview.reported_engine_identity = None;
+        let rows = [fresh, stale, unique];
+        let result = summarize(&rows, now);
+        assert_eq!(result.duplicate_identity, 0);
+        assert_eq!(result.eligible, 2);
+        assert_eq!(result.scopes["Live / Testnet"].orders.value, Some(6.0));
+    }
+
+    #[test]
+    fn conflicting_identity_cannot_contribute_even_with_fresh_scrape_and_scope() {
+        let now = Instant::now();
+        let mut inconsistent = row("a", Some("current"), Some("Live / Testnet"), now);
+        inconsistent.overview.reported_engine_identity = Some("different".into());
+        let rows = [inconsistent];
+        let result = summarize(&rows, now);
+        assert_eq!(result.eligible, 0);
+        assert_eq!(result.unavailable, 1);
+        assert_eq!(result.scopes["Live / Testnet"].orders.value, None);
+        assert_eq!(
+            result.excluded,
+            vec![Some(Exclusion::UnavailableObservation)]
+        );
     }
 }

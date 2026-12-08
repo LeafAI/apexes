@@ -60,6 +60,22 @@ or checked decimal addition overflows, that component is unavailable rather
 than a partial total. These open-tab subtotals do not represent all supervised
 sessions or a reconciled consolidated account.
 
+Identity admission is shared by the financial overview and monitoring wall.
+Every occurrence of a duplicate engine-reported session ID is excluded,
+even if the consoles disagree on currency, network or current values.
+The system never picks the newest or highest-priced alias. A stale or
+offline row retaining its last snapshot identity still blocks its matching
+fresh alias; that retained identity is explicitly labeled as last reported,
+not current. A transport reset clears the retained observation. Missing,
+blank or control-character IDs and inconsistent current/retained IDs
+cannot contribute. The overview shows row-level admission reasons and
+duplicate/missing-current counts while preserving individual console
+navigation, values and alert state. Health totals count open consoles,
+not unique engines. Duplicate exclusion is local display admission only;
+it does not prove that distinct engines use different accounts, authorize
+commands, or establish a consolidated account valuation.
+
+
 ## Operational metrics
 
 The Prometheus endpoint includes the new

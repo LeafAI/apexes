@@ -1431,3 +1431,133 @@ fn stale_parameter_observation_disables_set_but_not_halt() {
             .is_disabled()
     );
 }
+
+#[test]
+fn duplicate_engine_overview_excludes_aliases_but_keeps_console_navigation_and_health() {
+    use apexes_ui::session_overview::{FinancialExclusion, SessionOverview, aggregate};
+    use std::time::Instant;
+    let wall = Utc::now();
+    let mut snapshot = screenshot_snapshot();
+    snapshot.timestamp = wall;
+    snapshot.identity.as_mut().unwrap().session_id = "shared-engine".into();
+    snapshot.equity = dec!(123);
+    let first = state_with(snapshot.clone());
+    snapshot.equity = dec!(900);
+    let mut second = state_with(snapshot.clone());
+    second.apply(SessionMessage::Status(status("viewer", true)));
+    snapshot.identity.as_mut().unwrap().session_id = "unique-engine".into();
+    snapshot.equity = dec!(17);
+    let unique = state_with(snapshot);
+    let now = Instant::now();
+    let rows = [
+        SessionOverview::from_state("alpha", &first, now, wall),
+        SessionOverview::from_state("alias", &second, now, wall),
+        SessionOverview::from_state("unique", &unique, now, wall),
+    ];
+    let summary = aggregate(&rows);
+    assert_eq!(summary.health.sessions, 3);
+    assert_eq!(summary.health.halted, 1);
+    assert_eq!(summary.duplicate_identity_sessions, 2);
+    assert_eq!(
+        summary.exclusions,
+        vec![
+            Some(FinancialExclusion::DuplicateIdentity),
+            Some(FinancialExclusion::DuplicateIdentity),
+            None,
+        ],
+    );
+    assert_eq!(summary.currencies[0].equity, Some(dec!(17)));
+    assert_eq!(summary.currencies[0].fresh_sessions, 1);
+    assert_eq!(summary.currencies[0].omitted_sessions, 2);
+
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1800.0, 650.0))
+        .build_ui(|ui| {
+            apexes_ui::session_overview::show(ui, &rows);
+        });
+    harness.run();
+    assert!(
+        harness
+            .query_all_by_label_contains("Identity exclusions: 2 duplicate")
+            .next()
+            .is_some()
+    );
+    assert_eq!(
+        harness
+            .query_all_by_label("Duplicate engine identity")
+            .count(),
+        2
+    );
+    assert!(harness.query_all_by_label("Included").next().is_some());
+    for tab in ["alpha", "alias", "unique"] {
+        assert!(
+            harness
+                .query_all_by_label(&format!("Inspect {tab}"))
+                .next()
+                .is_some()
+        );
+    }
+
+    // Retaining an offline observation never makes its values current,
+    // but still identifies the ambiguous alias.
+    second.set_connection(ConnectionStatus::Reconnecting);
+    let offline = SessionOverview::from_state("alias", &second, now, wall);
+    assert_eq!(offline.engine_identity, None);
+    assert_eq!(
+        offline.reported_engine_identity.as_deref(),
+        Some("shared-engine")
+    );
+    assert_eq!(offline.equity, None);
+    let rows = [rows[0].clone(), offline, rows[2].clone()];
+    let summary = aggregate(&rows);
+    assert_eq!(summary.duplicate_identity_sessions, 2);
+    assert_eq!(summary.currencies[0].equity, Some(dec!(17)));
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1800.0, 650.0))
+        .build_ui(|ui| {
+            apexes_ui::session_overview::show(ui, &rows);
+        });
+    harness.run();
+    assert!(
+        harness
+            .query_all_by_label_contains("Last reported: shared-engine")
+            .next()
+            .is_some()
+    );
+
+    // A transport generation reset clears the old observation entirely.
+    second.reset_transport();
+    let reset = SessionOverview::from_state("alias", &second, now, wall);
+    assert_eq!(reset.reported_engine_identity, None);
+    assert_eq!(reset.engine_identity, None);
+    assert_eq!(reset.equity, None);
+    let summary = aggregate(&[rows[0].clone(), reset, rows[2].clone()]);
+    assert_eq!(summary.duplicate_identity_sessions, 0);
+    assert_eq!(summary.currencies[0].equity, Some(dec!(140)));
+}
+
+#[test]
+fn invalid_reported_session_id_never_exposes_a_current_priced_observation() {
+    use apexes_ui::session_overview::{FinancialExclusion, SessionOverview, aggregate};
+    use std::time::Instant;
+    let wall = Utc::now();
+    for invalid in ["", " ", "\t", "first\nsecond"] {
+        let mut snapshot = screenshot_snapshot();
+        snapshot.timestamp = wall;
+        snapshot.identity.as_mut().unwrap().session_id = invalid.into();
+        snapshot.equity = dec!(123);
+        let state = state_with(snapshot);
+        let row = SessionOverview::from_state("selected", &state, Instant::now(), wall);
+        assert_eq!(row.engine_identity, None);
+        assert_eq!(row.reported_engine_identity, None);
+        assert_eq!(row.equity, None);
+        assert_eq!(row.account_pnl, None);
+        assert_eq!(row.strategy_pnl, None);
+        let summary = aggregate(&[row]);
+        assert_eq!(
+            summary.exclusions,
+            vec![Some(FinancialExclusion::MissingCurrentIdentity)]
+        );
+        assert!(summary.currencies.is_empty());
+    }
+}
