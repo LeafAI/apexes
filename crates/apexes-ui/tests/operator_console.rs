@@ -1394,3 +1394,40 @@ fn reported_risk_limits_distinguish_invalid_stale_and_breached_evidence() {
             .is_some()
     );
 }
+
+#[test]
+fn pending_parameter_disables_set_until_new_matching_observation() {
+    let mut h = harness(state("operator", false));
+    h.run();
+    h.state_mut()
+        .0
+        .param_edits
+        .insert("threshold".into(), "7".into());
+    h.run();
+    h.get_by_label("Set").click();
+    h.run();
+    assert!(h.get_by_label("Set").accesskit_node().is_disabled());
+    assert_eq!(h.state().1.len(), 1);
+    let mut next = snapshot();
+    next.params.insert("threshold".into(), dec!(7));
+    h.state_mut().0.apply(SessionMessage::Snapshot(next));
+    h.run();
+    assert!(!h.get_by_label("Set").accesskit_node().is_disabled());
+    assert_eq!(h.state().1.len(), 1);
+}
+
+#[test]
+fn stale_parameter_observation_disables_set_but_not_halt() {
+    let mut s = state("operator", false);
+    let mut stale = snapshot();
+    stale.timestamp = Utc::now() - chrono::Duration::seconds(30);
+    s.apply(SessionMessage::Snapshot(stale));
+    let mut h = harness(s);
+    h.run();
+    assert!(h.get_by_label("Set").accesskit_node().is_disabled());
+    assert!(
+        !h.get_by_label("HALT TRADING")
+            .accesskit_node()
+            .is_disabled()
+    );
+}

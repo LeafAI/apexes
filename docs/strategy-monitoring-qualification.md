@@ -189,3 +189,10 @@ an operator records a live SetParam order observation, a genuine stale-feed
 halt, a successful post-reset reconciliation, and a human-reviewed multi-
 session desktop session. Automatic respawn and Ed25519 command signing remain
 explicitly out of scope rather than implicit acceptance criteria.
+
+The [parameter observation fence](superpowers/specs/2026-12-08-apexes-parameter-observation-fence.md)
+requires a fresh admitted snapshot before tuning, maintains one
+unresolved request per parameter and makes uncertain outcomes explicit.
+A matching later observation is not a correlated command receipt;
+reviewing it never retries or cancels a command. Emergency halt remains
+independent of tuning freshness.
