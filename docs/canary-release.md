@@ -997,3 +997,11 @@ the collector. The integration suite launches only disposable native
 fixtures via the existing shadow cohort executor; actual engine shadow
 workload support, multi-host health acquisition, independent approvals
 and live deployment/recovery qualification remain outstanding.
+
+### Native finite shadow evaluation
+
+The [native finite shadow workload](superpowers/specs/2026-12-08-apexes-native-shadow-workload.md)
+implements the fenced supervisor launch contract with a real offline
+paper/Drift evaluation, exclusive bound report and read-only receipt.
+Its health remains explicitly non-promotable; live routing and
+deployment qualification remain separate.
