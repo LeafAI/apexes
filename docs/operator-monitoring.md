@@ -740,3 +740,9 @@ uses an all-worker credential preflight barrier, isolated read-only
 fetch workers and a shared monotonic network deadline. Stalled peers
 are unavailable; completed healthy observations still undergo the normal
 freshness and scope checks. Receipt and incident-history formats are unchanged.
+
+The [bounded fleet delivery worker](superpowers/specs/2026-12-08-apexes-fleet-delivery-deadline.md)
+limits each selected HTTPS attempt to five seconds within one 15-second
+batch budget. An uncertain event remains pending; an explicit retry
+uses its unchanged idempotency key and body. Previously committed
+acceptances are retained and no later event is sent after refusal.
