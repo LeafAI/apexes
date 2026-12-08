@@ -274,3 +274,10 @@ temporary directory with sufficient storage for the encoded research
 artifacts. The measured retention and admission cost remains substantial
 and is distinct from repeated frame cost. Physical display, real
 historical receipts and the full retained fill ceiling remain unqualified.
+
+The [selected-period exact summary](superpowers/specs/2026-12-08-apexes-exact-report-period.md)
+computes local return, local running-peak drawdown and extrema from the
+full inclusive plot-range samples, not chart reductions. It also counts
+all fills at the inclusive UTC boundaries and links exact indices to the
+sample inspector. Separate primary/comparison caches retain only one
+selected range per receipt.

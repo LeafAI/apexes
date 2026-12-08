@@ -1269,3 +1269,104 @@ fn shared_side_filter_updates_activity_and_exact_fill_views() {
             .is_some()
     );
 }
+
+#[test]
+fn selected_period_exact_indices_and_inclusive_fill_boundaries() {
+    use apexes_ui::backtest_report::{PeriodSummary, SampleRange};
+    let fixture = Fixture::new();
+    let mut data = output();
+    data["equity_curve"] = json!([
+        ["2026-01-01T00:00:00Z", "100"],
+        ["2026-01-01T00:01:00Z", "120"],
+        ["2026-01-01T00:01:00Z", "90"],
+        ["2026-01-01T00:02:00Z", "99"],
+        ["2026-01-01T00:03:00Z", "110"]
+    ]);
+    let fill = data["trades"][0].clone();
+    let mut before = fill.clone();
+    before["filled_at"] = json!("2026-01-01T00:00:00Z");
+    let mut boundary = fill.clone();
+    boundary["side"] = json!("Sell");
+    let mut end = fill.clone();
+    end["filled_at"] = json!("2026-01-01T00:02:00Z");
+    let mut after = fill.clone();
+    after["filled_at"] = json!("2026-01-01T00:03:00Z");
+    data["trades"] = json!([before, fill, boundary, end, after]);
+    let id = fixture.result(&fixture.experiment("period", "dataset"), &data);
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    let summary = PeriodSummary::new(&model, SampleRange { first: 2, last: 3 }).unwrap();
+    assert_eq!(summary.samples, 2);
+    assert_eq!(summary.first.value, dec!(90));
+    assert_eq!(summary.last.value, dec!(99));
+    assert_eq!(summary.return_percent, Some(dec!(10)));
+    assert_eq!(summary.drawdown.unwrap().percent, dec!(0));
+    assert_eq!(
+        (summary.fill_count, summary.buy_count, summary.sell_count),
+        (3, 2, 1)
+    );
+    let same_time = PeriodSummary::new(&model, SampleRange { first: 2, last: 2 }).unwrap();
+    assert_eq!((same_time.samples, same_time.fill_count), (1, 2));
+    assert_eq!(same_time.first.index, 2);
+    assert_eq!(same_time.return_percent, Some(dec!(0)));
+    assert!(PeriodSummary::new(&model, SampleRange { first: 4, last: 5 }).is_none());
+    assert_eq!(model.drawdown()[2], dec!(-25));
+}
+
+#[test]
+fn selected_period_comparison_uses_each_receipts_own_base() {
+    use apexes_ui::backtest_report::{PeriodSummary, SampleRange};
+    let fixture = Fixture::new();
+    let first = fixture.result(&fixture.experiment("primary", "dataset"), &output());
+    let mut other = output();
+    other["equity_curve"][1][1] = json!("180");
+    other["equity_curve"][2][1] = json!("90");
+    other["equity_curve"][3][1] = json!("180");
+    let second = fixture.result(&fixture.experiment("comparison", "dataset"), &other);
+    let primary = ReportModel::load(&fixture.store, &first).unwrap();
+    let comparison = ReportModel::load(&fixture.store, &second).unwrap();
+    primary.compare(&comparison).unwrap();
+    let range = SampleRange { first: 1, last: 2 };
+    let a = PeriodSummary::new(&primary, range).unwrap();
+    let b = PeriodSummary::new(&comparison, range).unwrap();
+    assert_eq!(a.return_percent, Some(dec!(-25)));
+    assert_eq!(b.return_percent, Some(dec!(-50)));
+    assert_eq!(a.drawdown.unwrap().percent, dec!(-25));
+    assert_eq!(b.drawdown.unwrap().percent, dec!(-50));
+    assert_eq!((a.first.at, a.last.at), (b.first.at, b.last.at));
+}
+
+#[test]
+fn selected_period_panel_expands_and_exposes_exact_inspection() {
+    let fixture = Fixture::new();
+    let id = fixture.result(&fixture.experiment("period-panel", "dataset"), &output());
+    let model = ReportModel::load(&fixture.store, &id).unwrap();
+    let mut harness = Harness::builder().build_eframe(|_cc| ReportApp::new(model, None).unwrap());
+    harness.step();
+    harness
+        .get_by_label("Selected-period exact summary")
+        .click();
+    for _ in 0..4 {
+        harness.step();
+    }
+    assert!(
+        harness
+            .query_all_by_label_contains("Worst selected-window drawdown")
+            .next()
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("Inclusive UTC fill rows")
+            .next()
+            .is_some()
+    );
+    assert!(harness.query_all_by_label_contains("-25").next().is_some());
+    harness.get_by_label("Inspect drawdown trough").click();
+    harness.step();
+    assert!(
+        harness
+            .query_all_by_label_contains("sample 2")
+            .next()
+            .is_some()
+    );
+}
