@@ -11,6 +11,7 @@
 //! has zero behavioral impact on any existing code path today.
 
 use crate::live_fee_cache::LiveFeeCache;
+use crate::live_usdm_wallet::{LiveUsdmWallet, Stamp};
 use crate::live_wallet_cache::LiveWalletCache;
 use std::collections::HashMap;
 use std::future::Future;
@@ -69,6 +70,7 @@ pub struct OrderManagerExecutor {
     /// slow exchange query (see [`OrderManagerExecutor::open_orders`]).
     last_open_orders: std::sync::Mutex<HashMap<OrderId, Order>>,
     spot_wallet: LiveWalletCache,
+    usdm_wallet: LiveUsdmWallet,
     live_costs: LiveFeeCache,
     live_depth_books: std::sync::Mutex<LiveDepthCache>,
     live_funding: std::sync::Mutex<apexes_strategy::LiveFundingCache>,
@@ -161,6 +163,7 @@ impl OrderManagerExecutor {
             intent_scope: uuid::Uuid::new_v4(),
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             spot_wallet: LiveWalletCache::default(),
+            usdm_wallet: LiveUsdmWallet::default(),
             live_costs: LiveFeeCache::default(),
             live_depth_books: std::sync::Mutex::new(LiveDepthCache::default()),
             live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
@@ -168,6 +171,34 @@ impl OrderManagerExecutor {
             recovered_parent_callbacks: Vec::new(),
             recovered_last_intent: 0,
         }
+    }
+
+    pub(crate) fn with_usdm_wallet_scope(mut self, instruments: &[Instrument]) -> Self {
+        self.usdm_wallet = LiveUsdmWallet::for_scope(instruments);
+        self
+    }
+
+    pub(crate) async fn refresh_usdm_wallet(&self) -> bool {
+        let Some(refresh) = self.usdm_wallet.begin(Stamp::now) else {
+            return false;
+        };
+        let request = tokio::time::timeout(Duration::from_secs(2), async {
+            self.order_manager
+                .lock()
+                .await
+                .usdm_wallet_request(refresh.scope())
+        })
+        .await
+        .ok()
+        .flatten();
+        let result = match request {
+            Some(request) => tokio::time::timeout(Duration::from_secs(5), request)
+                .await
+                .ok()
+                .and_then(Result::ok),
+            None => None,
+        };
+        refresh.finish(result, Stamp::now)
     }
 
     /// Refresh one bounded Spot-only account snapshot, independently of fee
@@ -304,6 +335,7 @@ impl OrderManagerExecutor {
             intent_scope: uuid::Uuid::new_v4(),
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             spot_wallet: LiveWalletCache::default(),
+            usdm_wallet: LiveUsdmWallet::default(),
             live_costs: LiveFeeCache::default(),
             live_depth_books: std::sync::Mutex::new(LiveDepthCache::default()),
             live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
@@ -541,6 +573,18 @@ impl OrderExecutor for OrderManagerExecutor {
         now: DateTime<Utc>,
     ) -> Option<apexes_core::SpotWalletObservation> {
         self.spot_wallet.observation(instrument, now, Utc::now())
+    }
+
+    fn usdm_wallet_observation(
+        &self,
+        instrument: &Instrument,
+        now: DateTime<Utc>,
+    ) -> Option<apexes_core::UsdmWalletObservation> {
+        let gate = self.submission_gate.as_ref()?;
+        if gate.blocks_submissions() {
+            return None;
+        }
+        self.usdm_wallet.observation(instrument, now, Stamp::now)
     }
 
     fn cost_observation(&self, instrument: &Instrument) -> Option<CostObservation> {
@@ -1373,6 +1417,174 @@ mod tests {
                 .intent_link,
             None
         );
+    }
+
+    // Controlled gateway proves that the owned refresh is independent of
+    // the manager lock. No exchange traffic or order dispatch is performed.
+    struct UsdmWalletFixture {
+        gateway: MockExecutionGateway,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ExecutionGateway for UsdmWalletFixture {
+        async fn submit_order(&self, order: &Order) -> apexes_oms::GatewayOutcome {
+            self.gateway.submit_order(order).await
+        }
+        async fn cancel_order(&self, order: &Order) -> apexes_oms::GatewayOutcome {
+            self.gateway.cancel_order(order).await
+        }
+        async fn query_order_status(&self, order: &Order) -> Result<Option<OrderStatus>, String> {
+            self.gateway.query_order_status(order).await
+        }
+        async fn query_all_open_orders(
+            &self,
+            asset: AssetClass,
+        ) -> Result<Vec<(OrderId, Option<String>, OrderStatus)>, String> {
+            self.gateway.query_all_open_orders(asset).await
+        }
+        async fn query_fills_for_order(
+            &self,
+            order: &Order,
+        ) -> Result<Vec<apexes_oms::ExchangeFill>, String> {
+            self.gateway.query_fills_for_order(order).await
+        }
+        async fn usdm_wallet_snapshot(&self) -> Result<apexes_core::UsdmWalletSnapshot, String> {
+            let requested = Utc::now();
+            self.entered.notify_one();
+            self.release.notified().await;
+            apexes_core::UsdmWalletSnapshot::new(
+                requested,
+                Utc::now(),
+                [(
+                    "USDT".into(),
+                    apexes_core::UsdmWalletBalance {
+                        wallet: dec!(100),
+                        cross_wallet: dec!(90),
+                        cross_unrealized_pnl: dec!(-5),
+                        available: dec!(75),
+                        max_withdraw: dec!(60),
+                        margin_available: true,
+                        updated_at: None,
+                    },
+                )],
+            )
+            .ok_or_else(|| "fixture wallet invalid".into())
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn managed_usdm_wallet_refresh_releases_manager_lock_and_revokes_on_cancel() {
+        let gateway = Arc::new(UsdmWalletFixture {
+            gateway: MockExecutionGateway::new(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let manager = if let Ok(url) = std::env::var("APEXES_USDM_WALLET_TEST_POSTGRES_URL") {
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            let private: bool = sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'")
+                .fetch_one(&pool).await.unwrap();
+            assert!(
+                private,
+                "requires private socket-only qualification cluster"
+            );
+            let store = OrderStore::new(&url).await.unwrap();
+            OrderManager::new(store, &registry_with_gateway(gateway.clone()))
+                .await
+                .unwrap()
+        } else {
+            fresh_order_manager(gateway.clone()).await
+        };
+        let gate = Arc::new(apexes_oms::KillSwitch::managed());
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Perpetual,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.1),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let scope = std::slice::from_ref(&instrument);
+        assert!(manager.usdm_wallet_request(scope).is_none());
+        let manager = manager.with_kill_switch(gate.clone());
+        let shared = Arc::new(tokio::sync::Mutex::new(manager));
+        let executor =
+            OrderManagerExecutor::with_submission_gate(shared.clone(), Some(gate.clone()))
+                .with_usdm_wallet_scope(scope);
+        assert!(!executor.refresh_usdm_wallet().await);
+        assert!(
+            executor
+                .usdm_wallet_observation(&instrument, Utc::now())
+                .is_none()
+        );
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        let mut spot = instrument.clone();
+        spot.asset_class = AssetClass::Spot;
+        assert!(shared.lock().await.usdm_wallet_request(&[spot]).is_none());
+        {
+            let refresh = executor.refresh_usdm_wallet();
+            tokio::pin!(refresh);
+            tokio::select! {
+                _ = &mut refresh => panic!("fixture request completed before release"),
+                _ = gateway.entered.notified() => {}
+            }
+            let locked = shared.try_lock().unwrap();
+            assert!(
+                executor
+                    .usdm_wallet_observation(&instrument, Utc::now())
+                    .is_none()
+            );
+            gateway.release.notify_one();
+            assert!(refresh.await);
+            let view = executor
+                .usdm_wallet_observation(&instrument, Utc::now())
+                .unwrap();
+            assert_eq!(view.balance().available, dec!(75));
+            drop(locked);
+        }
+        {
+            let refresh = executor.refresh_usdm_wallet();
+            tokio::pin!(refresh);
+            tokio::select! {
+                _ = &mut refresh => panic!("fixture request completed before release"),
+                _ = gateway.entered.notified() => {}
+            }
+            assert!(!executor.refresh_usdm_wallet().await);
+            assert!(
+                executor
+                    .usdm_wallet_observation(&instrument, Utc::now())
+                    .is_none()
+            );
+        }
+        assert!(
+            executor
+                .usdm_wallet_observation(&instrument, Utc::now())
+                .is_none()
+        );
+        {
+            let refresh = executor.refresh_usdm_wallet();
+            tokio::pin!(refresh);
+            tokio::select! {
+                _ = &mut refresh => panic!("fixture request completed before release"),
+                _ = gateway.entered.notified() => {}
+            }
+            gateway.release.notify_one();
+            assert!(refresh.await);
+        }
+        gate.engage("fixture halt");
+        assert!(
+            executor
+                .usdm_wallet_observation(&instrument, Utc::now())
+                .is_none()
+        );
+        assert!(!executor.refresh_usdm_wallet().await);
     }
 
     #[tokio::test]

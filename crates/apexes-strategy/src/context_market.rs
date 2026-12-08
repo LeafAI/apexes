@@ -86,6 +86,7 @@ pub struct InstrumentContext<'a> {
     observed_funding: Option<&'a crate::ObservedFundingContext>,
     live_next_funding: Option<Option<&'a crate::NextFundingContext>>,
     spot_wallet: Option<apexes_core::SpotWalletObservation>,
+    usdm_wallet: Option<&'a apexes_core::UsdmWalletObservation>,
     demo_account: Option<&'a crate::DemoAccountObservation>,
 }
 
@@ -115,6 +116,7 @@ impl<'a> InstrumentContext<'a> {
             observed_funding: None,
             live_next_funding: None,
             spot_wallet: None,
+            usdm_wallet: None,
             demo_account: None,
             rules: rules.get(&instrument.symbol),
             rules_source: rules
@@ -262,6 +264,20 @@ impl<'a> InstrumentContext<'a> {
         self.spot_wallet
     }
 
+    pub fn with_usdm_wallet(
+        mut self,
+        wallet: Option<&'a apexes_core::UsdmWalletObservation>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        self.usdm_wallet = wallet.filter(|w| w.matches_at(self.instrument, now));
+        self
+    }
+
+    pub fn usdm_wallet(self, now: DateTime<Utc>) -> Option<&'a apexes_core::UsdmWalletObservation> {
+        self.usdm_wallet
+            .filter(|w| w.matches_at(self.instrument, now))
+    }
+
     /// Only the owned demo executor attaches this reconciled snapshot.
     pub fn with_demo_account(
         mut self,
@@ -376,6 +392,7 @@ mod tests {
             observed_funding: None,
             live_next_funding: None,
             spot_wallet: None,
+            usdm_wallet: None,
             demo_account: None,
         };
         let selected = base.with_historical_ioc_evidence(&evidence, start);

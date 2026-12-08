@@ -737,6 +737,27 @@ fn spot_wallet_value(wallet: apexes_core::SpotWalletObservation) -> DriftValue {
     ])
 }
 
+fn usdm_wallet_value(wallet: &apexes_core::UsdmWalletObservation) -> DriftValue {
+    let b = wallet.balance();
+    object([
+        ("source", string("authenticated_usdm_wallet")),
+        ("quote_currency", string(wallet.quote_currency())),
+        ("requested_at", string(&wallet.requested_at().to_rfc3339())),
+        ("received_at", string(&wallet.received_at().to_rfc3339())),
+        (
+            "updated_at",
+            b.updated_at
+                .map_or(DriftValue::Null, |at| string(&at.to_rfc3339())),
+        ),
+        ("wallet", number(b.wallet)),
+        ("cross_wallet", number(b.cross_wallet)),
+        ("cross_unrealized_pnl", number(b.cross_unrealized_pnl)),
+        ("available", number(b.available)),
+        ("max_withdraw", number(b.max_withdraw)),
+        ("margin_available", DriftValue::Bool(b.margin_available)),
+    ])
+}
+
 fn demo_account_value(account: &crate::DemoAccountObservation) -> DriftValue {
     let amounts = account.amounts();
     let source = match account.source() {
@@ -987,6 +1008,12 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
                 .map_or(DriftValue::Null, spot_wallet_value),
         );
         fields.insert(
+            "usdm_wallet".into(),
+            market
+                .and_then(|m| m.usdm_wallet(context.now))
+                .map_or(DriftValue::Null, usdm_wallet_value),
+        );
+        fields.insert(
             "demo_account".into(),
             market
                 .and_then(|m| m.demo_account(context.now))
@@ -1067,6 +1094,126 @@ mod tests {
     use apexes_core::{PriceLevel, Venue};
     use chrono::{TimeDelta, Utc};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn usdm_wallet_callback_preserves_signed_amounts_and_never_infers_capital() {
+        use apexes_core::{
+            AssetClass, Instrument, MarketType, UsdmWalletBalance, UsdmWalletSnapshot,
+        };
+        let now = Utc::now();
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Perpetual,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.1),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let event = MarketEvent::Tick(apexes_core::Tick {
+            symbol: instrument.symbol.clone(),
+            venue: Venue::Binance,
+            timestamp: now,
+            bid_price: dec!(100),
+            bid_size: dec!(1),
+            ask_price: dec!(101),
+            ask_size: dec!(1),
+        });
+        let rules = HashMap::new();
+        let market =
+            InstrumentContext::for_event(&event, std::slice::from_ref(&instrument), &rules)
+                .unwrap();
+        let wallet = UsdmWalletSnapshot::new(
+            now,
+            now,
+            [(
+                "USDT".into(),
+                UsdmWalletBalance {
+                    wallet: dec!(100),
+                    cross_wallet: dec!(90),
+                    cross_unrealized_pnl: dec!(-5),
+                    available: dec!(-1),
+                    max_withdraw: Decimal::ZERO,
+                    margin_available: false,
+                    updated_at: None,
+                },
+            )],
+        )
+        .unwrap()
+        .observation(&instrument, now)
+        .unwrap();
+        assert!(
+            market
+                .with_usdm_wallet(Some(&wallet), now - TimeDelta::nanoseconds(1))
+                .usdm_wallet(now)
+                .is_none()
+        );
+        let mut other = instrument.clone();
+        other.tick_size = dec!(0.2);
+        let changed =
+            InstrumentContext::for_event(&event, std::slice::from_ref(&other), &rules).unwrap();
+        assert!(
+            changed
+                .with_usdm_wallet(Some(&wallet), now)
+                .usdm_wallet(now)
+                .is_none()
+        );
+        let mut context = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &HashMap::new(),
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now,
+            market: Some(market),
+            book: None,
+            depth_book: None,
+            costs: None,
+            capital: None,
+            health: None,
+        };
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &event, &context);
+        let DriftValue::Object(fields) = value else {
+            panic!("context object")
+        };
+        assert!(matches!(fields.get("usdm_wallet"), Some(DriftValue::Null)));
+        context.market = Some(market.with_usdm_wallet(Some(&wallet), now));
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &event, &context);
+        let DriftValue::Object(fields) = value else {
+            panic!("context object")
+        };
+        let Some(DriftValue::Object(view)) = fields.get("usdm_wallet") else {
+            panic!("wallet")
+        };
+        assert_eq!(
+            view.get("source"),
+            Some(&string("authenticated_usdm_wallet"))
+        );
+        assert_eq!(view.get("quote_currency"), Some(&string("USDT")));
+        assert_eq!(view.get("available"), Some(&DriftValue::Number(-1.0)));
+        assert_eq!(
+            view.get("cross_unrealized_pnl"),
+            Some(&DriftValue::Number(-5.0))
+        );
+        assert_eq!(view.get("max_withdraw"), Some(&DriftValue::Number(0.0)));
+        assert_eq!(view.get("margin_available"), Some(&DriftValue::Bool(false)));
+        assert!(matches!(view.get("updated_at"), Some(DriftValue::Null)));
+        assert!(matches!(fields.get("spot_wallet"), Some(DriftValue::Null)));
+        assert!(matches!(fields.get("demo_account"), Some(DriftValue::Null)));
+        assert!(context.capital.is_none());
+        context.now += TimeDelta::seconds(31);
+        let mut value = DriftValue::Object(HashMap::new());
+        attach(&mut value, &event, &context);
+        let DriftValue::Object(fields) = value else {
+            panic!("context object")
+        };
+        assert!(matches!(fields.get("usdm_wallet"), Some(DriftValue::Null)));
+    }
 
     #[test]
     fn spot_wallet_callback_preserves_zero_and_refuses_noncausal_or_wrong_scope() {
