@@ -294,78 +294,209 @@ async fn bounded_response_text(response: reqwest::Response) -> Result<String, Me
         .map_err(|_| MetricsError::Invalid("metrics response is not UTF-8".into()))
 }
 
+/// A local transport-generation fence, not proof of HTTP server identity.
+#[derive(Debug, Clone, Default)]
+pub struct EpochMetrics {
+    pub epoch: u64,
+    pub state: MetricsState,
+}
+
+impl EpochMetrics {
+    /// Never admit a retained scrape for a disconnected or different socket.
+    pub fn for_epoch(&self, epoch: u64) -> MetricsState {
+        if epoch != 0 && self.epoch == epoch {
+            self.state.clone()
+        } else {
+            MetricsState::default()
+        }
+    }
+}
+
+struct ScrapeSeries {
+    state: MetricsState,
+    previous: Option<(Instant, Counters)>,
+}
+
+impl ScrapeSeries {
+    fn new() -> Self {
+        Self {
+            state: MetricsState::default(),
+            previous: None,
+        }
+    }
+
+    fn observe(&mut self, result: Result<RawMetrics, MetricsError>, now: Instant) {
+        match result {
+            Ok(raw) => {
+                self.state.last_success = Some(snapshot(raw.clone(), self.previous.take(), now));
+                self.previous = Some((now, raw.counters));
+                self.state.last_error = None;
+            }
+            Err(error) => {
+                self.state.last_error = Some(error);
+                self.previous = None;
+            }
+        }
+    }
+}
+
+fn client() -> Result<reqwest::Client, MetricsError> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(SCRAPE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| MetricsError::Transport("HTTP transport failure".into()))
+}
+
+async fn scrape(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    token: Option<&str>,
+) -> Result<RawMetrics, MetricsError> {
+    let mut request = client.get(url.clone());
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|_| MetricsError::Transport("HTTP transport failure".into()))?;
+    if matches!(
+        response.status(),
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return Err(MetricsError::Unauthorized);
+    }
+    if !response.status().is_success() {
+        return Err(MetricsError::HttpStatus(response.status().as_u16()));
+    }
+    parse_prometheus(&bounded_response_text(response).await?).map_err(MetricsError::Invalid)
+}
+
+/// Unscoped standalone scrape API. The launcher uses the scoped variant.
 pub async fn run_metrics_poller(
     websocket_url: String,
     token: Option<String>,
     sender: watch::Sender<MetricsState>,
 ) {
-    let url = match metrics_url(&websocket_url) {
-        Ok(url) => url,
-        Err(reason) => {
+    let setup = metrics_url(&websocket_url)
+        .map_err(MetricsError::Invalid)
+        .and_then(|url| Ok((url, client()?)));
+    let (url, client) = match setup {
+        Ok(value) => value,
+        Err(error) => {
             let _ = sender.send(MetricsState {
                 last_success: None,
-                last_error: Some(MetricsError::Invalid(reason)),
+                last_error: Some(error),
             });
             return;
         }
     };
-    let client = match reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(SCRAPE_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => {
-            let _ = sender.send(MetricsState {
-                last_success: None,
-                last_error: Some(MetricsError::Transport("HTTP transport failure".into())),
-            });
-            return;
-        }
-    };
-    let mut state = MetricsState::default();
-    let mut previous: Option<(Instant, Counters)> = None;
+    let mut series = ScrapeSeries::new();
     loop {
-        let mut request = client.get(url.clone());
-        if let Some(token) = &token {
-            request = request.bearer_auth(token);
-        }
-        match request.send().await {
-            Ok(response)
-                if response.status() == reqwest::StatusCode::UNAUTHORIZED
-                    || response.status() == reqwest::StatusCode::FORBIDDEN =>
-            {
-                state.last_error = Some(MetricsError::Unauthorized);
-            }
-            Ok(response) if !response.status().is_success() => {
-                state.last_error = Some(MetricsError::HttpStatus(response.status().as_u16()));
-            }
-            Ok(response) => match bounded_response_text(response).await {
-                Ok(body) => match parse_prometheus(&body) {
-                    Ok(raw) => {
-                        let now = Instant::now();
-                        state.last_success = Some(snapshot(raw.clone(), previous.take(), now));
-                        previous = Some((now, raw.counters));
-                        state.last_error = None;
-                    }
-                    Err(reason) => state.last_error = Some(MetricsError::Invalid(reason)),
-                },
-                Err(error) => state.last_error = Some(error),
-            },
-            Err(_) => {
-                state.last_error = Some(MetricsError::Transport("HTTP transport failure".into()))
-            }
-        }
-        if state.last_error.is_some() {
-            previous = None;
-        }
-        if sender.send(state.clone()).is_err() {
+        series.observe(
+            scrape(&client, &url, token.as_deref()).await,
+            Instant::now(),
+        );
+        if sender.send(series.state.clone()).is_err() {
             return;
         }
         tokio::select! {
             _ = sender.closed() => return,
             _ = tokio::time::sleep(SCRAPE_INTERVAL) => {}
+        }
+    }
+}
+
+/// The HTTP baseline belongs to exactly one nonzero socket generation.
+/// A transition cancels a pending read, discards old observations, and
+/// creates a fresh HTTP client (including its connection pool).
+pub async fn run_epoch_metrics_poller(
+    websocket_url: String,
+    token: Option<String>,
+    mut epoch: watch::Receiver<u64>,
+    sender: watch::Sender<EpochMetrics>,
+) {
+    loop {
+        if sender.is_closed() || epoch.has_changed().is_err() {
+            return;
+        }
+        let selected = *epoch.borrow_and_update();
+        if sender
+            .send(EpochMetrics {
+                epoch: selected,
+                state: MetricsState::default(),
+            })
+            .is_err()
+        {
+            return;
+        }
+        if selected == 0 {
+            tokio::select! {
+                _ = sender.closed() => return,
+                changed = epoch.changed() => if changed.is_err() { return; },
+            }
+            continue;
+        }
+        let setup = metrics_url(&websocket_url)
+            .map_err(MetricsError::Invalid)
+            .and_then(|url| Ok((url, client()?)));
+        let (url, client) = match setup {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = sender.send(EpochMetrics {
+                    epoch: selected,
+                    state: MetricsState {
+                        last_success: None,
+                        last_error: Some(error),
+                    },
+                });
+                tokio::select! {
+                    _ = sender.closed() => return,
+                    changed = epoch.changed() => if changed.is_err() { return; },
+                }
+                continue;
+            }
+        };
+        let mut series = ScrapeSeries::new();
+        loop {
+            let result = tokio::select! {
+                biased;
+                _ = sender.closed() => return,
+                changed = epoch.changed() => {
+                    if changed.is_err() { return; }
+                    break;
+                },
+                result = scrape(&client, &url, token.as_deref()) => result,
+            };
+            // Even a result that raced a transition cannot be relabelled
+            // with the next epoch. The consumer independently fences it.
+            if epoch.has_changed().is_err() {
+                return;
+            }
+            if *epoch.borrow() != selected {
+                break;
+            }
+            series.observe(result, Instant::now());
+            if sender
+                .send(EpochMetrics {
+                    epoch: selected,
+                    state: series.state.clone(),
+                })
+                .is_err()
+            {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = sender.closed() => return,
+                changed = epoch.changed() => {
+                    if changed.is_err() { return; }
+                    break;
+                },
+                _ = tokio::time::sleep(SCRAPE_INTERVAL) => {}
+            }
         }
     }
 }
@@ -598,3 +729,7 @@ apexes_rest_requests_total{class="5xx"} 0
 #[cfg(test)]
 #[path = "metrics_monitor/interval_tests.rs"]
 mod interval_tests;
+
+#[cfg(test)]
+#[path = "metrics_monitor/epoch_tests.rs"]
+mod epoch_tests;

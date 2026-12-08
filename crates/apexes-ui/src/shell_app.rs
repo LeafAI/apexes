@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::chrome::{self, Chrome};
 use crate::client::ConnectionStatus;
-use crate::metrics_monitor::{MetricsState, run_metrics_poller};
+use crate::metrics_monitor::{EpochMetrics, run_epoch_metrics_poller};
 use crate::operator_client::{COMMAND_CAPACITY, EVENT_CAPACITY, OperatorClientConfig, run};
 use crate::operator_view::OperatorApp;
 use crate::report_worker::ReportWorker;
@@ -35,7 +35,7 @@ struct Console {
     id: String,
     app: OperatorApp,
     task: tokio::task::JoinHandle<()>,
-    metrics: watch::Receiver<MetricsState>,
+    metrics: watch::Receiver<EpochMetrics>,
     metrics_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -138,7 +138,7 @@ impl ShellApp {
     /// exactly as an operator sees it.
     pub fn open_console_with_state(&mut self, id: &str, app: OperatorApp) {
         if !self.tabs.is_open(id) {
-            let (metrics_tx, metrics) = watch::channel(MetricsState::default());
+            let (metrics_tx, metrics) = watch::channel(EpochMetrics::default());
             drop(metrics_tx);
             self.consoles.push(Console {
                 id: id.to_string(),
@@ -156,10 +156,11 @@ impl ShellApp {
         let (status_tx, status_rx) = watch::channel(ConnectionStatus::default());
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
         let (epoch_tx, epoch_rx) = watch::channel(0);
-        let (metrics_tx, metrics) = watch::channel(MetricsState::default());
-        let metrics_task = self.runtime.spawn(run_metrics_poller(
+        let (metrics_tx, metrics) = watch::channel(EpochMetrics::default());
+        let metrics_task = self.runtime.spawn(run_epoch_metrics_poller(
             info.control_url.clone(),
             info.token.clone(),
+            epoch_rx.clone(),
             metrics_tx,
         ));
         let task = self.runtime.spawn(run(
@@ -373,7 +374,10 @@ impl ShellApp {
                             now,
                             wall,
                         ),
-                        metrics: console.metrics.borrow().clone(),
+                        metrics: console
+                            .metrics
+                            .borrow()
+                            .for_epoch(console.app.metrics_epoch()),
                     })
                     .collect();
                 crate::monitoring_wall::show_at(ui, &sessions, now);
