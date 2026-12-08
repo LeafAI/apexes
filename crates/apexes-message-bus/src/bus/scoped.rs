@@ -1,8 +1,9 @@
 //! Explicit scope and terminal gap reporting for evidence-bearing local consumers.
+use super::forwarding::Termination;
 use apexes_core::{ApexesError, Instrument, MarketEvent, Venue};
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 const MAX_INSTRUMENTS: usize = 4096;
 const MAX_SYMBOL_BYTES: usize = 128;
@@ -61,14 +62,27 @@ pub struct ScopedReceiver {
     receiver: Option<broadcast::Receiver<MarketEvent>>,
     scope: MarketEventScope,
     fault: Option<String>,
+    termination: watch::Receiver<Termination>,
 }
 
 impl ScopedReceiver {
+    #[cfg(test)]
     pub(super) fn new(receiver: broadcast::Receiver<MarketEvent>, scope: MarketEventScope) -> Self {
+        // Raw-channel test fixtures explicitly designate sender closure
+        // as clean. Production construction always receives the task outcome.
+        Self::with_termination(receiver, scope, watch::channel(Termination::CleanEof).1)
+    }
+
+    pub(super) fn with_termination(
+        receiver: broadcast::Receiver<MarketEvent>,
+        scope: MarketEventScope,
+        termination: watch::Receiver<Termination>,
+    ) -> Self {
         Self {
             receiver: Some(receiver),
             scope,
             fault: None,
+            termination,
         }
     }
 
@@ -110,8 +124,16 @@ impl ScopedReceiver {
                 "market subscription lagged by {skipped} observations; reconciliation required"
             ))),
             Err(broadcast::error::RecvError::Closed) => {
-                self.receiver = None;
-                Ok(None)
+                let outcome = *self.termination.borrow();
+                if outcome == Termination::CleanEof {
+                    self.receiver = None;
+                    Ok(None)
+                } else {
+                    Err(self.fail(
+                        "market subscription forwarding task interrupted; reconciliation required"
+                            .into(),
+                    ))
+                }
             }
         }
     }
