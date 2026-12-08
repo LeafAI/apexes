@@ -18,11 +18,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use apexes_core::{ApexesError, AssetClass, Fill, Instrument, MarketEvent, Order, OrderId, Venue};
+use apexes_core::{ApexesError, AssetClass, Fill, Instrument, MarketEvent, Order, OrderId};
 use apexes_oms::{ExchangeUpdate, OrderManager};
 use apexes_strategy::{
     BookObservation, CostObservation, DepthBookObservation, LiquidationPolicy, LiquidationReason,
-    LiveDepthBook, OrderExecutor, OrderIntent, ParentCallbackCheckpoint, Position,
+    LiveDepthCache, OrderExecutor, OrderIntent, ParentCallbackCheckpoint, Position,
     SupplementalFillSource,
 };
 use async_trait::async_trait;
@@ -53,8 +53,6 @@ pub(crate) struct StopCheckpoint {
         std::sync::Mutex<Option<(crate::RecoverySelection, crate::OpeningRiskHandoff)>>,
 }
 
-type LiveDepthKey = (Venue, String, Option<AssetClass>);
-
 /// Adapts `OrderManager` (live trading's real, asynchronous order
 /// submission/tracking backend) to `OrderExecutor`. Wraps the SAME
 /// `Arc<tokio::sync::Mutex<OrderManager>>` `run_live_trading` already
@@ -72,7 +70,7 @@ pub struct OrderManagerExecutor {
     last_open_orders: std::sync::Mutex<HashMap<OrderId, Order>>,
     spot_wallet: LiveWalletCache,
     live_costs: LiveFeeCache,
-    live_depth_books: std::sync::Mutex<HashMap<LiveDepthKey, LiveDepthBook>>,
+    live_depth_books: std::sync::Mutex<LiveDepthCache>,
     live_funding: std::sync::Mutex<apexes_strategy::LiveFundingCache>,
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
     recovered_parent_callbacks: Vec<ParentCallbackCheckpoint>,
@@ -137,6 +135,21 @@ impl OrderManagerExecutor {
         Ok(())
     }
 
+    // Sample the clock only after acquiring the cache lock. A clock provider
+    // also lets the adapter contract test exercise exact boundaries without
+    // relying on real time advancing by a particular number of milliseconds.
+    fn depth_book_with_clock(
+        &self,
+        event: &MarketEvent,
+        now: DateTime<Utc>,
+        clock: impl FnOnce() -> DateTime<Utc>,
+    ) -> Option<DepthBookObservation> {
+        self.live_depth_books
+            .lock()
+            .ok()?
+            .observe(event, now, clock())
+    }
+
     pub fn new(order_manager: Arc<tokio::sync::Mutex<OrderManager>>) -> Self {
         let submission_gate = order_manager
             .try_lock()
@@ -149,7 +162,7 @@ impl OrderManagerExecutor {
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             spot_wallet: LiveWalletCache::default(),
             live_costs: LiveFeeCache::default(),
-            live_depth_books: std::sync::Mutex::new(HashMap::new()),
+            live_depth_books: std::sync::Mutex::new(LiveDepthCache::default()),
             live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
             stop_checkpoint: None,
             recovered_parent_callbacks: Vec::new(),
@@ -292,7 +305,7 @@ impl OrderManagerExecutor {
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             spot_wallet: LiveWalletCache::default(),
             live_costs: LiveFeeCache::default(),
-            live_depth_books: std::sync::Mutex::new(HashMap::new()),
+            live_depth_books: std::sync::Mutex::new(LiveDepthCache::default()),
             live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
             stop_checkpoint: None,
             recovered_parent_callbacks: Vec::new(),
@@ -337,6 +350,7 @@ where
 /// Live callbacks expose only the validated quote carried by the current
 /// live market-data Tick event. A ticker is not a synchronized depth book,
 /// so no depth levels or sequence guarantees are inferred from it.
+#[cfg(test)]
 fn live_book_observation(event: &MarketEvent, now: DateTime<Utc>) -> Option<BookObservation> {
     BookObservation::from_live_tick(event, now)
 }
@@ -547,7 +561,7 @@ impl OrderExecutor for OrderManagerExecutor {
     }
 
     fn book_observation(&self, event: &MarketEvent, now: DateTime<Utc>) -> Option<BookObservation> {
-        live_book_observation(event, now)
+        BookObservation::from_live_tick_with_wall_clock(event, now, Utc::now())
     }
 
     fn live_next_funding_observation(
@@ -566,37 +580,7 @@ impl OrderExecutor for OrderManagerExecutor {
         event: &MarketEvent,
         now: DateTime<Utc>,
     ) -> Option<DepthBookObservation> {
-        const MAX_SYMBOL_BOOKS: usize = 32;
-        let mut books = self.live_depth_books.lock().ok()?;
-        books.retain(|_, book| !book.is_stale_at(now));
-        if let MarketEvent::Depth(update) = event {
-            let key = (event.venue(), event.symbol().to_owned(), update.asset_class);
-            if !books.contains_key(&key)
-                && (update.is_invalidation()
-                    || !update.is_snapshot
-                    || books.len() >= MAX_SYMBOL_BOOKS)
-            {
-                return None;
-            }
-            let observed = books
-                .entry(key.clone())
-                .or_default()
-                .observe_selected(event, now);
-            if observed.is_none() {
-                books.remove(&key);
-            }
-            return observed;
-        }
-        // Non-depth events do not identify a product. Never guess when
-        // more than one scoped or legacy book is present for this symbol.
-        let mut candidates = books
-            .iter_mut()
-            .filter(|((venue, symbol, _), _)| *venue == event.venue() && symbol == event.symbol());
-        let (_, book) = candidates.next()?;
-        if candidates.next().is_some() {
-            return None;
-        }
-        book.observe_selected(event, now)
+        self.depth_book_with_clock(event, now, Utc::now)
     }
 
     async fn submit(
@@ -1629,8 +1613,18 @@ mod tests {
     #[tokio::test]
     async fn order_manager_executor_exposes_only_fresh_synchronized_depth() {
         let gateway = Arc::new(MockExecutionGateway::new());
-        let manager = fresh_order_manager(gateway).await;
-        let executor = OrderManagerExecutor::new(Arc::new(tokio::sync::Mutex::new(manager)));
+        // Allow this test alone to run against a disposable private cluster;
+        // it submits no orders and does not need to truncate existing tables.
+        let manager = if let Ok(url) = std::env::var("APEXES_DEPTH_TEST_POSTGRES_URL") {
+            let store = OrderStore::new(&url).await.unwrap();
+            OrderManager::new(store, &registry_with_gateway(gateway))
+                .await
+                .unwrap()
+        } else {
+            fresh_order_manager(gateway).await
+        };
+        let manager = Arc::new(tokio::sync::Mutex::new(manager));
+        let executor = OrderManagerExecutor::new(manager.clone());
         let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let snapshot = MarketEvent::Depth(apexes_core::DepthUpdate {
             source: None,
@@ -1663,7 +1657,9 @@ mod tests {
             timestamp: at,
         });
         let first = executor
-            .depth_book_observation(&snapshot, at + chrono::TimeDelta::milliseconds(1))
+            .depth_book_with_clock(&snapshot, at + chrono::TimeDelta::milliseconds(1), || {
+                at + chrono::TimeDelta::milliseconds(2)
+            })
             .expect("synchronized snapshot");
         assert_eq!(
             first.integrity,
@@ -1701,7 +1697,9 @@ mod tests {
             timestamp: at + chrono::TimeDelta::milliseconds(10),
         });
         let current = executor
-            .depth_book_observation(&update, at + chrono::TimeDelta::milliseconds(11))
+            .depth_book_with_clock(&update, at + chrono::TimeDelta::milliseconds(11), || {
+                at + chrono::TimeDelta::milliseconds(12)
+            })
             .expect("contiguous Barter update");
         assert_eq!(
             current.integrity,
@@ -1728,7 +1726,27 @@ mod tests {
         });
         assert!(
             executor
-                .depth_book_observation(&invalidation, at + chrono::TimeDelta::milliseconds(13))
+                .depth_book_with_clock(
+                    &invalidation,
+                    at + chrono::TimeDelta::milliseconds(13),
+                    || at + chrono::TimeDelta::milliseconds(14)
+                )
+                .is_none()
+        );
+        // Production trait dispatch must sample actual wall time rather than
+        // reuse the callback's deliberately delayed decision clock.
+        let live = OrderManagerExecutor::new(manager);
+        let stale_at = Utc::now() - chrono::TimeDelta::seconds(3);
+        let MarketEvent::Depth(mut delayed) = snapshot else {
+            unreachable!()
+        };
+        delayed.timestamp = stale_at;
+        assert!(
+            live.depth_book_observation(&MarketEvent::Depth(delayed), stale_at)
+                .is_none()
+        );
+        assert!(
+            live.book_observation(&live_tick(stale_at), stale_at)
                 .is_none()
         );
     }

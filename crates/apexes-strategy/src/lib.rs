@@ -40,9 +40,11 @@ pub use context_market::{HistoricalRuleContext, InstrumentContext, RuleContextSo
 pub mod book_context;
 pub use book_context::{BookIntegrity, BookObservation, BookSource};
 pub mod depth_book_context;
+pub mod live_depth_cache;
 pub use depth_book_context::{
     DepthBookIntegrity, DepthBookObservation, DepthBookSource, LiveDepthBook,
 };
+pub use live_depth_cache::LiveDepthCache;
 
 pub mod funding_context;
 pub use funding_context::ObservedFundingContext;

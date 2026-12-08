@@ -349,7 +349,6 @@ impl LiveDepthBook {
                 .iter()
                 .map(|level| (level.price, level.quantity))
                 .collect();
-            self.trim_levels();
         } else if !self.apply_delta(update, source) {
             self.clear();
             return false;
@@ -429,7 +428,11 @@ impl LiveDepthBook {
                 DepthBookIntegrity::VerifiedRanges
             }
         };
-        self.trim_levels();
+        // Native deltas can grow beyond the retained snapshot size. Dropping
+        // distant levels would lose continuity once nearer levels disappear.
+        if self.bids.len() > LIVE_DEPTH_MAX_LEVELS || self.asks.len() > LIVE_DEPTH_MAX_LEVELS {
+            return false;
+        }
         self.sequence = Some(next);
         self.observed_at = Some(update.timestamp);
         self.integrity = Some(integrity);
@@ -488,17 +491,12 @@ impl LiveDepthBook {
             })
     }
 
-    fn trim_levels(&mut self) {
-        while self.bids.len() > LIVE_DEPTH_MAX_LEVELS {
-            if let Some(price) = self.bids.keys().next().copied() {
-                self.bids.remove(&price);
-            }
-        }
-        while self.asks.len() > LIVE_DEPTH_MAX_LEVELS {
-            if let Some(price) = self.asks.keys().next_back().copied() {
-                self.asks.remove(&price);
-            }
-        }
+    pub(crate) fn snapshot_advances(&self, update: &DepthUpdate) -> bool {
+        self.selected_source != update.source
+            || self
+                .sequence
+                .zip(update.sequence)
+                .is_some_and(|(old, next)| next > old)
     }
 }
 
@@ -512,7 +510,7 @@ fn apply_levels(book: &mut BTreeMap<Decimal, Decimal>, levels: &[PriceLevel]) {
     }
 }
 
-fn valid_symbol(symbol: &str) -> bool {
+pub(crate) fn valid_symbol(symbol: &str) -> bool {
     !symbol.is_empty()
         && symbol.len() <= 128
         && symbol
