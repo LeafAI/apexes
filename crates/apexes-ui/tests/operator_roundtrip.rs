@@ -13,7 +13,10 @@ use apexes_oms::KillSwitch;
 use apexes_security::TokenSet;
 use apexes_ui::client::ConnectionStatus;
 use apexes_ui::operator::{OperatorAction, OperatorState, Requested};
-use apexes_ui::operator_client::{OperatorClientConfig, run};
+use apexes_ui::operator_client::{
+    COMMAND_CAPACITY, EVENT_CAPACITY, LinkCommand, LinkEvent, OperatorClientConfig, pump_current,
+    run,
+};
 use chrono::Utc;
 use rust_decimal_macros::dec;
 use tokio::net::TcpListener;
@@ -93,15 +96,18 @@ fn engine_router() -> (axum::Router, Engine) {
 
 struct Console {
     state: OperatorState,
-    events: mpsc::UnboundedReceiver<apexes_engine::SessionMessage>,
+    events: mpsc::Receiver<LinkEvent>,
     status: watch::Receiver<ConnectionStatus>,
-    commands: mpsc::UnboundedSender<SessionCommand>,
+    epoch: watch::Receiver<u64>,
+    rendered_epoch: u64,
+    commands: mpsc::Sender<LinkCommand>,
 }
 
 fn start_console(port: u16, token: Option<&str>) -> Console {
-    let (event_tx, events) = mpsc::unbounded_channel();
+    let (event_tx, events) = mpsc::channel(EVENT_CAPACITY);
     let (status_tx, status) = watch::channel(ConnectionStatus::default());
-    let (commands, command_rx) = mpsc::unbounded_channel();
+    let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
+    let (epoch_tx, epoch) = watch::channel(0);
     tokio::spawn(run(
         OperatorClientConfig {
             url: format!("ws://127.0.0.1:{port}/session/ws"),
@@ -110,11 +116,14 @@ fn start_console(port: u16, token: Option<&str>) -> Console {
         event_tx,
         status_tx,
         command_rx,
+        epoch_tx,
     ));
     Console {
         state: OperatorState::default(),
         events,
         status,
+        epoch,
+        rendered_epoch: 0,
         commands,
     }
 }
@@ -124,10 +133,13 @@ impl Console {
     async fn pump_until(&mut self, what: &str, done: impl Fn(&OperatorState) -> bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            self.state.set_connection(*self.status.borrow());
-            while let Ok(message) = self.events.try_recv() {
-                self.state.apply(message);
-            }
+            pump_current(
+                &mut self.state,
+                &mut self.events,
+                &self.status,
+                &self.epoch,
+                &mut self.rendered_epoch,
+            );
             if done(&self.state) {
                 return;
             }
@@ -140,7 +152,9 @@ impl Console {
     }
 
     fn send(&self, command: SessionCommand) {
-        self.commands.send(command).unwrap();
+        self.commands
+            .try_send(LinkCommand::new(self.rendered_epoch, command))
+            .unwrap();
     }
 }
 
@@ -234,10 +248,13 @@ async fn a_wrong_token_never_connects() {
     let mut console = start_console(port, Some("not-a-valid-token-at-all"));
 
     tokio::time::sleep(Duration::from_millis(800)).await;
-    console.state.set_connection(*console.status.borrow());
-    while let Ok(m) = console.events.try_recv() {
-        console.state.apply(m);
-    }
+    pump_current(
+        &mut console.state,
+        &mut console.events,
+        &console.status,
+        &console.epoch,
+        &mut console.rendered_epoch,
+    );
     assert!(!console.state.connected());
     assert!(console.state.snapshot.is_none());
 }
