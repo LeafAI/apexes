@@ -30,3 +30,22 @@ The dashboard now tracks local monotonic receipt age independently for trade, ti
 - It does not simulate a market-network outage or claim that the display cycle itself invalidated market depth.
 - The live-feed smoke test is a bounded connectivity check, not an uptime SLA or exchange completeness guarantee.
 - The screenshot records the pre-freshness-indicator UI; the updated UI requires a fresh native launch and visual review before feature 9.1 can be marked complete.
+
+
+## Post-change native freshness-indicator review — 2026-12-08
+
+A fresh native desktop capture was taken after the per-stream freshness implementation
+was merged. The running `apexes-ui` process (PID 31605) displayed the `Apexes
+Dashboard` window on the macOS desktop. The selected BTCUSDT stream showed
+`trade fresh (262ms)`, `ticker fresh (9ms)`, and `depth fresh (477ms)` while
+the transport remained connected. The 256-trade receipt-order heatmap was
+visible in the same frame. This confirms that the new local-receipt freshness
+indicators are rendered in the native window with live public-feed observations,
+rather than only in headless tests.
+
+Screenshot: `market-dashboard-feed-freshness-review-2026-12-08.jpg`. The
+Level-2 observation section was collapsed in this capture; the screenshot is
+evidence of the per-stream freshness indicators and heatmap, not a visual
+claim about the expanded depth ladder. Existing deterministic depth projection
+tests and the live-feed depth snapshot/delta smoke test remain the evidence for
+that path.
