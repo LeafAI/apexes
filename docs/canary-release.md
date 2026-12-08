@@ -1013,3 +1013,10 @@ retained finite report; this remains explicitly non-promotable.
 The [selected local shadow fence](superpowers/specs/2026-12-08-apexes-selected-shadow-fence.md)
 requires cohort and systemd cleanup to compare the originally selected child
 under the mutation lock, so a stale controller cannot adopt a replacement.
+
+The [durable cohort startup handoff](superpowers/specs/2026-12-08-apexes-cohort-recovery-fence.md)
+retains the exact prepared process in the cohort receipt before opening
+its execution gate. An interrupted controller can stop a retained
+selection; unrecorded or replaced processes require independent
+reconciliation and produce a partial-stop result instead of an
+unverified successful stop.
