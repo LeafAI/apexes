@@ -135,6 +135,21 @@ impl OrderManagerExecutor {
         Ok(())
     }
 
+    // Sample the clock only after acquiring the cache lock. A clock provider
+    // also lets the adapter contract test exercise exact boundaries without
+    // relying on real time advancing by a particular number of milliseconds.
+    fn depth_book_with_clock(
+        &self,
+        event: &MarketEvent,
+        now: DateTime<Utc>,
+        clock: impl FnOnce() -> DateTime<Utc>,
+    ) -> Option<DepthBookObservation> {
+        self.live_depth_books
+            .lock()
+            .ok()?
+            .observe(event, now, clock())
+    }
+
     pub fn new(order_manager: Arc<tokio::sync::Mutex<OrderManager>>) -> Self {
         let submission_gate = order_manager
             .try_lock()
@@ -565,10 +580,7 @@ impl OrderExecutor for OrderManagerExecutor {
         event: &MarketEvent,
         now: DateTime<Utc>,
     ) -> Option<DepthBookObservation> {
-        self.live_depth_books
-            .lock()
-            .ok()?
-            .observe(event, now, Utc::now())
+        self.depth_book_with_clock(event, now, Utc::now)
     }
 
     async fn submit(
@@ -1601,8 +1613,18 @@ mod tests {
     #[tokio::test]
     async fn order_manager_executor_exposes_only_fresh_synchronized_depth() {
         let gateway = Arc::new(MockExecutionGateway::new());
-        let manager = fresh_order_manager(gateway).await;
-        let executor = OrderManagerExecutor::new(Arc::new(tokio::sync::Mutex::new(manager)));
+        // Allow this test alone to run against a disposable private cluster;
+        // it submits no orders and does not need to truncate existing tables.
+        let manager = if let Ok(url) = std::env::var("APEXES_DEPTH_TEST_POSTGRES_URL") {
+            let store = OrderStore::new(&url).await.unwrap();
+            OrderManager::new(store, &registry_with_gateway(gateway))
+                .await
+                .unwrap()
+        } else {
+            fresh_order_manager(gateway).await
+        };
+        let manager = Arc::new(tokio::sync::Mutex::new(manager));
+        let executor = OrderManagerExecutor::new(manager.clone());
         let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let snapshot = MarketEvent::Depth(apexes_core::DepthUpdate {
             source: None,
@@ -1635,7 +1657,9 @@ mod tests {
             timestamp: at,
         });
         let first = executor
-            .depth_book_observation(&snapshot, at + chrono::TimeDelta::milliseconds(1))
+            .depth_book_with_clock(&snapshot, at + chrono::TimeDelta::milliseconds(1), || {
+                at + chrono::TimeDelta::milliseconds(2)
+            })
             .expect("synchronized snapshot");
         assert_eq!(
             first.integrity,
@@ -1673,7 +1697,9 @@ mod tests {
             timestamp: at + chrono::TimeDelta::milliseconds(10),
         });
         let current = executor
-            .depth_book_observation(&update, at + chrono::TimeDelta::milliseconds(11))
+            .depth_book_with_clock(&update, at + chrono::TimeDelta::milliseconds(11), || {
+                at + chrono::TimeDelta::milliseconds(12)
+            })
             .expect("contiguous Barter update");
         assert_eq!(
             current.integrity,
@@ -1700,7 +1726,27 @@ mod tests {
         });
         assert!(
             executor
-                .depth_book_observation(&invalidation, at + chrono::TimeDelta::milliseconds(13))
+                .depth_book_with_clock(
+                    &invalidation,
+                    at + chrono::TimeDelta::milliseconds(13),
+                    || at + chrono::TimeDelta::milliseconds(14)
+                )
+                .is_none()
+        );
+        // Production trait dispatch must sample actual wall time rather than
+        // reuse the callback's deliberately delayed decision clock.
+        let live = OrderManagerExecutor::new(manager);
+        let stale_at = Utc::now() - chrono::TimeDelta::seconds(3);
+        let MarketEvent::Depth(mut delayed) = snapshot else {
+            unreachable!()
+        };
+        delayed.timestamp = stale_at;
+        assert!(
+            live.depth_book_observation(&MarketEvent::Depth(delayed), stale_at)
+                .is_none()
+        );
+        assert!(
+            live.book_observation(&live_tick(stale_at), stale_at)
                 .is_none()
         );
     }
