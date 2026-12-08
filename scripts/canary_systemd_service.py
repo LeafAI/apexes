@@ -1,6 +1,7 @@
 """Run one fenced, shadow-only canary workload under a systemd watchdog."""
 
 import argparse
+import errno
 import json
 import os
 import signal
@@ -400,6 +401,27 @@ def _stable_policy_snapshot(config, genesis, policy_reader):
     return state, change
 
 
+def assert_network_sandbox(*, socket_factory=socket.socket):
+    """Require the systemd AF_UNIX-only socket policy before starting a child.
+
+    The service unit also places the process in a private network namespace.
+    This active check verifies the kernel-enforced address-family restriction
+    from the actual service context; an ordinary host process must fail closed.
+    """
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            probe = socket_factory(family, socket.SOCK_STREAM)
+        except OSError as error:
+            if error.errno in (errno.EAFNOSUPPORT, errno.EPERM, errno.EACCES):
+                continue
+            raise ValueError("cannot verify canary network sandbox") from error
+        else:
+            try:
+                probe.close()
+            finally:
+                raise ValueError("canary service permits an Internet socket family")
+
+
 def run_service(
     config,
     instance,
@@ -412,6 +434,7 @@ def run_service(
     policy_reader=None,
 ):
     """Start and monitor one fenced shadow; systemd owns restart/kill boundaries."""
+    assert_network_sandbox()
     config = validate_config(config)
     require(
         instance == config["workload_id"],
