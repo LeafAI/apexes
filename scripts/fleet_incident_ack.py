@@ -164,10 +164,14 @@ def initialize(db, fleet_pin, registry_pin, write):
 def replay(db, selected, operators, registry_pin, incidents, heads):
     require(db.execute("SELECT count(*) FROM acknowledgements").fetchone()[0] <= MAX_ACKS,
             "acknowledgement capacity exceeded")
+    return replay_rows(db.execute("SELECT seq,occurrence_id,body,digest FROM acknowledgements ORDER BY seq"),
+                       selected, operators, registry_pin, incidents, heads)
+
+
+def replay_rows(records, selected, operators, registry_pin, incidents, heads):
+    """Shared signature and chain verification for local and portable rows."""
     count, previous, last_ns, acknowledged = 0, GENESIS, 0, {}
-    for seq, occurrence_id, raw, claimed in db.execute(
-        "SELECT seq,occurrence_id,body,digest FROM acknowledgements ORDER BY seq"
-    ):
+    for seq, occurrence_id, raw, claimed in records:
         count += 1
         require(type(raw) is bytes and seq == count and count <= MAX_ACKS, "invalid journal sequence")
         body = audit.parse(raw, history.MAX_ROW)
