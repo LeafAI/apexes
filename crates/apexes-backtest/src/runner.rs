@@ -559,6 +559,7 @@ mod tests {
         let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
         let events = vec![
             apexes_core::MarketEvent::Depth(DepthUpdate {
+                source: None,
                 asset_class: None,
                 symbol: "BTCUSDT".to_string(),
                 venue: Venue::Binance,
@@ -648,6 +649,7 @@ mod tests {
         // Equal timestamps must preserve the sealed snapshot-before-trade order.
         let events = vec![
             MarketEvent::Depth(DepthUpdate {
+                source: None,
                 asset_class: None,
                 symbol: "BTCUSDT".into(),
                 venue: Venue::Binance,

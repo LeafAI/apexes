@@ -140,6 +140,7 @@ async fn qualifies_complete_raw_capture_and_rejects_unreceipted_rows() {
     let run = uuid::Uuid::new_v4().to_string();
     let now = Utc::now();
     let snap = DepthUpdate {
+        source: None,
         asset_class: None,
         symbol: "BTCUSDT".into(),
         venue: Venue::Binance,

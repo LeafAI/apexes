@@ -150,3 +150,32 @@ Tests cover product-separated snapshots and invalidations, exact
 legacy and scoped JSON roundtrip, wrong-product delta refusal, matching
 fee and depth evidence, stale/future/ambiguous context refusal, and
 read-only arithmetic. Actual venue qualification remains outstanding.
+
+## Selected live depth representation
+
+Live normalized Binance depth now carries an optional explicit source
+marker: BinanceBarterFullBook or BinanceNativeSpotRange. The former is
+the materialized book produced by the Barter synchronizer, the latter
+is the opt-in Spot stream retaining original update endpoints. The
+Drift depth event's depth_source field exposes these markers in
+snake_case; old untagged events report null. Legacy and historical
+storage encoding remains unchanged and does not infer either marker.
+No source marker independently authenticates the exchange.
+
+The relay preserves the selected source in its reconstructed snapshots
+and invalidations. A tagged Barter update replaces both sides; absent
+levels cannot survive as if the update were an incremental patch.
+Tagged native Spot updates retain their range checks, including gap
+and previous-final checks, and source changes require a new snapshot.
+A relay-reconstructed snapshot starts a new local sequence anchor;
+it is not the original exchange snapshot or delta.
+
+The live strategy executor dispatches by the explicit representation
+and keeps separate product-scoped depth slots. Scoped events without
+a selected source cannot authorize a scoped live cost observation;
+legacy unscoped events retain their limited display compatibility.
+Non-depth callbacks cannot select between multiple books for the same
+symbol. Missing, crossed, stale, unanchored, or malformed books remain
+unavailable. A reconnect clears the Barter provider's ready set until
+a fresh snapshot is received. The bounded observation remains read-only;
+actual exchange feed qualification is still outstanding.

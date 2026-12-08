@@ -1,7 +1,7 @@
 //! F01.03: reconstruct the latest validated book for new relay clients.
 //! Upstream adapters validate exchange sequence ranges; a final update ID
 //! alone is not enough to infer a missing Binance delta.
-use apexes_core::{AssetClass, DepthUpdate, MarketEvent, PriceLevel, Venue};
+use apexes_core::{AssetClass, DepthSource, DepthUpdate, MarketEvent, PriceLevel, Venue};
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -111,6 +111,7 @@ fn apply_levels(side: &mut BTreeMap<Decimal, Decimal>, levels: &[PriceLevel]) {
 // Keep only metadata alongside the maps: no second copy of the last event.
 fn metadata(update: &DepthUpdate) -> DepthUpdate {
     DepthUpdate {
+        source: update.source,
         asset_class: update.asset_class,
         symbol: update.symbol.clone(),
         venue: update.venue,
@@ -168,7 +169,8 @@ impl BookCache {
             let Some(book) = existing else {
                 return CacheOutcome::Reject;
             };
-            if let (Some(previous), Some(next)) = (book.latest.sequence, update.sequence)
+            if book.latest.source == update.source
+                && let (Some(previous), Some(next)) = (book.latest.sequence, update.sequence)
                 && next <= previous
             {
                 return CacheOutcome::Reject;
@@ -180,7 +182,24 @@ impl BookCache {
         }
         let input_levels = update.bids.len().saturating_add(update.asks.len());
         let malformed = input_levels > self.limits.levels_per_book
-            || update.validate_source_range().is_err()
+            || update.validate_live_source().is_err()
+            || (update.source.is_some() && update.sequence.is_none_or(|sequence| sequence == 0))
+            || existing
+                .is_some_and(|book| !update.is_snapshot && book.latest.source != update.source)
+            || (update.source == Some(DepthSource::BinanceNativeSpotRange)
+                && !update.is_snapshot
+                && !existing.is_some_and(|book| {
+                    book.latest.sequence.zip(update.source_range).is_some_and(
+                        |(previous, range)| {
+                            previous
+                                .checked_add(1)
+                                .is_some_and(|next| range.first <= next && range.last >= next)
+                                && range
+                                    .previous_final
+                                    .is_none_or(|final_id| final_id == previous)
+                        },
+                    )
+                }))
             || update
                 .bids
                 .iter()
@@ -204,7 +223,7 @@ impl BookCache {
             asks: BTreeMap::new(),
         });
         self.levels -= book.bids.len() + book.asks.len();
-        if update.is_snapshot {
+        if update.is_snapshot || update.source == Some(DepthSource::BinanceBarterFullBook) {
             book.bids.clear();
             book.asks.clear();
         }
@@ -280,6 +299,7 @@ mod tests {
     use rust_decimal_macros::dec;
     fn depth(seq: u64, snapshot: bool, bids: Vec<PriceLevel>) -> DepthUpdate {
         DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
@@ -300,6 +320,91 @@ mod tests {
 
     fn accepted(cache: &mut BookCache, update: &DepthUpdate) -> bool {
         cache.apply(update) == CacheOutcome::Forward
+    }
+
+    #[test]
+    fn selected_barter_full_book_replaces_both_sides_for_new_clients() {
+        let mut cache = BookCache::default();
+        let mut initial = depth(
+            10,
+            true,
+            vec![level(dec!(100), dec!(1)), level(dec!(99), dec!(2))],
+        );
+        initial.source = Some(DepthSource::BinanceBarterFullBook);
+        initial.asset_class = Some(AssetClass::Perpetual);
+        assert!(accepted(&mut cache, &initial));
+        let mut next = depth(15, false, vec![level(dec!(98), dec!(3))]);
+        next.source = initial.source;
+        next.asset_class = initial.asset_class;
+        next.asks = vec![level(dec!(103), dec!(5))];
+        assert!(accepted(&mut cache, &next));
+        let (snapshots, _) = cache.snapshots();
+        let MarketEvent::Depth(snapshot) = snapshots[0].as_ref() else {
+            panic!("depth")
+        };
+        assert_eq!(snapshot.bids, next.bids);
+        assert_eq!(snapshot.asks, next.asks);
+        assert_eq!(snapshot.source, next.source);
+        assert_eq!(snapshot.asset_class, next.asset_class);
+        assert_eq!(snapshot.sequence, next.sequence);
+        assert!(snapshot.is_snapshot);
+    }
+
+    #[test]
+    fn selected_native_range_reconstructs_and_refuses_gaps_or_source_switches() {
+        use apexes_core::DepthSourceRange;
+        let mut cache = BookCache::default();
+        let mut initial = depth(
+            10,
+            true,
+            vec![level(dec!(100), dec!(1)), level(dec!(99), dec!(2))],
+        );
+        initial.asset_class = Some(AssetClass::Spot);
+        initial.source = Some(DepthSource::BinanceNativeSpotRange);
+        assert!(accepted(&mut cache, &initial));
+        let mut next = depth(12, false, vec![level(dec!(100), Decimal::ZERO)]);
+        next.asset_class = initial.asset_class;
+        next.source = initial.source;
+        next.source_range = Some(DepthSourceRange {
+            first: 11,
+            last: 12,
+            previous_final: Some(10),
+        });
+        assert!(accepted(&mut cache, &next));
+        let (snapshots, _) = cache.snapshots();
+        let MarketEvent::Depth(snapshot) = snapshots[0].as_ref() else {
+            panic!("depth")
+        };
+        assert_eq!(snapshot.bids, vec![level(dec!(99), dec!(2))]);
+        assert_eq!(snapshot.source, initial.source);
+        assert_eq!(snapshot.source_range, None);
+        let mut gap = next.clone();
+        gap.sequence = Some(15);
+        gap.source_range = Some(DepthSourceRange {
+            first: 15,
+            last: 15,
+            previous_final: Some(12),
+        });
+        assert_eq!(cache.apply(&gap), CacheOutcome::Invalidate);
+        assert!(cache.snapshots().0.is_empty());
+        assert!(accepted(&mut cache, &initial));
+        next.source = Some(DepthSource::BinanceBarterFullBook);
+        next.source_range = None;
+        assert_eq!(cache.apply(&next), CacheOutcome::Invalidate);
+        assert!(cache.snapshots().0.is_empty());
+    }
+
+    #[test]
+    fn selected_source_missing_sequence_or_wrong_product_refuses() {
+        let mut cache = BookCache::default();
+        let mut initial = depth(10, true, vec![level(dec!(100), dec!(1))]);
+        initial.asset_class = Some(AssetClass::Perpetual);
+        initial.source = Some(DepthSource::BinanceNativeSpotRange);
+        assert_eq!(cache.apply(&initial), CacheOutcome::Reject);
+        initial.source = Some(DepthSource::BinanceBarterFullBook);
+        initial.sequence = None;
+        assert_eq!(cache.apply(&initial), CacheOutcome::Reject);
+        assert!(cache.snapshots().0.is_empty());
     }
 
     #[test]

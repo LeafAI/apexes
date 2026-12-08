@@ -2,7 +2,7 @@ use crate::depth_converter;
 use crate::provider::BinanceExchangeKind;
 use crate::supervised::{self, Flow, Timings};
 use crate::symbol::{split_symbol, symbol_of};
-use apexes_core::{AssetClass, DepthUpdate, MarketEvent, Venue};
+use apexes_core::{AssetClass, DepthSource, DepthUpdate, MarketEvent, Venue};
 use barter_data::{
     exchange::binance::{futures::BinanceFuturesUsd, spot::BinanceSpot},
     streams::Streams,
@@ -106,6 +106,7 @@ async fn connect(
                             let mut update =
                                 depth_converter::convert(&symbol, Venue::Binance, &event.kind);
                             update.asset_class = Some(product(exchange));
+                            update.source = Some(DepthSource::BinanceBarterFullBook);
                             if update.is_snapshot {
                                 ready.insert(symbol.clone());
                             }
@@ -120,6 +121,7 @@ async fn connect(
                                 ?error,
                                 "depth stream error; rebuild connection from snapshot"
                             );
+                            ready.clear();
                             for symbol in &symbols {
                                 let _ = invalidate_tx.send(invalidate_book(symbol, exchange));
                             }
@@ -130,6 +132,7 @@ async fn connect(
                                 ?reconnecting,
                                 "depth stream reconnecting; rebuild connection from snapshot"
                             );
+                            ready.clear();
                             for symbol in &symbols {
                                 let _ = invalidate_tx.send(invalidate_book(symbol, exchange));
                             }
@@ -162,6 +165,7 @@ fn product(exchange: BinanceExchangeKind) -> AssetClass {
 /// only the selected product. It is not a tradable quote.
 fn invalidate_book(symbol: &str, exchange: BinanceExchangeKind) -> MarketEvent {
     MarketEvent::Depth(DepthUpdate {
+        source: Some(DepthSource::BinanceBarterFullBook),
         asset_class: Some(product(exchange)),
         symbol: symbol.to_string(),
         venue: Venue::Binance,
@@ -211,6 +215,7 @@ mod tests {
                 panic!("expected depth invalidation");
             };
             assert_eq!(update.asset_class, Some(expected));
+            assert_eq!(update.source, Some(DepthSource::BinanceBarterFullBook));
             assert_eq!(product(exchange), expected);
             assert!(update.is_invalidation());
         }

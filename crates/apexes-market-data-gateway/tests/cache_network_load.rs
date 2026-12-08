@@ -57,6 +57,7 @@ fn base(index: usize) -> i64 {
 fn snapshot(index: usize, sequence: u64) -> DepthUpdate {
     let price = base(index);
     DepthUpdate {
+        source: None,
         asset_class: None,
         symbol: symbol(index),
         venue: Venue::Binance,
@@ -75,6 +76,7 @@ fn snapshot(index: usize, sequence: u64) -> DepthUpdate {
 
 fn delta(index: usize, sequence: u64) -> DepthUpdate {
     DepthUpdate {
+        source: None,
         asset_class: None,
         symbol: symbol(index),
         venue: Venue::Binance,

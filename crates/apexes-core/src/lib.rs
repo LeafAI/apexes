@@ -25,8 +25,8 @@ pub use error::ApexesError;
 pub use fill::{Fill, FillId};
 pub use instrument::{AssetClass, Instrument, MarketType, Venue};
 pub use market_data::{
-    Bar, BarInterval, DepthSourceRange, DepthUpdate, FundingRateObservation, MarkPriceUpdate,
-    MarketDataProvider, MarketEvent, PriceLevel, Tick, TradeEvent,
+    Bar, BarInterval, DepthSource, DepthSourceRange, DepthUpdate, FundingRateObservation,
+    MarkPriceUpdate, MarketDataProvider, MarketEvent, PriceLevel, Tick, TradeEvent,
 };
 pub use order::{MarginMode, Order, OrderId, OrderStatus, OrderType, Side};
 pub use spot_wallet::{SpotWalletBalance, SpotWalletObservation, SpotWalletSnapshot};

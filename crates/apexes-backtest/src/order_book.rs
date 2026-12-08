@@ -328,6 +328,7 @@ mod tests {
 
     fn snapshot(bids: Vec<PriceLevel>, asks: Vec<PriceLevel>) -> DepthUpdate {
         DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
@@ -342,6 +343,7 @@ mod tests {
 
     fn diff(sequence: u64, bids: Vec<PriceLevel>, asks: Vec<PriceLevel>) -> DepthUpdate {
         DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,

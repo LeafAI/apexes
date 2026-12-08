@@ -12,6 +12,7 @@ fn convert_level(level: &BarterLevel) -> PriceLevel {
 
 fn convert_book(symbol: &str, venue: Venue, book: &OrderBook, is_snapshot: bool) -> DepthUpdate {
     DepthUpdate {
+        source: None,
         asset_class: None,
         symbol: symbol.to_string(),
         venue,

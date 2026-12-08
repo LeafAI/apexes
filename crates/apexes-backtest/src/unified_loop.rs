@@ -3768,6 +3768,7 @@ mod tests {
 
     fn depth_snapshot(timestamp: chrono::DateTime<Utc>) -> MarketEvent {
         MarketEvent::Depth(DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: apexes_core::Venue::Binance,

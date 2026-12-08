@@ -51,9 +51,20 @@ pub struct Tick {
     pub timestamp: DateTime<Utc>,
 }
 
+/// Selected live depth representation. These labels bind the provider's
+/// normalization contract, not an independently authenticated venue origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DepthSource {
+    BinanceBarterFullBook,
+    BinanceNativeSpotRange,
+}
+
 /// An order book depth update (full snapshot or incremental).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DepthUpdate {
+    /// Absent for historical or legacy unselected sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<DepthSource>,
     /// Explicit product identity from the selected live depth provider.
     /// Legacy or historical unscoped data remains None, never inferred.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +96,33 @@ pub struct DepthSourceRange {
 }
 
 impl DepthUpdate {
+    /// Check the explicit live provider contract without inferring a
+    /// source from a sequence number or product label.
+    pub fn validate_live_source(&self) -> Result<(), String> {
+        self.validate_source_range()?;
+        let valid = match self.source {
+            None => true,
+            Some(DepthSource::BinanceBarterFullBook) => {
+                self.venue == Venue::Binance
+                    && matches!(
+                        self.asset_class,
+                        Some(AssetClass::Spot | AssetClass::Perpetual)
+                    )
+                    && self.source_range.is_none()
+            }
+            Some(DepthSource::BinanceNativeSpotRange) => {
+                self.venue == Venue::Binance
+                    && self.asset_class == Some(AssetClass::Spot)
+                    && (self.is_snapshot || self.source_range.is_some())
+            }
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("invalid live depth source contract".into())
+        }
+    }
+
     pub fn validate_source_range(&self) -> Result<(), String> {
         if let Some(r) = self.source_range
             && (self.is_snapshot
@@ -202,6 +240,39 @@ mod tests {
     use rust_decimal_macros::dec;
 
     #[test]
+    fn explicit_depth_source_is_optional_and_constrains_wire_representation() {
+        let raw = r#"{"Depth":{"symbol":"BTCUSDT","venue":"Binance","bids":[],"asks":[],"sequence":103,"is_snapshot":true,"timestamp":"2026-01-01T00:00:00Z"}}"#;
+        let mut event: MarketEvent = serde_json::from_str(raw).unwrap();
+        assert_eq!(serde_json::to_string(&event).unwrap(), raw);
+        let MarketEvent::Depth(depth) = &mut event else {
+            panic!("depth")
+        };
+        depth.asset_class = Some(AssetClass::Spot);
+        depth.source = Some(DepthSource::BinanceNativeSpotRange);
+        assert!(depth.validate_live_source().is_ok());
+        depth.asset_class = Some(AssetClass::Perpetual);
+        assert!(depth.validate_live_source().is_err());
+        depth.source = Some(DepthSource::BinanceBarterFullBook);
+        assert!(depth.validate_live_source().is_ok());
+        depth.is_snapshot = false;
+        depth.source_range = Some(DepthSourceRange {
+            first: 102,
+            last: 103,
+            previous_final: Some(101),
+        });
+        assert!(depth.validate_live_source().is_err());
+        depth.asset_class = Some(AssetClass::Spot);
+        depth.source = Some(DepthSource::BinanceNativeSpotRange);
+        assert!(depth.validate_live_source().is_ok());
+        let encoded = serde_json::to_string(&event).unwrap();
+        assert!(encoded.contains("BinanceNativeSpotRange"));
+        assert_eq!(
+            serde_json::from_str::<MarketEvent>(&encoded).unwrap(),
+            event
+        );
+    }
+
+    #[test]
     fn legacy_depth_json_is_byte_compatible_and_native_range_round_trips() {
         let raw = r#"{"Depth":{"symbol":"BTCUSDT","venue":"Binance","bids":[],"asks":[],"sequence":103,"is_snapshot":false,"timestamp":"2026-01-01T00:00:00Z"}}"#;
         let mut event: MarketEvent = serde_json::from_str(raw).unwrap();
@@ -226,6 +297,7 @@ mod tests {
     #[test]
     fn malformed_native_range_is_refused() {
         let mut d = DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
@@ -306,6 +378,7 @@ mod tests {
     #[test]
     fn depth_event_serde_round_trip() {
         let event = MarketEvent::Depth(DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "AAPL".to_string(),
             venue: Venue::Nasdaq,
@@ -358,6 +431,7 @@ mod tests {
     #[test]
     fn depth_snapshot_without_sequence_serde_round_trip() {
         let event = MarketEvent::Depth(DepthUpdate {
+            source: None,
             asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
