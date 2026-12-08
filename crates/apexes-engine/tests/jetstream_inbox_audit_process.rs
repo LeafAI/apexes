@@ -180,10 +180,9 @@ impl Broker {
                 if let Ok(stream) = async_nats::jetstream::new(self.client.clone())
                     .get_stream(STREAM)
                     .await
+                    && stream.get_consumer::<pull::Config>(DURABLE).await.is_ok()
                 {
-                    if stream.get_consumer::<pull::Config>(DURABLE).await.is_ok() {
-                        break;
-                    }
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
