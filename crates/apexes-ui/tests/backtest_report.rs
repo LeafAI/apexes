@@ -184,6 +184,72 @@ fn exact_receipt_series_and_comparison_guards() {
 }
 
 #[test]
+fn profiled_receipt_loader_preserves_model_and_reports_exact_stage_shapes() {
+    let fixture = Fixture::new();
+    let experiment = fixture.experiment("profiled-load", "dataset");
+    let id = fixture.result(&experiment, &output());
+    let retained = fixture.store.inspect_result(&id).unwrap();
+
+    let (profiled, profile) = ReportModel::load_with_profile(&fixture.store, &id).unwrap();
+    let ordinary = ReportModel::load(&fixture.store, &id).unwrap();
+
+    assert_eq!(profiled.id(), ordinary.id());
+    assert_eq!(profiled.experiment(), ordinary.experiment());
+    assert_eq!(profiled.equity(), ordinary.equity());
+    assert_eq!(profiled.drawdown(), ordinary.drawdown());
+    assert_eq!(profiled.returns(), ordinary.returns());
+    assert_eq!(profiled.trades().len(), ordinary.trades().len());
+    assert_eq!(
+        serde_json::to_value(profiled.overall()).unwrap(),
+        serde_json::to_value(ordinary.overall()).unwrap()
+    );
+    assert_eq!(profile.output_bytes, retained.output().len());
+    assert_eq!(profile.equity_samples, ordinary.equity().len());
+    assert_eq!(profile.fill_rows, ordinary.trades().len());
+    assert!(profile.total_nanos >= profile.receipt_verification_nanos);
+    assert!(profile.total_nanos >= profile.output_decode_nanos);
+    assert!(profile.total_nanos >= profile.validation_projection_nanos);
+    let staged = profile
+        .receipt_verification_nanos
+        .saturating_add(profile.output_decode_nanos)
+        .saturating_add(profile.validation_projection_nanos);
+    assert!(profile.total_nanos >= staged);
+
+    let encoded = serde_json::to_vec(&profile).unwrap();
+    let restored: apexes_ui::backtest_report::ReportLoadProfile =
+        serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(restored, profile);
+}
+
+#[test]
+fn profiled_loader_keeps_receipt_and_schema_refusal_boundaries() {
+    let fixture = Fixture::new();
+    let experiment = fixture.experiment("profiled-refusal", "dataset");
+    let missing = "0".repeat(64);
+    assert_eq!(
+        ReportModel::load_with_profile(&fixture.store, &missing).unwrap_err(),
+        ReportError::Evidence
+    );
+
+    let mut unsupported = output();
+    unsupported["producer"] = json!("unknown-producer");
+    unsupported["schema_version"] = json!(1);
+    let id = fixture.result(&experiment, &unsupported);
+    assert_eq!(
+        ReportModel::load_with_profile(&fixture.store, &id).unwrap_err(),
+        ReportError::UnsupportedOutput
+    );
+
+    let mut invalid = output();
+    invalid["equity_curve"][0][1] = json!("0");
+    let id = fixture.result(&experiment, &invalid);
+    assert_eq!(
+        ReportModel::load_with_profile(&fixture.store, &id).unwrap_err(),
+        ReportError::InvalidSeries
+    );
+}
+
+#[test]
 fn refuses_missing_evidence_and_invalid_report_shape() {
     let fixture = Fixture::new();
     let experiment = fixture.experiment("alpha", "dataset");
