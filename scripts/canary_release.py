@@ -181,6 +181,37 @@ def validate_approval_verification(value, state, now):
     return value
 
 
+def approval_selection(value):
+    """An independently provisioned trust selection, never learned from an event."""
+    require(type(value) is dict and set(value) == {"namespace", "registry_sha256"},
+            "invalid approval trust selection fields")
+    require(type(value["namespace"]) is str and IDENT.fullmatch(value["namespace"])
+            and type(value["registry_sha256"]) is str and HEX.fullmatch(value["registry_sha256"]),
+            "invalid approval trust selection")
+    return dict(value)
+
+
+def require_selected_approval(command, selection):
+    """Admit a previously replay-validated receipt under the selected trust root.
+
+    This is a local receipt check under a trusted journal/coordinator, not
+    signature re-verification or protection against a database administrator.
+    """
+    receipt = command.get("approval_verification")
+    require(type(receipt) is dict and receipt.get("approval_verified") is True,
+            "policy transition lacks independently verified approval")
+    require(receipt.get("namespace") == selection["namespace"]
+            and receipt.get("registry_sha256") == selection["registry_sha256"],
+            "approval registry or namespace differs from selected trust root")
+    signatures = receipt.get("signatures")
+    require(type(signatures) is dict and all(
+        type(signatures.get(role)) is dict
+        and signatures[role].get("identity") == command.get(role)
+        and type(command.get(role)) is str
+        for role in ("actor", "reviewer")), "approval signer does not bind command role")
+    return receipt
+
+
 def transition(state, command, now):
     require(number(now, state["updated"], 2**63 - 1), "clock regression")
     require(isinstance(command, dict), "invalid command")
@@ -229,7 +260,10 @@ def transition(state, command, now):
         validate_artifact_verification(command["artifact_verification"], selected)
     if "approval_verification" in command:
         require(kind in ("promote", "rollback"), "approval is only valid for promotion or rollback")
-        validate_approval_verification(command["approval_verification"], state, now)
+        receipt = validate_approval_verification(command["approval_verification"], state, now)
+        require(all(receipt["signatures"][role]["identity"] == command[role]
+                    for role in ("actor", "reviewer")),
+                "approval signer does not bind command role")
     result.update(generation=state["generation"] + 1, updated=now)
     return result
 
@@ -301,13 +335,14 @@ class Journal:
         return connection()
 
     @staticmethod
-    def replay_with_stable_change(db, expected_genesis):
+    def replay_with_stable_change(db, expected_genesis, *, selected_approval=None):
         """Replay the journal and retain the last event that changed stable.
 
         The event is returned only after the complete chain, approval receipt
         bindings, and retained states have been replay-verified. It is evidence
         for a shadow-only watcher, not deployment authorization.
         """
+        selection = approval_selection(selected_approval) if selected_approval is not None else None
         validate_schema(db)
         rows = db.execute("SELECT singleton, state FROM genesis LIMIT 2").fetchall()
         require(rows == [(1, expected_genesis)], "genesis mismatch")
@@ -328,6 +363,8 @@ class Journal:
             if "approval_verification" in command:
                 require(command["approval_verification"]["operation"] == op,
                         "approval operation does not match journal event")
+            if selection is not None and command["kind"] in ("promote", "rollback"):
+                require_selected_approval(command, selection)
             require(canonical(state) == retained, "journal replay mismatch")
             if state["stable"] != previous["stable"]:
                 last_stable_change = {
@@ -348,7 +385,7 @@ class Journal:
             return self.replay(db, self.expected_genesis)
 
     @classmethod
-    def inspect_existing_with_stable_change(cls, path, stable):
+    def inspect_existing_with_stable_change(cls, path, stable, *, selected_approval=None):
         """Read policy state and last stable-changing event in one read snapshot."""
         uri = Path(path).absolute().as_uri() + "?mode=ro"
         db = sqlite3.connect(uri, uri=True, timeout=5)
@@ -356,14 +393,14 @@ class Journal:
             configure_connection(db)
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
-            return cls.replay_with_stable_change(db, canonical(initial(stable)))
+            return cls.replay_with_stable_change(db, canonical(initial(stable)), selected_approval=selected_approval)
         finally:
             db.close()
 
     @classmethod
-    def inspect_existing(cls, path, stable):
+    def inspect_existing(cls, path, stable, *, selected_approval=None):
         """Read one coherent policy snapshot without creating or updating a journal."""
-        return cls.inspect_existing_with_stable_change(path, stable)[0]
+        return cls.inspect_existing_with_stable_change(path, stable, selected_approval=selected_approval)[0]
 
     def apply(self, operation, command, now):
         require(isinstance(operation, str) and IDENT.fullmatch(operation), "invalid operation ID")
@@ -386,7 +423,7 @@ class Journal:
             return {"historical_retry": False, "decision_state": updated, "current_state": updated}
 
     def apply_intent(self, operation, intent, now, *, precommit_check=None,
-                     authorization_check=None):
+                     authorization_check=None, historical_authorization_check=None):
         """Apply a typed operator intent against the current generation.
 
         Rollback resolves its exact target under the same SQLite write lock as
@@ -405,7 +442,7 @@ class Journal:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             current = self.replay(db, self.expected_genesis)
-            prior = db.execute("SELECT command, state FROM events WHERE operation=?", (operation,)).fetchone()
+            prior = db.execute("SELECT command, state, sequence, observed_at FROM events WHERE operation=?", (operation,)).fetchone()
             if prior:
                 previous = json.loads(prior[0])
                 # For rollback, the target is intentionally derived from the
@@ -413,6 +450,18 @@ class Journal:
                 # the newer state during a retry.
                 require(all(previous.get(key) == value for key, value in intent.items()),
                         "operation identity conflict")
+                if historical_authorization_check is not None:
+                    require(authorization_check is not None, "historical approval requires an authorization gate")
+                    receipt = previous.get("approval_verification")
+                    require(receipt is not None and previous.get("artifact_verification") is not None,
+                            "historical operation lacks verified approval or artifacts")
+                    before = self.expected_genesis if prior[2] == 1 else db.execute(
+                        "SELECT state FROM events WHERE sequence=?", (prior[2] - 1,)).fetchone()[0]
+                    original_command = {key: value for key, value in previous.items()
+                                        if key not in ("approval_verification", "artifact_verification")}
+                    checked = historical_authorization_check(
+                        json.loads(before), original_command, json.loads(prior[1]), prior[3])
+                    require(checked == receipt, "historical approval does not match retained receipt")
                 return {"historical_retry": True, "decision_state": json.loads(prior[1]),
                         "current_state": current,
                         "artifact_verification": previous.get("artifact_verification"),

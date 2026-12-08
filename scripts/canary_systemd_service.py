@@ -15,6 +15,8 @@ import canary_supervisor as supervisor
 from canary_release import (
     IDENT,
     Journal,
+    approval_selection,
+    require_selected_approval,
     canonical,
     identity,
     read_document,
@@ -121,7 +123,8 @@ def read_config(path):
     require(
         canonical(value).encode("utf-8") == bytes(data), "noncanonical systemd config"
     )
-    return validate_config(value)
+    validate_config(value)
+    return value
 
 
 def _absolute_path(value, label):
@@ -139,12 +142,14 @@ def validate_config(value):
     require(type(value) is dict, "invalid systemd config fields")
     schema = value.get("schema_version")
     require(type(schema) is int, "unsupported systemd workload config")
+    selection = None
     if schema == 1:
         require(set(value) == CONFIG_FIELDS, "invalid systemd config fields")
         follow_policy = False
-    elif schema == 2:
+    elif schema in (2, 3):
+        extra = {"follow_policy"} if schema == 2 else {"follow_policy", "approval_selection"}
         require(
-            set(value) == CONFIG_FIELDS | {"follow_policy"},
+            set(value) == CONFIG_FIELDS | extra,
             "invalid systemd config fields",
         )
         require(
@@ -152,6 +157,9 @@ def validate_config(value):
             "follow_policy must be an explicit boolean",
         )
         follow_policy = value["follow_policy"]
+        if schema == 3:
+            require(follow_policy, "approval selection requires policy-following mode")
+            selection = approval_selection(value["approval_selection"])
     else:
         raise ValueError("unsupported systemd workload config")
     require(
@@ -170,6 +178,7 @@ def validate_config(value):
     )
     result = dict(value)
     result["follow_policy"] = follow_policy
+    result["approval_selection"] = selection
     for name in (
         "database",
         "genesis_release",
@@ -333,7 +342,7 @@ def workload_paths(config, *, create=True, create_workdir=True):
     )
 
 
-def _validate_stable_change(policy_state, change):
+def _validate_stable_change(policy_state, change, selection):
     """Require the replay-verified event to carry the trusted 2-party receipt."""
     require(
         type(change) is dict
@@ -368,12 +377,14 @@ def _validate_stable_change(policy_state, change):
         release(change["stable"]) == policy_state["stable"],
         "stable release approval does not match the current policy",
     )
+    require_selected_approval(command, selection)
     return receipt
 
 
 def _stable_policy_snapshot(config, genesis, policy_reader):
     reader = policy_reader or Journal.inspect_existing_with_stable_change
-    state, change = reader(config["database"], genesis)
+    state, change = reader(config["database"], genesis,
+                           selected_approval=config["approval_selection"])
     require(
         type(state) is dict
         and type(state.get("generation")) is int
@@ -382,8 +393,10 @@ def _stable_policy_snapshot(config, genesis, policy_reader):
         and release(state["stable"]) == state["stable"],
         "invalid policy snapshot",
     )
-    if state["stable"] != genesis:
-        _validate_stable_change(state, change)
+    # A rollback to genesis is still a selected policy change. On restart,
+    # validate its event even if the resulting release equals genesis.
+    if change is not None or state["stable"] != genesis:
+        _validate_stable_change(state, change, config["approval_selection"])
     return state, change
 
 
@@ -404,6 +417,8 @@ def run_service(
         instance == config["workload_id"],
         "systemd instance does not match workload config",
     )
+    require(not config["follow_policy"] or config["approval_selection"] is not None,
+            "policy-following service requires schema v3 with independent approval selection")
     stop_event = stop_event or threading.Event()
     environ = os.environ if environ is None else environ
     state_path, lock_path, workdir = workload_paths(config)
@@ -414,7 +429,8 @@ def run_service(
         active_policy, _last_change = _stable_policy_snapshot(
             config, genesis, policy_reader
         )
-    start_kwargs = {"expected_policy": active_policy} if follow_policy else {}
+    start_kwargs = {"expected_policy": active_policy,
+                    "selected_approval": config["approval_selection"]} if follow_policy else {}
     poll_seconds = config["poll_interval_ms"] / 1000
     watchdog_seconds = watchdog_interval(environ)
     tick = (
@@ -474,7 +490,7 @@ def run_service(
                 )
                 if next_policy != active_policy:
                     if next_policy["stable"] != active_policy["stable"]:
-                        _validate_stable_change(next_policy, last_change)
+                        _validate_stable_change(next_policy, last_change, config["approval_selection"])
                         switched = supervisor_api.switch_shadow(
                             config["database"],
                             genesis,
@@ -486,6 +502,7 @@ def run_service(
                             config["workload_id"],
                             expected_policy=next_policy,
                             expected_process=owned,
+                            selected_approval=config["approval_selection"],
                         )
                         next_state = switched["state"]
                         require(
@@ -581,7 +598,7 @@ def main(argv=None):
             result = recover_stale(config, args.instance)
         else:
             result = status(config, args.instance)
-        sys.stdout.buffer.write(canonical(result))
+        sys.stdout.buffer.write(canonical(result).encode("utf-8"))
         return 0
     except (
         OSError,
