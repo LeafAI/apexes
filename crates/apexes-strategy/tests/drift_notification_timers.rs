@@ -429,3 +429,78 @@ fn checkpoint_constructors_refuse_session_local_named_timer_state() {
         ));
     });
 }
+
+#[test]
+fn notification_hook_cancels_pending_timer_and_reschedules_in_causal_order() {
+    with_runtime(|| {
+        let src = source(
+            r#"return [{name: "alpha", after_ms: 20}, {name: "beta", after_ms: 40}];"#,
+            r#"
+            if (observation.name == "alpha" && observation.id == "1") {
+              return [
+                {name: "beta", cancel: true},
+                {name: "gamma", after_ms: 10},
+                {name: "alpha", after_ms: 30}
+              ];
+            }
+            if (observation.name == "beta") {
+              return [{name: "unexpected", after_ms: 5}];
+            }
+            return [];
+            "#,
+            "",
+        );
+        let mut strategy = load(&src).unwrap();
+        let mut schedule = TimerSchedule::new(at(0), 2).unwrap();
+        strategy
+            .initialize_timers(&mut schedule.registration())
+            .unwrap();
+
+        // Advance to 20ms: only "alpha" (id=1) is due; on_timer cancels "beta" (id=2)
+        // and schedules "gamma" (id=3, deadline 30ms) and "alpha" (id=4, deadline 50ms).
+        let due_20 = schedule.advance(at(20)).unwrap();
+        assert_eq!(
+            due_20.iter().map(|e| e.id.get()).collect::<Vec<_>>(),
+            vec![1]
+        );
+        for observation in due_20 {
+            strategy
+                .on_timer(observation, &mut schedule.registration())
+                .unwrap();
+        }
+        let snapshot = schedule.snapshot().unwrap();
+        assert_eq!(
+            snapshot
+                .pending
+                .iter()
+                .map(|e| (e.id.get(), e.deadline))
+                .collect::<Vec<_>>(),
+            vec![(3, at(30)), (4, at(50))]
+        );
+
+        // Advancing to 40ms fires only "gamma" (id=3); cancelled "beta" never fires.
+        let due_40 = schedule.advance(at(40)).unwrap();
+        assert_eq!(
+            due_40.iter().map(|e| e.id.get()).collect::<Vec<_>>(),
+            vec![3]
+        );
+        for observation in due_40 {
+            strategy
+                .on_timer(observation, &mut schedule.registration())
+                .unwrap();
+        }
+
+        // Advancing to 50ms fires the rescheduled "alpha" (id=4).
+        let due_50 = schedule.advance(at(50)).unwrap();
+        assert_eq!(
+            due_50.iter().map(|e| e.id.get()).collect::<Vec<_>>(),
+            vec![4]
+        );
+        for observation in due_50 {
+            strategy
+                .on_timer(observation, &mut schedule.registration())
+                .unwrap();
+        }
+        assert!(schedule.snapshot().unwrap().pending.is_empty());
+    });
+}
