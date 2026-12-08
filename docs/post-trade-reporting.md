@@ -1005,3 +1005,63 @@ Python orchestration regressions in the lint job.
 This qualifies a real local database and native producer on synthetic data;
 it does not qualify an actual account, production database, external source
 or retention custody, or establish regulatory approval.
+
+### Replay signed Spot trade evidence against the selected native journal
+
+The offline Spot attester verifies an independently reconstructed comparison
+of retained local trade evidence and selected captured venue pages. It cannot
+on its own prove that the retained price, trade identity, fee or timestamp
+came from the selected OMS database. On Linux, use the separate native
+replay command for that additional check:
+
+```sh
+python3 scripts/replay_spot_trade_review.py \
+  --selection /private/spot/selection.json --selection-sha256 "$SELECTION_SHA256" \
+  --report /private/spot/report.json --report-sha256 "$REPORT_SHA256" \
+  --trade-evidence /private/spot/trades.json --trade-evidence-sha256 "$TRADES_SHA256" \
+  --manifest /private/spot/manifest.json --manifest-sha256 "$MANIFEST_SHA256" \
+  --review /private/spot/review.json --review-sha256 "$REVIEW_SHA256" \
+  --capture-dir /private/spot/captures \
+  --public-key /private/spot/signer.pem --signature /private/spot/signature.bin \
+  --signer-key-sha256 "$SIGNER_SHA256" \
+  --database-identity-sha256 "$DATABASE_SHA256" --journal-sha256 "$JOURNAL_SHA256" \
+  --account-scope-sha256 "$ACCOUNT_SCOPE_SHA256" \
+  --exporter /private/bin/export-execution-report --exporter-sha256 "$EXPORTER_SHA256" \
+  --output /private/spot/native-replay.json
+```
+
+Select all digest pins independently of an untrusted evidence bundle. Use
+the separately authorized restricted database URL in
+`APEXES_EXECUTION_REPORT_POSTGRES_URL`. As for the report replay, the
+trusted executable is copied into a sealed Linux memfd; unrelated environment
+settings and credentials are not forwarded. No signing key or network
+venue API credentials are needed. All signatures, raw selected capture
+digests and reconstructed review fields must pass before database access.
+
+The native producer uses its explicit `--trade-evidence` mode and the
+exact independently pinned selection. It must return the entire typed
+trade evidence object including the same embedded report, ordered fill
+identities, decimal strings, fees, exchange IDs and timestamps. A changed
+identity or price fails even when aggregate amounts and the report digest
+remain the same. JSON formatting differences are allowed but recorded
+separately with original and replayed byte digests. Output is bounded to
+64 MiB and runtime to 120 seconds. All pinned inputs are rechecked before
+exclusive mode-0600 receipt publication. No receipt is published on
+refusal or when the output already exists.
+
+Exit 0 means a clean native replay and matched selected trade comparison.
+Exit 2 means a successful native replay with the original OMS warning
+status or a genuine selected venue difference; that difference remains
+visible rather than being treated as a replay failure or successful
+external reconciliation. Exit 1 refuses replay without a new receipt.
+The original signed offline statement stays unchanged in the new receipt;
+the replay status is a separate field.
+
+The account-scope pin identifies the selected capture scope, not proof
+that it belongs to the OMS journal: the schema-wide journal still has no
+account foreign key. This procedure does not authenticate venue captures,
+verify external completeness, prove executable build provenance, establish
+external custody or authorize trading or regulatory approval. The hosted
+private PostgreSQL fixture exercises clean and reservation-warning
+exports, wrong-principal refusal, and changed-capture refusal using the
+actual native binary and synthetic venue pages.

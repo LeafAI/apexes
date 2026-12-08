@@ -121,10 +121,11 @@ def stop_group(process):
 
 
 def bounded_export(fd, selection, environment, *, timeout=MAX_REPLAY_SECONDS,
-                   maximum=attest.MAX_REPORT):
+                   maximum=attest.MAX_REPORT, mode=None):
     """Capture bounded stdout without buffering untrusted stderr or leaking URL."""
     require(0 < timeout <= MAX_REPLAY_SECONDS and 0 < maximum <= attest.MAX_REPORT,
             "invalid replay resource bound")
+    require(mode in (None, "--trade-evidence"), "unsupported exporter mode")
     with tempfile.TemporaryDirectory(prefix="apexes-execution-replay-") as temporary:
         root = Path(temporary)
         selected = root / "selection.json"
@@ -132,7 +133,8 @@ def bounded_export(fd, selection, environment, *, timeout=MAX_REPLAY_SECONDS,
         executable = f"/proc/self/fd/{fd}"
         deadline = time.monotonic() + timeout
         with subprocess.Popen(
-                [executable, str(selected)], executable=executable, pass_fds=(fd,),
+                [executable, *([mode] if mode else []), str(selected)],
+                executable=executable, pass_fds=(fd,),
                 cwd=root, env=child_environment(environment), stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
                 close_fds=True) as process:
