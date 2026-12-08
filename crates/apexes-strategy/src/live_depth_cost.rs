@@ -1,4 +1,4 @@
-//! Read-only hypothetical Spot execution costs from a validated live depth book
+//! Read-only hypothetical Spot and linear USD-M execution costs from a validated live depth book
 //! and independently fresh authenticated commission evidence. No trading authority.
 use crate::{CostObservation, CostSource, DepthBookObservation, FeeRole, StrategyContext};
 use apexes_core::{AssetClass, MarketEvent, Side, Venue};
@@ -14,7 +14,7 @@ pub struct LiveDepthCostContext {
 }
 
 /// Quote-denominated hypothetical amounts, not actual commission asset amounts.
-/// The fee assumes the undiscounted worst-case taker rate across buy/sell.
+/// The fee uses the undiscounted Spot or USD-M account taker rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveDepthCostEstimate {
     pub quantity: Decimal,
@@ -31,17 +31,24 @@ impl LiveDepthCostContext {
     pub fn for_event(event: &MarketEvent, ctx: &StrategyContext<'_>) -> Option<Self> {
         let market = ctx.market.filter(|market| market.matches(event))?;
         let instrument = market.instrument();
-        if instrument.asset_class != AssetClass::Spot
-            || instrument.venue != Venue::Binance
-            || instrument.multiplier != Decimal::ONE
-        {
-            return None;
-        }
+        let expected_source = match instrument.asset_class {
+            AssetClass::Spot
+                if instrument.venue == Venue::Binance && instrument.multiplier == Decimal::ONE =>
+            {
+                CostSource::LiveBinanceAccountCommission
+            }
+            AssetClass::Perpetual if apexes_core::FuturesFeeSchedule::supports(instrument) => {
+                CostSource::LiveBinanceUsdmCommission
+            }
+            _ => return None,
+        };
         let book = ctx.depth_book.as_ref()?;
         let costs = ctx.costs.as_ref()?;
-        if costs.source() != CostSource::LiveBinanceAccountCommission
+        if costs.source() != expected_source
             || !costs.matches_at(event, instrument, ctx.now)
             || !book.matches_at(event, ctx.now)
+            || !book.matches_instrument(instrument)
+            || book.asset_class != Some(instrument.asset_class)
         {
             return None;
         }
@@ -50,6 +57,10 @@ impl LiveDepthCostContext {
             costs: costs.clone(),
             fee_observed_at: costs.observed_at()?,
         })
+    }
+
+    pub fn fee_source(&self) -> CostSource {
+        self.costs.source()
     }
 
     pub fn book(&self) -> &DepthBookObservation {
@@ -156,6 +167,7 @@ mod tests {
 
     fn book() -> DepthBookObservation {
         DepthBookObservation {
+            asset_class: Some(AssetClass::Spot),
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             observed_at: at() - TimeDelta::milliseconds(25),
@@ -240,6 +252,149 @@ mod tests {
             at(),
         )
         .unwrap()
+    }
+
+    fn futures_instrument() -> Instrument {
+        let mut instrument = instrument();
+        instrument.asset_class = AssetClass::Perpetual;
+        instrument
+    }
+
+    fn futures_costs(instrument: &Instrument, at: DateTime<Utc>, rate: Decimal) -> CostObservation {
+        CostObservation::from_live_futures_fee_schedule(
+            instrument,
+            &apexes_core::FuturesFeeSchedule {
+                symbol: instrument.symbol.clone(),
+                maker_rate: rate,
+                taker_rate: rate,
+                observed_at: at,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn linear_usdm_walks_retained_liquidity_with_authenticated_taker_rate() {
+        let future = futures_instrument();
+        let mut depth = book();
+        depth.asset_class = Some(AssetClass::Perpetual);
+        let context = snapshot(
+            &event(),
+            std::slice::from_ref(&future),
+            Some(depth),
+            Some(futures_costs(&future, at(), dec!(0.0004))),
+            at(),
+        )
+        .unwrap();
+        assert_eq!(context.fee_source(), CostSource::LiveBinanceUsdmCommission);
+        let buy = context.estimate(Side::Buy, dec!(4)).unwrap();
+        assert_eq!(buy.quote_notional, dec!(408));
+        assert_eq!(buy.midpoint_crossing_cost, dec!(8));
+        assert_eq!(buy.taker_fee_quote_equivalent, dec!(0.1632));
+        assert_eq!(buy.combined_quote_equivalent, dec!(8.1632));
+        let sell = context.estimate(Side::Sell, dec!(4)).unwrap();
+        assert_eq!(sell.quote_notional, dec!(392));
+        assert_eq!(sell.taker_fee_quote_equivalent, dec!(0.1568));
+        assert!(context.estimate(Side::Buy, dec!(5.001)).is_none());
+    }
+
+    #[test]
+    fn cost_evidence_never_crosses_product_or_uses_unscoped_depth() {
+        let future = futures_instrument();
+        let spot = instrument();
+        for (instrument, correct, wrong) in [
+            (
+                &future,
+                futures_costs(&future, at(), dec!(0.0004)),
+                costs(at(), dec!(0.001)),
+            ),
+            (
+                &spot,
+                costs(at(), dec!(0.001)),
+                futures_costs(&future, at(), dec!(0.0004)),
+            ),
+        ] {
+            for product in [None, Some(AssetClass::Spot), Some(AssetClass::Perpetual)] {
+                let mut depth = book();
+                depth.asset_class = product;
+                let matches = product == Some(instrument.asset_class);
+                assert_eq!(
+                    snapshot(
+                        &event(),
+                        std::slice::from_ref(instrument),
+                        Some(depth.clone()),
+                        Some(correct.clone()),
+                        at()
+                    )
+                    .is_some(),
+                    matches
+                );
+                assert!(
+                    snapshot(
+                        &event(),
+                        std::slice::from_ref(instrument),
+                        Some(depth),
+                        Some(wrong.clone()),
+                        at()
+                    )
+                    .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn usdm_requires_fresh_matching_fee_and_unique_linear_instrument() {
+        let future = futures_instrument();
+        let mut depth = book();
+        depth.asset_class = Some(AssetClass::Perpetual);
+        for (offset, admitted) in [(-300_001, false), (-300_000, true), (0, true), (1, false)] {
+            assert_eq!(
+                snapshot(
+                    &event(),
+                    std::slice::from_ref(&future),
+                    Some(depth.clone()),
+                    Some(futures_costs(
+                        &future,
+                        at() + TimeDelta::milliseconds(offset),
+                        dec!(0.0004)
+                    )),
+                    at()
+                )
+                .is_some(),
+                admitted
+            );
+        }
+        let commission = futures_costs(&future, at(), Decimal::ZERO);
+        assert!(
+            snapshot(
+                &event(),
+                &[future.clone(), instrument()],
+                Some(depth.clone()),
+                Some(commission.clone()),
+                at()
+            )
+            .is_none()
+        );
+        let mut other = future.clone();
+        other.multiplier = dec!(10);
+        assert!(
+            snapshot(
+                &event(),
+                &[other],
+                Some(depth.clone()),
+                Some(commission.clone()),
+                at()
+            )
+            .is_none()
+        );
+        let zero = snapshot(&event(), &[future], Some(depth), Some(commission), at()).unwrap();
+        assert_eq!(
+            zero.estimate(Side::Buy, Decimal::ONE)
+                .unwrap()
+                .taker_fee_quote_equivalent,
+            Decimal::ZERO
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@ use crate::depth_converter;
 use crate::provider::BinanceExchangeKind;
 use crate::supervised::{self, Flow, Timings};
 use crate::symbol::{split_symbol, symbol_of};
-use apexes_core::{DepthUpdate, MarketEvent, Venue};
+use apexes_core::{AssetClass, DepthUpdate, MarketEvent, Venue};
 use barter_data::{
     exchange::binance::{futures::BinanceFuturesUsd, spot::BinanceSpot},
     streams::Streams,
@@ -39,7 +39,7 @@ pub fn run(symbols: Vec<String>, exchange: BinanceExchangeKind, tx: UnboundedSen
             // failed connections. Invalidate before attempting recovery.
             if attempted {
                 for symbol in &symbols {
-                    let _ = invalidate_tx.send(invalidate_book(symbol));
+                    let _ = invalidate_tx.send(invalidate_book(symbol, exchange));
                 }
             }
             attempted = true;
@@ -103,8 +103,9 @@ async fn connect(
                     let update = match event {
                         Event::Item(Ok(event)) => {
                             let symbol = symbol_of(&event.instrument);
-                            let update =
+                            let mut update =
                                 depth_converter::convert(&symbol, Venue::Binance, &event.kind);
+                            update.asset_class = Some(product(exchange));
                             if update.is_snapshot {
                                 ready.insert(symbol.clone());
                             }
@@ -120,17 +121,17 @@ async fn connect(
                                 "depth stream error; rebuild connection from snapshot"
                             );
                             for symbol in &symbols {
-                                let _ = invalidate_tx.send(invalidate_book(symbol));
+                                let _ = invalidate_tx.send(invalidate_book(symbol, exchange));
                             }
                             None
                         }
-                        Event::Reconnecting(exchange) => {
+                        Event::Reconnecting(reconnecting) => {
                             tracing::info!(
-                                ?exchange,
+                                ?reconnecting,
                                 "depth stream reconnecting; rebuild connection from snapshot"
                             );
                             for symbol in &symbols {
-                                let _ = invalidate_tx.send(invalidate_book(symbol));
+                                let _ = invalidate_tx.send(invalidate_book(symbol, exchange));
                             }
                             None
                         }
@@ -150,10 +151,18 @@ async fn connect(
     }
 }
 
+fn product(exchange: BinanceExchangeKind) -> AssetClass {
+    match exchange {
+        BinanceExchangeKind::Spot => AssetClass::Spot,
+        BinanceExchangeKind::Perpetual => AssetClass::Perpetual,
+    }
+}
+
 /// An empty snapshot without an exchange sequence explicitly invalidates
-/// the previously reconstructed book. It is not a tradable quote.
-fn invalidate_book(symbol: &str) -> MarketEvent {
+/// only the selected product. It is not a tradable quote.
+fn invalidate_book(symbol: &str, exchange: BinanceExchangeKind) -> MarketEvent {
     MarketEvent::Depth(DepthUpdate {
+        asset_class: Some(product(exchange)),
         symbol: symbol.to_string(),
         venue: Venue::Binance,
         bids: Vec::new(),
@@ -186,4 +195,24 @@ fn build_subscriptions<T>(symbols: &[String], make_tuple: impl Fn(String, String
             Some(make_tuple(base, quote))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_live_subscription_products_mark_invalidation() {
+        for (exchange, expected) in [
+            (BinanceExchangeKind::Spot, AssetClass::Spot),
+            (BinanceExchangeKind::Perpetual, AssetClass::Perpetual),
+        ] {
+            let MarketEvent::Depth(update) = invalidate_book("BTCUSDT", exchange) else {
+                panic!("expected depth invalidation");
+            };
+            assert_eq!(update.asset_class, Some(expected));
+            assert_eq!(product(exchange), expected);
+            assert!(update.is_invalidation());
+        }
+    }
 }

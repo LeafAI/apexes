@@ -112,3 +112,41 @@ cache, replay forward fill, inferred zero, settlement inference,
 exchange signature, funding authority or trading authorization is
 introduced. Other executors keep their direct mark-only behavior.
 Real feed and service qualification remains outstanding.
+## Product-scoped live depth and combined cost
+
+Live Binance Barter depth events carry the selected subscription's asset
+class (Spot or Perpetual), including reconnect invalidations. The opt-in
+public Spot relay also labels its raw events as Spot. Legacy JSON without
+this optional field remains readable and serializes without a new field.
+Historical storage rows that lack product identity remain unscoped; the
+field is not inferred from a symbol or from its fee schedule. This does
+not migrate historical storage or prove exchange origin independently.
+
+The relay's snapshot cache separates products even when their native
+symbols coincide. The strategy depth accumulator refuses a delta from
+a different product; a new snapshot is required after invalidation.
+The current symbol-oriented strategy context continues to refuse
+ambiguous instrument selections. Do not configure overlapping Spot and
+USD-M symbols in a single strategy session and assume that all other
+market event types are product scoped.
+
+For a supported, explicitly scoped live book, the Drift
+ctx.live_depth_cost projection combines a bounded depth walk with fresh
+authenticated account taker commission from the same instrument.
+The source is live_usdm_depth_and_account_commission for USD-M, or the
+existing live_depth_and_undiscounted_account_commission for Spot.
+Both projections include asset_class. Missing product evidence, stale
+depth or fee, mismatched instrument, wrong fee source, insufficient
+liquidity or invalid arithmetic returns unavailable, not zero.
+For a linear unit-multiplier perpetual, quantity is base units and
+quote notional is the sum of price times filled quantity along the
+retained side. The hypothetical cost is midpoint crossing plus taker
+commission; funding, actual fee asset, liquidation, latency and future
+price movements are not included. Zero is retained only if the
+authenticated schedule explicitly reports zero. Nothing in this
+projection permits submission or guarantees execution.
+
+Tests cover product-separated snapshots and invalidations, exact
+legacy and scoped JSON roundtrip, wrong-product delta refusal, matching
+fee and depth evidence, stale/future/ambiguous context refusal, and
+read-only arithmetic. Actual venue qualification remains outstanding.

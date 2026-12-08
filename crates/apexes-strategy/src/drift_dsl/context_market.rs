@@ -388,7 +388,20 @@ fn live_depth_cost_value(context: crate::LiveDepthCostContext) -> DriftValue {
     object([
         (
             "source",
-            string("live_depth_and_undiscounted_account_commission"),
+            string(match context.fee_source() {
+                crate::CostSource::LiveBinanceUsdmCommission => {
+                    "live_usdm_depth_and_account_commission"
+                }
+                _ => "live_depth_and_undiscounted_account_commission",
+            }),
+        ),
+        (
+            "asset_class",
+            match book.asset_class {
+                Some(apexes_core::AssetClass::Spot) => string("spot"),
+                Some(apexes_core::AssetClass::Perpetual) => string("perpetual"),
+                _ => DriftValue::Null,
+            },
         ),
         ("symbol", string(&book.symbol)),
         ("venue", string(super::convert::venue_to_str(book.venue))),
@@ -460,6 +473,14 @@ fn depth_book_value(book: &crate::DepthBookObservation) -> DriftValue {
         })
     });
     object([
+        (
+            "asset_class",
+            match book.asset_class {
+                Some(apexes_core::AssetClass::Spot) => string("spot"),
+                Some(apexes_core::AssetClass::Perpetual) => string("perpetual"),
+                _ => DriftValue::Null,
+            },
+        ),
         ("symbol", string(&book.symbol)),
         ("venue", string(super::convert::venue_to_str(book.venue))),
         (
@@ -845,10 +866,11 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
             .as_ref()
             .filter(|book| market.is_some() && book.matches_at(event, context.now));
         fields.insert("book".into(), book.map_or(DriftValue::Null, book_value));
-        let depth_book = context
-            .depth_book
-            .as_ref()
-            .filter(|book| market.is_some() && book.matches_at(event, context.now));
+        let depth_book = context.depth_book.as_ref().filter(|book| {
+            market.is_some_and(|m| {
+                book.matches_at(event, context.now) && book.matches_instrument(m.instrument())
+            })
+        });
         fields.insert(
             "depth_book".into(),
             depth_book.map_or(DriftValue::Null, depth_book_value),
@@ -1440,6 +1462,7 @@ mod tests {
         let open_parent_orders = HashMap::new();
         let margin_status = HashMap::new();
         let depth_book = DepthBookObservation {
+            asset_class: Some(apexes_core::AssetClass::Spot),
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             observed_at: at,
@@ -1548,6 +1571,7 @@ mod tests {
     fn depth_book_value_exposes_verified_source_levels_and_walk_estimators() {
         let at = Utc::now();
         let book = DepthBookObservation {
+            asset_class: Some(apexes_core::AssetClass::Spot),
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             observed_at: at,

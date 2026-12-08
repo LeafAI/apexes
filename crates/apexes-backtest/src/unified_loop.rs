@@ -1799,7 +1799,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
                     market,
                     costs: market.and_then(|m| executor.cost_observation(m.instrument())).filter(|costs| market.is_some_and(|m| costs.matches_at(&event, m.instrument(), timestamp))).map(|costs| costs.with_frozen_funding_rate(funding_cost_model.funding_rate_bps)),
                     book: market.and_then(|_| executor.book_observation(&event, timestamp)).filter(|book| book.matches_at(&event, timestamp)),
-                    depth_book: market.and_then(|_| executor.depth_book_observation(&event, timestamp)).filter(|book| book.matches_at(&event, timestamp)),
+                    depth_book: market.and_then(|m| executor.depth_book_observation(&event, timestamp).filter(|book| book.matches_at(&event, timestamp) && book.matches_instrument(m.instrument()))),
                     positions: ledger.positions(),
                     balances: ledger.balances(),
                     open_orders: &open_orders,
@@ -3768,6 +3768,7 @@ mod tests {
 
     fn depth_snapshot(timestamp: chrono::DateTime<Utc>) -> MarketEvent {
         MarketEvent::Depth(DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: apexes_core::Venue::Binance,
             bids: vec![PriceLevel {

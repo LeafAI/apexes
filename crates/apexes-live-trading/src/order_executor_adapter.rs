@@ -1283,6 +1283,7 @@ mod tests {
             funding: None,
         });
         let depth_delta = MarketEvent::Depth(apexes_core::DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: apexes_core::Venue::Binance,
             bids: vec![PriceLevel {
@@ -1698,6 +1699,7 @@ mod tests {
         let executor = OrderManagerExecutor::new(Arc::new(tokio::sync::Mutex::new(manager)));
         let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let snapshot = MarketEvent::Depth(apexes_core::DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![
@@ -1740,6 +1742,7 @@ mod tests {
         // Barter sends a fully materialized current book, not raw deltas. The
         // adapter must replace both sides so the removed 100 bid disappears.
         let update = MarketEvent::Depth(apexes_core::DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![apexes_core::PriceLevel {
@@ -1776,6 +1779,7 @@ mod tests {
         );
 
         let invalidation = MarketEvent::Depth(apexes_core::DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![],

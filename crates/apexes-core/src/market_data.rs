@@ -1,5 +1,5 @@
 use crate::error::ApexesError;
-use crate::instrument::{Instrument, Venue};
+use crate::instrument::{AssetClass, Instrument, Venue};
 use crate::order::Side;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -54,6 +54,10 @@ pub struct Tick {
 /// An order book depth update (full snapshot or incremental).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DepthUpdate {
+    /// Explicit product identity from the selected live depth provider.
+    /// Legacy or historical unscoped data remains None, never inferred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_class: Option<AssetClass>,
     pub symbol: String,
     pub venue: Venue,
     /// Sorted best-to-worst (bid: highest price first).
@@ -222,6 +226,7 @@ mod tests {
     #[test]
     fn malformed_native_range_is_refused() {
         let mut d = DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Venue::Binance,
             bids: vec![],
@@ -301,6 +306,7 @@ mod tests {
     #[test]
     fn depth_event_serde_round_trip() {
         let event = MarketEvent::Depth(DepthUpdate {
+            asset_class: None,
             symbol: "AAPL".to_string(),
             venue: Venue::Nasdaq,
             bids: vec![
@@ -328,8 +334,31 @@ mod tests {
     }
 
     #[test]
+    fn depth_product_is_optional_and_exact_on_the_wire() {
+        let legacy = r#"{"symbol":"BTCUSDT","venue":"Binance","bids":[],"asks":[],"sequence":null,"is_snapshot":true,"timestamp":"2026-12-08T00:00:00Z"}"#;
+        let mut update: DepthUpdate = serde_json::from_str(legacy).unwrap();
+        assert_eq!(update.asset_class, None);
+        assert_eq!(serde_json::to_string(&update).unwrap(), legacy);
+        for product in [AssetClass::Spot, AssetClass::Perpetual] {
+            update.asset_class = Some(product);
+            let serialized = serde_json::to_string(&update).unwrap();
+            let recovered: DepthUpdate = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(recovered, update);
+            assert_eq!(recovered.asset_class, Some(product));
+        }
+        assert!(
+            serde_json::from_str::<DepthUpdate>(&legacy.replace(
+                r#""symbol":"BTCUSDT""#,
+                r#""asset_class":"unknown","symbol":"BTCUSDT""#
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn depth_snapshot_without_sequence_serde_round_trip() {
         let event = MarketEvent::Depth(DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".to_string(),
             venue: Venue::Binance,
             bids: vec![PriceLevel {

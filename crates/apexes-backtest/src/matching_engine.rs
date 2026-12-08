@@ -1234,6 +1234,7 @@ mod tests {
 
     fn snapshot(symbol: &str, bids: Vec<PriceLevel>, asks: Vec<PriceLevel>) -> DepthUpdate {
         DepthUpdate {
+            asset_class: None,
             symbol: symbol.to_string(),
             venue: Venue::Binance,
             bids,

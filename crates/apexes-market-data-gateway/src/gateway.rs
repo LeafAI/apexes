@@ -371,6 +371,7 @@ mod tests {
         let mut witness = gateway.subscribe();
         let depth = |sequence, is_snapshot, quantity| {
             MarketEvent::Depth(DepthUpdate {
+                asset_class: None,
                 symbol: "BTCUSDT".into(),
                 venue: Venue::Binance,
                 sequence: Some(sequence),
@@ -417,6 +418,7 @@ mod tests {
 
         let depth = |sequence, is_snapshot, bid| {
             MarketEvent::Depth(DepthUpdate {
+                asset_class: None,
                 symbol: "BTCUSDT".into(),
                 venue: Venue::Binance,
                 sequence: Some(sequence),
@@ -480,6 +482,7 @@ mod tests {
     fn fixture_depth(book: usize, sequence: u64, snapshot: bool) -> MarketEvent {
         use apexes_core::{DepthUpdate, PriceLevel};
         MarketEvent::Depth(DepthUpdate {
+            asset_class: None,
             symbol: format!("FIXTURE{book}"),
             venue: Venue::Binance,
             sequence: Some(sequence),

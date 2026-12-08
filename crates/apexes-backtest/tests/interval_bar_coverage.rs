@@ -133,6 +133,7 @@ fn fixture() -> (DatasetManifest, Vec<MarketEvent>, SourceCoverage) {
             timestamp: at(1),
         }),
         MarketEvent::Depth(DepthUpdate {
+            asset_class: None,
             symbol: "BTCUSDT".into(),
             venue: Binance,
             bids: vec![],
