@@ -85,6 +85,14 @@ impl ReportApp {
         self.native_fee_page = 0;
     }
 
+    /// Exact result identities, independent of the current visual filters.
+    pub fn result_ids(&self) -> (&str, Option<&str>) {
+        (
+            self.primary.id(),
+            self.comparison.as_ref().map(ReportModel::id),
+        )
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui) {
         ui.heading("Retained backtest report");
         ui.label("Receipt integrity inspected; execution not replayed. Research only.");
