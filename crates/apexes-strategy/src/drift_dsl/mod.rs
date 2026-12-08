@@ -10,6 +10,7 @@ mod indicators;
 mod params;
 mod signals;
 mod strategy;
+mod timers;
 
 pub use strategy::{DriftScriptStrategy, WarmupError};
 

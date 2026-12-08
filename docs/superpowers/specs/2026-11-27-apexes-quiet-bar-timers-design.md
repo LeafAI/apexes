@@ -131,3 +131,8 @@ storage ingestion, Drift timer support, recovered live startup or
 authority to execute orders. Those remaining requirements are not closed
 by this qualification. The existing independent timer export and
 checkpoint/recovery controls remain unchanged.
+
+The [fresh-session Drift notification timer contract](2026-12-08-apexes-drift-notification-timers.md)
+adds explicit script timer registration and notification hooks while
+preserving the existing consumer-time, notification-only and managed
+recovery admission boundaries.

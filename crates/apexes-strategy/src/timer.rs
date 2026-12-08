@@ -91,12 +91,15 @@ pub enum TimerError {
     Regression,
     #[error("timer identity exhausted")]
     Identity,
+    #[error("timer callback or named operation refused")]
+    Callback,
     #[error("invalid or unsupported pending timer snapshot")]
     Snapshot,
 }
 
 /// Bounded pending set with deterministic (deadline, registration ID) order.
 /// One-shot timers cannot be recreated at an already observed instant.
+#[derive(Clone)]
 pub struct TimerSchedule {
     watermark: DateTime<Utc>,
     capacity: usize,
@@ -114,6 +117,22 @@ pub struct TimerRegistration<'a> {
 impl TimerRegistration<'_> {
     pub fn watermark(&self) -> DateTime<Utc> {
         self.schedule.watermark()
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<TimerScheduleState, TimerError> {
+        self.schedule.snapshot()
+    }
+
+    /// A bounded callback operation batch must not partially allocate IDs
+    /// or cancel earlier timers if a later operation is refused.
+    pub(crate) fn transaction(
+        &mut self,
+        apply: impl FnOnce(&mut TimerRegistration<'_>) -> Result<(), TimerError>,
+    ) -> Result<(), TimerError> {
+        let mut candidate = self.schedule.clone();
+        apply(&mut candidate.registration())?;
+        *self.schedule = candidate;
+        Ok(())
     }
 
     pub fn schedule(&mut self, deadline: DateTime<Utc>) -> Result<TimerId, TimerError> {
