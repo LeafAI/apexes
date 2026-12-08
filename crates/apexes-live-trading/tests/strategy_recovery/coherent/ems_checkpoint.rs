@@ -21,6 +21,8 @@ struct EmsBoundaryProbe {
     stop: Option<oneshot::Sender<()>>,
     callback_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
     market_trade_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    config_digest: Option<String>,
+    source_digest: Option<String>,
 }
 
 impl EmsBoundaryProbe {
@@ -35,7 +37,15 @@ impl EmsBoundaryProbe {
             stop,
             callback_count: None,
             market_trade_count: None,
+            config_digest: None,
+            source_digest: None,
         }
+    }
+
+    fn with_pinned_digests(mut self, config_sha256: String, source_sha256: String) -> Self {
+        self.config_digest = Some(config_sha256);
+        self.source_digest = Some(source_sha256);
+        self
     }
 
     fn with_callback_counter(mut self, counter: Arc<std::sync::atomic::AtomicUsize>) -> Self {
@@ -166,6 +176,14 @@ impl Strategy for EmsBoundaryProbe {
 
     fn checkpoint_schema_version(&self) -> Option<u32> {
         Some(1)
+    }
+
+    fn checkpoint_config_sha256(&self) -> Option<&str> {
+        self.config_digest.as_deref()
+    }
+
+    fn checkpoint_source_sha256(&self) -> Option<&str> {
+        self.source_digest.as_deref()
     }
 
     fn checkpoint_payload(&self) -> Result<String, CheckpointError> {
@@ -1346,5 +1364,335 @@ async fn ems_checkpoint_refuses_parent_callback_phase_mismatch_and_preserves_hea
     drop(sink);
     drop(manager);
     assert_old_head(&fixture, &selection).await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn coherent_warmup_review_with_ems_enforces_pre_claim_gates_and_one_time_claim() {
+    use apexes_live_trading::{
+        CoherentRecoverySelection, IndependentLaunchPolicy, PreparedSourcePinnedCapture,
+        WarmupReviewReceipt, warmup_review::encode_instruments,
+    };
+    use sha2::Sha256;
+
+    let fixture = Fixture::new().await;
+    let connected = OrderStore::inspect_connected_database(&fixture.url)
+        .await
+        .unwrap();
+    let policy_sha256 = "e".repeat(64);
+    let source_sha256 = "d".repeat(64);
+    let mut seed_probe = EmsBoundaryProbe::new(None)
+        .with_pinned_digests(identity().config_sha256, source_sha256.clone());
+    seed_probe.value = 42;
+    let prepared = PreparedSourcePinnedCapture::prepare_database_pinned(
+        &seed_probe,
+        identity(),
+        cursor(),
+        OWNER_SHA256.into(),
+        HashMap::new(),
+        policy_sha256.clone(),
+        &connected,
+    )
+    .unwrap();
+
+    let mut store = fixture.store().await;
+    let ack = store
+        .publish_strategy_checkpoint(None, &identity(), cursor(), prepared.envelope())
+        .await
+        .unwrap();
+    drop(store);
+
+    let dir = std::env::temp_dir().join(format!(
+        "apexes-ems-coherent-warmup-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let selection_path = dir.join("selection.json");
+    prepared.retain_acknowledged(&ack, &selection_path).unwrap();
+    let selection = RecoverySelection::read(&selection_path).unwrap();
+    let selection_sha256 = format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(&selection_path).unwrap())
+    );
+    let instruments_sha256 = format!(
+        "{:x}",
+        Sha256::digest(encode_instruments(&base_config().instruments).unwrap())
+    );
+    let warmup_review = WarmupReviewReceipt {
+        schema_version: 1,
+        kind: "offline_source_pinned_warmup_review".into(),
+        selection_sha256,
+        opening_sha256: "1".repeat(64),
+        instruments_sha256,
+        observations_sha256: "2".repeat(64),
+        source_sha256: source_sha256.clone(),
+        checkpoint: ack.clone(),
+        instrument_count: base_config().instruments.len(),
+        replayed_observations: 1,
+        checkpoint_matches: true,
+        source_completeness_verified: false,
+        source_authenticity_verified: false,
+        actual_runtime_continuity_verified: false,
+        database_replayed: false,
+        startup_authorized: false,
+        execution_authorized: false,
+    };
+
+    let gateway = Arc::new(MockExecutionGateway::new());
+    let runner_registry = registry_with(gateway.clone(), Arc::new(SteadyFeed));
+    runner_registry
+        .register::<IndependentLaunchPolicy, ()>(
+            (),
+            IndependentLaunchPolicy::new(policy_sha256.clone()).unwrap(),
+        )
+        .unwrap();
+    let (manager, mut config, health) = fixture.manager(&runner_registry).await;
+    config.reconcile_interval = Duration::from_millis(25);
+    config.kill_switch = Some(health.clone());
+
+    let (updates, stream) = futures::channel::mpsc::unbounded();
+    let pool = sqlx::PgPool::connect(&fixture.url).await.unwrap();
+    let driver_pool = pool.clone();
+    let driver_gateway = gateway.clone();
+    let driver = tokio::spawn(async move {
+        let (child, exchange_id, quantity) = wait_for_linked_ems_child(&driver_pool).await;
+        driver_gateway.set_fills_for_order(
+            child,
+            vec![ExchangeFill {
+                exchange_trade_id: "coherent-warmup-ems-fill".into(),
+                price: dec!(100),
+                quantity,
+                fee: dec!(0),
+                fee_currency: None,
+                filled_at: Utc::now(),
+            }],
+        );
+        driver_gateway.set_exchange_state(child, OrderStatus::Filled);
+        updates
+            .unbounded_send(ExchangeUpdate {
+                client_order_id: child,
+                exchange_order_id: Some(exchange_id),
+                status: OrderStatus::Filled,
+            })
+            .unwrap();
+        child
+    });
+
+    let (stop, receiver) = oneshot::channel();
+    let (_report, receipt, _captured) = tokio::time::timeout(
+        Duration::from_secs(30),
+        run_live_trading_with_observation_capture_on_stop(
+            config,
+            &runner_registry,
+            StrategyStartup::RestoreWithWarmupReview {
+                active: EmsBoundaryProbe::new(None)
+                    .with_pinned_digests(identity().config_sha256, source_sha256.clone()),
+                candidate: EmsBoundaryProbe::new(Some(stop))
+                    .with_pinned_digests(identity().config_sha256, source_sha256.clone()),
+                selection: Box::new(selection.clone()),
+                warmup_review: Box::new(warmup_review.clone()),
+            },
+            manager,
+            stream,
+            receiver,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    driver.await.unwrap();
+    assert!(!health.is_engaged());
+    assert_eq!(fixture.claim_count().await, 1);
+
+    let coherent = CoherentRecoverySelection::new(selection, receipt.clone()).unwrap();
+
+    async fn build_recovered_manager(
+        fixture: &Fixture,
+        reg: &Registry,
+    ) -> (OrderManager, LiveTradingConfig, Arc<apexes_oms::KillSwitch>) {
+        let h = Arc::new(apexes_oms::KillSwitch::managed());
+        let mut c = base_config();
+        c.reconcile_interval = Duration::from_millis(25);
+        c.ems_postgres_url = fixture.url.clone();
+        c.kill_switch = Some(h.clone());
+        c.initial_balances = HashMap::from([("BTC".into(), dec!(1)), ("USDT".into(), dec!(99900))]);
+        c.initial_positions = HashMap::from([(
+            "BTCUSDT".into(),
+            apexes_strategy::Position {
+                symbol: "BTCUSDT".into(),
+                quantity: dec!(1),
+                average_entry_price: dec!(100),
+                leverage: None,
+                margin_mode: None,
+                allocated_margin: rust_decimal::Decimal::ZERO,
+            },
+        )]);
+        let mut m = OrderManager::new(fixture.store().await, reg)
+            .await
+            .unwrap()
+            .with_kill_switch(h.clone())
+            .with_spot_scope(&c.instruments);
+        h.begin_reconciliation();
+        recover_live_state(&mut m, &[AssetClass::Spot], async {
+            Ok(ExchangeSnapshot::default())
+        })
+        .await
+        .unwrap();
+        let _ = m.spot_inventory_fills().await.unwrap();
+        (m, c, h)
+    }
+
+    // Pre-claim refusals: policy, scope, and provenance mismatches must leave
+    // strategy_coherent_startup_claim at 0.
+    for policy in [None, Some("a".repeat(64))] {
+        let bad_reg = registry();
+        if let Some(digest) = policy {
+            bad_reg
+                .register::<IndependentLaunchPolicy, ()>(
+                    (),
+                    IndependentLaunchPolicy::new(digest).unwrap(),
+                )
+                .unwrap();
+        }
+        let (bad_manager, bad_config, bad_health) =
+            build_recovered_manager(&fixture, &bad_reg).await;
+        let (_stop, rx) = oneshot::channel();
+        assert!(
+            run_live_trading_with_startup(
+                bad_config,
+                &bad_reg,
+                StrategyStartup::RestoreCoherentWithWarmupReview {
+                    active: EmsBoundaryProbe::new(None)
+                        .with_pinned_digests(identity().config_sha256, source_sha256.clone()),
+                    candidate: EmsBoundaryProbe::new(None)
+                        .with_pinned_digests(identity().config_sha256, source_sha256.clone()),
+                    selection: Box::new(coherent.clone()),
+                    warmup_review: Box::new(warmup_review.clone()),
+                },
+                bad_manager,
+                futures::stream::empty(),
+                rx,
+            )
+            .await
+            .is_err()
+        );
+        assert!(bad_health.is_engaged());
+    }
+
+    let mut bad_scope = warmup_review.clone();
+    bad_scope.instruments_sha256 = "0".repeat(64);
+    let mut bad_prov = warmup_review.clone();
+    bad_prov.selection_sha256 = "0".repeat(64);
+    for bad_review in [bad_scope, bad_prov] {
+        let (bad_manager, bad_config, bad_health) =
+            build_recovered_manager(&fixture, &runner_registry).await;
+        let (_stop, rx) = oneshot::channel();
+        assert!(
+            run_live_trading_with_startup(
+                bad_config,
+                &runner_registry,
+                StrategyStartup::RestoreCoherentWithWarmupReview {
+                    active: EmsBoundaryProbe::new(None)
+                        .with_pinned_digests(identity().config_sha256, source_sha256.clone()),
+                    candidate: EmsBoundaryProbe::new(None)
+                        .with_pinned_digests(identity().config_sha256, source_sha256.clone()),
+                    selection: Box::new(coherent.clone()),
+                    warmup_review: Box::new(bad_review),
+                },
+                bad_manager,
+                futures::stream::empty(),
+                rx,
+            )
+            .await
+            .is_err()
+        );
+        assert!(bad_health.is_engaged());
+    }
+
+    let coherent_claims_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM strategy_coherent_startup_claim")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(coherent_claims_before, 0);
+
+    // Matching coherent + warmup review claims once and restores EMS callback boundary.
+    let trade_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop_trade_count = trade_count.clone();
+    let (stop2, rx2) = oneshot::channel();
+    let stop_driver = tokio::spawn(async move {
+        while stop_trade_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let _ = stop2.send(());
+    });
+    let (manager2, config2, health2) = build_recovered_manager(&fixture, &runner_registry).await;
+    drop(health);
+
+    let (_report2, _receipt2, _captured2) = tokio::time::timeout(
+        Duration::from_secs(20),
+        run_live_trading_with_observation_capture_on_stop(
+            config2,
+            &runner_registry,
+            StrategyStartup::RestoreCoherentWithWarmupReview {
+                active: EmsBoundaryProbe::new(None)
+                    .with_pinned_digests(identity().config_sha256, source_sha256.clone()),
+                candidate: EmsBoundaryProbe::new(None)
+                    .with_pinned_digests(identity().config_sha256, source_sha256.clone())
+                    .with_market_trade_counter(trade_count),
+                selection: Box::new(coherent.clone()),
+                warmup_review: Box::new(warmup_review.clone()),
+            },
+            manager2,
+            futures::stream::empty(),
+            rx2,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    stop_driver.await.unwrap();
+    assert!(!health2.is_engaged());
+
+    let coherent_claims_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM strategy_coherent_startup_claim")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(coherent_claims_after, 1);
+
+    // Second coherent startup with the same receipt is refused (one-time claim).
+    let (manager3, config3, health3) = build_recovered_manager(&fixture, &runner_registry).await;
+    let (_stop3, rx3) = oneshot::channel();
+    assert!(
+        run_live_trading_with_startup(
+            config3,
+            &runner_registry,
+            StrategyStartup::RestoreCoherentWithWarmupReview {
+                active: EmsBoundaryProbe::new(None)
+                    .with_pinned_digests(identity().config_sha256, source_sha256.clone()),
+                candidate: EmsBoundaryProbe::new(None)
+                    .with_pinned_digests(identity().config_sha256, source_sha256),
+                selection: Box::new(coherent),
+                warmup_review: Box::new(warmup_review),
+            },
+            manager3,
+            futures::stream::empty(),
+            rx3,
+        )
+        .await
+        .is_err()
+    );
+    assert!(health3.is_engaged());
+    let coherent_claims_final: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM strategy_coherent_startup_claim")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(coherent_claims_final, 1);
+
+    pool.close().await;
+    std::fs::remove_dir_all(dir).unwrap();
     fixture.cleanup().await;
 }
