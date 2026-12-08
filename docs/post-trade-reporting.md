@@ -971,3 +971,37 @@ external retention, authorize trading or establish regulatory compliance.
 The new automated regressions use disposable signed reports and a fixture
 exporter; real database acceptance is a separate restricted-export
 qualification and deployment-specific exercise.
+
+### Native signed replay qualification (synthetic private PostgreSQL)
+
+The existing restricted-export qualification now exercises the actual Rust
+exporter, Ed25519 signatures, window partition review and replay wrapper
+against a disposable PostgreSQL cluster with only a private Unix socket:
+
+```sh
+python3 -B scripts/qualify_execution_report_export.py --pg-bindir "$(pg_config --bindir)"
+```
+
+Run this qualification as an unprivileged Linux user with PostgreSQL server
+binaries, the pinned Rust toolchain, Python and OpenSSL available. The Rust
+fixture independently selects the journal digest and restricted database
+identity before signing. A synthetic order is created in the first window
+and its fill occurs exactly at the next window's inclusive boundary. The
+complete and both window reports are signed and replayed with the actual
+native binary. All three must match byte-for-byte and the signed partition
+must reconcile native amounts and identities. A persisted reservation breach
+then produces the expected exit-2 warning on all three new reports without
+suppressing their valid amounts.
+
+The original signed reports are also replayed with the wrong principal,
+column UPDATE grant, row-level security, revoked SELECT grant, and changed
+journal. All fifteen replay attempts must refuse without a receipt. In both
+snapshot states a genuinely signed altered fee amount must independently
+verify as a signature but fail actual replay. Temporary keys, test binaries
+and evidence are removed with the fixture directory. These tests are part
+of the hosted private-cluster qualification, with additional standalone
+Python orchestration regressions in the lint job.
+
+This qualifies a real local database and native producer on synthetic data;
+it does not qualify an actual account, production database, external source
+or retention custody, or establish regulatory approval.
