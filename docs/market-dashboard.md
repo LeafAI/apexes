@@ -129,6 +129,11 @@ in 0.89 seconds. The retained run record is `docs/evidence/market-dashboard-live
 This is not a sustained availability SLA or a substitute for a manual review
 of the rendered desktop window. The dashboard feature stays In Progress until
 physical-display qualification and a fresh post-reconnect UI review are
-retained. The 2026-12-08 external-display hot-plug record is in
-`docs/evidence/market-dashboard-display-reconnect-2026-12-08.md`; it also
-identified the distinction between an open transport and stale market events.
+retained. The 2026-12-08 external-display hot-plug record and post-change native
+freshness-indicator screenshot are retained in
+`docs/evidence/market-dashboard-display-reconnect-2026-12-08.md` and
+`docs/evidence/market-dashboard-feed-freshness-review-2026-12-08.jpg`. The
+review confirmed fresh trade/ticker/depth receipt ages and the 256-trade
+heatmap; the Level-2 panel was collapsed in the captured frame. The hot-plug
+record also identified the distinction between an open transport and stale
+market events.
