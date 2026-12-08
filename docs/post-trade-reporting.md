@@ -848,3 +848,60 @@ provider-reported retention only, not independent custody, database
 replay, exchange reconciliation, financial accuracy or authorization.
 The tests exercise real disposable Ed25519 signatures and local
 HTTPS/SigV4 S3 requests, not a production bucket or account.
+
+### Review a signed complete export and its window partition
+
+`scripts/review_execution_windows.py` checks one independently selected
+complete restricted export and an ordered series of 1–32 signed window exports
+from the **same** journal snapshot. Obtain each export and detached signature
+using the existing restricted export and attestation workflow. The reviewer
+must select the journal, signer, complete and window preimages, and intended
+half-open coverage interval independently of the archive being reviewed.
+
+Place the manifest, exact selection/report/signature files and public key in
+one controlled directory. Each file reference is an object with a simple
+relative leaf name and the exact SHA-256 of its bytes:
+`{"name":"complete-report.json","sha256":"<64 lowercase hex digits>"}`.
+The manifest has precisely these fields:
+
+- `schema_version`: 1.
+- `database_identity_sha256`, `journal_sha256`, `signer_key_sha256`:
+  independently selected database identity, journal digest and Ed25519
+  public key DER fingerprint.
+- `public_key`: file reference for the selected PEM public key.
+- `coverage`: the selected `start_inclusive` and `end_exclusive` RFC3339
+  timestamps (up to nanosecond precision).
+- `complete`: an object containing `selection`, `report` and `signature`
+  file references for the complete export.
+- `windows`: ordered array of objects with the same three file references,
+  each selecting its own half-open interval and the independent journal digest.
+
+Run the reviewer with a separately retained exact manifest SHA-256:
+
+```sh
+python3 scripts/review_execution_windows.py \
+  --manifest /private/review/manifest.json \
+  --manifest-sha256 "$SELECTED_MANIFEST_SHA256" \
+  --output /private/review/partition-receipt.json
+```
+
+The reviewer authenticates every export, refuses gaps, overlap, duplicate
+activity IDs and inconsistent snapshots, and compares unique created-order,
+fill and refusal inventories to complete snapshot counts. Refusal rows must
+match the complete snapshot and occur inside the selected window; repeated
+codes within one refusal count once. When the producer permits native
+amounts, the reviewer checks window fill counts and reconciles exact decimal
+quantities (collapsed only to the complete report's symbol/side keys) and
+native fee assets. Structural exceptions require all window amounts to remain
+suppressed; reservation/submission warnings alone do not suppress them.
+Filled order identities may recur across windows.
+
+A private receipt (exclusive creation) records the selected hashes, coverage,
+counts, signatures and whether amount totals matched. Exit 0 indicates a
+consistent reconciled snapshot; exit 2 indicates a consistent partition with
+reported snapshot exceptions; exit 1 refuses review without publishing a
+receipt. The verifier bounds cumulative report bytes and inventory sizes.
+The receipt does not prove order/fill membership beyond the reported counts
+and identities, reconstruct the journal, authenticate exchange observations,
+prove upstream completeness or certify regulatory compliance. It is not
+permission to trade or deploy.
