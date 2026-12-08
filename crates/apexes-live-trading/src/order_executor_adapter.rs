@@ -23,8 +23,8 @@ use apexes_core::{ApexesError, AssetClass, Fill, Instrument, MarketEvent, Order,
 use apexes_oms::{ExchangeUpdate, OrderManager};
 use apexes_strategy::{
     BookObservation, CostObservation, DepthBookObservation, LiquidationPolicy, LiquidationReason,
-    LiveDepthCache, OrderExecutor, OrderIntent, ParentCallbackCheckpoint, Position,
-    SupplementalFillSource,
+    LiveDepthCache, LiveTickerFence, OrderExecutor, OrderIntent, ParentCallbackCheckpoint,
+    Position, SupplementalFillSource,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -73,6 +73,7 @@ pub struct OrderManagerExecutor {
     usdm_wallet: LiveUsdmWallet,
     live_costs: LiveFeeCache,
     live_depth_books: std::sync::Mutex<LiveDepthCache>,
+    live_ticker_fence: std::sync::Mutex<LiveTickerFence>,
     live_funding: std::sync::Mutex<apexes_strategy::LiveFundingCache>,
     stop_checkpoint: Option<Arc<StopCheckpoint>>,
     recovered_parent_callbacks: Vec<ParentCallbackCheckpoint>,
@@ -140,6 +141,17 @@ impl OrderManagerExecutor {
     // Sample the clock only after acquiring the cache lock. A clock provider
     // also lets the adapter contract test exercise exact boundaries without
     // relying on real time advancing by a particular number of milliseconds.
+    fn book_with_clock(
+        &self,
+        event: &MarketEvent,
+        now: DateTime<Utc>,
+        clock: impl FnOnce() -> (DateTime<Utc>, std::time::Instant),
+    ) -> Option<BookObservation> {
+        let mut fence = self.live_ticker_fence.try_lock().ok()?;
+        let (wall, mono) = clock();
+        fence.observe(event, now, wall, mono)
+    }
+
     fn depth_book_with_clocks(
         &self,
         event: &MarketEvent,
@@ -178,6 +190,7 @@ impl OrderManagerExecutor {
             usdm_wallet: LiveUsdmWallet::default(),
             live_costs: LiveFeeCache::default(),
             live_depth_books: std::sync::Mutex::new(LiveDepthCache::default()),
+            live_ticker_fence: std::sync::Mutex::new(LiveTickerFence::default()),
             live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
             stop_checkpoint: None,
             recovered_parent_callbacks: Vec::new(),
@@ -354,6 +367,7 @@ impl OrderManagerExecutor {
             usdm_wallet: LiveUsdmWallet::default(),
             live_costs: LiveFeeCache::default(),
             live_depth_books: std::sync::Mutex::new(LiveDepthCache::default()),
+            live_ticker_fence: std::sync::Mutex::new(LiveTickerFence::default()),
             live_funding: std::sync::Mutex::new(apexes_strategy::LiveFundingCache::default()),
             stop_checkpoint: None,
             recovered_parent_callbacks: Vec::new(),
@@ -623,7 +637,7 @@ impl OrderExecutor for OrderManagerExecutor {
     }
 
     fn book_observation(&self, event: &MarketEvent, now: DateTime<Utc>) -> Option<BookObservation> {
-        BookObservation::from_live_tick_with_wall_clock(event, now, Utc::now())
+        self.book_with_clock(event, now, || (Utc::now(), std::time::Instant::now()))
     }
 
     fn live_next_funding_observation(
@@ -2042,6 +2056,45 @@ mod tests {
                 .depth_book_with_clocks(&MarketEvent::Depth(recovered), recovered_at, || {
                     (recovered_at, bound + Duration::from_millis(4))
                 })
+                .is_some()
+        );
+
+        // The ticker fence is exercised through the actual adapter, while
+        // its independent depth state remains available to depth callbacks.
+        let mono = std::time::Instant::now();
+        let tick = live_tick(at);
+        assert!(executor.book_with_clock(&tick, at, || (at, mono)).is_some());
+        {
+            let _busy = executor.live_ticker_fence.lock().unwrap();
+            assert!(
+                executor
+                    .book_with_clock(&tick, at, || panic!("must not sample a locked cache"))
+                    .is_none()
+            );
+        }
+        let later = at + chrono::TimeDelta::milliseconds(500);
+        assert!(
+            executor
+                .book_with_clock(&tick, later, || (later, mono + Duration::from_millis(500)))
+                .is_some()
+        );
+        assert!(
+            executor
+                .book_with_clock(&tick, at, || (at, mono + Duration::from_millis(501)))
+                .is_none()
+        );
+        assert!(
+            executor
+                .book_with_clock(&tick, later, || (later, mono + Duration::from_millis(502)))
+                .is_none()
+        );
+        let recovered = later + chrono::TimeDelta::milliseconds(1);
+        assert!(
+            executor
+                .book_with_clock(&live_tick(recovered), recovered, || (
+                    recovered,
+                    mono + Duration::from_millis(503)
+                ))
                 .is_some()
         );
 
