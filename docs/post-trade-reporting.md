@@ -905,3 +905,69 @@ The receipt does not prove order/fill membership beyond the reported counts
 and identities, reconstruct the journal, authenticate exchange observations,
 prove upstream completeness or certify regulatory compliance. It is not
 permission to trade or deploy.
+
+### Recompute a signed export against a restricted PostgreSQL snapshot
+
+The offline signature and partition reviewers cannot establish that the
+reported values actually match a local journal. On Linux, an authorized
+operator may use `scripts/replay_execution_export.py` with the independently
+selected native `export-execution-report` executable to obtain a new restricted
+report and compare it to a previously signed complete or window export.
+
+Use a separately trusted build of the exporter; record its SHA-256 through an
+independent build/release process, not from the untrusted evidence directory.
+Copy the executable into a controlled location (a singly linked regular
+executable owned by the operator or root, without group/other write or set-ID
+bits). The reviewer hashes the selected file and executes a sealed Linux
+memfd copy of the exact selected bytes. Linux procfs and executable memfd
+support are required; there is no less secure path-based fallback. Protect
+the host, interpreter/runtime libraries, input directory and operator
+environment separately. A digest pin is not proof of build provenance or a
+sandbox for arbitrary executables.
+
+Provide the existing restricted read-only PostgreSQL URL through
+`APEXES_EXECUTION_REPORT_POSTGRES_URL` in the operator environment. Use a
+separately authorized read-only principal and the correct database/schema
+identity, preferably on an isolated restored copy of the selected snapshot.
+The original selection must contain the independently known journal digest.
+If the database has changed since the signed snapshot, replay must refuse;
+do not replace the pin to make it pass.
+
+```sh
+python3 scripts/replay_execution_export.py \
+  --selection /private/review/selection.json \
+  --selection-sha256 "$SELECTED_SELECTION_SHA256" \
+  --report /private/review/report.json \
+  --report-sha256 "$SELECTED_REPORT_SHA256" \
+  --public-key /private/review/signer.pem \
+  --signature /private/review/signature.bin \
+  --signer-key-sha256 "$SELECTED_SIGNER_SHA256" \
+  --exporter /private/bin/export-execution-report \
+  --exporter-sha256 "$SELECTED_EXPORTER_SHA256" \
+  --output /private/review/replay-receipt.json
+```
+
+Signature and selection admission precede subprocess execution. The original
+selection is passed through an exact private temporary copy. The exporter
+receives only the restricted database URL, fixed PATH and locale; unrelated
+credentials and PostgreSQL environment defaults are not inherited. Runtime
+is limited to 120 seconds and stdout to the existing report byte cap. On
+timeout or oversized output the process group is killed. Stderr is discarded;
+the reviewer emits a generic refusal without leaking the connection URL.
+
+The replay must match the independently selected journal, report kind,
+window, identity and every typed JSON field (including decimal strings and
+array order). Whitespace and object-key order can differ; the receipt
+separately records exact byte equality and the recomputed report hash.
+The exporter exit code must agree with the signed reconciliation status.
+Exit 0 means the selected exporter reproduced a reconciled report; exit 2
+means it reproduced a report with exceptions; exit 1 refuses and does not
+publish a receipt. The receipt is exclusively created with mode 0600.
+
+This establishes a matching replay **conditional on the selected exporter
+and authorized database connection being genuine**. It does not independently
+authenticate the executable build, qualify real venue completeness, prove
+external retention, authorize trading or establish regulatory compliance.
+The new automated regressions use disposable signed reports and a fixture
+exporter; real database acceptance is a separate restricted-export
+qualification and deployment-specific exercise.
