@@ -1960,6 +1960,10 @@ fn selected_historical_rule_evidence_is_verified_before_callbacks_and_retained()
                         Some(RuleContextSource::SelectedHistoricalSimulatedIoc)
                     );
                     let evidence = market.historical_rules().unwrap();
+                    assert_eq!(
+                        evidence.instrument_scope,
+                        selected.evidence.instrument_scope
+                    );
                     assert_eq!(evidence.expected_sha256, selected.expected_sha256);
                     assert_eq!(evidence.source_id, selected.evidence.source_id);
                     assert_eq!(evidence.published_at, selected.evidence.published_at);
@@ -2009,6 +2013,7 @@ fn selected_historical_rule_evidence_is_verified_before_callbacks_and_retained()
         max_reference_age_ms: 1000,
     };
     let evidence = HistoricalRuleEvidence {
+        instrument_scope: None,
         source_id: "synthetic rule export".into(),
         published_at: at(-1000),
         effective_from: at(0),
@@ -2016,11 +2021,12 @@ fn selected_historical_rule_evidence_is_verified_before_callbacks_and_retained()
         execution: execution.clone(),
     };
     let scope = configuration(AssetClass::Spot, None).instruments;
+    let evidence = evidence.bind_instrument_scope(&scope).unwrap();
     let selection = HistoricalRuleSelection {
         expected_sha256: evidence.selected_sha256(&scope, &execution).unwrap(),
         evidence,
     };
-    for case in 0..5 {
+    for case in 0..6 {
         let registry = if case == 2 {
             Registry::new()
         } else {
@@ -2042,8 +2048,12 @@ fn selected_historical_rule_evidence_is_verified_before_callbacks_and_retained()
             registry.register::<_, ()>((), selected).unwrap();
         }
         let callbacks = Arc::new(AtomicUsize::new(0));
+        let mut config = configuration(AssetClass::Spot, None);
+        if case == 5 {
+            config.instruments[0].tick_size = dec!(0.02);
+        }
         let result = futures::executor::block_on(run_backtest(
-            configuration(AssetClass::Spot, None),
+            config,
             &registry,
             InMemoryMarketDataSource::new(events.clone()),
             Probe {
@@ -2070,6 +2080,23 @@ fn selected_historical_rule_evidence_is_verified_before_callbacks_and_retained()
                     .unwrap()
                     .unwrap();
                 let range = configuration(AssetClass::Spot, None).date_range;
+                let mut changed_scope = scope.clone();
+                changed_scope[0].lot_size = dec!(0.002);
+                assert!(
+                    selection
+                        .verify_report_selection(
+                            &decoded,
+                            &manifest,
+                            &changed_scope,
+                            &range,
+                            &events
+                        )
+                        .is_err()
+                );
+                assert_eq!(
+                    json["historical_rule_selection"]["evidence"]["instrument_scope"],
+                    serde_json::to_value(&scope).unwrap()
+                );
                 assert!(
                     selection
                         .verify_report_selection(&decoded, &manifest, &scope, &range, &events)

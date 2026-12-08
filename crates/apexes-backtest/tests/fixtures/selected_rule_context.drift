@@ -5,6 +5,7 @@ function on_market_event(event, ctx) {
     if (market.rules_source == "selected_historical_simulated_ioc") {
         let evidence = market.historical_rules;
         if (evidence == null || evidence.source_id != "synthetic rule export" ||
+            evidence.instrument_scope_bound != true || evidence.evidence_version != 2 ||
             evidence.expected_sha256 == null || evidence.published_at == null ||
             evidence.effective_from == null || evidence.effective_until_exclusive == null) { return []; }
         amount = 2;
