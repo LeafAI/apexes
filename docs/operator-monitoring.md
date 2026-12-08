@@ -734,3 +734,9 @@ The [portable fleet acknowledgement review](superpowers/specs/2026-12-08-apexes-
 allows an independent recipient to replay both selected journals and verify
 every signature without opening the source SQLite databases. It reports only
 the selected historical observation, not current health or recovery authority.
+
+The [hard-deadline fleet sweep](superpowers/specs/2026-12-08-apexes-fleet-hard-deadline.md)
+uses an all-worker credential preflight barrier, isolated read-only
+fetch workers and a shared monotonic network deadline. Stalled peers
+are unavailable; completed healthy observations still undergo the normal
+freshness and scope checks. Receipt and incident-history formats are unchanged.
