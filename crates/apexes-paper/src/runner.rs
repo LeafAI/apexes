@@ -7,12 +7,16 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use apexes_backtest::clock::BacktestClock;
+use apexes_backtest::clock::{BacktestClock, LiveObservationPolicy};
 use apexes_backtest::ems_adapter::MatchingEngineChildOrderSink;
 use apexes_backtest::order_executor_adapter::{
     BacktestLiquidationPolicy, MatchingEngineOrderExecutor, NeverFillSupplementalFillSource,
 };
-use apexes_backtest::unified_loop::{UnifiedLoopConfig, run_unified_event_loop};
+use apexes_backtest::timer_observations::CapturedPendingTimers;
+use apexes_backtest::unified_loop::{
+    UnifiedLoopConfig, run_unified_event_loop,
+    run_unified_event_loop_with_pending_timer_capture_on_stop,
+};
 use apexes_backtest::{BacktestReport, CostModel, LatencyModel, MatchingEngine, ReplaySpeed};
 use apexes_core::registry::Registry;
 use apexes_core::{ApexesError, Instrument, MarketEvent};
@@ -82,6 +86,7 @@ pub async fn run_paper_trading(
         async { Ok(receiver_into_stream(bus.subscribe(&instruments).await?)) },
         strategy,
         stop_signal,
+        None,
     )
     .await
 }
@@ -114,6 +119,7 @@ pub async fn run_paper_trading_from_events(
         async { Ok(futures::stream::iter(events)) },
         strategy,
         stop_signal,
+        None,
     )
     .await
 }
@@ -127,6 +133,45 @@ pub async fn run_paper_trading_from_stream(
     stream: impl futures::Stream<Item = Result<MarketEvent, ApexesError>>,
     strategy: impl Strategy,
     stop_signal: oneshot::Receiver<()>,
+) -> Result<BacktestReport, ApexesError> {
+    run_fallible_paper_source(config, registry, stream, strategy, stop_signal, None).await
+}
+
+/// Explicit fresh-session timer mode over a selected fallible live source.
+/// The caller owns the direct stream and explicit stop sender. This does
+/// not use the broadcast bus (which can mask upstream EOF). No control,
+/// latency, historical replay or managed recovery policy is admitted.
+/// The capture is returned only after a successful acknowledged stop.
+pub async fn run_paper_trading_with_timer_capture(
+    config: PaperTradingConfig,
+    registry: &Registry,
+    stream: impl futures::Stream<Item = Result<MarketEvent, ApexesError>>,
+    strategy: impl Strategy,
+    stop_signal: oneshot::Receiver<()>,
+) -> Result<(BacktestReport, CapturedPendingTimers), ApexesError> {
+    let mut capture = None;
+    let report = run_fallible_paper_source(
+        config,
+        registry,
+        stream,
+        strategy,
+        stop_signal,
+        Some(&mut capture),
+    )
+    .await?;
+    let capture = capture.ok_or_else(|| ApexesError::InvalidBacktestConfig {
+        reason: "paper timer capture not acknowledged".into(),
+    })?;
+    Ok((report, capture))
+}
+
+async fn run_fallible_paper_source(
+    config: PaperTradingConfig,
+    registry: &Registry,
+    stream: impl futures::Stream<Item = Result<MarketEvent, ApexesError>>,
+    strategy: impl Strategy,
+    stop_signal: oneshot::Receiver<()>,
+    capture: Option<&mut Option<CapturedPendingTimers>>,
 ) -> Result<BacktestReport, ApexesError> {
     let instruments = config.instruments.clone();
     let mut failure = None;
@@ -158,6 +203,7 @@ pub async fn run_paper_trading_from_stream(
         async { Ok(Box::pin(events)) },
         strategy,
         stop_signal,
+        capture,
     )
     .await;
     match failure {
@@ -172,6 +218,7 @@ async fn run_paper_source<S: futures::Stream<Item = MarketEvent> + Unpin>(
     source: impl std::future::Future<Output = Result<S, ApexesError>>,
     strategy: impl Strategy,
     stop_signal: oneshot::Receiver<()>,
+    capture: Option<&mut Option<CapturedPendingTimers>>,
 ) -> Result<BacktestReport, ApexesError> {
     let execution =
         apexes_backtest::SimulatedExecution::from_registry(registry, &config.instruments)?;
@@ -179,6 +226,15 @@ async fn run_paper_source<S: futures::Stream<Item = MarketEvent> + Unpin>(
     let latency = apexes_backtest::EventLatencyPolicy::from_registry(registry)?
         .map(apexes_backtest::LatencyModel::EventTime)
         .unwrap_or(config.latency_model);
+    if capture.is_some()
+        && (config.control.is_some()
+            || !matches!(latency, LatencyModel::None)
+            || strategy.timer_capacity().is_none())
+    {
+        return Err(ApexesError::InvalidBacktestConfig {
+            reason: "paper timer capture requires an opt-in strategy without control or latency policies".into(),
+        });
+    }
     let simulated_fees = config.cost_model.freeze_fees(&config.instruments)?;
     let risk_checker = registry
         .try_one::<Arc<CompositeRiskChecker>>()
@@ -197,19 +253,7 @@ async fn run_paper_source<S: futures::Stream<Item = MarketEvent> + Unpin>(
             reason: format!("registry lookup for VolumeCurveProvider failed: {error}"),
         })?;
 
-    // `run_unified_event_loop` polls its own stop signal only at the top
-    // of each iteration, so a signal arriving while the loop is blocked on
-    // the never-ending bus stream would never be observed (the loop would
-    // hang after the mock provider's finite events are drained). Gating the
-    // stream with `take_until` instead makes the stop signal end the stream
-    // -- the loop's own exit path -- preserving the same "fires or its
-    // sender is dropped" semantics `run_unified_event_loop` documents for
-    // its own `stop_signal` parameter (a dropped oneshot sender resolves
-    // the await).
-    let event_stream = source.await?.take_until(Box::pin(async move {
-        let _ = stop_signal.await;
-    }));
-    let clock = BacktestClock::new(ReplaySpeed::AsFastAsPossible);
+    let event_stream = source.await?;
 
     // `funding_rate_bps` is read off the `CostModel` BEFORE it is moved
     // into the `MatchingEngine`: the unified loop needs the rate for its
@@ -267,19 +311,42 @@ async fn run_paper_source<S: futures::Stream<Item = MarketEvent> + Unpin>(
         symbol_rules: HashMap::new(),
     };
 
-    let mut report = run_unified_event_loop(
-        unified_loop_config,
-        event_stream,
-        clock,
-        executor,
-        Arc::new(BacktestLiquidationPolicy),
-        NeverFillSupplementalFillSource,
-        ems,
-        strategy,
-        None,
-        Some(latency),
-    )
-    .await?;
+    let mut report = if let Some(output) = capture {
+        // The explicit stop signal is separate from the source. EOF,
+        // dropped sender, and source errors cannot acknowledge a capture.
+        run_unified_event_loop_with_pending_timer_capture_on_stop(
+            unified_loop_config,
+            event_stream,
+            BacktestClock::live_observations(LiveObservationPolicy::ConsumerUtc),
+            executor,
+            Arc::new(BacktestLiquidationPolicy),
+            NeverFillSupplementalFillSource,
+            ems,
+            strategy,
+            stop_signal,
+            output,
+        )
+        .await?
+    } else {
+        // Preserve legacy behavior, including a dropped stop sender being
+        // treated as EOF. Do not change the historical event clock.
+        let event_stream = event_stream.take_until(Box::pin(async move {
+            let _ = stop_signal.await;
+        }));
+        run_unified_event_loop(
+            unified_loop_config,
+            event_stream,
+            BacktestClock::new(ReplaySpeed::AsFastAsPossible),
+            executor,
+            Arc::new(BacktestLiquidationPolicy),
+            NeverFillSupplementalFillSource,
+            ems,
+            strategy,
+            None,
+            Some(latency),
+        )
+        .await?
+    };
     report.simulated_fees = Some(simulated_fees);
     report.simulated_execution = Some(execution);
     report.simulated_depth = depth;
@@ -935,3 +1002,7 @@ mod tests {
         .unwrap()
     }
 }
+
+#[cfg(test)]
+#[path = "timer_tests.rs"]
+mod timer_tests;
