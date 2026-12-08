@@ -10,7 +10,11 @@ use std::{collections::BTreeMap, time::Instant};
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionOverview {
     pub tab_id: String,
+    /// Current identity only; never present an old identity as live.
     pub engine_identity: Option<String>,
+    /// Last retained snapshot identity, used solely to exclude ambiguous
+    /// aliases across the open console set. Cleared by transport reset.
+    pub reported_engine_identity: Option<String>,
     pub environment: Option<String>,
     pub strategy: Option<String>,
     /// Currency declared by the engine for its priced equity/P&L.
@@ -48,10 +52,10 @@ impl SessionOverview {
             .snapshot
             .as_ref()
             .and_then(|s| s.identity.as_ref())
-            .filter(|i| !i.session_id.is_empty());
+            .filter(|i| valid_identity(&i.session_id));
         let identity = snapshot
             .and_then(|s| s.identity.as_ref())
-            .filter(|i| !i.session_id.is_empty());
+            .filter(|i| valid_identity(&i.session_id));
         let priced = snapshot.filter(|s| s.equity_priced && identity.is_some());
         let evaluation = priced.and_then(|s| s.evaluation.as_ref());
         let alerts = monitoring.alerts(id, state.snapshot.as_ref());
@@ -63,6 +67,7 @@ impl SessionOverview {
         Self {
             tab_id: id.to_owned(),
             engine_identity: identity.map(|i| i.session_id.clone()),
+            reported_engine_identity: reported_identity.map(|i| i.session_id.clone()),
             environment: identity.map(|i| match &i.network {
                 Some(n) => format!("{} / {}", i.mode, n),
                 None => format!("{} / network unreported", i.mode),
@@ -86,6 +91,104 @@ impl SessionOverview {
     }
 }
 
+pub(crate) fn valid_identity(id: &str) -> bool {
+    !id.trim().is_empty() && !id.chars().any(char::is_control)
+}
+
+/// A shared conservative alias check for financial and metrics projections.
+/// Count each row at most once per reported identity, including retained
+/// stale identities; never choose a winner by timestamp or endpoint.
+pub(crate) struct IdentityCoverage<'a> {
+    counts: BTreeMap<&'a str, usize>,
+}
+
+impl<'a> IdentityCoverage<'a> {
+    pub(crate) fn new(rows: impl IntoIterator<Item = &'a SessionOverview>) -> Self {
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let current = row
+                .engine_identity
+                .as_deref()
+                .filter(|id| valid_identity(id));
+            let retained = row
+                .reported_engine_identity
+                .as_deref()
+                .filter(|id| valid_identity(id));
+            if let Some(id) = current {
+                *counts.entry(id).or_insert(0) += 1;
+            }
+            if let Some(id) = retained.filter(|id| Some(*id) != current) {
+                *counts.entry(id).or_insert(0) += 1;
+            }
+        }
+        Self { counts }
+    }
+
+    pub(crate) fn duplicate(&self, row: &SessionOverview) -> bool {
+        [
+            row.engine_identity.as_deref(),
+            row.reported_engine_identity.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|id| self.counts.get(id).is_some_and(|count| *count > 1))
+    }
+
+    pub(crate) fn current<'b>(&self, row: &'b SessionOverview) -> Option<&'b str> {
+        let id = row
+            .engine_identity
+            .as_deref()
+            .filter(|id| valid_identity(id))?;
+        // Current and retained must describe the same exact selection.
+        (row.reported_engine_identity.as_deref() == Some(id)
+            && row.heartbeat == Heartbeat::Fresh
+            && row.freshness == SnapshotFreshness::Fresh)
+            .then_some(id)
+    }
+}
+
+/// Why a console does not contribute a financial observation. This is
+/// independent of its health and navigation availability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinancialExclusion {
+    DuplicateIdentity,
+    MissingCurrentIdentity,
+    UnknownCurrency,
+    Unpriced,
+}
+
+impl FinancialExclusion {
+    fn label(self) -> &'static str {
+        match self {
+            Self::DuplicateIdentity => "Duplicate engine identity",
+            Self::MissingCurrentIdentity => "No current engine identity",
+            Self::UnknownCurrency => "Unknown equity currency",
+            Self::Unpriced => "Equity unavailable",
+        }
+    }
+}
+
+fn financial_exclusion(
+    row: &SessionOverview,
+    identities: &IdentityCoverage<'_>,
+) -> Option<FinancialExclusion> {
+    if identities.duplicate(row) {
+        Some(FinancialExclusion::DuplicateIdentity)
+    } else if identities.current(row).is_none() {
+        Some(FinancialExclusion::MissingCurrentIdentity)
+    } else if row
+        .equity_currency
+        .as_deref()
+        .is_none_or(|currency| currency.trim().is_empty())
+    {
+        Some(FinancialExclusion::UnknownCurrency)
+    } else if row.equity.is_none() {
+        Some(FinancialExclusion::Unpriced)
+    } else {
+        None
+    }
+}
+
 /// A fresh-only subtotal for sessions whose engine-reported equity currency
 /// is identical. No exchange-rate conversion or mixed-currency arithmetic.
 #[derive(Debug, Clone, PartialEq)]
@@ -103,7 +206,12 @@ pub struct OverviewAggregate {
     pub currencies: Vec<CurrencyAggregate>,
     /// Sessions with no trustworthy currency declaration cannot be summed.
     pub unknown_currency_sessions: usize,
+    /// Counts open console rows, not distinct engines or accounts.
     pub health: SessionHealthAggregate,
+    pub duplicate_identity_sessions: usize,
+    pub missing_current_identity_sessions: usize,
+    /// Source-row aligned classification, independent of currency buckets.
+    pub exclusions: Vec<Option<FinancialExclusion>>,
 }
 
 /// Independent cross-session health counts. These categories are deliberately
@@ -139,6 +247,10 @@ pub fn aggregate(rows: &[SessionOverview]) -> OverviewAggregate {
     }
     let mut buckets: BTreeMap<String, Bucket> = BTreeMap::new();
     let mut unknown_currency_sessions = 0;
+    let identities = IdentityCoverage::new(rows);
+    let mut exclusions = Vec::with_capacity(rows.len());
+    let mut duplicate_identity_sessions = 0;
+    let mut missing_current_identity_sessions = 0;
     let mut health = SessionHealthAggregate {
         sessions: rows.len(),
         ..SessionHealthAggregate::default()
@@ -174,12 +286,25 @@ pub fn aggregate(rows: &[SessionOverview]) -> OverviewAggregate {
         if row.active_alerts > 0 {
             health.sessions_with_alerts += 1;
         }
-        let Some(currency) = row.equity_currency.as_ref() else {
+        let exclusion = financial_exclusion(row, &identities);
+        match exclusion {
+            Some(FinancialExclusion::DuplicateIdentity) => duplicate_identity_sessions += 1,
+            Some(FinancialExclusion::MissingCurrentIdentity) => {
+                missing_current_identity_sessions += 1
+            }
+            _ => {}
+        }
+        exclusions.push(exclusion);
+        let Some(currency) = row
+            .equity_currency
+            .as_ref()
+            .filter(|c| !c.trim().is_empty())
+        else {
             unknown_currency_sessions += 1;
             continue;
         };
         let bucket = buckets.entry(currency.clone()).or_default();
-        if row.equity.is_some() {
+        if exclusion.is_none() {
             bucket.fresh.push(row);
         } else {
             bucket.omitted += 1;
@@ -214,6 +339,9 @@ pub fn aggregate(rows: &[SessionOverview]) -> OverviewAggregate {
         currencies,
         unknown_currency_sessions,
         health,
+        duplicate_identity_sessions,
+        missing_current_identity_sessions,
+        exclusions,
     }
 }
 
@@ -226,7 +354,7 @@ pub fn show(ui: &mut egui::Ui, rows: &[SessionOverview]) -> Option<String> {
         return None;
     }
     let summary = aggregate(rows);
-    ui.label("Subtotals include only connected sessions with a fresh heartbeat, fresh snapshot and priced equity. Stale, offline and unpriced sessions are counted as omitted; unknown-currency sessions are never summed. These are open-console subtotals, not a consolidated account or complete portfolio.");
+    ui.label("Subtotals include only uniquely identified consoles with a fresh heartbeat, fresh snapshot and priced equity. Every duplicate engine identity is excluded, including aliases with a retained stale identity. Unknown-currency rows are never summed. Health counts are per console, not distinct engines. These are not consolidated account or portfolio totals.");
     ui.label(format!(
         "Session health: {} total · {} fresh / {} stale / {} offline heartbeats · {} halted · {} resume blocked · {} unknown halt state · {} unpriced · {} active alerts ({} unacknowledged across {} sessions)",
         summary.health.sessions,
@@ -241,6 +369,12 @@ pub fn show(ui: &mut egui::Ui, rows: &[SessionOverview]) -> Option<String> {
         summary.health.unacknowledged_alerts,
         summary.health.sessions_with_alerts,
     ));
+    if summary.duplicate_identity_sessions > 0 || summary.missing_current_identity_sessions > 0 {
+        ui.label(format!(
+            "Identity exclusions: {} duplicate / {} without current identity",
+            summary.duplicate_identity_sessions, summary.missing_current_identity_sessions,
+        ));
+    }
     for bucket in &summary.currencies {
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("{} subtotal", bucket.currency));
@@ -291,15 +425,23 @@ pub fn show(ui: &mut egui::Ui, rows: &[SessionOverview]) -> Option<String> {
                         "Account P&L",
                         "Strategy P&L",
                         "Recent rejections",
+                        "Subtotal admission",
                     ] {
                         ui.strong(title);
                     }
                     ui.end_row();
-                    for r in rows {
+                    for (r, exclusion) in rows.iter().zip(&summary.exclusions) {
                         if ui.button(format!("Inspect {}", r.tab_id)).clicked() {
                             focus = Some(r.tab_id.clone());
                         }
-                        ui.label(r.engine_identity.as_deref().unwrap_or("Unknown"));
+                        ui.vertical(|ui| {
+                            ui.label(r.engine_identity.as_deref().unwrap_or("Unknown"));
+                            if r.engine_identity.is_none()
+                                && let Some(last) = &r.reported_engine_identity
+                            {
+                                ui.label(format!("Last reported: {last}"));
+                            }
+                        });
                         ui.vertical(|ui| {
                             ui.label(r.environment.as_deref().unwrap_or("Unknown"));
                             ui.label(r.strategy.as_deref().unwrap_or("Unknown"));
@@ -326,6 +468,7 @@ pub fn show(ui: &mut egui::Ui, rows: &[SessionOverview]) -> Option<String> {
                             r.recent_rejections
                                 .map_or_else(|| "Unavailable".into(), |v| v.to_string()),
                         );
+                        ui.label(exclusion.map_or("Included", FinancialExclusion::label));
                         ui.end_row();
                     }
                 });
@@ -339,13 +482,15 @@ mod aggregate_tests {
     use rust_decimal_macros::dec;
 
     fn row(
+        id: &str,
         currency: Option<&str>,
         equity: Option<Decimal>,
         pnl: Option<Decimal>,
     ) -> SessionOverview {
         SessionOverview {
-            tab_id: "session".into(),
-            engine_identity: Some("engine-session".into()),
+            tab_id: id.into(),
+            engine_identity: Some(id.into()),
+            reported_engine_identity: Some(id.into()),
             environment: Some("live / testnet".into()),
             strategy: Some("demo".into()),
             equity_currency: currency.map(str::to_string),
@@ -379,14 +524,14 @@ mod aggregate_tests {
 
     #[test]
     fn aggregates_only_fresh_values_and_never_combines_currencies() {
-        let mut fresh_unpriced = row(Some("USDT"), None, None);
+        let mut fresh_unpriced = row("fixture-1", Some("USDT"), None, None);
         fresh_unpriced.freshness = SnapshotFreshness::Fresh;
         let rows = vec![
-            row(Some("USDT"), Some(dec!(100)), Some(dec!(10))),
-            row(Some("USDT"), Some(dec!(50)), Some(dec!(-2))),
+            row("fixture-2", Some("USDT"), Some(dec!(100)), Some(dec!(10))),
+            row("fixture-3", Some("USDT"), Some(dec!(50)), Some(dec!(-2))),
             fresh_unpriced,
-            row(Some("USD"), Some(dec!(200)), Some(dec!(20))),
-            row(None, Some(dec!(500)), Some(dec!(50))),
+            row("fixture-4", Some("USD"), Some(dec!(200)), Some(dec!(20))),
+            row("fixture-5", None, Some(dec!(500)), Some(dec!(50))),
         ];
         let result = aggregate(&rows);
         assert_eq!(result.unknown_currency_sessions, 1);
@@ -430,18 +575,18 @@ mod aggregate_tests {
 
     #[test]
     fn stale_offline_waiting_and_unknown_halt_states_remain_distinct() {
-        let mut stale = row(Some("USDT"), None, None);
+        let mut stale = row("fixture-6", Some("USDT"), None, None);
         stale.heartbeat = Heartbeat::Stale;
         stale.freshness = SnapshotFreshness::FutureDated;
         stale.halted = None;
         stale.resume_blocked = Some(true);
         stale.active_alerts = 2;
         stale.unacknowledged_alerts = 1;
-        let mut offline = row(None, None, None);
+        let mut offline = row("fixture-7", None, None, None);
         offline.heartbeat = Heartbeat::Offline;
         offline.freshness = SnapshotFreshness::Offline;
         offline.halted = None;
-        let mut waiting = row(None, None, None);
+        let mut waiting = row("fixture-8", None, None, None);
         waiting.heartbeat = Heartbeat::Waiting;
         waiting.freshness = SnapshotFreshness::Waiting;
         waiting.halted = None;
@@ -469,25 +614,239 @@ mod aggregate_tests {
     #[test]
     fn missing_component_or_decimal_overflow_never_produces_a_partial_total() {
         let missing = vec![
-            row(Some("USDT"), Some(dec!(100)), Some(dec!(10))),
-            row(Some("USDT"), Some(dec!(50)), None),
+            row("fixture-9", Some("USDT"), Some(dec!(100)), Some(dec!(10))),
+            row("fixture-10", Some("USDT"), Some(dec!(50)), None),
         ];
         let result = aggregate(&missing);
         let bucket = &result.currencies[0];
         assert_eq!(bucket.equity, Some(dec!(150)));
         assert_eq!(bucket.account_pnl, None);
         let overflow = vec![
-            row(Some("USDT"), Some(Decimal::MAX), Some(dec!(1))),
-            row(Some("USDT"), Some(Decimal::MAX), Some(dec!(1))),
+            row(
+                "fixture-11",
+                Some("USDT"),
+                Some(Decimal::MAX),
+                Some(dec!(1)),
+            ),
+            row(
+                "fixture-12",
+                Some("USDT"),
+                Some(Decimal::MAX),
+                Some(dec!(1)),
+            ),
         ];
         assert_eq!(aggregate(&overflow).currencies[0].equity, None);
         let pnl_overflow = vec![
-            row(Some("USDT"), Some(dec!(1)), Some(Decimal::MAX)),
-            row(Some("USDT"), Some(dec!(1)), Some(Decimal::MAX)),
+            row(
+                "fixture-13",
+                Some("USDT"),
+                Some(dec!(1)),
+                Some(Decimal::MAX),
+            ),
+            row(
+                "fixture-14",
+                Some("USDT"),
+                Some(dec!(1)),
+                Some(Decimal::MAX),
+            ),
         ];
         let pnl_bucket = &aggregate(&pnl_overflow).currencies[0];
         assert_eq!(pnl_bucket.equity, Some(dec!(2)));
         assert_eq!(pnl_bucket.account_pnl, None);
         assert_eq!(pnl_bucket.strategy_pnl, None);
+    }
+    fn priced(id: &str, currency: &str, equity: Decimal) -> SessionOverview {
+        row(id, Some(currency), Some(equity), Some(dec!(5)))
+    }
+
+    fn bucket<'a>(summary: &'a OverviewAggregate, currency: &str) -> &'a CurrencyAggregate {
+        summary
+            .currencies
+            .iter()
+            .find(|b| b.currency == currency)
+            .unwrap()
+    }
+
+    #[test]
+    fn same_engine_on_different_tabs_is_never_counted_twice_or_arbitrarily_selected() {
+        let a = priced("engine-a", "USDT", dec!(100));
+        let mut alias = a.clone();
+        alias.tab_id = "another-console".into();
+        alias.equity = Some(dec!(120));
+        alias.account_pnl = Some(dec!(7));
+        alias.halted = Some(true);
+        alias.active_alerts = 2;
+        alias.unacknowledged_alerts = 1;
+        let unique = priced("unique", "USDT", dec!(25));
+        let rows = [a, alias, unique];
+        for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0], [1, 0, 2]] {
+            let reordered = order.map(|i| rows[i].clone());
+            let summary = aggregate(&reordered);
+            assert_eq!(summary.duplicate_identity_sessions, 2);
+            assert_eq!(summary.missing_current_identity_sessions, 0);
+            assert_eq!(summary.health.sessions, 3);
+            assert_eq!(summary.health.halted, 1);
+            assert_eq!(summary.health.active_alerts, 2);
+            assert_eq!(summary.health.unacknowledged_alerts, 1);
+            let b = bucket(&summary, "USDT");
+            assert_eq!(b.fresh_sessions, 1);
+            assert_eq!(b.omitted_sessions, 2);
+            assert_eq!(b.equity, Some(dec!(25)));
+            assert_eq!(b.account_pnl, Some(dec!(5)));
+            assert_eq!(b.strategy_pnl, Some(dec!(5)));
+            for (index, original) in order.into_iter().enumerate() {
+                assert_eq!(
+                    summary.exclusions[index],
+                    (original != 2).then_some(FinancialExclusion::DuplicateIdentity)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_identities_conflict_across_currency_environment_and_unpriced_rows() {
+        let a = priced("same", "USDT", dec!(100));
+        let mut b = priced("same", "USD", dec!(200));
+        b.tab_id = "different-environment".into();
+        b.environment = Some("live / mainnet".into());
+        let mut c = row("same", None, None, None);
+        c.tab_id = "unknown-currency-alias".into();
+        c.freshness = SnapshotFreshness::Fresh;
+        let summary = aggregate(&[a, b, c]);
+        assert_eq!(summary.duplicate_identity_sessions, 3);
+        assert_eq!(summary.unknown_currency_sessions, 1);
+        assert_eq!(
+            summary.exclusions,
+            vec![Some(FinancialExclusion::DuplicateIdentity); 3]
+        );
+        for currency in ["USD", "USDT"] {
+            let b = bucket(&summary, currency);
+            assert_eq!(b.fresh_sessions, 0);
+            assert_eq!(b.omitted_sessions, 1);
+            assert_eq!(b.equity, None);
+            assert_eq!(b.account_pnl, None);
+            assert_eq!(b.strategy_pnl, None);
+        }
+    }
+
+    #[test]
+    fn retained_alias_blocks_fresh_row_until_removed_or_transport_state_is_cleared() {
+        let a = priced("same", "USDT", dec!(100));
+        let mut stale = a.clone();
+        stale.tab_id = "stale".into();
+        stale.engine_identity = None;
+        stale.heartbeat = Heartbeat::Offline;
+        stale.freshness = SnapshotFreshness::Offline;
+        stale.equity = None;
+        stale.account_pnl = None;
+        stale.strategy_pnl = None;
+        let summary = aggregate(&[a.clone(), stale.clone()]);
+        assert_eq!(summary.duplicate_identity_sessions, 2);
+        assert_eq!(bucket(&summary, "USDT").equity, None);
+        stale.reported_engine_identity = None;
+        let summary = aggregate(&[a.clone(), stale]);
+        assert_eq!(summary.duplicate_identity_sessions, 0);
+        assert_eq!(summary.missing_current_identity_sessions, 1);
+        assert_eq!(bucket(&summary, "USDT").equity, Some(dec!(100)));
+        let summary = aggregate(&[a]);
+        assert_eq!(bucket(&summary, "USDT").fresh_sessions, 1);
+        assert_eq!(summary.exclusions, vec![None]);
+    }
+
+    #[test]
+    fn stale_or_inconsistent_projection_cannot_admit_retained_financial_values() {
+        let mut cases = Vec::new();
+        let mut stale = priced("stale", "USDT", dec!(100));
+        stale.heartbeat = Heartbeat::Stale;
+        cases.push(stale);
+        let mut future = priced("future", "USDT", dec!(100));
+        future.freshness = SnapshotFreshness::FutureDated;
+        cases.push(future);
+        let mut mismatch = priced("current", "USDT", dec!(100));
+        mismatch.reported_engine_identity = Some("different".into());
+        cases.push(mismatch);
+        let mut missing = priced("missing", "USDT", dec!(100));
+        missing.engine_identity = None;
+        cases.push(missing);
+        let mut absent = priced("absent", "USDT", dec!(100));
+        absent.reported_engine_identity = None;
+        cases.push(absent);
+        let summary = aggregate(&cases);
+        assert_eq!(summary.missing_current_identity_sessions, cases.len());
+        assert_eq!(summary.duplicate_identity_sessions, 0);
+        assert_eq!(
+            summary.exclusions,
+            vec![Some(FinancialExclusion::MissingCurrentIdentity); cases.len()]
+        );
+        let b = bucket(&summary, "USDT");
+        assert_eq!(b.equity, None);
+        assert_eq!(b.omitted_sessions, cases.len());
+        assert_eq!(b.fresh_sessions, 0);
+    }
+
+    #[test]
+    fn malformed_identity_and_blank_currency_do_not_create_aggregation_keys() {
+        let mut rows = Vec::new();
+        for (n, id) in ["", " ", "\t", "a\nb"].into_iter().enumerate() {
+            let mut item = priced(id, "USDT", dec!(100));
+            item.tab_id = format!("invalid-{n}");
+            rows.push(item);
+        }
+        let blank_currency = priced("valid", " \t", dec!(100));
+        rows.push(blank_currency);
+        let summary = aggregate(&rows);
+        assert_eq!(summary.missing_current_identity_sessions, 4);
+        assert_eq!(summary.duplicate_identity_sessions, 0);
+        assert_eq!(summary.unknown_currency_sessions, 1);
+        assert_eq!(summary.currencies.len(), 1);
+        assert_eq!(bucket(&summary, "USDT").equity, None);
+        assert_eq!(
+            summary.exclusions[4],
+            Some(FinancialExclusion::UnknownCurrency)
+        );
+    }
+
+    #[test]
+    fn contradictory_retained_identity_blocks_both_claimed_alias_groups() {
+        let a = priced("a", "USDT", dec!(100));
+        let b = priced("b", "USDT", dec!(200));
+        let mut inconsistent = a.clone();
+        inconsistent.tab_id = "inconsistent".into();
+        inconsistent.reported_engine_identity = Some("b".into());
+        let summary = aggregate(&[a, b, inconsistent]);
+        assert_eq!(summary.duplicate_identity_sessions, 3);
+        assert_eq!(
+            summary.exclusions,
+            vec![Some(FinancialExclusion::DuplicateIdentity); 3]
+        );
+        assert_eq!(bucket(&summary, "USDT").equity, None);
+    }
+
+    #[test]
+    fn duplicate_exclusion_is_not_a_blanket_rejection_of_other_currencies_or_zero_values() {
+        let first = priced("a", "USDT", dec!(100));
+        let duplicate = first.clone();
+        let mut zero = priced("zero", "USDT", Decimal::ZERO);
+        zero.account_pnl = Some(Decimal::ZERO);
+        zero.strategy_pnl = Some(Decimal::ZERO);
+        let usd = priced("other", "USD", dec!(25));
+        let summary = aggregate(&[first, duplicate, zero, usd]);
+        assert_eq!(bucket(&summary, "USDT").equity, Some(Decimal::ZERO));
+        assert_eq!(bucket(&summary, "USDT").account_pnl, Some(Decimal::ZERO));
+        assert_eq!(bucket(&summary, "USD").equity, Some(dec!(25)));
+    }
+
+    #[test]
+    fn alias_removal_does_not_carry_forward_previous_aggregate_exclusions() {
+        let first = priced("engine", "USDT", dec!(100));
+        let mut alias = first.clone();
+        alias.tab_id = "alias".into();
+        let excluded = aggregate(&[first.clone(), alias.clone()]);
+        assert_eq!(excluded.duplicate_identity_sessions, 2);
+        alias.engine_identity = Some("replacement".into());
+        alias.reported_engine_identity = alias.engine_identity.clone();
+        let admitted = aggregate(&[first, alias]);
+        assert_eq!(admitted.duplicate_identity_sessions, 0);
+        assert_eq!(bucket(&admitted, "USDT").equity, Some(dec!(200)));
     }
 }

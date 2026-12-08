@@ -395,6 +395,7 @@ mod tests {
         SessionOverview {
             tab_id: id.into(),
             engine_identity: Some(format!("engine-{id}")),
+            reported_engine_identity: Some(format!("engine-{id}")),
             environment: Some("Live / Binance Spot Testnet".into()),
             strategy: Some("demo".into()),
             equity_currency: Some("USDT".into()),
