@@ -414,3 +414,10 @@ does not decide whether a future product should offer a separate, explicitly
 confirmed Spot unwind. Resting-order cancellation and exchange-side reconciliation
 must still be verified against the dedicated account. Do not change these
 defaults or infer an authorization from a successful testnet run.
+
+### Signed gate reviews
+
+The [gate-scoped signed dossier review](superpowers/specs/2026-12-08-apexes-signed-production-gates.md)
+optionally verifies every gate against the independently pinned reviewer
+registry, release, dossier and signature bundle. This authenticates
+selected signatures, not production qualification or deployment authority.
