@@ -13,6 +13,8 @@ from pathlib import Path
 import stat
 import sys
 
+import run_futures_demo_native as native
+
 VERSION = "apexes-futures-demo-native-v4"
 BIN = "futures-demo-operator"
 LAUNCHER = "run_futures_demo_native.py"
@@ -113,22 +115,23 @@ def write_manifest(path, manifest):
     return hashlib.sha256(raw).hexdigest()
 
 
-def stage(binary, expected, destination, scripts):
+def stage(binary, expected, destination, scripts, *, profile=native.OPERATOR_PROFILE):
     digest(expected)
+    support_order = (LAUNCHER, *SUPPORT) if profile == native.OPERATOR_PROFILE else sorted(profile.support)
     # Validate the input and every required support member before creation.
     fd, _ = opened(binary, MAX_BINARY_BYTES, True)
     os.close(fd)
-    for name in (LAUNCHER, *SUPPORT):
+    for name in support_order:
         fd, _ = opened(scripts / name, MAX_SCRIPT_BYTES)
         os.close(fd)
     os.mkdir(destination, 0o700)
     # A failed staging operation deliberately leaves an incomplete directory.
     # Never delete, adopt or replace it automatically.
-    members = {BIN: copy_pinned(binary, destination / BIN, MAX_BINARY_BYTES, expected, True)}
-    for name in (LAUNCHER, *SUPPORT):
+    members = {profile.binary: copy_pinned(binary, destination / profile.binary, MAX_BINARY_BYTES, expected, True)}
+    for name in support_order:
         members[name] = copy_pinned(scripts / name, destination / name, MAX_SCRIPT_BYTES)
     manifest = {
-        "package_version": VERSION, "product": "binance-usdm-demo",
+        "package_version": profile.version, "product": "binance-usdm-demo",
         "files": members, "native_binary_sha256": expected,
         "authenticated_demo_qualification_claimed": False,
     }
@@ -138,20 +141,21 @@ def stage(binary, expected, destination, scripts):
         os.fsync(fd)
     finally:
         os.close(fd)
-    return {"package_version": VERSION, "manifest_sha256": selected,
+    return {"package_version": profile.version, "manifest_sha256": selected,
             "native_binary_sha256": expected, "files": sorted(members),
             "authenticated_demo_qualification_claimed": False}
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--component", choices=sorted(native.PROFILES), default="operator")
     p.add_argument("--binary", type=Path, required=True)
     p.add_argument("--binary-sha256", required=True)
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
     try:
         receipt = stage(args.binary, args.binary_sha256, args.output,
-                        Path(__file__).resolve().parent)
+                        Path(__file__).resolve().parent, profile=native.PROFILES[args.component])
     except Refusal as exc:
         print("Futures demo staging refused: " + str(exc), file=sys.stderr)
         return 1

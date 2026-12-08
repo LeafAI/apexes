@@ -147,6 +147,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_bundle_futures_demo_setup.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native_environment.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native_relay.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_apply_futures_demo_native_grants.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_prepare_futures_demo_native_schema.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_futures_demo_native_setup.py -v
@@ -534,6 +535,8 @@ jobs:
           cargo build --locked -p apexes-engine --bin futures-demo-operator
           python3 -B scripts/qualify_futures_demo_binary_evidence.py --binary target/debug/futures-demo-operator
           python3 -B scripts/qualify_futures_demo_native.py --binary target/debug/futures-demo-operator
+          cargo build --locked -p apexes-market-data-gateway --bin apexes-futures-demo-gateway
+          python3 -B scripts/qualify_futures_demo_relay.py --binary target/debug/apexes-futures-demo-gateway
           python3 -B scripts/qualify_futures_demo_runtime_grants.py --ci-binary target/debug/futures-demo-operator
           python3 -B scripts/qualify_futures_demo_archive_native.py --ci-binary target/debug/futures-demo-operator
       - name: Qualify actual synthetic OTLP HTTP exporter
@@ -725,6 +728,7 @@ jobs:
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_prepare_futures_demo_workspace.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native_environment.py -v
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_futures_demo_native_relay.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_apply_futures_demo_native_grants.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_prepare_futures_demo_native_schema.py -v
           python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_futures_demo_native_setup.py -v
@@ -740,6 +744,25 @@ jobs:
             --binary target/debug/futures-demo-operator --architecture "$ARCH" \
             --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
             --output "$RUNNER_TEMP/futures-demo-native"
+      - name: Build and qualify actual native public relay
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          cargo build --locked -p apexes-market-data-gateway --bin apexes-futures-demo-gateway
+          python3 -B scripts/qualify_futures_demo_relay.py \
+            --binary target/debug/apexes-futures-demo-gateway --architecture "$ARCH" \
+            --commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --output "$RUNNER_TEMP/futures-demo-relay"
+      - name: Retain native public relay test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: futures-demo-relay-macos-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/futures-demo-relay/apexes-futures-demo-gateway.tar
+            ${{ runner.temp }}/futures-demo-relay/receipt.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Retain native operator test artifact
         uses: actions/upload-artifact@v4
         with:

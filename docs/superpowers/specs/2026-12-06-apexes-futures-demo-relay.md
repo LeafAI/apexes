@@ -57,3 +57,6 @@ Still required: operator and engine product-scoped configuration,
 qualified symbol rules, account/user-stream recovery and durable order
 ownership, reduce-only execution, strategy launch and authorized demo
 end-to-end qualification. Existing Spot launch behavior is unchanged.
+
+For separately pinned native staging, macOS artifacts and explicit
+credential-isolated launch, see [native relay distribution](2026-12-08-apexes-futures-native-relay.md).
