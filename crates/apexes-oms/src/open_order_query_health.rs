@@ -8,6 +8,7 @@ use apexes_strategy::{
 use chrono::{DateTime, Utc};
 use std::time::{Duration, Instant};
 
+const SLOT_COUNT: usize = 12;
 const MAX_AGE: Duration = Duration::from_millis(OPEN_ORDER_QUERY_MAX_AGE_MS as u64);
 
 #[derive(Debug, Clone, Copy)]
@@ -59,6 +60,9 @@ pub(crate) enum QueryKind {
     OpenOrders,
     ExchangeId,
     ClientId,
+    ProtectiveIdentity,
+    ExecutionSnapshot,
+    FillHistory,
 }
 
 impl QueryKind {
@@ -67,6 +71,9 @@ impl QueryKind {
             Self::OpenOrders => 0,
             Self::ExchangeId => 2,
             Self::ClientId => 4,
+            Self::ProtectiveIdentity => 6,
+            Self::ExecutionSnapshot => 8,
+            Self::FillHistory => 10,
         };
         offset + product.index()
     }
@@ -112,7 +119,7 @@ impl Attempt {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Tracker {
-    slots: [Option<Attempt>; 6],
+    slots: [Option<Attempt>; SLOT_COUNT],
     generation: u64,
     watermark: Option<EvidenceTime>,
     recovery_after: Option<DateTime<Utc>>,
@@ -129,7 +136,7 @@ impl Tracker {
                     .elapsed_since(previous.raw)
                     .and_then(|delta| previous.elapsed.checked_add(delta));
                 let Some(next) = next else {
-                    self.slots = [None; 6];
+                    self.slots = [None; SLOT_COUNT];
                     self.recovery_after = Some(previous.raw.wall);
                     return None;
                 };
@@ -153,7 +160,7 @@ impl Tracker {
             return None;
         }
         let Some(next) = self.generation.checked_add(1) else {
-            self.slots = [None; 6];
+            self.slots = [None; SLOT_COUNT];
             return None;
         };
         self.generation = next;

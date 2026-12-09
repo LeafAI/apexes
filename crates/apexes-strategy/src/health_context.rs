@@ -60,6 +60,12 @@ pub struct HealthObservation {
     /// Latest client-ID recovery lookup by product. A negative lookup is not
     /// authority to release an unresolved submission.
     pub client_id_queries: Option<OpenOrderQueryHealth>,
+    /// Protective reduce-only identity verification, separate from recovery.
+    pub protective_identity_queries: Option<OpenOrderQueryHealth>,
+    /// Actual authoritative cumulative execution snapshot method outcome.
+    pub execution_snapshot_queries: Option<OpenOrderQueryHealth>,
+    /// Actual trade-history method outcome, not proof of committed fills.
+    pub fill_history_queries: Option<OpenOrderQueryHealth>,
 }
 
 impl HealthObservation {
@@ -96,6 +102,9 @@ mod tests {
                         open_order_queries: None,
                         order_status_queries: None,
                         client_id_queries: None,
+                        protective_identity_queries: None,
+                        execution_snapshot_queries: None,
+                        fill_history_queries: None,
                     };
                     let expected = phase.map(|p| {
                         p == HealthPhase::Running && !kill_switch_engaged && !blocks_submissions

@@ -2200,6 +2200,54 @@ impl OrderManager {
         result
     }
 
+    async fn query_protective_identity(
+        &self,
+        order: &Order,
+    ) -> Result<Option<(String, OrderStatus)>, String> {
+        let attempt = self.kill_switch.as_ref().and_then(|gate| {
+            gate.begin_order_query(
+                crate::open_order_query_health::QueryKind::ProtectiveIdentity,
+                order.asset_class,
+            )
+        });
+        let result = self.gateway.query_order_by_client_id(order).await;
+        if let Some(attempt) = attempt {
+            attempt.complete_lookup(&result);
+        }
+        result
+    }
+
+    async fn query_execution_snapshot(
+        &self,
+        order: &Order,
+    ) -> Result<crate::OrderExecutionSnapshot, String> {
+        let attempt = self.kill_switch.as_ref().and_then(|gate| {
+            gate.begin_order_query(
+                crate::open_order_query_health::QueryKind::ExecutionSnapshot,
+                order.asset_class,
+            )
+        });
+        let result = self.gateway.query_order_execution(order).await;
+        if let Some(attempt) = attempt {
+            attempt.complete(result.is_ok());
+        }
+        result
+    }
+
+    async fn query_fill_history(&self, order: &Order) -> Result<Vec<crate::ExchangeFill>, String> {
+        let attempt = self.kill_switch.as_ref().and_then(|gate| {
+            gate.begin_order_query(
+                crate::open_order_query_health::QueryKind::FillHistory,
+                order.asset_class,
+            )
+        });
+        let result = self.gateway.query_fills_for_order(order).await;
+        if let Some(attempt) = attempt {
+            attempt.complete(result.is_ok());
+        }
+        result
+    }
+
     async fn apply_exchange_update_inner(
         &mut self,
         client_order_id: OrderId,
@@ -2223,8 +2271,7 @@ impl OrderManager {
         // before accepting any update, even in the unmanaged path.
         let (exchange_order_id, status) = if candidate.reduce_only {
             let (verified_id, verified_status) = self
-                .gateway
-                .query_order_by_client_id(&candidate)
+                .query_protective_identity(&candidate)
                 .await
                 .map_err(|_| OmsError::QueryFailed {
                     reason: "reduce-only identity lookup failed".into(),
@@ -2271,8 +2318,7 @@ impl OrderManager {
         // A push is a wake-up, not proof of current cumulative execution.
         let expected = if managed {
             let snapshot = self
-                .gateway
-                .query_order_execution(&candidate)
+                .query_execution_snapshot(&candidate)
                 .await
                 .map_err(|_| OmsError::QueryFailed {
                     reason: "authoritative execution snapshot unavailable".into(),
@@ -2297,7 +2343,7 @@ impl OrderManager {
                 self.report_health_fault("OMS fill has no exchange order ID");
                 return Ok(Vec::new());
             }
-            match self.gateway.query_fills_for_order(&candidate).await {
+            match self.query_fill_history(&candidate).await {
                 Ok(executions) => executions,
                 Err(_) => {
                     self.report_health_fault("OMS fill query failed");
@@ -2773,11 +2819,32 @@ mod tests {
                 _ => self.exchange.query_all_open_orders(asset).await,
             }
         }
+        async fn query_order_execution(
+            &self,
+            order: &Order,
+        ) -> Result<crate::OrderExecutionSnapshot, String> {
+            match self.mode.load(std::sync::atomic::Ordering::SeqCst) {
+                9 => {
+                    self.entered.notify_one();
+                    std::future::pending().await
+                }
+                10 => Err("controlled execution snapshot failure".into()),
+                _ => self.exchange.query_order_execution(order).await,
+            }
+        }
+
         async fn query_fills_for_order(
             &self,
             order: &Order,
         ) -> Result<Vec<crate::ExchangeFill>, String> {
-            self.exchange.query_fills_for_order(order).await
+            match self.mode.load(std::sync::atomic::Ordering::SeqCst) {
+                11 => {
+                    self.entered.notify_one();
+                    std::future::pending().await
+                }
+                12 => Err("controlled fill history failure".into()),
+                _ => self.exchange.query_fills_for_order(order).await,
+            }
         }
     }
 
@@ -3026,6 +3093,328 @@ mod tests {
         );
         assert!(view().perpetual.is_none());
         assert_eq!(gate.health_observation().managed_gate_ready(), Some(false));
+    }
+
+    /// These tests deliberately seed a recovered perpetual order in a fresh
+    /// bound schema; no live submission or exchange credentials are used.
+    async fn execution_health_fixture() -> (
+        OrderManager,
+        Arc<HealthQueryGateway>,
+        Arc<KillSwitch>,
+        Order,
+    ) {
+        let url = std::env::var("APEXES_QUERY_HEALTH_TEST_POSTGRES_URL")
+            .expect("private socket-only qualification cluster required");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let private: bool = sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'")
+            .fetch_one(&pool).await.unwrap();
+        assert!(private);
+        let gateway = Arc::new(HealthQueryGateway {
+            exchange: MockExecutionGateway::new(),
+            mode: std::sync::atomic::AtomicU8::new(0),
+            entered: tokio::sync::Notify::new(),
+        });
+        let mut store = OrderStore::new(&url).await.unwrap();
+        store.bind_spot_inventory("health-fixture").await.unwrap();
+        let now = Utc::now();
+        let order = Order {
+            reduce_only: true,
+            id: OrderId(uuid::Uuid::new_v4()),
+            exchange_order_id: Some("fixture-protective".into()),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            asset_class: AssetClass::Perpetual,
+            side: Side::Sell,
+            order_type: OrderType::Market,
+            quantity: dec!(1),
+            price: None,
+            stop_price: None,
+            leverage: Some(dec!(1)),
+            margin_mode: Some(MarginMode::Isolated),
+            filled_quantity: dec!(0),
+            status: OrderStatus::New,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_order(&order).await.unwrap();
+        gateway.exchange.force_register_exchange_order(
+            order.id,
+            "fixture-protective",
+            OrderStatus::Cancelled,
+            AssetClass::Perpetual,
+        );
+        let gate = Arc::new(KillSwitch::managed());
+        let manager = OrderManager::new(store, &registry_with_gateway(gateway.clone()))
+            .await
+            .unwrap()
+            .with_kill_switch(gate.clone());
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        (manager, gateway, gate, order)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn managed_execution_query_health_tracks_actual_update_and_independent_cancellation() {
+        use apexes_strategy::OpenOrderQueryOutcome::*;
+        use std::sync::atomic::Ordering;
+        let (mut manager, gateway, gate, order) = execution_health_fixture().await;
+        let initial = gate.health_observation();
+        assert!(
+            initial
+                .protective_identity_queries
+                .unwrap()
+                .perpetual
+                .is_none()
+        );
+        assert!(
+            initial
+                .execution_snapshot_queries
+                .unwrap()
+                .perpetual
+                .is_none()
+        );
+        assert!(initial.fill_history_queries.unwrap().perpetual.is_none());
+        gateway.mode.store(9, Ordering::SeqCst);
+        {
+            let future = manager.apply_exchange_update(
+                order.id,
+                order.exchange_order_id.clone(),
+                OrderStatus::Cancelled,
+            );
+            tokio::pin!(future);
+            tokio::select! {
+                _ = &mut future => panic!("controlled execution snapshot completed"),
+                _ = gateway.entered.notified() => {}
+            }
+            let observed = gate.health_observation();
+            assert_eq!(
+                observed
+                    .protective_identity_queries
+                    .unwrap()
+                    .perpetual
+                    .unwrap()
+                    .outcome,
+                Succeeded
+            );
+            assert_eq!(
+                observed
+                    .execution_snapshot_queries
+                    .unwrap()
+                    .perpetual
+                    .unwrap()
+                    .outcome,
+                Pending
+            );
+            assert!(observed.fill_history_queries.unwrap().perpetual.is_none());
+            assert!(observed.client_id_queries.unwrap().perpetual.is_none());
+        }
+        assert_eq!(
+            gate.health_observation()
+                .execution_snapshot_queries
+                .unwrap()
+                .perpetual
+                .unwrap()
+                .outcome,
+            Cancelled
+        );
+        assert!(manager.open_orders().contains_key(&order.id));
+        gateway.mode.store(11, Ordering::SeqCst);
+        {
+            let future = manager.apply_exchange_update(
+                order.id,
+                order.exchange_order_id.clone(),
+                OrderStatus::Cancelled,
+            );
+            tokio::pin!(future);
+            tokio::select! {
+                _ = &mut future => panic!("controlled fill history completed"),
+                _ = gateway.entered.notified() => {}
+            }
+            let observed = gate.health_observation();
+            assert_eq!(
+                observed
+                    .execution_snapshot_queries
+                    .unwrap()
+                    .perpetual
+                    .unwrap()
+                    .outcome,
+                Succeeded
+            );
+            assert_eq!(
+                observed
+                    .fill_history_queries
+                    .unwrap()
+                    .perpetual
+                    .unwrap()
+                    .outcome,
+                Pending
+            );
+        }
+        assert_eq!(
+            gate.health_observation()
+                .fill_history_queries
+                .unwrap()
+                .perpetual
+                .unwrap()
+                .outcome,
+            Cancelled
+        );
+        assert!(manager.open_orders().contains_key(&order.id));
+        gateway.mode.store(0, Ordering::SeqCst);
+        assert!(
+            manager
+                .apply_exchange_update(
+                    order.id,
+                    order.exchange_order_id.clone(),
+                    OrderStatus::Cancelled
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let observed = gate.health_observation();
+        assert_eq!(
+            observed
+                .fill_history_queries
+                .unwrap()
+                .perpetual
+                .unwrap()
+                .outcome,
+            Succeeded
+        );
+        assert_eq!(
+            observed
+                .execution_snapshot_queries
+                .unwrap()
+                .perpetual
+                .unwrap()
+                .outcome,
+            Succeeded
+        );
+        assert!(observed.fill_history_queries.unwrap().spot.is_none());
+        assert!(observed.order_status_queries.unwrap().perpetual.is_none());
+        assert!(!manager.open_orders().contains_key(&order.id));
+        assert_eq!(
+            manager
+                .persisted_order(order.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            OrderStatus::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn managed_execution_query_health_failures_do_not_claim_committed_execution() {
+        use apexes_strategy::OpenOrderQueryOutcome::*;
+        use std::sync::atomic::Ordering;
+        let (mut manager, gateway, gate, order) = execution_health_fixture().await;
+        gateway.mode.store(8, Ordering::SeqCst);
+        assert!(
+            manager
+                .apply_exchange_update(
+                    order.id,
+                    order.exchange_order_id.clone(),
+                    OrderStatus::Cancelled
+                )
+                .await
+                .is_err()
+        );
+        let observed = gate.health_observation();
+        assert_eq!(
+            observed
+                .protective_identity_queries
+                .unwrap()
+                .perpetual
+                .unwrap()
+                .outcome,
+            Failed
+        );
+        assert!(
+            observed
+                .execution_snapshot_queries
+                .unwrap()
+                .perpetual
+                .is_none()
+        );
+        assert!(observed.fill_history_queries.unwrap().perpetual.is_none());
+        assert!(observed.client_id_queries.unwrap().perpetual.is_none());
+        gateway.mode.store(10, Ordering::SeqCst);
+        assert!(
+            manager
+                .apply_exchange_update(
+                    order.id,
+                    order.exchange_order_id.clone(),
+                    OrderStatus::Cancelled
+                )
+                .await
+                .is_err()
+        );
+        let observed = gate.health_observation();
+        assert_eq!(
+            observed
+                .protective_identity_queries
+                .unwrap()
+                .perpetual
+                .unwrap()
+                .outcome,
+            Succeeded
+        );
+        assert_eq!(
+            observed
+                .execution_snapshot_queries
+                .unwrap()
+                .perpetual
+                .unwrap()
+                .outcome,
+            Failed
+        );
+        assert!(observed.fill_history_queries.unwrap().perpetual.is_none());
+        gateway.mode.store(12, Ordering::SeqCst);
+        assert!(
+            manager
+                .apply_exchange_update(
+                    order.id,
+                    order.exchange_order_id.clone(),
+                    OrderStatus::Cancelled
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let observed = gate.health_observation();
+        assert_eq!(
+            observed
+                .execution_snapshot_queries
+                .unwrap()
+                .perpetual
+                .unwrap()
+                .outcome,
+            Succeeded
+        );
+        assert_eq!(
+            observed
+                .fill_history_queries
+                .unwrap()
+                .perpetual
+                .unwrap()
+                .outcome,
+            Failed
+        );
+        assert_eq!(observed.managed_gate_ready(), Some(false));
+        assert_eq!(
+            manager
+                .persisted_order(order.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            OrderStatus::New
+        );
+        assert!(manager.open_orders().contains_key(&order.id));
     }
 
     /// Wraps a `PreTradeCheck` that always rejects, for testing

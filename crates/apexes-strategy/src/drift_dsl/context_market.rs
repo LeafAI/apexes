@@ -1010,6 +1010,27 @@ fn health_value(health: &crate::HealthObservation) -> DriftValue {
             "client_id_queries",
             query_health_value(health.client_id_queries, "oms_gateway_client_id_query"),
         ),
+        (
+            "protective_identity_queries",
+            query_health_value(
+                health.protective_identity_queries,
+                "oms_gateway_protective_identity_query",
+            ),
+        ),
+        (
+            "execution_snapshot_queries",
+            query_health_value(
+                health.execution_snapshot_queries,
+                "oms_gateway_execution_snapshot_query",
+            ),
+        ),
+        (
+            "fill_history_queries",
+            query_health_value(
+                health.fill_history_queries,
+                "oms_gateway_fill_history_query",
+            ),
+        ),
     ])
 }
 
@@ -2158,6 +2179,98 @@ mod open_order_query_tests {
     };
 
     #[test]
+    fn execution_query_groups_preserve_source_product_and_unavailable_distinctions() {
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let row = |outcome| OpenOrderQueryObservation {
+            outcome,
+            started_at: at,
+            completed_at: (outcome != OpenOrderQueryOutcome::Pending).then_some(at),
+            sampled_at: at,
+            age_ms: 0,
+            elapsed_ms: 0,
+        };
+        let mut health = HealthObservation {
+            phase: Some(HealthPhase::Running),
+            kill_switch_engaged: false,
+            blocks_submissions: false,
+            open_order_queries: Some(OpenOrderQueryHealth::default()),
+            order_status_queries: Some(OpenOrderQueryHealth::default()),
+            client_id_queries: Some(OpenOrderQueryHealth::default()),
+            protective_identity_queries: Some(OpenOrderQueryHealth {
+                spot: None,
+                perpetual: Some(row(OpenOrderQueryOutcome::NotFound)),
+            }),
+            execution_snapshot_queries: Some(OpenOrderQueryHealth {
+                spot: Some(row(OpenOrderQueryOutcome::Pending)),
+                perpetual: None,
+            }),
+            fill_history_queries: Some(OpenOrderQueryHealth {
+                spot: Some(row(OpenOrderQueryOutcome::Failed)),
+                perpetual: Some(row(OpenOrderQueryOutcome::Cancelled)),
+            }),
+        };
+        let saved = health_value(&health);
+        health.protective_identity_queries = None;
+        health.execution_snapshot_queries = Some(OpenOrderQueryHealth::default());
+        health.fill_history_queries = None;
+        let DriftValue::Object(fields) = saved else {
+            panic!("health object")
+        };
+        for (key, source, product, outcome) in [
+            (
+                "protective_identity_queries",
+                "oms_gateway_protective_identity_query",
+                "perpetual",
+                "not_found",
+            ),
+            (
+                "execution_snapshot_queries",
+                "oms_gateway_execution_snapshot_query",
+                "spot",
+                "pending",
+            ),
+            (
+                "fill_history_queries",
+                "oms_gateway_fill_history_query",
+                "spot",
+                "failed",
+            ),
+            (
+                "fill_history_queries",
+                "oms_gateway_fill_history_query",
+                "perpetual",
+                "cancelled",
+            ),
+        ] {
+            let Some(DriftValue::Object(group)) = fields.get(key) else {
+                panic!("query group")
+            };
+            assert_eq!(group.get("source"), Some(&string(source)));
+            let Some(DriftValue::Object(observation)) = group.get(product) else {
+                panic!("observation")
+            };
+            assert_eq!(observation.get("outcome"), Some(&string(outcome)));
+        }
+        assert_eq!(
+            fields.get("managed_gate_ready"),
+            Some(&DriftValue::Bool(true))
+        );
+        let DriftValue::Object(updated) = health_value(&health) else {
+            panic!("health object")
+        };
+        assert_eq!(
+            updated.get("protective_identity_queries"),
+            Some(&DriftValue::Null)
+        );
+        assert_eq!(updated.get("fill_history_queries"), Some(&DriftValue::Null));
+        let Some(DriftValue::Object(group)) = updated.get("execution_snapshot_queries") else {
+            panic!("group")
+        };
+        assert_eq!(group.get("spot"), Some(&DriftValue::Null));
+        assert_eq!(group.get("perpetual"), Some(&DriftValue::Null));
+    }
+
+    #[test]
     fn distinct_lookup_sources_and_not_found_are_detached_from_gate_readiness() {
         let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let observation = OpenOrderQueryObservation {
@@ -2181,6 +2294,9 @@ mod open_order_query_tests {
                 spot: Some(observation),
                 perpetual: None,
             }),
+            protective_identity_queries: None,
+            execution_snapshot_queries: None,
+            fill_history_queries: None,
         };
         let saved = health_value(&health);
         health.client_id_queries = None;
@@ -2233,6 +2349,9 @@ mod open_order_query_tests {
             open_order_queries: None,
             order_status_queries: None,
             client_id_queries: None,
+            protective_identity_queries: None,
+            execution_snapshot_queries: None,
+            fill_history_queries: None,
         };
         let DriftValue::Object(fields) = health_value(&health) else {
             panic!("health object")
