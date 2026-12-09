@@ -188,8 +188,18 @@ fn replay(input: &TrialInput<'_>, script: &std::path::Path) -> Result<BacktestRe
     if input.params["threshold"].is_zero() {
         return Err("fixture refusal".into());
     }
-    let fixed: FixedConfig =
+    let value: serde_json::Value =
         serde_json::from_slice(input.configuration.content()).map_err(|e| e.to_string())?;
+    let fixed: FixedConfig = serde_json::from_value(
+        if value.get("kind").and_then(|v| v.as_str())
+            == Some("account_bound_promotion_configuration")
+        {
+            value["configuration"].clone()
+        } else {
+            value
+        },
+    )
+    .map_err(|e| e.to_string())?;
     std::fs::write(script, input.strategy.content()).map_err(|e| e.to_string())?;
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let _guard = rt.enter();
@@ -362,6 +372,94 @@ fn validation_plan(fixture: &Fixture) -> ValidationPlan {
         embargo_ms: 1000,
         max_evaluations: 17,
     }
+}
+
+#[test]
+fn accepted_receipt_binds_account_exclusion_to_exact_configuration_bytes() {
+    use apexes_strategy_registry::{VersionRecord, promotion::VerifiedRelease};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new();
+    let mut validation = validation_plan(&fixture);
+    let base = &validation.template.base;
+    let old = fixture.store.get(base.configuration()).unwrap();
+    let fixed: serde_json::Value = serde_json::from_slice(old.content()).unwrap();
+    let pin = "d".repeat(64);
+    let configuration = json!({
+        "schema_version":2,
+        "kind":"account_bound_promotion_configuration",
+        "configuration":fixed,
+        "account_scope":{
+            "schema_version":1,
+            "account_id":"88dbf1b7-1a6b-481d-88cb-f37a0def9c7b",
+            "network":"mainnet",
+            "configuration_revision":3,
+            "configuration_sha256":"c".repeat(64),
+            "exchange_account_sha256":pin,
+        }
+    });
+    let bytes = serde_json::to_vec(&configuration).unwrap();
+    let config_id = fixture.retain(ArtifactKind::Configuration, bytes.clone());
+    validation.template.base = Experiment::new(
+        base.strategy().into(),
+        base.dataset().into(),
+        base.hypothesis().into(),
+        config_id,
+        base.runtime(),
+        base.seed(),
+    )
+    .unwrap();
+    let script = fixture.root.join("bound.drift");
+    let result = validation
+        .run(&fixture.store, |input| replay(input, &script))
+        .unwrap();
+    let (receipt, _) = ValidationReceipt::load(&fixture.store, &result).unwrap();
+    assert_eq!(receipt.verdict, Verdict::Accepted);
+    let source = fixture
+        .store
+        .get(validation.template.base.strategy())
+        .unwrap();
+    let version = VersionRecord {
+        strategy_name: source.name().into(),
+        version: 1,
+        script_source: String::from_utf8(source.content().to_vec()).unwrap(),
+        content_hash: format!("{:x}", Sha256::digest(source.content())),
+        params: Some(
+            receipt
+                .final_selection
+                .parameters
+                .unwrap()
+                .into_iter()
+                .collect(),
+        ),
+        description: None,
+        created_at: Utc::now(),
+    };
+    let verified =
+        VerifiedRelease::load(&fixture.store, &version, &bytes, "fixture-v1", &result).unwrap();
+    assert_eq!(verified.exchange_account_sha256(), Some(pin.as_str()));
+    let mut changed = configuration;
+    changed["account_scope"]["exchange_account_sha256"] = json!("e".repeat(64));
+    assert!(
+        VerifiedRelease::load(
+            &fixture.store,
+            &version,
+            &serde_json::to_vec(&changed).unwrap(),
+            "fixture-v1",
+            &result
+        )
+        .is_err()
+    );
+    assert!(
+        VerifiedRelease::load(
+            &fixture.store,
+            &version,
+            old.content(),
+            "fixture-v1",
+            &result
+        )
+        .is_err()
+    );
 }
 
 #[test]

@@ -24,6 +24,7 @@ pub struct PromotionLease {
     generation: u64,
     release: ReleaseBinding,
     lock_key: i64,
+    account_lock: Option<(i32, i32)>,
     backend_pid: i32,
     lost: bool,
 }
@@ -39,6 +40,12 @@ impl PromotionLease {
 
     pub fn release_binding(&self) -> &ReleaseBinding {
         &self.release
+    }
+
+    /// Whether this lease includes the independently release-bound
+    /// account exclusion. Legacy unbound releases hold strategy only.
+    pub fn account_bound(&self) -> bool {
+        self.account_lock.is_some()
     }
 
     /// Observe the exact lock held by the original PostgreSQL backend.
@@ -63,14 +70,27 @@ impl PromotionLease {
                   AND objsubid = 1
                   AND classid::bigint = (($2::bigint >> 32) & 4294967295::bigint)
                   AND objid::bigint = ($2::bigint & 4294967295::bigint)
-            )",
+            ) AND (NOT $3::boolean OR EXISTS (
+                SELECT 1 FROM pg_locks
+                WHERE locktype = 'advisory' AND granted AND mode = 'ExclusiveLock'
+                  AND pid = pg_backend_pid()
+                  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                  AND objsubid = 2
+                  AND classid::bigint = ($4::bigint & 4294967295::bigint)
+                  AND objid::bigint = ($5::bigint & 4294967295::bigint)
+            ))",
         )
         .bind(self.backend_pid)
         .bind(self.lock_key)
+        .bind(self.account_lock.is_some())
+        .bind(self.account_lock.map_or(0, |key| key.0))
+        .bind(self.account_lock.map_or(0, |key| key.1))
         .fetch_one(connection)
         .await?;
         if !held {
-            return Err(invalid("runtime promotion lock no longer held"));
+            return Err(invalid(
+                "runtime promotion strategy or account lock no longer held",
+            ));
         }
         self.lost = false;
         Ok(())
@@ -80,14 +100,34 @@ impl PromotionLease {
     /// dedicated connection, which also releases the session-level lock.
     pub async fn release(mut self) -> Result<(), PromotionError> {
         if let Some(mut connection) = self.connection.take() {
-            let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
-                .bind(self.lock_key)
-                .fetch_one(&mut connection)
-                .await?;
-            if !unlocked {
-                return Err(invalid("runtime promotion lock was not held"));
+            // Always close the detached session, even if one explicit
+            // unlock fails. Retain account exclusion until strategy unlock
+            // has finished; no lock can return to the pool.
+            let result = async {
+                let strategy: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+                    .bind(self.lock_key)
+                    .fetch_one(&mut connection)
+                    .await?;
+                let account = if let Some((first, second)) = self.account_lock {
+                    sqlx::query_scalar("SELECT pg_advisory_unlock($1, $2)")
+                        .bind(first)
+                        .bind(second)
+                        .fetch_one(&mut connection)
+                        .await?
+                } else {
+                    true
+                };
+                if !strategy || !account {
+                    return Err(invalid(
+                        "runtime promotion strategy or account lock was not held",
+                    ));
+                }
+                Ok::<(), PromotionError>(())
             }
-            connection.close().await?;
+            .await;
+            let closed = connection.close().await;
+            result?;
+            closed?;
         }
         Ok(())
     }
@@ -374,12 +414,33 @@ impl PromotionStore {
         if snapshot.active.as_ref() != Some(binding) {
             return Err(invalid("verified release is not the active promotion"));
         }
+        // Acquire the account lock only after the strategy is confirmed
+        // active. Nonblocking exclusion avoids retaining an indefinitely
+        // waiting strategy lock when a different strategy owns this account.
+        // Refusal/cancellation drops the detached connection and both locks.
+        let account_lock = release
+            .1
+            .as_ref()
+            .map(super::evidence::ExchangeAccount::lock_key);
+        if let Some((first, second)) = account_lock {
+            let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1, $2)")
+                .bind(first)
+                .bind(second)
+                .fetch_one(&mut connection)
+                .await?;
+            if !locked {
+                return Err(invalid(
+                    "exchange account already leased in this promotion database",
+                ));
+            }
+        }
         Ok(PromotionLease {
             connection: Some(connection),
             strategy: binding.strategy.clone(),
             generation: snapshot.generation,
             release: binding.clone(),
             lock_key,
+            account_lock,
             backend_pid,
             lost: false,
         })
@@ -469,20 +530,30 @@ mod lease_tests {
     use uuid::Uuid;
 
     async fn selected(pool: &PgPool) -> (PromotionStore, VerifiedRelease) {
+        selected_account(pool, None).await
+    }
+
+    pub(super) async fn selected_account(
+        pool: &PgPool,
+        pin: Option<&str>,
+    ) -> (PromotionStore, VerifiedRelease) {
         let store = PromotionStore::new(pool.clone()).await.unwrap();
-        let release = VerifiedRelease(ReleaseBinding {
-            strategy: format!("lease-probe-{}", Uuid::new_v4()),
-            version: 1,
-            source_hash: "source".into(),
-            parameters: Default::default(),
-            strategy_artifact: "strategy".into(),
-            configuration_artifact: "config".into(),
-            validation_plan: "plan".into(),
-            validation_receipt: "receipt".into(),
-            frozen_selection: "selection".into(),
-            holdout_dataset: "dataset".into(),
-            runtime: "runtime".into(),
-        });
+        let release = VerifiedRelease(
+            ReleaseBinding {
+                strategy: format!("lease-probe-{}", Uuid::new_v4()),
+                version: 1,
+                source_hash: "source".into(),
+                parameters: Default::default(),
+                strategy_artifact: "strategy".into(),
+                configuration_artifact: "config".into(),
+                validation_plan: "plan".into(),
+                validation_receipt: "receipt".into(),
+                frozen_selection: "selection".into(),
+                holdout_dataset: "dataset".into(),
+                runtime: "runtime".into(),
+            },
+            pin.map(super::super::evidence::ExchangeAccount::fixture),
+        );
         let approved = Approval {
             id: "one".into(),
             approver: "reviewer".into(),
@@ -513,7 +584,7 @@ mod lease_tests {
         (store, release)
     }
 
-    async fn pool() -> PgPool {
+    pub(super) async fn pool() -> PgPool {
         let url = std::env::var("APEXES_PROMOTION_LEASE_POSTGRES_URL")
             .unwrap_or_else(|_| "postgres://apexes:apexes@localhost:5432/apexes".into());
         sqlx::postgres::PgPoolOptions::new()
@@ -622,6 +693,160 @@ mod lease_tests {
         .unwrap()
         .unwrap();
         next.release().await.unwrap();
+        pool.close().await;
+    }
+}
+
+#[cfg(test)]
+mod account_lease_tests {
+    use super::lease_tests::{pool, selected_account};
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    fn pin() -> String {
+        let id = Uuid::new_v4().simple().to_string();
+        format!("{id}{id}")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn same_account_excludes_different_active_strategies_but_disjoint_accounts_can_run() {
+        let pool = pool().await;
+        let account = pin();
+        let (store, first) = selected_account(&pool, Some(&account)).await;
+        let (_, second) = selected_account(&pool, Some(&account)).await;
+        let (_, third) = selected_account(&pool, Some(&pin())).await;
+        let mut held = store.acquire_runtime_lease(&first).await.unwrap();
+        assert!(held.account_bound());
+        held.verify_held().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), store.acquire_runtime_lease(&second))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let mut disjoint = store.acquire_runtime_lease(&third).await.unwrap();
+        disjoint.verify_held().await.unwrap();
+        held.verify_held().await.unwrap();
+        disjoint.release().await.unwrap();
+        held.release().await.unwrap();
+        let mut successor =
+            tokio::time::timeout(Duration::from_secs(3), store.acquire_runtime_lease(&second))
+                .await
+                .unwrap()
+                .unwrap();
+        successor.verify_held().await.unwrap();
+        successor.release().await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn losing_only_account_lock_invalidates_both_lock_proof_and_cannot_be_rearmed() {
+        let pool = pool().await;
+        let account = pin();
+        let (store, first) = selected_account(&pool, Some(&account)).await;
+        let (_, second) = selected_account(&pool, Some(&account)).await;
+        let mut held = store.acquire_runtime_lease(&first).await.unwrap();
+        let (a, b) = held.account_lock.unwrap();
+        let connection = held.connection.as_mut().unwrap();
+        let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1,$2)")
+            .bind(a)
+            .bind(b)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert!(unlocked);
+        // Another two-int advisory lock and the original strategy lock
+        // are insufficient. Even an exact account lock on another
+        // backend must not qualify this lease.
+        sqlx::query("SELECT pg_advisory_lock($1,$2)")
+            .bind(a)
+            .bind(b.wrapping_add(1))
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        let mut successor = store.acquire_runtime_lease(&second).await.unwrap();
+        successor.verify_held().await.unwrap();
+        assert!(held.verify_held().await.is_err());
+        successor.release().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1,$2)")
+            .bind(a)
+            .bind(b)
+            .execute(held.connection.as_mut().unwrap())
+            .await
+            .unwrap();
+        assert!(held.verify_held().await.is_err());
+        drop(held);
+        let mut replacement = store.acquire_runtime_lease(&first).await.unwrap();
+        replacement.verify_held().await.unwrap();
+        replacement.release().await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn account_exclusion_is_database_wide_across_promotion_schemas() {
+        let pool = pool().await;
+        let schema = format!("account_lease_{}", Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", schema.as_str())]);
+        let scoped = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let account = pin();
+        let (store, first) = selected_account(&pool, Some(&account)).await;
+        let (other, second) = selected_account(&scoped, Some(&account)).await;
+        let held = store.acquire_runtime_lease(&first).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), other.acquire_runtime_lease(&second))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        held.release().await.unwrap();
+        let mut successor = other.acquire_runtime_lease(&second).await.unwrap();
+        successor.verify_held().await.unwrap();
+        successor.release().await.unwrap();
+        scoped.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn failed_explicit_unlock_closes_session_and_does_not_leak_strategy_or_account() {
+        let pool = pool().await;
+        let account = pin();
+        let (store, first) = selected_account(&pool, Some(&account)).await;
+        let (_, second) = selected_account(&pool, Some(&account)).await;
+        let mut held = store.acquire_runtime_lease(&first).await.unwrap();
+        let key = held.lock_key;
+        let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(key)
+            .fetch_one(held.connection.as_mut().unwrap())
+            .await
+            .unwrap();
+        assert!(unlocked);
+        assert!(held.release().await.is_err());
+        let mut next = store.acquire_runtime_lease(&second).await.unwrap();
+        next.verify_held().await.unwrap();
+        next.release().await.unwrap();
+        let mut original = store.acquire_runtime_lease(&first).await.unwrap();
+        original.verify_held().await.unwrap();
+        original.release().await.unwrap();
         pool.close().await;
     }
 }

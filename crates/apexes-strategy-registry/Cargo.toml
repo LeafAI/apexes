@@ -23,10 +23,11 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
 
+uuid = { workspace = true }
+
 [dev-dependencies]
 rust_decimal_macros = "1.40"
 tokio = { workspace = true, features = ["test-util", "macros"] }
 chrono = { workspace = true }
 futures = { workspace = true }
-uuid = { workspace = true }
 apexes-core = { path = "../apexes-core" }
