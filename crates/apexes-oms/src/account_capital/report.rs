@@ -132,6 +132,25 @@ impl ReportBuilder {
         Ok(builder)
     }
 
+    /// The start state is independently reconstructed from the selected
+    /// prior prefix. Seed already-applied fill IDs, not their gross flows.
+    /// The internal suffix digest is never exported as a full journal pin.
+    pub(super) fn interval(
+        account: &str,
+        sequence: i64,
+        initial: &AccountCapitalState,
+    ) -> Result<Self, String> {
+        let mut builder = Self::new(account, "", initial)?;
+        builder.report.sequence = sequence;
+        builder.was_frozen = initial.frozen();
+        builder.fills = initial
+            .reservations()
+            .values()
+            .flat_map(|reservation| reservation.fills.iter().cloned())
+            .collect();
+        Ok(builder)
+    }
+
     fn hash(&mut self, bytes: &[u8]) {
         self.digest.update((bytes.len() as u64).to_be_bytes());
         self.digest.update(bytes);

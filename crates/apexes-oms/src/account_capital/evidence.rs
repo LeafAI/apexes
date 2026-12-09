@@ -1,6 +1,6 @@
 //! Offline integrity verification of a selected cooperating-account journal.
 use super::{
-    MAX_REPORT_OPERATIONS, PostTradeReport,
+    AccountCapitalState, MAX_REPORT_OPERATIONS, PostTradeReport,
     persistence::{account_id, invalid, replay_snapshot},
 };
 use crate::OmsError;
@@ -70,6 +70,13 @@ impl CapitalJournalEvidence {
     /// Independently reconstruct the report from the exact selected prefix.
     /// No database, account mutation, or exchange connection is required.
     pub fn verify(&self, selected: &JournalSelection) -> Result<PostTradeReport, OmsError> {
+        self.verified_snapshot(selected).map(|(_, report)| report)
+    }
+
+    pub(super) fn verified_snapshot(
+        &self,
+        selected: &JournalSelection,
+    ) -> Result<(AccountCapitalState, PostTradeReport), OmsError> {
         selected.validate()?;
         if self.schema_version != 1
             || self.account != selected.account
@@ -87,7 +94,7 @@ impl CapitalJournalEvidence {
         if bytes > MAX_JOURNAL_BYTES {
             return Err(invalid("journal evidence exceeds byte bound"));
         }
-        let (_, report) = replay_snapshot(
+        let (state, report) = replay_snapshot(
             &self.account,
             &self.genesis,
             &self.stored,
@@ -99,7 +106,7 @@ impl CapitalJournalEvidence {
         if report.journal_sha256 != selected.journal_sha256 {
             return Err(invalid("journal digest mismatch"));
         }
-        Ok(report)
+        Ok((state, report))
     }
 
     pub fn encode(&self, selected: &JournalSelection) -> Result<Vec<u8>, OmsError> {
