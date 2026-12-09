@@ -70,13 +70,17 @@ def window_ms(window):
     return first, last
 
 
-def manifest(raw, statement):
+def manifest(raw, statement, *, product="Spot"):
+    require(product in ("Spot", "Perpetual"), "unsupported selected trade product")
+    kind, endpoint = (("binance_spot_mytrades_selection", "/api/v3/myTrades")
+                      if product == "Spot" else
+                      ("binance_usdm_usertrades_selection", "/fapi/v1/userTrades"))
     value = audit.parse(raw, MAX_MANIFEST_BYTES)
     fields(value, ("schema_version", "kind", "account_scope_sha256",
                    "database_identity_sha256", "journal_sha256",
                    "report_sha256", "selection_sha256", "window", "captures"))
     require(type(value["schema_version"]) is int and value["schema_version"] in (1, 2)
-            and value["kind"] == "binance_spot_mytrades_selection",
+            and value["kind"] == kind,
             "unsupported capture selection")
     audit.sha(value["account_scope_sha256"])
     for key in ("database_identity_sha256", "journal_sha256", "report_sha256", "selection_sha256"):
@@ -95,7 +99,7 @@ def manifest(raw, statement):
         symbol = asset(capture["symbol"])
         begin = integer(capture["start_time_ms"])
         end = integer(capture["end_time_ms_inclusive"])
-        require(capture["endpoint"] == "/api/v3/myTrades" and
+        require(capture["endpoint"] == endpoint and
                 first <= begin <= end < last and integer(capture["limit"]) == PAGE_LIMIT,
                 "capture query differs from selected window")
         if not partitioned:
@@ -204,7 +208,8 @@ def venue_page(raw, capture, quantities, fees, seen=None, *, allow_saturated=Fal
     return len(page)
 
 
-def oms_amounts(raw, symbols):
+def oms_amounts(raw, symbols, *, product="Spot"):
+    require(product in ("Spot", "Perpetual"), "unsupported selected trade product")
     report = audit.parse(raw, attestation.MAX_REPORT)["report"]["value"]
     amounts = report["amounts"]
     require(amounts is not None, "OMS amounts unavailable")
@@ -218,9 +223,9 @@ def oms_amounts(raw, symbols):
         fields(instrument, ("venue", "asset_class", "symbol", "side"))
         symbol = asset(instrument["symbol"])
         side = instrument["side"]
-        require(instrument["venue"] == "Binance" and instrument["asset_class"] == "Spot"
+        require(instrument["venue"] == "Binance" and instrument["asset_class"] == product
                 and symbol in symbols and side in ("Buy", "Sell"),
-                "OMS amounts include an unselected or non-Spot instrument")
+                "OMS amounts include an unselected or wrong-product instrument")
         key = (symbol, side)
         require(key not in quantities, "duplicate OMS instrument/side")
         quantities[key] = (integer(entry["fill_count"], 1), quantity(entry["quantity"], positive=True))

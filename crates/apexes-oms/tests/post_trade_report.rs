@@ -1092,6 +1092,76 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     wrong = selection.clone();
     wrong["window"] = serde_json::json!(window);
     assert_eq!(run_refusals(&wrong).status.code(), Some(1));
+
+    // Distinct later window with a real native USD-M producer row. No
+    // credential, network, or actual trading account is involved.
+    let usdm_at = chrono::DateTime::from_timestamp_millis(1796601660000).unwrap();
+    let mut usdm = execution_order(Uuid::new_v4(), "BTCUSDT", OrderStatus::Filled, dec!(2));
+    usdm.asset_class = AssetClass::Perpetual;
+    usdm.exchange_order_id = Some("43".into());
+    usdm.leverage = Some(dec!(2));
+    usdm.margin_mode = Some(MarginMode::Cross);
+    usdm.created_at = usdm_at - chrono::Duration::seconds(1);
+    usdm.updated_at = usdm_at;
+    let mut usdm_fill = execution_fill(&usdm, dec!(2));
+    usdm_fill.filled_at = usdm_at;
+    usdm_fill.leverage = usdm.leverage;
+    usdm_fill.margin_mode = usdm.margin_mode;
+    store.upsert_order(&usdm).await.unwrap();
+    store.insert_fill(&usdm_fill, "456").await.unwrap();
+    let usdm_journal = store.post_trade_execution_report().await.unwrap();
+    let usdm_window = ExecutionWindow::new(
+        usdm.created_at - chrono::Duration::seconds(1),
+        usdm_at + chrono::Duration::seconds(1),
+    )
+    .unwrap();
+    let usdm_selection = serde_json::json!({
+        "schema_version": 1,
+        "database_identity_sha256": identity.sha256(),
+        "window": usdm_window,
+        "expected_journal_sha256": usdm_journal.journal_sha256,
+    });
+    let usdm_report = run(&usdm_selection);
+    let usdm_trades = run_trades(&usdm_selection);
+    let code = usdm_report.status.code().unwrap();
+    assert!(
+        matches!(code, 0 | 2),
+        "{}",
+        String::from_utf8_lossy(&usdm_report.stderr)
+    );
+    assert_eq!(
+        usdm_trades.status.code(),
+        Some(code),
+        "{}",
+        String::from_utf8_lossy(&usdm_trades.stderr)
+    );
+    let usdm_directory = directory.join("usdm-retained-review");
+    std::fs::create_dir(&usdm_directory).unwrap();
+    std::fs::copy(&path, usdm_directory.join("selection.json")).unwrap();
+    std::fs::write(usdm_directory.join("report.json"), usdm_report.stdout).unwrap();
+    std::fs::write(usdm_directory.join("trades.json"), usdm_trades.stdout).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/qualify_usdm_trade_review.py");
+    let result = std::process::Command::new("python3")
+        .arg("-B")
+        .arg(script)
+        .arg("--directory")
+        .arg(&usdm_directory)
+        .arg("--code")
+        .arg(code.to_string())
+        .arg("--fill-id")
+        .arg(usdm_fill.id.0.to_string())
+        .arg("--order-id")
+        .arg(usdm.id.0.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(receipt["native_usdm_trade_review_verified"], true);
 }
 
 /// Disposable native producer contract exercised only inside the private

@@ -55,7 +55,8 @@ def fee_asset(value, amount):
     return asset if amount else None
 
 
-def local_rows(evidence_raw, report_raw, selected, statement):
+def local_rows(evidence_raw, report_raw, selected, statement, *, product="Spot"):
+    require(product in ("Spot", "Perpetual"), "unsupported selected trade product")
     evidence = audit.parse(evidence_raw, MAX_EVIDENCE)
     fields(evidence, ("schema_version", "scope", "report", "trades"))
     require(type(evidence["schema_version"]) is int
@@ -67,7 +68,7 @@ def local_rows(evidence_raw, report_raw, selected, statement):
             "embedded report differs from independently selected report")
     report = original["report"]["value"]
     symbols = {capture["symbol"] for capture in selected["captures"]}
-    expected_qty, expected_fees = aggregate.oms_amounts(report_raw, symbols)
+    expected_qty, expected_fees = aggregate.oms_amounts(report_raw, symbols, product=product)
     first, last = aggregate.window_ms(statement["window"])
     rows = attestation.rows(evidence["trades"])
     require(len(rows) <= MAX_LOCAL_TRADES, "local trade evidence exceeds capacity")
@@ -86,9 +87,9 @@ def local_rows(evidence_raw, report_raw, selected, statement):
         fields(instrument, ("venue", "asset_class", "symbol", "side"))
         symbol = aggregate.asset(instrument["symbol"])
         side = instrument["side"]
-        require(instrument["venue"] == "Binance" and instrument["asset_class"] == "Spot"
+        require(instrument["venue"] == "Binance" and instrument["asset_class"] == product
                 and symbol in symbols and side in ("Buy", "Sell"),
-                "local trade outside selected Spot scope")
+                "local trade outside selected product scope")
         trade_id = exchange_id(row["exchange_trade_id"])
         exchange_order = exchange_id(row["exchange_order_id"])
         key = (symbol, trade_id)
