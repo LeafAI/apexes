@@ -1,4 +1,5 @@
 """Fail-closed synthetic ClickHouse recovery guards (no Docker required)."""
+import os
 import subprocess
 import tempfile
 import unittest
@@ -15,7 +16,9 @@ class RecoveryTests(unittest.TestCase):
         failure = subprocess.CompletedProcess(
             ["docker", "exec"], 1, b"", b"Code: 60. Missing table at /var/lib/clickhouse/data/db/table\nsecret detail"
         )
-        with patch.object(container, "capture", return_value=failure):
+        target = ("/usr/bin/docker", "unix:///var/run/docker.sock", {"PATH": os.defpath})
+        with patch.object(container, "docker_target", return_value=target), \
+             patch.object(container, "capture", return_value=failure):
             with self.assertRaisesRegex(RuntimeError, r"Code: 60.*<path>") as raised:
                 container.docker("exec", "container-id")
         self.assertNotIn("/var/lib/clickhouse", str(raised.exception))
@@ -81,8 +84,11 @@ class RecoveryTests(unittest.TestCase):
                  patch.object(recovery, 'Server', side_effect=[source, target]), \
                  patch.object(recovery, 'version', return_value='25.12.1.1'), \
                  patch.object(fixture, 'initialize'), \
-                 patch.object(recovery, 'snapshot', side_effect=[snapshot, snapshot]):
+                 patch.object(recovery, 'snapshot', side_effect=[snapshot, snapshot]), \
+                 patch.object(recovery.tempfile, 'TemporaryDirectory',
+                              wraps=recovery.tempfile.TemporaryDirectory) as temporary:
                 receipt = recovery.qualify(output)
+            self.assertEqual(temporary.call_args.kwargs['dir'], Path.home())
             self.assertEqual(output.read_bytes(), raw)
             self.assertEqual(receipt['archive_sha256'], expected[1])
             self.assertEqual(receipt['rows'], fixture.COUNTS)

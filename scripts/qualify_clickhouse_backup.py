@@ -70,7 +70,8 @@ def qualify(retained=None):
     stage = "resolve pinned local ClickHouse image"
     try:
         image = image_id()
-        with tempfile.TemporaryDirectory(prefix="apexes-clickhouse-recovery-") as directory:
+        with tempfile.TemporaryDirectory(prefix="apexes-clickhouse-recovery-",
+                                       dir=Path.home()) as directory:
             root = Path(directory)
             config = root / "recovery.xml"
             config.write_text(CONFIG)

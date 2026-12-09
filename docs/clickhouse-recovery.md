@@ -1,17 +1,24 @@
 # Synthetic native ClickHouse backup and restore
 
 Issue #434 qualifies a bounded storage-schema fixture, not deployment
-recovery. Run on a dedicated disposable Linux Docker host with the
-same locally available ClickHouse 25.12 image as the workspace CI:
+recovery. Run on a dedicated disposable Linux or macOS Docker host with
+a local Unix-socket Docker context and the same locally available
+ClickHouse 25.12 image as the workspace CI:
 
 ```sh
+docker context show
 docker pull clickhouse/clickhouse-server:25.12
 python3 -m unittest discover -s scripts -p test_clickhouse_recovery.py -v
 python3 scripts/qualify_clickhouse_backup.py
 ```
 
-The script uses only the local Docker socket and resolves the local
-image ID once. Two sequential fresh containers use that exact image,
+The script resolves the selected Docker context and refuses TCP, SSH,
+missing, or non-socket endpoints before invoking Docker. It discovers the
+Docker CLI from the caller's PATH, preserves only HOME and Docker context
+configuration needed by the CLI, and pins every subsequent operation to
+the inspected local Unix socket. This supports macOS local runtimes such
+as Colima without accepting a remote daemon. The image ID is resolved once.
+Two sequential fresh containers use that exact image,
 no published ports, network mode none, no privileged mode, and bounded
 CPU, memory, process and query limits. The only bind mount is a generated
 read-only server configuration with a dedicated backup path. Anonymous
@@ -37,9 +44,10 @@ paired-recovery receipt artifact remains receipt-only.
 This is SQL-only synthetic data. It is not a Rust codec/replay test,
 multi-node ClickHouse consistency test, paired PostgreSQL/ClickHouse
 atomic recovery test, production backup policy, or production RPO/RTO
-measurement. No production data may be supplied. The local runner
-has no Docker binary; unit guards ran locally, while real native
-backup/restore must pass in hosted CI. See the official ClickHouse
+measurement. No production data may be supplied. The host must have a running local Docker-compatible runtime and the
+pinned image already available; the drill never pulls images or connects
+to a remote daemon. The same guard suite runs without Docker, while the
+native backup/restore drill requires the local runtime. See the official ClickHouse
 [local-disk backup documentation](https://clickhouse.com/docs/operations/backup_restore/local_disk).
 
 ## Bounded transfer and independently selected archive review (#597)

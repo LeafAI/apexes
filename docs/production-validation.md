@@ -607,3 +607,33 @@ exchange-side order/balance reconciliation, container/deployment-specific
 ClickHouse recovery, independent physical-screen review against the intended
 release, and signed release/policy review. Do not infer that any production
 or deployment gate passed from this workstation snapshot.
+
+### Local synthetic ClickHouse recovery on macOS (2026-12-09)
+
+The native ClickHouse backup/restore drill now also runs on the runner's
+local Colima Docker context. The harness resolves the selected context and
+pins every Docker operation to its verified local Unix socket; TCP/SSH,
+missing sockets, symlink socket paths, and malformed context inventories
+are refused. Temporary read-only server configuration is staged below the
+user home directory so Colima's default home mount can expose it to the VM.
+The containers remain network-isolated and resource-bounded, and the image
+must already be present locally (no implicit pull).
+
+The 2026-12-09 run used ClickHouse `25.12.11.4` and image
+`sha256:8a790dd3468db22b1d4e7b18a176f378ff5ff6053b9c48dd4ea1fa71a24c5ba6`.
+It created a native backup in one fresh container, transferred it to a
+second fresh container, restored it, and compared the seven-table inventory,
+ordered schema metadata, and ordered RowBinary rows byte-for-byte. The
+31,878-byte archive digest is
+`4aa5fa354866e7fe5f0cd1c4e524ecbbfe6c76b6411b5027d74b773919def8c7`;
+the DDL digest is
+`fdefbc466701a731132c6844ac5cb3cc9e7ff2c8df1ddf870dbe40ea76d618da`.
+The independently selected receipt digest is
+`f505da58add4c794d14d155748d1e12a8daa1b1305958e6e6b5cf18524702a37`.
+The receipt and synthetic archive are retained in a mode-0700 private local
+directory, not in Git or CI artifacts. The offline archive reviewer verified
+the receipt schema and archive size/digest. Its `archive_contents_validated`,
+`restore_executed`, `retention_authorized`, and
+`deployment_recovery_qualified` fields remain false: the offline review does
+not repeat the restore, and synthetic local recovery is not deployment-specific
+recovery, production RPO/RTO, or authorization evidence.
