@@ -25,6 +25,16 @@ impl Drop for TempDir {
 
 #[test]
 fn cli_accepts_exact_selected_source_and_refuses_changed_pin_without_output() {
+    fixture_and_verify(false);
+}
+
+#[test]
+#[ignore = "requires Python 3.11+ and OpenSSL Ed25519; executed by Linux CI"]
+fn actual_native_archive_dual_role_custody_campaign() {
+    fixture_and_verify(true);
+}
+
+fn fixture_and_verify(exercise_attestation: bool) {
     let dir =
         TempDir(std::env::temp_dir().join(format!("apexes-rule-source-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir(&dir.0).unwrap();
@@ -128,6 +138,26 @@ fn cli_accepts_exact_selected_source_and_refuses_changed_pin_without_output() {
     ] {
         assert!(!bad.status.success());
         assert!(bad.stdout.is_empty());
+    }
+    if exercise_attestation {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/test_attest_historical_rule_source.py");
+        let campaign = Command::new("python3")
+            .arg("-B")
+            .arg(script)
+            .arg("--native-fixture")
+            .arg(&selection_path)
+            .arg(&declaration_path)
+            .arg(&response_path)
+            .arg(&pin)
+            .arg(env!("CARGO_BIN_EXE_verify-historical-rule-source"))
+            .output()
+            .unwrap();
+        assert!(
+            campaign.status.success(),
+            "{}",
+            String::from_utf8_lossy(&campaign.stderr)
+        );
     }
     let mut changed = raw;
     changed.push(b' ');

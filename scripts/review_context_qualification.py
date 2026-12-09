@@ -150,8 +150,10 @@ def callback(value, product, started, finished):
         require(age_ok(time_ns(c["depth_observed_at"]), decision, SECOND),
                 "stale/future depth evidence")
     if c["buy_cost_available"] or c["sell_cost_available"]:
-        require(fee is not None and c["depth_integrity"] in ("contiguous", "verified_ranges"),
-                "cost claim lacks fee/synchronized depth")
+        # Native estimates can use a fresh validated snapshot, but only
+        # synchronized depth qualifies the joint callback below.
+        require(fee is not None and all(value is not None for value in depth),
+                "cost claim lacks fee/validated depth")
     funding_keys = ("funding_received_at", "funding_payload_sha256", "funding_boundary")
     scenario_keys = ("position_risk_context_available", "long_funding_scenario_available",
                      "short_funding_scenario_available")

@@ -169,6 +169,20 @@ class SingleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluate(selected, envelope, "Perpetual")
 
+    def test_snapshot_cost_is_partial_not_qualified(self):
+        for product in review.PRODUCTS:
+            selected, envelope = fixture(product)
+            r = envelope["receipt"]
+            r["best_joint_callback"]["depth_integrity"] = "snapshot_only"
+            r["complete_selected_source_observation"] = False
+            r["termination"] = "market_stream_ended"
+            result = evaluate(selected, envelope, product, 2)
+            self.assertFalse(result["selected_source_claim_complete"])
+            self.assertFalse(result["joint_callback_fields_complete"])
+            r["best_joint_callback"]["fee_observed_at"] = None
+            with self.assertRaises(ValueError):
+                evaluate(selected, envelope, product, 2)
+
     def test_funding_digest_boundary_and_scenario_requirements(self):
         for key, value in [("funding_payload_sha256", "G" * 64),
                            ("funding_payload_sha256", None),

@@ -289,6 +289,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_spot_trade_quote.py -v
       - name: Review retained paired live context qualification
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_context_qualification.py -v
+      - name: Verify historical Spot archive custody attestations
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_attest_historical_rule_source.py -v
       - name: Verify dual-role retained USD-M income attestations
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_attest_usdm_income_review.py -v
       - name: Review retained USD-M income evidence
@@ -646,6 +648,9 @@ jobs:
           cargo test --workspace --locked
           --exclude apexes-chart --exclude apexes-oms --exclude apexes-ems
           --exclude apexes-live-trading
+      - name: Qualify historical archive custody against actual native verifier
+        timeout-minutes: 8
+        run: cargo test --locked -p apexes-backtest --test historical_rule_source_cli actual_native_archive_dual_role_custody_campaign -- --ignored --exact
       - name: Qualify actual Futures demo binary evidence offline
         timeout-minutes: 10
         run: |
