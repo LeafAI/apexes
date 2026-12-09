@@ -592,6 +592,24 @@ async fn context_qualification_integrates_managed_gateway_and_market_callbacks()
             report.position_risk_refresh,
             (product == AssetClass::Perpetual).then_some(!fail_risk)
         );
+        // Emit only synthetic fixture data for the separate offline reviewer.
+        // The real mainnet executable never emits this fixture marker.
+        let selected_json = serde_json::to_string(&selected).unwrap();
+        let selection_pin = format!("{:x}", Sha256::digest(selected_json.as_bytes()));
+        let envelope = serde_json::json!({
+            "kind": "binance_mainnet_read_only_context_qualification",
+            "network": "mainnet",
+            "selection_sha256": selection_pin,
+            "receipt": &report,
+        });
+        println!(
+            "CONTEXT_REVIEW_FIXTURE {}",
+            serde_json::json!({
+                "selection_json": selected_json,
+                "receipt": envelope,
+                "expected": expected,
+            })
+        );
         let raw = serde_json::to_string(&report).unwrap();
         assert!(!raw.contains("123456"));
         assert!(!raw.contains("private marker"));

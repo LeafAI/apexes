@@ -121,3 +121,58 @@ validation, and the refusal paths (missing wallet, commission, position,
 funding, wrong product, snapshot-only and insufficient retained depth).
 Its gateway panics on order/recovery operations. The CI job runs this
 fixture independently from the shared database-backed tests.
+
+## Independent review of paired retained live receipts
+
+The offline reviewer independently checks the consistency of the redacted
+Spot and USD-M receipts produced by the selected qualification executable.
+Use the original bytes and separately recorded SHA-256 pins for all four
+files, the exact selected Git revision, and each observed executable exit
+code (not the exit code of a pipe or shell wrapper). Do not calculate trusted
+pins from untrusted candidate files during review.
+
+```sh
+python3 -B scripts/review_context_qualification.py \
+  --revision "$SELECTED_GIT_REVISION" \
+  --spot-selection spot-selected.json --spot-selection-sha256 "$SPOT_SELECTION_PIN" \
+  --spot-receipt spot-receipt.json --spot-receipt-sha256 "$SPOT_RECEIPT_PIN" \
+  --spot-exit "$SPOT_EXIT" \
+  --usdm-selection usdm-selected.json --usdm-selection-sha256 "$USDM_SELECTION_PIN" \
+  --usdm-receipt usdm-receipt.json --usdm-receipt-sha256 "$USDM_RECEIPT_PIN" \
+  --usdm-exit "$USDM_EXIT" --output paired-context-review.json
+```
+
+Each selection is scoped to its own explicit product, canonical Binance
+symbol/base/quote identity, unit multiplier, exact positive increments and
+quantity grid. USD-M requires the explicit positive hypothetical funding
+boundary magnitude; Spot requires null. Use the documented decimal strings,
+not JSON floats. A reviewed receipt must bind the exact selected file digest,
+product and symbol, use the supported schema, preserve the negative
+qualification flags, and contain no additional fields or private amounts.
+
+The reviewer checks the joint callback against the original decision time
+using exact UTC nanosecond comparisons: fee age at most five minutes,
+synchronized depth at most one second, funding receipt age at most five
+seconds and a strictly future funding boundary. It checks source/integrity
+compatibility, depth sequence, all-or-none source identities, transport
+outcomes and product-specific nullability. It independently recomputes
+the reported complete/partial predicate from the retained fields, rejects
+contradictory termination and exit status, and preserves incomplete source
+observations (including a later invalid event).
+
+Exit 0 means both retained selected-source claims are internally complete;
+exit 2 means at least one consistent claim is partial; exit 1 refuses
+malformed, altered, overclaiming or mismatched evidence and emits no receipt.
+Optional output is exclusive and private; existing files are not replaced.
+The original executable's exit 1 produces no qualifying receipt and cannot
+be used as a completed observation. Retain such failures separately without
+recording sensitive diagnostics.
+
+These checks do **not** re-execute any network request, authenticate the
+reported runtime revision or process exit, verify account identity, replay
+private cost arithmetic, or independently authenticate exchange origin.
+A funding payload digest is only a retained identifier, not original bytes.
+An internally consistent pair alone cannot satisfy actual authorized
+service qualification or historical archive provenance. CI independently
+reviews all ten Rust-generated synthetic fixture receipts as well as
+adversarial Python cases; these tests are not real-service evidence.
