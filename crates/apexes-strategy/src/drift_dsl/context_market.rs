@@ -917,6 +917,7 @@ fn open_order_query_value(observation: crate::OpenOrderQueryObservation) -> Drif
             string(match observation.outcome {
                 OpenOrderQueryOutcome::Pending => "pending",
                 OpenOrderQueryOutcome::Succeeded => "succeeded",
+                OpenOrderQueryOutcome::NotFound => "not_found",
                 OpenOrderQueryOutcome::Failed => "failed",
                 OpenOrderQueryOutcome::Cancelled => "cancelled",
             }),
@@ -936,6 +937,26 @@ fn open_order_query_value(observation: crate::OpenOrderQueryObservation) -> Drif
             DriftValue::Number(f64::from(crate::OPEN_ORDER_QUERY_MAX_AGE_MS)),
         ),
     ])
+}
+
+fn query_health_value(queries: Option<crate::OpenOrderQueryHealth>, source: &str) -> DriftValue {
+    queries.map_or(DriftValue::Null, |queries| {
+        object([
+            ("source", string(source)),
+            (
+                "spot",
+                queries
+                    .spot
+                    .map_or(DriftValue::Null, open_order_query_value),
+            ),
+            (
+                "perpetual",
+                queries
+                    .perpetual
+                    .map_or(DriftValue::Null, open_order_query_value),
+            ),
+        ])
+    })
 }
 
 fn health_value(health: &crate::HealthObservation) -> DriftValue {
@@ -968,25 +989,18 @@ fn health_value(health: &crate::HealthObservation) -> DriftValue {
         ),
         (
             "open_order_queries",
-            health
-                .open_order_queries
-                .map_or(DriftValue::Null, |queries| {
-                    object([
-                        ("source", string("oms_gateway_open_orders_query")),
-                        (
-                            "spot",
-                            queries
-                                .spot
-                                .map_or(DriftValue::Null, open_order_query_value),
-                        ),
-                        (
-                            "perpetual",
-                            queries
-                                .perpetual
-                                .map_or(DriftValue::Null, open_order_query_value),
-                        ),
-                    ])
-                }),
+            query_health_value(health.open_order_queries, "oms_gateway_open_orders_query"),
+        ),
+        (
+            "order_status_queries",
+            query_health_value(
+                health.order_status_queries,
+                "oms_gateway_order_status_query",
+            ),
+        ),
+        (
+            "client_id_queries",
+            query_health_value(health.client_id_queries, "oms_gateway_client_id_query"),
         ),
     ])
 }
@@ -2136,12 +2150,81 @@ mod open_order_query_tests {
     };
 
     #[test]
+    fn distinct_lookup_sources_and_not_found_are_detached_from_gate_readiness() {
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let observation = OpenOrderQueryObservation {
+            outcome: OpenOrderQueryOutcome::NotFound,
+            started_at: at,
+            completed_at: Some(at),
+            sampled_at: at,
+            age_ms: 0,
+            elapsed_ms: 1,
+        };
+        let mut health = HealthObservation {
+            phase: Some(HealthPhase::Running),
+            kill_switch_engaged: false,
+            blocks_submissions: false,
+            open_order_queries: Some(OpenOrderQueryHealth::default()),
+            order_status_queries: Some(OpenOrderQueryHealth {
+                spot: None,
+                perpetual: Some(observation),
+            }),
+            client_id_queries: Some(OpenOrderQueryHealth {
+                spot: Some(observation),
+                perpetual: None,
+            }),
+        };
+        let saved = health_value(&health);
+        health.client_id_queries = None;
+        health.order_status_queries = None;
+        let DriftValue::Object(fields) = saved else {
+            panic!("health object")
+        };
+        for (key, source, present, absent) in [
+            (
+                "order_status_queries",
+                "oms_gateway_order_status_query",
+                "perpetual",
+                "spot",
+            ),
+            (
+                "client_id_queries",
+                "oms_gateway_client_id_query",
+                "spot",
+                "perpetual",
+            ),
+        ] {
+            let Some(DriftValue::Object(view)) = fields.get(key) else {
+                panic!("query object")
+            };
+            assert_eq!(view.get("source"), Some(&string(source)));
+            assert_eq!(view.get(absent), Some(&DriftValue::Null));
+            let Some(DriftValue::Object(row)) = view.get(present) else {
+                panic!("query row")
+            };
+            assert_eq!(row.get("outcome"), Some(&string("not_found")));
+            assert_eq!(row.get("elapsed_ms"), Some(&DriftValue::Number(1.0)));
+        }
+        assert_eq!(
+            fields.get("managed_gate_ready"),
+            Some(&DriftValue::Bool(true))
+        );
+        let DriftValue::Object(updated) = health_value(&health) else {
+            panic!("health object")
+        };
+        assert_eq!(updated.get("client_id_queries"), Some(&DriftValue::Null));
+        assert_eq!(updated.get("order_status_queries"), Some(&DriftValue::Null));
+    }
+
+    #[test]
     fn health_projection_distinguishes_unmanaged_unobserved_and_query_outcomes() {
         let mut health = HealthObservation {
             phase: None,
             kill_switch_engaged: false,
             blocks_submissions: false,
             open_order_queries: None,
+            order_status_queries: None,
+            client_id_queries: None,
         };
         let DriftValue::Object(fields) = health_value(&health) else {
             panic!("health object")

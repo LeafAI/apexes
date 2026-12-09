@@ -2482,7 +2482,17 @@ impl OrderManager {
                 // No exchange id: submission outcome was Uncertain, or the
                 // acknowledgement was lost in a crash. Resolve by OUR id.
                 let order_snapshot = order.clone();
-                match self.gateway.query_order_by_client_id(&order_snapshot).await {
+                let attempt = self.kill_switch.as_ref().and_then(|gate| {
+                    gate.begin_order_query(
+                        crate::open_order_query_health::QueryKind::ClientId,
+                        order_snapshot.asset_class,
+                    )
+                });
+                let result = self.gateway.query_order_by_client_id(&order_snapshot).await;
+                if let Some(attempt) = attempt {
+                    attempt.complete_lookup(&result);
+                }
+                match result {
                     Ok(Some((exchange_order_id, status))) => {
                         let new_fills = self
                             .apply_exchange_update(client_order_id, Some(exchange_order_id), status)
@@ -2513,7 +2523,17 @@ impl OrderManager {
             };
             let order_snapshot = order.clone();
 
-            match self.gateway.query_order_status(&order_snapshot).await {
+            let attempt = self.kill_switch.as_ref().and_then(|gate| {
+                gate.begin_order_query(
+                    crate::open_order_query_health::QueryKind::ExchangeId,
+                    order_snapshot.asset_class,
+                )
+            });
+            let result = self.gateway.query_order_status(&order_snapshot).await;
+            if let Some(attempt) = attempt {
+                attempt.complete_lookup(&result);
+            }
+            match result {
                 Ok(Some(status)) => {
                     let new_fills = self
                         .apply_exchange_update(client_order_id, Some(exchange_order_id), status)
@@ -2716,7 +2736,28 @@ mod tests {
             self.exchange.cancel_order(order).await
         }
         async fn query_order_status(&self, order: &Order) -> Result<Option<OrderStatus>, String> {
-            self.exchange.query_order_status(order).await
+            match self.mode.load(std::sync::atomic::Ordering::SeqCst) {
+                4 => {
+                    self.entered.notify_one();
+                    std::future::pending().await
+                }
+                5 => Err("controlled status failure".into()),
+                6 => Ok(None),
+                _ => self.exchange.query_order_status(order).await,
+            }
+        }
+        async fn query_order_by_client_id(
+            &self,
+            order: &Order,
+        ) -> Result<Option<(String, OrderStatus)>, String> {
+            match self.mode.load(std::sync::atomic::Ordering::SeqCst) {
+                7 => {
+                    self.entered.notify_one();
+                    std::future::pending().await
+                }
+                8 => Err("controlled client lookup failure".into()),
+                _ => self.exchange.query_order_by_client_id(order).await,
+            }
         }
         async fn query_all_open_orders(
             &self,
@@ -2728,6 +2769,7 @@ mod tests {
                     self.entered.notify_one();
                     std::future::pending().await
                 }
+                3..=8 => Ok(Vec::new()),
                 _ => self.exchange.query_all_open_orders(asset).await,
             }
         }
@@ -2739,17 +2781,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "requires isolated PostgreSQL"]
-    async fn managed_open_order_query_health_tracks_gateway_results_and_cancel() {
-        use apexes_strategy::OpenOrderQueryOutcome::*;
-        use std::sync::atomic::Ordering;
-        let gateway = Arc::new(HealthQueryGateway {
-            exchange: MockExecutionGateway::new(),
-            mode: std::sync::atomic::AtomicU8::new(0),
-            entered: tokio::sync::Notify::new(),
-        });
-        let mut manager = if let Ok(url) = std::env::var("APEXES_QUERY_HEALTH_TEST_POSTGRES_URL") {
+    async fn health_query_manager(gateway: Arc<HealthQueryGateway>) -> OrderManager {
+        if let Ok(url) = std::env::var("APEXES_QUERY_HEALTH_TEST_POSTGRES_URL") {
             let pool = sqlx::PgPool::connect(&url).await.unwrap();
             let private: bool = sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'")
                 .fetch_one(&pool).await.unwrap();
@@ -2763,7 +2796,20 @@ mod tests {
                 .unwrap()
         } else {
             fresh_manager(gateway.clone()).await
-        };
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn managed_open_order_query_health_tracks_gateway_results_and_cancel() {
+        use apexes_strategy::OpenOrderQueryOutcome::*;
+        use std::sync::atomic::Ordering;
+        let gateway = Arc::new(HealthQueryGateway {
+            exchange: MockExecutionGateway::new(),
+            mode: std::sync::atomic::AtomicU8::new(0),
+            entered: tokio::sync::Notify::new(),
+        });
+        let mut manager = health_query_manager(gateway.clone()).await;
         let gate = Arc::new(KillSwitch::managed());
         manager = manager.with_kill_switch(gate.clone());
         gate.begin_reconciliation();
@@ -2821,6 +2867,164 @@ mod tests {
         gateway.mode.store(1, Ordering::SeqCst);
         assert!(manager.reconcile().await.is_err());
         assert_eq!(observations().spot.unwrap().outcome, Failed);
+        assert_eq!(gate.health_observation().managed_gate_ready(), Some(false));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn managed_individual_exchange_query_health_tracks_real_reconcile_paths() {
+        use apexes_strategy::OpenOrderQueryOutcome::*;
+        use std::sync::atomic::Ordering;
+        let gateway = Arc::new(HealthQueryGateway {
+            exchange: MockExecutionGateway::new(),
+            mode: std::sync::atomic::AtomicU8::new(0),
+            entered: tokio::sync::Notify::new(),
+        });
+        let gate = Arc::new(KillSwitch::managed());
+        let mut manager = health_query_manager(gateway.clone())
+            .await
+            .with_kill_switch(gate.clone());
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        let id = manager
+            .submit_order(sample_intent(), &HashMap::new(), &HashMap::new())
+            .await
+            .unwrap();
+        let status = || gate.health_observation().order_status_queries.unwrap();
+        assert!(status().spot.is_none());
+        manager.reconcile().await.unwrap();
+        assert!(
+            status().spot.is_none(),
+            "bulk response did not require a status query"
+        );
+        gateway.mode.store(4, Ordering::SeqCst);
+        {
+            let future = manager.reconcile();
+            tokio::pin!(future);
+            tokio::select! {
+                _ = &mut future => panic!("controlled pending lookup completed"),
+                _ = gateway.entered.notified() => {}
+            }
+            assert_eq!(status().spot.unwrap().outcome, Pending);
+        }
+        assert_eq!(status().spot.unwrap().outcome, Cancelled);
+        assert_eq!(
+            gate.health_observation()
+                .open_order_queries
+                .unwrap()
+                .spot
+                .unwrap()
+                .outcome,
+            Succeeded
+        );
+        gateway.mode.store(3, Ordering::SeqCst);
+        manager.reconcile().await.unwrap();
+        assert_eq!(status().spot.unwrap().outcome, Succeeded);
+        gateway.mode.store(5, Ordering::SeqCst);
+        manager.reconcile().await.unwrap();
+        assert_eq!(status().spot.unwrap().outcome, Failed);
+        assert!(manager.open_orders().contains_key(&id));
+        gateway.mode.store(6, Ordering::SeqCst);
+        manager.reconcile().await.unwrap();
+        assert_eq!(status().spot.unwrap().outcome, NotFound);
+        assert!(manager.open_orders().contains_key(&id));
+        assert_eq!(gate.health_observation().managed_gate_ready(), Some(false));
+        assert!(status().perpetual.is_none());
+        assert!(
+            gate.health_observation()
+                .client_id_queries
+                .unwrap()
+                .spot
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn managed_client_id_query_health_never_releases_unresolved_submission_on_negative() {
+        use apexes_strategy::OpenOrderQueryOutcome::*;
+        use std::sync::atomic::Ordering;
+        let gateway = Arc::new(HealthQueryGateway {
+            exchange: MockExecutionGateway::new(),
+            mode: std::sync::atomic::AtomicU8::new(0),
+            entered: tokio::sync::Notify::new(),
+        });
+        let gate = Arc::new(KillSwitch::managed());
+        let mut manager = health_query_manager(gateway.clone())
+            .await
+            .with_kill_switch(gate.clone());
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        gateway
+            .exchange
+            .program_next_submit_outcome(GatewayOutcome::Uncertain {
+                reason: "fixture timeout".into(),
+            });
+        let id = manager
+            .submit_order(sample_intent(), &HashMap::new(), &HashMap::new())
+            .await
+            .unwrap();
+        let view = || gate.health_observation().client_id_queries.unwrap();
+        assert!(view().spot.is_none());
+        assert!(
+            manager
+                .open_orders()
+                .get(&id)
+                .unwrap()
+                .exchange_order_id
+                .is_none()
+        );
+        gateway.mode.store(7, Ordering::SeqCst);
+        {
+            let future = manager.reconcile();
+            tokio::pin!(future);
+            tokio::select! {
+                _ = &mut future => panic!("controlled pending client lookup completed"),
+                _ = gateway.entered.notified() => {}
+            }
+            assert_eq!(view().spot.unwrap().outcome, Pending);
+        }
+        assert_eq!(view().spot.unwrap().outcome, Cancelled);
+        gateway.mode.store(8, Ordering::SeqCst);
+        manager.reconcile().await.unwrap();
+        assert_eq!(view().spot.unwrap().outcome, Failed);
+        gateway.mode.store(3, Ordering::SeqCst);
+        manager.reconcile().await.unwrap();
+        assert_eq!(view().spot.unwrap().outcome, NotFound);
+        assert!(
+            manager
+                .open_orders()
+                .get(&id)
+                .unwrap()
+                .exchange_order_id
+                .is_none()
+        );
+        assert_eq!(gate.health_observation().managed_gate_ready(), Some(false));
+        gateway.exchange.force_register_exchange_order(
+            id,
+            "fixture-exchange-id",
+            OrderStatus::New,
+            AssetClass::Spot,
+        );
+        manager.reconcile().await.unwrap();
+        assert_eq!(view().spot.unwrap().outcome, Succeeded);
+        assert_eq!(
+            manager
+                .open_orders()
+                .get(&id)
+                .unwrap()
+                .exchange_order_id
+                .as_deref(),
+            Some("fixture-exchange-id")
+        );
+        assert!(
+            gate.health_observation()
+                .order_status_queries
+                .unwrap()
+                .spot
+                .is_none()
+        );
+        assert!(view().perpetual.is_none());
         assert_eq!(gate.health_observation().managed_gate_ready(), Some(false));
     }
 

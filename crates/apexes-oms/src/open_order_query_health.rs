@@ -1,4 +1,4 @@
-//! Fixed-product transport observation for managed OMS open-order queries.
+//! Fixed-product transport observations for managed OMS order queries.
 //! No new polling, gate transitions or reconciliation authority.
 use apexes_core::AssetClass;
 use apexes_strategy::{
@@ -54,26 +54,56 @@ impl Product {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryKind {
+    OpenOrders,
+    ExchangeId,
+    ClientId,
+}
+
+impl QueryKind {
+    fn index(self, product: Product) -> usize {
+        let offset = match self {
+            Self::OpenOrders => 0,
+            Self::ExchangeId => 2,
+            Self::ClientId => 4,
+        };
+        offset + product.index()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EvidenceTime {
+    raw: Stamp,
+    elapsed: Duration,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Attempt {
     generation: u64,
-    started: Stamp,
-    completed: Option<Stamp>,
+    started: EvidenceTime,
+    completed: Option<EvidenceTime>,
     outcome: OpenOrderQueryOutcome,
 }
 
 impl Attempt {
-    fn observation(self, now: Stamp) -> Option<OpenOrderQueryObservation> {
-        let age = now.elapsed_since(self.completed.unwrap_or(self.started))?;
+    fn observation(self, now: EvidenceTime) -> Option<OpenOrderQueryObservation> {
+        let age = now
+            .elapsed
+            .checked_sub(self.completed.unwrap_or(self.started).elapsed)?;
         if age > MAX_AGE {
             return None;
         }
-        let elapsed = self.completed.unwrap_or(now).elapsed_since(self.started)?;
+        let elapsed = self
+            .completed
+            .unwrap_or(now)
+            .elapsed
+            .checked_sub(self.started.elapsed)?;
         Some(OpenOrderQueryObservation {
             outcome: self.outcome,
-            started_at: self.started.wall,
-            completed_at: self.completed.map(|stamp| stamp.wall),
-            sampled_at: now.wall,
+            started_at: self.started.raw.wall,
+            completed_at: self.completed.map(|stamp| stamp.raw.wall),
+            sampled_at: now.raw.wall,
             age_ms: u32::try_from(age.as_millis()).ok()?,
             elapsed_ms: u64::try_from(elapsed.as_millis()).ok()?,
         })
@@ -82,74 +112,113 @@ impl Attempt {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Tracker {
-    slots: [Option<Attempt>; 2],
+    slots: [Option<Attempt>; 6],
     generation: u64,
-    watermark: Option<Stamp>,
+    watermark: Option<EvidenceTime>,
+    recovery_after: Option<DateTime<Utc>>,
 }
 
 impl Tracker {
-    fn advance(&mut self, now: Stamp) -> bool {
-        if self
-            .watermark
-            .is_some_and(|previous| now.elapsed_since(previous).is_none())
-        {
-            // Never resurrect previous evidence when either clock catches up.
-            self.slots = [None; 2];
-            return false;
-        }
-        self.watermark = Some(now);
-        true
+    fn advance(&mut self, now: Stamp) -> Option<EvidenceTime> {
+        let elapsed = match self.watermark {
+            Some(previous) => {
+                // Sum the conservative elapsed intervals, not just the
+                // two endpoint deltas: a wall jump followed by a stall
+                // must not extend the lifetime of retained evidence.
+                let next = now
+                    .elapsed_since(previous.raw)
+                    .and_then(|delta| previous.elapsed.checked_add(delta));
+                let Some(next) = next else {
+                    self.slots = [None; 6];
+                    self.recovery_after = Some(previous.raw.wall);
+                    return None;
+                };
+                next
+            }
+            None => Duration::ZERO,
+        };
+        let time = EvidenceTime { raw: now, elapsed };
+        self.watermark = Some(time);
+        Some(time)
     }
 
-    pub(crate) fn begin(&mut self, product: Product, now: Stamp) -> Option<u64> {
-        if !self.advance(now) {
+    pub(crate) fn begin_kind(
+        &mut self,
+        kind: QueryKind,
+        product: Product,
+        now: Stamp,
+    ) -> Option<u64> {
+        let time = self.advance(now)?;
+        if self.recovery_after.is_some_and(|at| now.wall <= at) {
             return None;
         }
         let Some(next) = self.generation.checked_add(1) else {
-            self.slots = [None; 2];
+            self.slots = [None; 6];
             return None;
         };
         self.generation = next;
-        self.slots[product.index()] = Some(Attempt {
+        self.slots[kind.index(product)] = Some(Attempt {
             generation: next,
-            started: now,
+            started: time,
             completed: None,
             outcome: OpenOrderQueryOutcome::Pending,
         });
         Some(next)
     }
 
-    pub(crate) fn finish(
+    pub(crate) fn finish_kind(
         &mut self,
+        kind: QueryKind,
         product: Product,
         generation: u64,
         outcome: OpenOrderQueryOutcome,
         now: Stamp,
     ) {
         // Stale guards must not change the clock or revoke a new attempt.
-        if !self.slots[product.index()]
+        if !self.slots[kind.index(product)]
             .is_some_and(|attempt| attempt.generation == generation && attempt.completed.is_none())
             || outcome == OpenOrderQueryOutcome::Pending
         {
             return;
         }
-        if !self.advance(now) {
+        let Some(time) = self.advance(now) else {
             return;
-        }
-        if let Some(attempt) = &mut self.slots[product.index()] {
-            attempt.completed = Some(now);
+        };
+        if let Some(attempt) = &mut self.slots[kind.index(product)] {
+            attempt.completed = Some(time);
             attempt.outcome = outcome;
         }
     }
 
-    pub(crate) fn snapshot(&mut self, now: Stamp) -> OpenOrderQueryHealth {
-        if !self.advance(now) {
+    pub(crate) fn snapshot_kind(&mut self, kind: QueryKind, now: Stamp) -> OpenOrderQueryHealth {
+        let Some(time) = self.advance(now) else {
             return OpenOrderQueryHealth::default();
-        }
+        };
         OpenOrderQueryHealth {
-            spot: self.slots[0].and_then(|attempt| attempt.observation(now)),
-            perpetual: self.slots[1].and_then(|attempt| attempt.observation(now)),
+            spot: self.slots[kind.index(Product::Spot)]
+                .and_then(|attempt| attempt.observation(time)),
+            perpetual: self.slots[kind.index(Product::Perpetual)]
+                .and_then(|attempt| attempt.observation(time)),
         }
+    }
+
+    #[cfg(test)]
+    fn begin(&mut self, product: Product, now: Stamp) -> Option<u64> {
+        self.begin_kind(QueryKind::OpenOrders, product, now)
+    }
+    #[cfg(test)]
+    fn finish(
+        &mut self,
+        product: Product,
+        generation: u64,
+        outcome: OpenOrderQueryOutcome,
+        now: Stamp,
+    ) {
+        self.finish_kind(QueryKind::OpenOrders, product, generation, outcome, now);
+    }
+    #[cfg(test)]
+    fn snapshot(&mut self, now: Stamp) -> OpenOrderQueryHealth {
+        self.snapshot_kind(QueryKind::OpenOrders, now)
     }
 }
 
