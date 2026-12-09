@@ -1358,3 +1358,44 @@ An append-only match is conditional on independently trusted selected
 heads; it is not source authentication, exchange completeness, external
 reconciliation, time-window evidence, regulatory certification, or
 trading authority. Keep the input evidence and output private.
+
+### Verified capital execution inventory
+
+The independently selected complete capital-journal prefix can also be
+reviewed as an execution inventory without access to the original database:
+
+```sh
+cargo run --locked -p apexes-oms --bin verify-capital-execution-inventory -- \
+  selected.json evidence.json
+```
+
+Keep the selection independently of the candidate evidence. The verifier
+first performs the existing full native replay and digest checks, then
+enumerates only executions from applied commands. Each distinct opaque
+fill identity carries its original order, strategy, spend and receive
+assets, exact debit amounts and fees, first operation UUID and sequence,
+and repeat count. The occurrence inventory retains the original order
+of every applied fill, including exact retries, with a zero-based
+batch index (null for single fills). A failed atomic batch contributes
+nothing, including any otherwise valid prefix of that batch. Terminal
+reservations remain available for identity verification after release.
+
+Per-strategy and account totals keep gross spend, gross receipts and
+fees separate by native asset. Receipt-asset fees are not netted into
+gross receipts. Exact repeats contribute only repeat counts. The
+verifier requires exact monetary accumulation and reconciliation to
+the native aggregate and final retained execution membership. Overflow
+or discarded precision refuses rather than rounding. This is a new
+separate report; existing full-prefix and interval formats are unchanged.
+
+The journal's existing evidence limits apply. At most 20,000 applied
+execution occurrences, including repeats, are admitted; the CLI caps
+serialized output at 64 MiB and refuses before writing any success
+report on invalid or oversized evidence. No silent truncation occurs.
+
+An empty inventory is evidence about the selected local journal, not
+proof of no external activity. Opaque fill IDs are not parsed into
+exchange identifiers, and sequence numbers are not execution timestamps.
+The inventory does not authenticate external execution identities or
+reconcile the venue, certify regulatory compliance, or authorize
+trading. Keep all selected evidence and outputs private.

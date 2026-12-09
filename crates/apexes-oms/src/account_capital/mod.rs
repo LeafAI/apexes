@@ -4,6 +4,7 @@
 mod attribution;
 mod capital_review;
 mod evidence;
+mod execution_inventory;
 mod interval;
 mod ledger;
 mod orchestration;
@@ -26,3 +27,8 @@ pub use report::{ExposureReport, MAX_REPORT_OPERATIONS, PostTradeReport, ReportE
 pub use evidence::{CapitalJournalEvidence, JournalSelection, MAX_JOURNAL_WIRE_BYTES};
 
 pub use interval::CapitalJournalIntervalReport;
+
+pub use execution_inventory::{
+    CapitalExecutionFlows, CapitalExecutionInventory, CapitalExecutionOccurrence,
+    CapitalExecutionRow, MAX_EXECUTION_OCCURRENCES,
+};
