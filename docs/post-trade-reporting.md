@@ -1434,3 +1434,37 @@ Spot Testnet `GET /api/v3/myTrades`:
 This qualifies interoperability against real Spot Testnet data and a restricted
 PostgreSQL principal; it is not mainnet production custody, external S3
 COMPLIANCE retention, real USD-M qualification, or regulatory certification.
+
+### Read-only acquisition of selected USD-M Perpetual responses
+
+The `scripts/capture_usdm_history.py` command acquires raw read-only Binance
+USD-M Futures responses for `review_usdm_trade_evidence.py` and
+`review_usdm_income.py`. It targets fixed HTTPS hosts (`https://fapi.binance.com`
+for `mainnet` and `https://demo-fapi.binance.com` for `demo`), disables proxy
+and redirect handling, and admits only `/fapi/v1/time`, `/fapi/v1/userTrades`,
+and `/fapi/v1/income`.
+
+Provision a read-only HMAC credential through the protected process environment
+as `APEXES_USDM_CAPTURE_API_KEY` and `APEXES_USDM_CAPTURE_HMAC_SECRET`, and pin
+its `SHA-256("apexes-usdm-capture-api-key-v1\0" || network || "\0" || api_key)`
+fingerprint in the capture configuration JSON.
+
+```sh
+umask 077
+python3 scripts/capture_usdm_history.py \
+  --selection selection.json --selection-sha256 "$SELECTION_SHA256" \
+  --report report.json --report-sha256 "$REPORT_SHA256" \
+  --config usdm-capture-config.json --config-sha256 "$CONFIG_SHA256" \
+  --output-dir /trusted/private/usdm-capture
+```
+
+The command validates the pinned `Perpetual` OMS report before any network
+request, checks venue clock closure (`serverTime > end_exclusive_ms`), optionally
+bisects saturated 1000-row pages when `"partition_saturated_pages": true`, and
+publishes exclusive `0o600` raw response files alongside `manifest.json`
+(`binance_usdm_usertrades_selection`), `income-manifest.json`
+(`binance_usdm_unfiltered_income_selection`), and `capture-receipt.json`.
+Tests exercise wire-shaped fixtures, HTTP error redaction, saturated-page
+bisection, and end-to-end interoperability with `review_usdm_trade_evidence.py`
+and `review_usdm_income.py`; real USD-M Demo/Mainnet account qualification
+remains separate.
