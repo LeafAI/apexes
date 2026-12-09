@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from datetime import datetime
 from decimal import Decimal
 import hashlib
+import json
 from pathlib import Path
 import re
 import sys
@@ -20,6 +21,7 @@ import canary_audit as audit
 require = audit.require
 MAX_SELECTION = 8192
 MAX_RECEIPT = 64 * 1024
+MAX_RULE_RESPONSE = 8 * 1024 * 1024
 SECOND = 1_000_000_000
 PRODUCTS = ("Spot", "Perpetual")
 LIMITS = ("actual_production_session_qualified", "local_ledger_reconciled_to_venue",
@@ -186,11 +188,108 @@ def callback(value, product, started, finished):
             and c["buy_cost_available"] and c["sell_cost_available"] and funding_complete)
 
 
-def review_one(product, selection_raw, receipt_raw, exit_code):
+RULE_FIELDS = {"source", "symbol", "asset_class", "base_currency", "quote_currency",
+               "requested_at", "received_at", "payload_sha256", "price_tick",
+               "quantity_step", "min_quantity", "max_quantity"}
+RULE_SOURCES = {"Spot": "https://api.binance.com/api/v3/exchangeInfo",
+                "Perpetual": "https://fapi.binance.com/fapi/v1/exchangeInfo"}
+
+
+def parse_rule_response(raw):
+    # Other exchangeInfo fields may contain JSON fractions; preserve their
+    # types without letting them masquerade as exact required wire strings.
+    require(0 < len(raw) <= MAX_RULE_RESPONSE, "invalid public rule response size")
+
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, "duplicate public rule JSON key")
+            result[key] = value
+        return result
+
+    def invalid(_):
+        raise ValueError("nonfinite public rule JSON number")
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                      parse_float=Decimal, parse_constant=invalid)
+
+
+def grid_aligned(value, step):
+    vn, vd = value.as_integer_ratio()
+    sn, sd = step.as_integer_ratio()
+    return (vn * sd) % (vd * sn) == 0
+
+
+def review_current_rules(product, selection_raw, raw, evidence, started, finished):
+    """Independent exact-byte comparison, not independent exchange authentication."""
+    e = fields(evidence, RULE_FIELDS)
+    selected = audit.parse(selection_raw, MAX_SELECTION)
+    i = selected["instrument"]
+    require(e["source"] == RULE_SOURCES[product]
+            and e["asset_class"] == product and e["symbol"] == i["symbol"]
+            and e["base_currency"] == i["base_currency"]
+            and e["quote_currency"] == i["quote_currency"]
+            and e["payload_sha256"] == digest(raw), "current rule scope or digest mismatch")
+    requested, received = time_ns(e["requested_at"]), time_ns(e["received_at"])
+    require(requested <= received <= started <= finished
+            and received - requested <= 10 * SECOND
+            and finished - requested <= 60 * SECOND,
+            "current rule response outside observation time bound")
+    info = parse_rule_response(raw)
+    require(type(info) is dict and type(info.get("symbols")) is list
+            and 0 < len(info["symbols"]) <= 10_000
+            and all(type(row) is dict for row in info["symbols"]),
+            "malformed current rule response")
+    matches = [row for row in info["symbols"] if row.get("symbol") == i["symbol"]]
+    require(len(matches) == 1, "selected current rule row missing or duplicated")
+    row = matches[0]
+    require(row.get("baseAsset") == i["base_currency"]
+            and row.get("quoteAsset") == i["quote_currency"]
+            and row.get("status") == "TRADING", "current rule pair or status mismatch")
+    if product == "Spot":
+        require(row.get("isSpotTradingAllowed") is True
+                and all(row.get(key) is None for key in ("pair", "contractType", "marginAsset")),
+                "not selected trading Spot metadata")
+    else:
+        require(row.get("pair") == i["symbol"] and row.get("contractType") == "PERPETUAL"
+                and row.get("marginAsset") == i["quote_currency"]
+                and row.get("isSpotTradingAllowed") is None,
+                "not selected linear perpetual metadata")
+    filters = row.get("filters")
+    require(type(filters) is list and 0 < len(filters) <= 64
+            and all(type(f) is dict and type(f.get("filterType")) is str for f in filters),
+            "invalid current rule filters")
+
+    def filter_one(name):
+        matches = [f for f in filters if f["filterType"] == name]
+        require(len(matches) == 1, "missing or duplicate current rule filter")
+        return matches[0]
+
+    price = filter_one("PRICE_FILTER")
+    lot = filter_one("LOT_SIZE")
+    tick = decimal(price.get("tickSize"))
+    step = decimal(lot.get("stepSize"))
+    minimum, maximum = decimal(lot.get("minQty")), decimal(lot.get("maxQty"))
+    quantity = decimal(selected["order_quantity"])
+    require(minimum <= maximum and step <= maximum and grid_aligned(minimum, step)
+            and minimum <= quantity <= maximum and grid_aligned(quantity, step)
+            and tick == decimal(i["tick_size"]) and step == decimal(i["lot_size"]),
+            "current rule selection mismatch")
+    for key, value in (("price_tick", tick), ("quantity_step", step),
+                       ("min_quantity", minimum), ("max_quantity", maximum)):
+        require(decimal(e[key]) == value, "current rule receipt decimal mismatch")
+    return e["payload_sha256"]
+
+
+def review_one(product, selection_raw, receipt_raw, exit_code, rule_raw=None):
     symbol = selection(selection_raw, product)
     selection_pin = digest(selection_raw)
-    envelope = fields(audit.parse(receipt_raw, MAX_RECEIPT),
-                      {"kind", "selection_sha256", "network", "receipt"})
+    envelope = audit.parse(receipt_raw, MAX_RECEIPT)
+    envelope_keys = {"kind", "selection_sha256", "network", "receipt"}
+    require(type(envelope) is dict, "invalid qualification envelope")
+    current = "current_rules" in envelope
+    fields(envelope, envelope_keys | ({"current_rules"} if current else set()))
+    require(current == (rule_raw is not None), "current rule receipt requires retained raw bytes")
     require(envelope["kind"] == "binance_mainnet_read_only_context_qualification"
             and envelope["network"] == "mainnet" and envelope["selection_sha256"] == selection_pin,
             "receipt does not bind independent mainnet selection")
@@ -201,6 +300,9 @@ def review_one(product, selection_raw, receipt_raw, exit_code):
     require(all(r[k] is False for k in LIMITS), "receipt overclaims authority")
     started, finished = time_ns(r["started_at"]), time_ns(r["finished_at"])
     require(started <= finished, "reversed observation interval")
+    current_digest = (review_current_rules(product, selection_raw, rule_raw,
+                                          envelope["current_rules"], started, finished)
+                      if current else None)
     events = integer(r["market_events"], 0, 50000)
     for key in ("fee_refresh", "wallet_refresh", "valid_top_of_book_seen",
                 "complete_selected_source_observation"):
@@ -243,6 +345,8 @@ def review_one(product, selection_raw, receipt_raw, exit_code):
         "started_at": r["started_at"], "finished_at": r["finished_at"],
         "market_events": events, "termination": term,
         "joint_callback_fields_complete": joint, "selected_source_claim_complete": complete,
+        "current_rule_response_sha256": current_digest,
+        "current_modeled_rule_comparison_verified": current,
     }
 
 
@@ -254,9 +358,17 @@ def review_pair(args):
                 attr = prefix + "_" + name
                 return stack.enter_context(audit.pinned_regular(
                     getattr(args, attr), maximum, getattr(args, attr + "_sha256")))[0]
+            path = getattr(args, prefix + "_rule_response", None)
+            pin = getattr(args, prefix + "_rule_response_sha256", None)
+            require((path is None) == (pin is None), "current rule response requires independent pin")
+            rule_raw = (stack.enter_context(audit.pinned_regular(path, MAX_RULE_RESPONSE, pin))[0]
+                        if path is not None else None)
             results.append(review_one(product, read("selection", MAX_SELECTION),
                                       read("receipt", MAX_RECEIPT),
-                                      getattr(args, prefix + "_exit")))
+                                      getattr(args, prefix + "_exit"), rule_raw))
+    both_current = all(r["current_modeled_rule_comparison_verified"] for r in results)
+    require(not getattr(args, "require_current_rules", False) or both_current,
+            "both products require current rule response evidence")
     require(results[0]["selection_sha256"] != results[1]["selection_sha256"]
             and results[0]["receipt_sha256"] != results[1]["receipt_sha256"],
             "product evidence must be independently selected")
@@ -267,6 +379,8 @@ def review_pair(args):
         "both_selected_source_claims_complete": all(r["selected_source_claim_complete"]
                                                     for r in results),
         "retained_receipt_consistency_verified": True,
+        "both_current_modeled_rule_comparisons_verified": both_current,
+        "current_full_trading_rules_qualified": False,
         "reported_process_exit_independently_verified": False,
         "runtime_revision_independently_verified": False,
         "authorized_service_execution_independently_verified": False,
@@ -291,6 +405,9 @@ def parser():
             p.add_argument(f"--{product}-{kind}", type=Path, required=True)
             p.add_argument(f"--{product}-{kind}-sha256", required=True)
         p.add_argument(f"--{product}-exit", type=int, choices=(0, 2), required=True)
+        p.add_argument(f"--{product}-rule-response", type=Path)
+        p.add_argument(f"--{product}-rule-response-sha256")
+    p.add_argument("--require-current-rules", action="store_true")
     p.add_argument("--output", type=Path)
     return p
 
