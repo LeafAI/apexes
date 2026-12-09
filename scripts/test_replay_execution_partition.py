@@ -153,6 +153,12 @@ class PartitionReplayTests(unittest.TestCase):
         self.windows[-1]["amounts"]["fees_by_asset"]["USDT"] = "0.20"
         self.assert_refused_before_execution(self.prepare())
 
+    def test_signed_inconsistent_breach_links_refuse_before_native_execution(self):
+        fixtures.mark_exception(self.full, self.windows, "persisted_reservation_breach")
+        self.full["reservation_breaches"][0]["fill_ids"] = [fixtures.identifier(99)]
+        fixtures.sync_snapshot(self.full, self.windows)
+        self.assert_refused_before_execution(self.prepare())
+
     def test_missing_journal_pin_and_alias_refuse_before_replay(self):
         chosen = self.inventory()
         chosen["windows"][-1] = self.signed("unbound", self.windows[-1],
@@ -178,11 +184,7 @@ class PartitionReplayTests(unittest.TestCase):
         self.assertFalse(args.output.exists())
 
     def test_warned_partition_replays_all_and_returns_exit_two(self):
-        self.full["reconciled"] = False
-        self.full["exceptions"] = [{"code": "submission_outcome_unresolved"}]
-        for window in self.windows:
-            window["snapshot_reconciled"] = False
-            window["snapshot_exceptions"] = copy.deepcopy(self.full["exceptions"])
+        fixtures.mark_exception(self.full, self.windows, "submission_outcome_unresolved")
         args = self.prepare(code=2)
         env = dict(os.environ, **self.environment())
         command = [sys.executable, "-B", str(Path(campaign.__file__))]
@@ -198,14 +200,8 @@ class PartitionReplayTests(unittest.TestCase):
         self.assertEqual(args.output.read_bytes(), audit.canonical(result))
 
     def test_structural_exception_preserves_suppressed_amounts(self):
-        self.full["reconciled"] = False
-        self.full["exceptions"] = [{"code": "orphan_fill"}]
-        self.full["fees_by_asset"] = {}
-        self.full["filled_quantity_by_symbol_side"] = []
-        for window in self.windows:
-            window["snapshot_reconciled"] = False
-            window["snapshot_exceptions"] = copy.deepcopy(self.full["exceptions"])
-            window["amounts"] = None
+        self.windows[1]["filled_order_ids"] = [fixtures.identifier(99)]
+        fixtures.mark_exception(self.full, self.windows, "orphan_fill_without_order", order=99, fill=4)
         args = self.prepare(code=2)
         result = self.invoke(args)
         self.assertFalse(result["native_amount_totals_matched"])

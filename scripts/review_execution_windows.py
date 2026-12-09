@@ -157,9 +157,13 @@ def complete_amounts(value):
     for item in value["filled_quantity_by_symbol_side"]:
         fields(item, ("symbol", "side", "quantity"))
         key = (attest.label(item["symbol"]), item["side"])
-        require(key[1] in ("Buy", "Sell") and key not in result, "invalid complete quantity identity")
+        require(key[0].strip() and key[1] in ("Buy", "Sell") and key not in result,
+                "invalid complete quantity identity")
         result[key] = native_decimal(item["quantity"], positive=True)
-    return result, amount_map(value["fees_by_asset"])
+    fees = amount_map(value["fees_by_asset"])
+    require(len(result) <= value["fill_count"] and len(fees) <= value["fill_count"],
+            "complete amount inventory exceeds fill count")
+    return result, fees
 
 
 def window_amounts(value, fill_count):
@@ -174,7 +178,10 @@ def window_amounts(value, fill_count):
         instrument = row["instrument"]
         fields(instrument, ("venue", "asset_class", "symbol", "side"))
         key = tuple(attest.label(instrument[k]) for k in ("venue", "asset_class", "symbol", "side"))
-        require(key not in instruments and key[-1] in ("Buy", "Sell"),
+        require(key not in instruments and key[0] in
+                {"Sse", "Szse", "Hkex", "Nasdaq", "Nyse", "Binance", "Okx", "Coinbase"}
+                and key[1] in {"Spot", "Perpetual", "Future", "Option", "Equity"}
+                and key[2].strip() and key[-1] in ("Buy", "Sell"),
                 "duplicate or invalid window instrument")
         instruments.add(key)
         n = attest.count(row["fill_count"])
@@ -182,12 +189,216 @@ def window_amounts(value, fill_count):
         total_count += n
         amounts[key[-2:]] += native_decimal(row["quantity"], positive=True)
     require(total_count == fill_count, "window quantity fill count mismatch")
-    return amounts, amount_map(value["fees_by_asset"])
+    fees = amount_map(value["fees_by_asset"])
+    require(len(fees) <= fill_count, "window fee inventory exceeds fill count")
+    return amounts, fees
 
 
 def add_disjoint(target, current):
     require(target.isdisjoint(current), "activity repeated across windows")
     target.update(current)
+
+
+
+# Producer schema v3 emits order-scoped exceptions and fill-scoped
+# exceptions. Unknown classifications cannot be treated as qualified
+# structural evidence by this version of the partition reviewer.
+ORDER_EXCEPTIONS = WARNING_ONLY | {
+    "unknown_submission_state", "incomplete_ems_child_identity",
+    "unknown_order_venue", "unknown_order_side", "unknown_order_asset_class",
+    "unknown_order_type", "empty_order_symbol", "invalid_order_quantity",
+    "invalid_order_price", "invalid_submission_refusal_evidence",
+    "order_timestamp_regression", "order_fill_quantity_mismatch",
+    "order_status_fill_quantity_mismatch",
+}
+FILL_EXCEPTIONS = {
+    "orphan_fill_without_order", "unknown_fill_venue", "unknown_fill_side",
+    "empty_fill_symbol", "fill_order_identity_mismatch", "invalid_fill_amount",
+    "positive_fee_without_asset", "duplicate_exchange_trade_identity",
+    "fill_predates_order_creation",
+}
+ORDER_STATES = {"New", "PartiallyFilled", "Filled", "Cancelled", "Rejected"}
+SUBMISSION_STATES = {"Submitting", "Uncertain", "Accepted", "Rejected"}
+RESERVATION_DECIMALS = {
+    "reserved_amount", "owned_quantity", "reference_price", "market_buy_cap",
+    "commission_rate", "discount_amount", "discount_price",
+}
+RESERVATION_LABELS = {"spend_asset", "receipt_asset", "discount_asset"}
+RESERVATION_TIMES = {"commission_observed_at", "discount_observed_at"}
+RESERVATION_FIELDS = (
+    RESERVATION_DECIMALS | RESERVATION_LABELS | RESERVATION_TIMES
+    | {"order_id", "parent_allocation_id", "fill_ids"}
+)
+
+
+class SnapshotIntegrity:
+    """Cross-check facts actually available from signed projection identities.
+
+    No order-to-fill mapping is inferred for fills without a retained link.
+    Structural exceptions are retained, not converted into clean reports.
+    """
+
+    def __init__(self, full, statuses, submission):
+        self.orders = {}
+        self.known_fill_owner = {}
+        self.fill_windows = {}
+        self.window_orders = []
+        self.predates = set()
+        self.orphan_orders = set()
+        self.orphan_fills = set()
+        self.reservation_fills = set()
+        self.breach_orders = set()
+        self.exception_orders = set()
+        self.codes = {}
+        self.exception_keys = set()
+        exceptions = full["exceptions"]
+        require(type(exceptions) is list, "invalid exception inventory")
+        for row in exceptions:
+            fields(row, ("code", "order_id", "fill_id"))
+            code = attest.label(row["code"])
+            order = identifier(row["order_id"])
+            fill = row["fill_id"]
+            if code in ORDER_EXCEPTIONS:
+                require(fill is None, "order exception has fill identity")
+            else:
+                require(code in FILL_EXCEPTIONS, "unsupported exception code")
+                fill = identifier(fill)
+                self.link(fill, order)
+                if code == "orphan_fill_without_order":
+                    self.orphan_orders.add(order)
+                    self.orphan_fills.add(fill)
+                elif code == "fill_predates_order_creation":
+                    self.predates.add((fill, order))
+            key = (code, order, fill)
+            require(key not in self.exception_keys, "duplicate snapshot exception")
+            self.exception_keys.add(key)
+            self.codes.setdefault(code, set()).add((order, fill))
+            if code != "orphan_fill_without_order":
+                self.exception_orders.add(order)
+
+        # Orphan rows are skipped by the native producer, so an orphan
+        # cannot also carry a matched-order/fill diagnostic.
+        for code, order, fill in self.exception_keys:
+            if code != "orphan_fill_without_order":
+                require(fill not in self.orphan_fills, "orphan fill has conflicting exception")
+        require(self.orphan_orders.isdisjoint(self.exception_orders),
+                "orphan order has contradictory snapshot identity")
+
+        for count_key, code in (
+            ("reservation_breach_orders", "persisted_reservation_breach"),
+            ("unresolved_submissions", "submission_outcome_unresolved"),
+            ("unpriced_fee_count", "positive_fee_without_asset"),
+        ):
+            require(attest.count(full[count_key]) == self.code_count(code),
+                    "snapshot exception count mismatch")
+        require(self.code_count("working_order_without_exchange_identity") <= full["working_orders"],
+                "working-order exception count exceeds working orders")
+        unknown_submissions = sum(count for state, count in submission.items()
+                                  if state not in SUBMISSION_STATES)
+        require(self.code_count("unknown_submission_state") == unknown_submissions,
+                "unknown submission state count mismatch")
+        unresolved = self.codes.get("submission_outcome_unresolved", set())
+        require(self.codes.get("unknown_submission_state", set()) <= unresolved,
+                "unknown submission lacks unresolved exception")
+        require(full["unresolved_submissions"] >= (
+            submission.get("Submitting", 0) + submission.get("Uncertain", 0)
+            + unknown_submissions), "unresolved submission count below state inventory")
+        unknown_statuses = sum(count for state, count in statuses.items()
+                               if state not in ORDER_STATES)
+        require(self.code_count("order_status_fill_quantity_mismatch") >= unknown_statuses,
+                "unknown order status lacks structural exception")
+
+        breaches = full["reservation_breaches"]
+        require(type(breaches) is list and len(breaches) <= full["order_count"],
+                "invalid reservation breach inventory")
+        breach_orders = self.breach_orders
+        for row in breaches:
+            fields(row, RESERVATION_FIELDS)
+            order = identifier(row["order_id"])
+            require(order not in breach_orders, "duplicate reservation breach order")
+            breach_orders.add(order)
+            for key in RESERVATION_LABELS:
+                require(row[key] is None or type(row[key]) is str,
+                        "invalid retained reservation label")
+            for key in RESERVATION_DECIMALS:
+                if row[key] is not None:
+                    require(type(row[key]) is str, "invalid retained reservation decimal")
+                    # These are diagnostic values, not an assertion of
+                    # positive or usable reservation capital.
+                    native_decimal(row[key].removeprefix("-"))
+            for key in RESERVATION_TIMES:
+                if row[key] is not None:
+                    attest.timestamp(row[key])
+            if row["parent_allocation_id"] is not None:
+                identifier(row["parent_allocation_id"])
+            for fill in ids(row["fill_ids"], MAX_FILLS):
+                require(fill not in self.reservation_fills, "reservation fill repeated across orders")
+                require(fill not in self.orphan_fills, "orphan fill claimed by reservation")
+                self.reservation_fills.add(fill)
+                self.link(fill, order)
+        require(breach_orders == {order for order, _ in
+                                  self.codes.get("persisted_reservation_breach", set())},
+                "reservation breach rows differ from exception orders")
+        require(all(fill in self.reservation_fills
+                    for fill, owner in self.known_fill_owner.items() if owner in breach_orders),
+                "breached order exception fill missing from reservation inventory")
+        self.statuses = statuses
+
+    def code_count(self, code):
+        return len(self.codes.get(code, set()))
+
+    def link(self, fill, order):
+        require(self.known_fill_owner.get(fill, order) == order,
+                "conflicting retained fill ownership")
+        self.known_fill_owner[fill] = order
+
+    def observe(self, created, fills, filled_orders):
+        index = len(self.window_orders)
+        self.window_orders.append(filled_orders)
+        self.orders.update((order, index) for order in created)
+        known_orders = set()
+        reserved_orders = set()
+        known_count = 0
+        reserved_count = 0
+        for fill in fills:
+            if fill in self.known_fill_owner:
+                order = self.known_fill_owner[fill]
+                require(order in filled_orders, "retained fill owner absent from activity window")
+                self.fill_windows[fill] = index
+                known_count += 1
+                known_orders.add(order)
+                if fill in self.reservation_fills:
+                    reserved_orders.add(order)
+                    reserved_count += 1
+        require(filled_orders & self.breach_orders <= reserved_orders,
+                "breached order activity missing reservation fill")
+        if filled_orders <= self.breach_orders:
+            require(reserved_count == len(fills),
+                    "breached order window has unlisted fills")
+        # Each remaining distinct order needs at least one remaining fill.
+        require(len(filled_orders - known_orders) <= len(fills) - known_count,
+                "window fill inventory cannot cover retained order identities")
+
+    def finish(self, filled_orders, amounts_available):
+        created = set(self.orders)
+        require(self.exception_orders <= created, "exception order absent from creation inventory")
+        require(self.orphan_orders.isdisjoint(created), "orphan order present in creation inventory")
+        require(set(self.known_fill_owner) == set(self.fill_windows),
+                "retained exception or reservation fill absent from activity inventory")
+        require(filled_orders - created == self.orphan_orders,
+                "filled order absent from creation inventory without orphan exception")
+        require(all(self.fill_windows[fill] <= self.orders[order] for fill, order in self.predates),
+                "predates-order exception contradicts activity window")
+        predates_windows = {(self.fill_windows[fill], order) for fill, order in self.predates}
+        for index, orders in enumerate(self.window_orders):
+            for order in orders & created:
+                if index < self.orders[order]:
+                    require((index, order) in predates_windows,
+                            "fill activity precedes creation window without exception")
+        if amounts_available:
+            require(len(filled_orders) >= self.statuses.get("Filled", 0)
+                    + self.statuses.get("PartiallyFilled", 0),
+                    "filled order inventory below completed and partial status counts")
 
 
 def review_partition(selection, full, windows):
@@ -206,10 +417,10 @@ def review_partition(selection, full, windows):
             "snapshot working order count mismatch")
     refusal_rows = refusal_index(full["pre_trade_risk_refusals"])
     require(len(refusal_rows) == refusals, "snapshot refusal count mismatch")
+    integrity = SnapshotIntegrity(full, statuses, submission)
     exceptions = full["exceptions"]
-    require(type(exceptions) is list and all(type(item) is dict and type(item.get("code")) is str
-                                            for item in exceptions), "invalid exception inventory")
-    require(full["reconciled"] == (not exceptions), "inconsistent snapshot reconciliation")
+    require(type(full["reconciled"]) is bool and full["reconciled"] == (not exceptions),
+            "inconsistent snapshot reconciliation")
     amounts_available = all(item["code"] in WARNING_ONLY for item in exceptions)
     created, filled, filled_orders, refused = set(), set(), set(), set()
     quantities, fees = Counter(), Counter()
@@ -238,9 +449,11 @@ def review_partition(selection, full, windows):
             current_orders = ids(window["filled_order_ids"], MAX_ORDERS)
             require(len(current_orders) <= len(current_fills), "too many filled orders")
             require(bool(current_orders) == bool(current_fills), "missing filled order identity")
-            add_disjoint(created, ids(window["created_order_ids"], MAX_ORDERS))
+            current_created = ids(window["created_order_ids"], MAX_ORDERS)
+            add_disjoint(created, current_created)
             add_disjoint(filled, current_fills)
             filled_orders.update(current_orders)
+            integrity.observe(current_created, current_fills, current_orders)
             current_refusals = refusal_index(window["risk_refusals"])
             for key, row in current_refusals.items():
                 require(key in refusal_rows and audit.canonical(refusal_rows[key]) == audit.canonical(row),
@@ -260,8 +473,8 @@ def review_partition(selection, full, windows):
         require(previous == expected[1], "window coverage does not reach selected end")
         require(len(created) == orders and len(filled) == fills and refused == set(refusal_rows),
                 "window activity does not partition snapshot counts")
+        integrity.finish(filled_orders, amounts_available)
         if amounts_available:
-            require(filled_orders <= created, "filled order absent from complete creation inventory")
             q, f = complete_amounts(full)
             require(dict(quantities) == q and dict(fees) == f, "window totals differ from complete export")
     return {
