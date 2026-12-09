@@ -567,7 +567,7 @@ fn selected_dataset_review_covers_actual_walk_forward_and_independent_manifest_b
     }
     let mut selected = DatasetReviewSelection {
         schema_version: 1,
-        validation_receipt: receipt_id,
+        validation_receipt: receipt_id.clone(),
         validation_plan: receipt.plan_id,
         periods: Vec::new(),
     };
@@ -630,7 +630,69 @@ fn selected_dataset_review_covers_actual_walk_forward_and_independent_manifest_b
             manifests.get(sha).cloned().ok_or_else(missing)
         })
     };
+    // Admission must use the exact release already verified against source,
+    // runtime, parameters and configuration, rather than an unrelated
+    // accepted walk-forward campaign.
+    let source = fixture.store.get(plan.template.base.strategy()).unwrap();
+    let config = fixture
+        .store
+        .get(plan.template.base.configuration())
+        .unwrap();
+    let version = apexes_strategy_registry::VersionRecord {
+        strategy_name: source.name().into(),
+        version: 1,
+        script_source: String::from_utf8(source.content().to_vec()).unwrap(),
+        content_hash: digest(source.content()),
+        params: Some(
+            receipt
+                .final_selection
+                .parameters
+                .clone()
+                .unwrap()
+                .into_iter()
+                .collect(),
+        ),
+        description: None,
+        created_at: Utc::now(),
+    };
+    let release = apexes_strategy_registry::promotion::VerifiedRelease::load(
+        &fixture.store,
+        &version,
+        config.content(),
+        "fixture-v1",
+        &receipt_id,
+    )
+    .unwrap();
+    let raw = serde_json::to_vec(&selected).unwrap();
+    let admitted = apexes_strategy_registry::promotion::review_release_datasets(
+        &fixture.store,
+        &release,
+        &raw,
+        &digest(&raw),
+        |sha| manifests.get(sha).cloned().ok_or_else(missing),
+    )
+    .unwrap();
+    for field in ["receipt", "plan"] {
+        let mut other = selected.clone();
+        if field == "receipt" {
+            other.validation_receipt = "0".repeat(64);
+        } else {
+            other.validation_plan = "0".repeat(64);
+        }
+        let raw = serde_json::to_vec(&other).unwrap();
+        assert!(
+            apexes_strategy_registry::promotion::review_release_datasets(
+                &fixture.store,
+                &release,
+                &raw,
+                &digest(&raw),
+                |_| panic!("wrong campaign must not load manifests"),
+            )
+            .is_err()
+        );
+    }
     let report = review(&selected).unwrap();
+    assert_eq!(admitted, report);
     assert_eq!(report.periods.len(), 7);
     assert_eq!(report.distinct_datasets, 5);
     assert_eq!(report.cost_scenario_indices, vec![0]);

@@ -69,6 +69,9 @@ pub struct LauncherForm {
     pub promotion_validation_receipt_id: String,
     pub promotion_clickhouse_url: String,
     pub promotion_research_store_path: String,
+    pub promotion_dataset_selection_path: String,
+    pub promotion_dataset_selection_sha256: String,
+    pub promotion_dataset_manifest_directory: String,
     /// Independent receipt-chain JSON supplied by the operator.
     pub catalog_selection_file: String,
     /// Verified, portable runtime evidence written by the launcher.
@@ -106,6 +109,9 @@ impl Default for LauncherForm {
             promotion_validation_receipt_id: String::new(),
             promotion_clickhouse_url: "http://localhost:8123".to_string(),
             promotion_research_store_path: "data/research".to_string(),
+            promotion_dataset_selection_path: String::new(),
+            promotion_dataset_selection_sha256: String::new(),
+            promotion_dataset_manifest_directory: String::new(),
             catalog_selection_file: "data/mainnet-account-receipts.json".to_string(),
             catalog_runtime_evidence_file: "data/mainnet-launch-evidence.json".to_string(),
             catalog_selected_revision: "1".to_string(),
@@ -256,6 +262,18 @@ impl LauncherForm {
                     message: "select an accepted walk-forward validation receipt".into(),
                 });
             }
+            let dataset_selection = apexes_engine::launch_config::PromotionDatasetSelection {
+                selection_path: PathBuf::from(self.promotion_dataset_selection_path.trim()),
+                selection_sha256: self.promotion_dataset_selection_sha256.trim().to_owned(),
+                manifest_directory: PathBuf::from(self.promotion_dataset_manifest_directory.trim()),
+            };
+            if dataset_selection.validate().is_err() {
+                problems.push(FieldProblem {
+                    field: "promotion_dataset_selection",
+                    message: "select independent dataset JSON, SHA-256 pin and manifest directory"
+                        .into(),
+                });
+            }
             let selected = PromotionRuntimeConfig {
                 clickhouse_url: self.promotion_clickhouse_url.trim().to_string(),
                 research_store_path: PathBuf::from(self.promotion_research_store_path.trim()),
@@ -263,6 +281,7 @@ impl LauncherForm {
                 version: u32::try_from(version).unwrap_or_default(),
                 validation_receipt_id: self.promotion_validation_receipt_id.trim().to_string(),
                 catalog_selection: self.catalog_runtime_selection.clone(),
+                dataset_selection: Some(dataset_selection),
             };
             if version == 0 || u32::try_from(version).is_err() {
                 problems.push(FieldProblem {
@@ -509,6 +528,9 @@ mod tests {
         form.mainnet_confirmation = "MAINNET".into();
         assert!(problem_fields(&form).contains(&"promotion_validation_receipt_id"));
         form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.promotion_dataset_selection_path = "/trusted/selection.json".into();
+        form.promotion_dataset_selection_sha256 = "a".repeat(64);
+        form.promotion_dataset_manifest_directory = "/trusted/manifests".into();
         form.promotion_clickhouse_url = "file:///tmp/not-clickhouse".into();
         assert!(problem_fields(&form).contains(&"promotion"));
         form.promotion_clickhouse_url = "http://localhost:8123".into();
@@ -520,6 +542,9 @@ mod tests {
         let mut form = LauncherForm::default();
         form.set_network(BinanceNetwork::Mainnet);
         form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.promotion_dataset_selection_path = "/trusted/selection.json".into();
+        form.promotion_dataset_selection_sha256 = "a".repeat(64);
+        form.promotion_dataset_manifest_directory = "/trusted/manifests".into();
         assert_eq!(
             problem_fields(&form),
             vec!["mainnet_confirmation", "catalog_runtime_selection"]
@@ -537,6 +562,9 @@ mod tests {
         form.set_network(BinanceNetwork::Mainnet);
         form.mainnet_confirmation = "MAINNET".into();
         form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.promotion_dataset_selection_path = "/trusted/selection.json".into();
+        form.promotion_dataset_selection_sha256 = "a".repeat(64);
+        form.promotion_dataset_manifest_directory = "/trusted/manifests".into();
         form.catalog_runtime_selection = Some(selection.clone());
         let request = form.to_request().unwrap();
         assert_eq!(
@@ -546,11 +574,40 @@ mod tests {
     }
 
     #[test]
+    fn mainnet_dataset_evidence_is_explicit_and_carried_to_supervisor() {
+        let mut form = LauncherForm::default();
+        form.set_network(BinanceNetwork::Mainnet);
+        form.mainnet_confirmation = "MAINNET".into();
+        form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.catalog_runtime_selection = Some(valid_mainnet_catalog_selection());
+        assert!(problem_fields(&form).contains(&"promotion_dataset_selection"));
+        form.promotion_dataset_selection_path = "/trusted/selection.json".into();
+        form.promotion_dataset_manifest_directory = "/trusted/manifests".into();
+        form.promotion_dataset_selection_sha256 = "A".repeat(64);
+        assert!(problem_fields(&form).contains(&"promotion_dataset_selection"));
+        form.promotion_dataset_selection_sha256 = "a".repeat(64);
+        let request = form.to_request().unwrap();
+        let selected = request.promotion.unwrap().dataset_selection.unwrap();
+        assert_eq!(
+            selected.selection_path,
+            PathBuf::from("/trusted/selection.json")
+        );
+        assert_eq!(selected.selection_sha256, "a".repeat(64));
+        assert_eq!(
+            selected.manifest_directory,
+            PathBuf::from("/trusted/manifests")
+        );
+    }
+
+    #[test]
     fn changing_any_account_bound_runtime_field_invalidates_loaded_evidence() {
         let mut form = LauncherForm::default();
         form.set_network(BinanceNetwork::Mainnet);
         form.mainnet_confirmation = "MAINNET".into();
         form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.promotion_dataset_selection_path = "/trusted/selection.json".into();
+        form.promotion_dataset_selection_sha256 = "a".repeat(64);
+        form.promotion_dataset_manifest_directory = "/trusted/manifests".into();
         form.catalog_runtime_selection = Some(valid_mainnet_catalog_selection());
         assert!(form.to_request().is_ok());
         form.max_order_notional = "101".into();

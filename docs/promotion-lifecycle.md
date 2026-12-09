@@ -482,3 +482,56 @@ unmanaged process cannot be ruled out. The local inventory lease and
 promotion monitor remain necessary. Actual mainnet rollback/position
 reconciliation must still be independently qualified with authorized
 live evidence; synthetic integration tests do not establish it.
+
+## Historical dataset selection at admission
+
+Mainnet approval and activation (including rollback approval) and each
+promoted live startup now require an independently retained dataset
+selection for the exact accepted validation receipt and plan. The
+operator first prepares the account-bound configuration artifact and
+runs the validation campaign. After acceptance, a separately selected
+dataset manifest inventory can be attached to the launch:
+
+```json
+{
+  "dataset_selection": {
+    "selection_path": "/trusted/dataset-selection.json",
+    "selection_sha256": "<independently retained lowercase SHA-256>",
+    "manifest_directory": "/trusted/dataset-manifests"
+  }
+}
+```
+
+These fields belong inside the existing `promotion` object. The launcher
+exposes the three fields and the supervisor checks their shape before
+starting a mainnet process. Supply the original independent pin, not a
+fresh hash computed from untrusted candidate bytes. The manifest names
+must be their domain-separated canonical SHA-256 plus `.json`, as
+required by the offline verifier described above.
+
+The engine and authenticated control service use the same native
+historical verification function. They independently read the selected
+bounded JSON, reject a different release receipt or plan, and recompute
+every consuming period from the retained research store and selected
+manifests. A missing file, malformed selection, substituted manifest,
+or mismatched campaign refuses admission. No serialized success
+report is accepted as authority. The control selection response
+includes the verified selection SHA-256, without disclosing local
+evidence paths.
+
+The new evidence paths and pin are intentionally not in the prevalidation
+configuration artifact, which must be obtainable before the validation
+receipt exists. Exact accepted dataset identities are already committed
+by that release's immutable validation plan and receipt. Mainnet
+configuration artifacts and existing journal bindings remain readable;
+existing releases must now provide the independent dataset evidence
+before a fresh launch or control operation. Unscoped testnet remains
+unchanged; a supplied testnet selection is verified rather than ignored.
+
+Use trusted directories and independently retained selection pins.
+This is not proof of external exchange-source origin, historical
+publication, holdout blinding, or live rollback success. It does not
+authorize promotion on its own: the existing distinct role decisions,
+active journal state and runtime lease remain mandatory. Native review
+may take time for large datasets and is rerun rather than relying on a
+mutable cache. The external source qualification gap remains open.
