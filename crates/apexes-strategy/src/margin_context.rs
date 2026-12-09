@@ -33,11 +33,58 @@ pub struct MarginObservation {
     pub input_coverage: Option<MarginInputCoverage>,
 }
 
+/// Identifies the producer of a local margin projection, never exchange
+/// ownership, reconciliation, collateral availability or order admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarginLedgerSource {
+    /// The unified event loop's local accounting ledger, which may be
+    /// simulated or execution-derived. Not a venue wallet.
+    UnifiedLedgerProjection,
+    /// The owned USD-M demo lifecycle's terminal-fill ledger model.
+    OwnedDemoLedgerProjection,
+    /// Explicit local rows from a caller without producer provenance.
+    UnspecifiedLedgerProjection,
+}
+
+impl MarginLedgerSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnifiedLedgerProjection => "unified_ledger_projection",
+            Self::OwnedDemoLedgerProjection => "owned_demo_ledger_projection",
+            Self::UnspecifiedLedgerProjection => "unspecified_ledger_projection",
+        }
+    }
+}
+
+/// Qualified *local projection* only. Zero here means an explicit local
+/// zero allocation, not a verified flat exchange account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalMarginAllocation {
+    pub source: MarginLedgerSource,
+    pub ledger_balance: Option<Decimal>,
+    pub total_allocated_margin: Decimal,
+    pub cross_allocated_margin: Decimal,
+    pub isolated_allocated_margin: Decimal,
+    pub cross_positions: usize,
+    pub isolated_positions: usize,
+    pub scoped_positions: usize,
+    pub other_quote_positions: usize,
+    pub event_allocated_margin: Decimal,
+    pub event_margin_mode: Option<MarginMode>,
+    pub unallocated_quote: Option<Decimal>,
+    pub allocation_shortfall: Option<Decimal>,
+    pub input_coverage: Option<MarginInputCoverage>,
+}
+
 /// Local ledger margin-allocation view for a unique perpetual event
 /// instrument. Not an exchange free-collateral query or admission decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarginCapitalObservation {
     pub quote_currency: String,
+    /// None for an absent local projection. The legacy scalar allocation
+    /// fields are compatibility placeholders in that case; use
+    /// local_allocation() to distinguish unavailable from explicit zero.
+    pub local_source: Option<MarginLedgerSource>,
     pub ledger_balance: Option<Decimal>,
     /// Sum of managed allocations in the selected quote currency only.
     pub total_allocated_margin: Decimal,
@@ -56,9 +103,39 @@ pub struct MarginCapitalObservation {
     /// Independently qualified venue-reported wallet evidence for this
     /// instrument at this callback. Not used in local allocation arithmetic.
     pub venue_wallet: Option<apexes_core::UsdmWalletObservation>,
+    /// Separate exact-instrument venue position-risk response, not a
+    /// complete account position inventory or atomic pair with the wallet.
+    pub venue_position_risk: Option<apexes_core::UsdmPositionRiskObservation>,
+    /// Recent owned-demo terminal account evidence, only when it matches
+    /// the exact callback wallet and position. Never folded into a live
+    /// wallet or used to derive a spendable amount.
+    pub demo_account: Option<crate::DemoAccountObservation>,
     pub unallocated_quote: Option<Decimal>,
     pub allocation_shortfall: Option<Decimal>,
     pub input_coverage: Option<MarginInputCoverage>,
+}
+
+impl MarginCapitalObservation {
+    /// Typed projection; no consumer needs to interpret zero placeholders
+    /// when the local allocation source is absent.
+    pub fn local_allocation(&self) -> Option<LocalMarginAllocation> {
+        Some(LocalMarginAllocation {
+            source: self.local_source?,
+            ledger_balance: self.ledger_balance,
+            total_allocated_margin: self.total_allocated_margin,
+            cross_allocated_margin: self.cross_allocated_margin,
+            isolated_allocated_margin: self.isolated_allocated_margin,
+            cross_positions: self.cross_positions,
+            isolated_positions: self.isolated_positions,
+            scoped_positions: self.scoped_positions,
+            other_quote_positions: self.other_quote_positions,
+            event_allocated_margin: self.event_allocated_margin,
+            event_margin_mode: self.event_margin_mode,
+            unallocated_quote: self.unallocated_quote,
+            allocation_shortfall: self.allocation_shortfall,
+            input_coverage: self.input_coverage,
+        })
+    }
 }
 
 fn quote(instrument: &Instrument) -> Option<&str> {
@@ -225,6 +302,35 @@ impl StrategyContext<'_> {
             Some(bal) if bal < Decimal::ZERO => return None,
             other => other,
         };
+        let local_source = market.margin_ledger_source().or_else(|| {
+            (ledger_balance.is_some() || !self.positions.is_empty())
+                .then_some(MarginLedgerSource::UnspecifiedLedgerProjection)
+        });
+        let demo_account = if local_source == Some(MarginLedgerSource::OwnedDemoLedgerProjection)
+            && self.open_orders.is_empty()
+            && self.open_parent_orders.is_empty()
+            && other_quote_positions == 0
+            && self
+                .positions
+                .iter()
+                .all(|(key, p)| key == &instrument.symbol && p.symbol == instrument.symbol)
+            && self.balances.len() == 1
+        {
+            market
+                .demo_account(self.now)
+                .filter(|a| {
+                    ledger_balance.is_some_and(|wallet| {
+                        let quantity = self
+                            .positions
+                            .get(&instrument.symbol)
+                            .map_or(Decimal::ZERO, |p| p.quantity);
+                        a.matches_projection(wallet, quantity)
+                    })
+                })
+                .cloned()
+        } else {
+            None
+        };
         let (unallocated_quote, allocation_shortfall) = match ledger_balance {
             Some(bal) => {
                 let (surplus, deficit) = exact::surplus_deficit(bal, total_allocated_margin)?;
@@ -234,6 +340,7 @@ impl StrategyContext<'_> {
         };
         Some(MarginCapitalObservation {
             quote_currency: quote_currency.to_owned(),
+            local_source,
             ledger_balance,
             total_allocated_margin,
             cross_allocated_margin,
@@ -244,14 +351,30 @@ impl StrategyContext<'_> {
             other_quote_positions,
             event_allocated_margin,
             event_margin_mode,
-            venue_wallet: market.usdm_wallet(self.now).cloned(),
+            // Owned demo account evidence and ordinary authenticated
+            // USD-M snapshots are different acquisition roles. Never
+            // compose them merely because their symbol happens to agree.
+            venue_wallet: if local_source == Some(MarginLedgerSource::OwnedDemoLedgerProjection) {
+                None
+            } else {
+                market.usdm_wallet(self.now).cloned()
+            },
+            venue_position_risk: if local_source
+                == Some(MarginLedgerSource::OwnedDemoLedgerProjection)
+            {
+                None
+            } else {
+                market.usdm_position_risk(self.now).cloned()
+            },
+            demo_account,
             unallocated_quote,
             allocation_shortfall,
-            input_coverage: if self
-                .positions
-                .get(&instrument.symbol)
-                .is_some_and(|position| position.margin_mode == Some(MarginMode::Cross))
-                && !cross_ratio_scope_is_consistent(self, market, quote_currency)
+            input_coverage: if local_source.is_none()
+                || self
+                    .positions
+                    .get(&instrument.symbol)
+                    .is_some_and(|position| position.margin_mode == Some(MarginMode::Cross))
+                    && !cross_ratio_scope_is_consistent(self, market, quote_currency)
             {
                 None
             } else {
@@ -713,3 +836,7 @@ mod tests {
     }
     mod exact_capital_tests;
 }
+
+#[cfg(test)]
+#[path = "margin_context/provenance_tests.rs"]
+mod provenance_tests;

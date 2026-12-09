@@ -1216,57 +1216,73 @@ fn margin_value(margin: crate::MarginObservation) -> DriftValue {
 }
 
 fn margin_capital_value(capital: crate::MarginCapitalObservation) -> DriftValue {
+    let local = capital.local_allocation();
+    let source = if local.is_some() {
+        "local_ledger_margin_allocation"
+    } else if capital.venue_wallet.is_some() || capital.venue_position_risk.is_some() {
+        "usdm_venue_observations_only"
+    } else {
+        "unavailable"
+    };
+    let amount = |f: fn(crate::LocalMarginAllocation) -> Decimal| {
+        local.map_or(DriftValue::Null, |row| number(f(row)))
+    };
+    let count = |f: fn(crate::LocalMarginAllocation) -> usize| {
+        local.map_or(DriftValue::Null, |row| DriftValue::Number(f(row) as f64))
+    };
     object([
-        ("source", string("local_ledger_margin_allocation")),
+        ("source", string(source)),
         ("quote_currency", string(&capital.quote_currency)),
         (
+            "local_source",
+            local.map_or(DriftValue::Null, |row| string(row.source.as_str())),
+        ),
+        (
+            "local_allocations_available",
+            DriftValue::Bool(local.is_some()),
+        ),
+        (
             "allocation_scope",
-            string("configured_ledger_quote_currency"),
+            local.map_or(DriftValue::Null, |_| {
+                string("configured_ledger_quote_currency")
+            }),
         ),
-        (
-            "scoped_positions",
-            DriftValue::Number(capital.scoped_positions as f64),
-        ),
-        (
-            "other_quote_positions",
-            DriftValue::Number(capital.other_quote_positions as f64),
-        ),
+        ("scoped_positions", count(|r| r.scoped_positions)),
+        ("other_quote_positions", count(|r| r.other_quote_positions)),
         (
             "ledger_balance",
-            capital.ledger_balance.map_or(DriftValue::Null, number),
+            local
+                .and_then(|r| r.ledger_balance)
+                .map_or(DriftValue::Null, number),
         ),
         (
             "total_allocated_margin",
-            number(capital.total_allocated_margin),
+            amount(|r| r.total_allocated_margin),
         ),
         (
             "cross_allocated_margin",
-            number(capital.cross_allocated_margin),
+            amount(|r| r.cross_allocated_margin),
         ),
         (
             "isolated_allocated_margin",
-            number(capital.isolated_allocated_margin),
+            amount(|r| r.isolated_allocated_margin),
         ),
-        (
-            "cross_positions",
-            DriftValue::Number(capital.cross_positions as f64),
-        ),
-        (
-            "isolated_positions",
-            DriftValue::Number(capital.isolated_positions as f64),
-        ),
+        ("cross_positions", count(|r| r.cross_positions)),
+        ("isolated_positions", count(|r| r.isolated_positions)),
         (
             "event_allocated_margin",
-            number(capital.event_allocated_margin),
+            amount(|r| r.event_allocated_margin),
         ),
         (
             "event_margin_mode",
-            capital.event_margin_mode.map_or(DriftValue::Null, |mode| {
-                string(match mode {
-                    apexes_core::MarginMode::Cross => "cross",
-                    apexes_core::MarginMode::Isolated => "isolated",
-                })
-            }),
+            local
+                .and_then(|r| r.event_margin_mode)
+                .map_or(DriftValue::Null, |mode| {
+                    string(match mode {
+                        apexes_core::MarginMode::Cross => "cross",
+                        apexes_core::MarginMode::Isolated => "isolated",
+                    })
+                }),
         ),
         (
             "venue_wallet",
@@ -1276,21 +1292,39 @@ fn margin_capital_value(capital: crate::MarginCapitalObservation) -> DriftValue 
                 .map_or(DriftValue::Null, usdm_wallet_value),
         ),
         (
+            "venue_position_risk",
+            capital
+                .venue_position_risk
+                .as_ref()
+                .map_or(DriftValue::Null, usdm_position_risk_value),
+        ),
+        (
+            "demo_account",
+            capital
+                .demo_account
+                .as_ref()
+                .map_or(DriftValue::Null, demo_account_value),
+        ),
+        (
             "unallocated_quote",
-            capital.unallocated_quote.map_or(DriftValue::Null, number),
+            local
+                .and_then(|r| r.unallocated_quote)
+                .map_or(DriftValue::Null, number),
         ),
         (
             "allocation_shortfall",
-            capital
-                .allocation_shortfall
+            local
+                .and_then(|r| r.allocation_shortfall)
                 .map_or(DriftValue::Null, number),
         ),
         (
             "input_coverage",
-            capital
-                .input_coverage
+            local
+                .and_then(|r| r.input_coverage)
                 .map_or(DriftValue::Null, margin_coverage_value),
         ),
+        ("local_ledger_reconciled", DriftValue::Bool(false)),
+        ("trading_authorization", DriftValue::Bool(false)),
     ])
 }
 
@@ -2065,6 +2099,28 @@ mod tests {
             panic!("local margin capital")
         };
         assert_eq!(capital.get("venue_wallet"), fields.get("usdm_wallet"));
+        assert_eq!(
+            capital.get("source"),
+            Some(&string("usdm_venue_observations_only"))
+        );
+        assert_eq!(capital.get("local_source"), Some(&DriftValue::Null));
+        assert_eq!(
+            capital.get("local_allocations_available"),
+            Some(&DriftValue::Bool(false))
+        );
+        for key in [
+            "allocation_scope",
+            "scoped_positions",
+            "other_quote_positions",
+            "total_allocated_margin",
+            "cross_allocated_margin",
+            "isolated_allocated_margin",
+            "cross_positions",
+            "isolated_positions",
+            "event_allocated_margin",
+        ] {
+            assert_eq!(capital.get(key), Some(&DriftValue::Null), "{key}");
+        }
         assert_eq!(capital.get("ledger_balance"), Some(&DriftValue::Null));
         assert_eq!(capital.get("unallocated_quote"), Some(&DriftValue::Null));
         assert_eq!(capital.get("allocation_shortfall"), Some(&DriftValue::Null));
@@ -2081,6 +2137,11 @@ mod tests {
             panic!("local capital survives stale wallet")
         };
         assert_eq!(capital.get("venue_wallet"), Some(&DriftValue::Null));
+        assert_eq!(capital.get("source"), Some(&string("unavailable")));
+        assert_eq!(
+            capital.get("local_allocations_available"),
+            Some(&DriftValue::Bool(false))
+        );
     }
 
     #[test]
@@ -3118,6 +3179,9 @@ mod tests {
     #[test]
     fn margin_capital_value_exposes_allocation_shortfall_and_missing_balance() {
         let obs = crate::MarginCapitalObservation {
+            local_source: Some(crate::MarginLedgerSource::UnspecifiedLedgerProjection),
+            venue_position_risk: None,
+            demo_account: None,
             quote_currency: "USDT".into(),
             ledger_balance: Some(dec!(10000)),
             total_allocated_margin: dec!(6200),
@@ -3191,6 +3255,9 @@ mod tests {
         assert_eq!(fields.get("venue_wallet"), Some(&DriftValue::Null));
 
         let missing = crate::MarginCapitalObservation {
+            local_source: Some(crate::MarginLedgerSource::UnspecifiedLedgerProjection),
+            venue_position_risk: None,
+            demo_account: None,
             quote_currency: "USDT".into(),
             ledger_balance: None,
             total_allocated_margin: dec!(1000),

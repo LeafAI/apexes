@@ -1,7 +1,8 @@
 function on_market_event(event, ctx) {
     let mc = ctx.margin_capital;
     if (mc == null || mc.source != "local_ledger_margin_allocation" ||
-        mc.quote_currency != "USDT" || mc.ledger_balance == null ||
+        mc.local_source != "unified_ledger_projection" || !mc.local_allocations_available ||
+        mc.local_ledger_reconciled || mc.trading_authorization || mc.quote_currency != "USDT" || mc.ledger_balance == null ||
         mc.allocation_scope != "configured_ledger_quote_currency" || mc.other_quote_positions != 0 ||
         mc.unallocated_quote == null || mc.allocation_shortfall != 0 || mc.venue_wallet != null) {
         return [];

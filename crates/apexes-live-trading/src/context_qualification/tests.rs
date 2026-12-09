@@ -733,6 +733,21 @@ async fn strategy_capital_view_uses_exact_fresh_wallet_and_never_claims_local_le
         assert!(!evidence.local_ledger_available);
         assert!(!evidence.local_reservations_available);
         assert!(!evidence.local_allocations_qualified);
+        if product == AssetClass::Perpetual {
+            let view = ctx.margin_capital(&event).unwrap();
+            assert!(view.local_allocation().is_none());
+            let original_market = ctx.market;
+            ctx.market = original_market.map(|m| {
+                m.with_margin_ledger_source(
+                    apexes_strategy::MarginLedgerSource::UnifiedLedgerProjection,
+                )
+            });
+            assert!(
+                capital_view(&selected, &event, &ctx).is_none(),
+                "a tagged empty local ledger must not qualify as venue-only"
+            );
+            ctx.market = original_market;
+        }
         let (requested, received) = if let Some(wallet) = spot {
             (wallet.requested_at(), wallet.received_at())
         } else {

@@ -244,6 +244,9 @@ fn capital_view(
             let view = ctx.margin_capital(event)?;
             if view.venue_wallet.as_ref() != Some(wallet)
                 || Some(view.quote_currency.as_str()) != instrument.quote_currency.as_deref()
+                || view.local_source.is_some()
+                || view.local_allocation().is_some()
+                || view.demo_account.is_some()
                 || view.ledger_balance.is_some()
                 || view.unallocated_quote.is_some()
                 || view.allocation_shortfall.is_some()

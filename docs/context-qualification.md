@@ -486,3 +486,51 @@ or trading authorization. It does not close F04.03; actual authorized
 source observations, independent archive custody and production
 qualification remain separate requirements. The current source and
 custody review can be retained alongside this native coverage receipt.
+
+## Margin capital provenance and independent USD-M observations
+
+The local margin ledger is a projection, not an exchange account
+inventory or a free-collateral guarantee. Native consumers should use
+`MarginCapitalObservation::local_allocation()` rather than treating the
+legacy scalar allocation fields as known zero when local data is absent.
+
+The projection's source is explicit:
+
+- `unified_ledger_projection`: the event loop's local accounting ledger
+  (including simulated and execution-derived ledger paths);
+- `owned_demo_ledger_projection`: the narrow owned USD-M demo lifecycle's
+  terminal-fill ledger;
+- `unspecified_ledger_projection`: explicit caller-supplied local
+  position or selected quote rows without producer provenance;
+- null: no explicit local allocation projection. A wallet, venue
+  position-risk response or unrelated currency balance does not establish
+  that the selected local ledger is flat.
+
+A producer-tagged empty ledger can have known zero allocations while
+its quote balance is still unknown. Invalid and ambiguous positions
+continue to refuse the local aggregate rather than being excluded.
+
+In Drift, `ctx.margin_capital.local_allocations_available` and
+`local_source` distinguish explicit local data from absence. The existing
+`source=local_ledger_margin_allocation` and numeric fields remain for a
+local projection. Without one, `source=usdm_venue_observations_only`
+indicates fresh venue evidence, or `source=unavailable` when all sources
+are absent. Local allocation fields, counts and scope are null, not zero,
+in these observation-only/unavailable views. A missing selected quote
+balance remains null even with known positions.
+
+The wallet and scoped position-risk responses are exposed independently,
+with their original request and receipt timestamps; either can expire or
+be missing without fabricating the other. Their presence does not prove
+a coherent account snapshot or full position coverage. The owned demo
+projection exposes only the separately retained recent account evidence
+when its wallet and signed position quantity match the selected,
+quiescent local callback. It does not merge that evidence with ordinary
+USD-M wallet or position-risk sources. The account's reported available
+balance is not substituted for local unallocated quote. A stale or
+mismatched demo observation disappears without erasing the local ledger.
+
+The read-only qualification callback explicitly checks that there is no
+local allocation source; it cannot qualify a tagged empty ledger as
+venue-only. No new margin, collateral, reconciliation or trading
+authorization claim is made by this API.

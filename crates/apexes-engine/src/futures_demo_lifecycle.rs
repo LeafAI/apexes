@@ -512,6 +512,7 @@ fn settled_decision<S: Strategy>(
     let rules = HashMap::new();
     let market = InstrumentContext::for_event(event, std::slice::from_ref(instrument), &rules)
         .ok_or(DemoLifecycleError::Market)?
+        .with_margin_ledger_source(apexes_strategy::MarginLedgerSource::OwnedDemoLedgerProjection)
         .with_demo_account(demo_account, at);
     // The position is the local terminal-fill entry/margin model; the
     // wallet is the last reconciled exchange wallet, not spendable capital.
@@ -1370,13 +1371,27 @@ mod tests {
         impl Strategy for Probe {
             fn on_market_event(
                 &mut self,
-                _event: &MarketEvent,
+                event: &MarketEvent,
                 ctx: &StrategyContext<'_>,
             ) -> Vec<OrderIntent> {
                 self.0 = ctx
                     .market
                     .and_then(|m| m.demo_account(ctx.now))
                     .map(DemoAccountObservation::amounts);
+                let capital = ctx.margin_capital(event).unwrap();
+                let local = capital.local_allocation().unwrap();
+                assert_eq!(
+                    local.source,
+                    apexes_strategy::MarginLedgerSource::OwnedDemoLedgerProjection
+                );
+                assert_eq!(
+                    capital
+                        .demo_account
+                        .as_ref()
+                        .map(DemoAccountObservation::amounts),
+                    self.0
+                );
+                assert!(capital.venue_wallet.is_none() && capital.venue_position_risk.is_none());
                 assert!(
                     ctx.capital.is_none() && ctx.health.is_none() && ctx.margin_status.is_empty()
                 );

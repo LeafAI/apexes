@@ -193,6 +193,7 @@ pub struct InstrumentContext<'a> {
     rules_source: Option<RuleContextSource>,
     historical_rules: Option<&'a HistoricalRuleContext>,
     margin_input_coverage: Option<crate::MarginInputCoverage>,
+    margin_ledger_source: Option<crate::MarginLedgerSource>,
     modeled_depth_cost: Option<&'a crate::ModeledDepthCostContext>,
     observed_funding: Option<&'a crate::ObservedFundingContext>,
     live_next_funding: Option<Option<&'a crate::NextFundingContext>>,
@@ -222,6 +223,7 @@ impl<'a> InstrumentContext<'a> {
             instruments,
             historical_rules: None,
             margin_input_coverage: None,
+            margin_ledger_source: None,
             modeled_depth_cost: None,
             observed_funding: None,
             live_next_funding: None,
@@ -305,6 +307,18 @@ impl<'a> InstrumentContext<'a> {
 
     pub fn historical_rules(self) -> Option<&'a HistoricalRuleContext> {
         self.historical_rules
+    }
+
+    /// The producer explicitly identifies a local margin ledger, including
+    /// a genuinely empty ledger. Merely attaching a venue wallet or risk
+    /// response must not mark the ledger as available.
+    pub fn with_margin_ledger_source(mut self, source: crate::MarginLedgerSource) -> Self {
+        self.margin_ledger_source = Some(source);
+        self
+    }
+
+    pub fn margin_ledger_source(self) -> Option<crate::MarginLedgerSource> {
+        self.margin_ledger_source
     }
 
     /// Attach coverage computed by the local ledger for this event instrument.
@@ -628,6 +642,7 @@ mod tests {
             rules_source: Some(RuleContextSource::SimulatedBoundedSpotIoc),
             historical_rules: None,
             margin_input_coverage: None,
+            margin_ledger_source: None,
             modeled_depth_cost: None,
             observed_funding: None,
             live_next_funding: None,
