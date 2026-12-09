@@ -33,3 +33,5 @@ pub use order::{MarginMode, Order, OrderId, OrderStatus, OrderType, Side};
 pub use spot_wallet::{SpotWalletBalance, SpotWalletObservation, SpotWalletSnapshot};
 pub use symbol_rules::{Conformed, RuleViolation, SymbolRules};
 pub use usdm_wallet::{UsdmWalletBalance, UsdmWalletObservation, UsdmWalletSnapshot};
+
+pub mod funding_wire;

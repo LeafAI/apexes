@@ -4,6 +4,9 @@ use crate::{
     execution_performance::{ExecutionPerformance, SymbolExecutionPerformance},
     ledger::PortfolioLedger,
 };
+use apexes_core::funding_wire::{
+    BINANCE_USDM_MARK_SOURCE, MAX_MARK_PAYLOAD_BYTES, RetainedFundingMark,
+};
 use apexes_core::{ApexesError, MarkPriceUpdate, Venue};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -55,7 +58,7 @@ pub struct FundingSettlement {
 }
 
 pub const MAX_FUNDING_RATE_OBSERVATIONS: usize = 4096;
-pub const MAX_FUNDING_RATE_PAYLOAD_BYTES: usize = 4096;
+pub const MAX_FUNDING_RATE_PAYLOAD_BYTES: usize = MAX_MARK_PAYLOAD_BYTES;
 pub const MAX_FUNDING_RATE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 /// A funding-rate observation received from Binance's public USDⓈ-M
@@ -105,7 +108,8 @@ impl FundingRateObservationEvidence {
             || self.symbol.len() > 128
             || self.symbol.chars().any(char::is_control)
             || self.venue != Venue::Binance
-            || self.source_id != "binance-usdm-mark-price-1s"
+            || self.source_id != BINANCE_USDM_MARK_SOURCE
+            || self.received_at < self.event_time
             || self.event_time >= self.next_funding_time
             || self.mark_price <= Decimal::ZERO
             || self.source_payload.len() > MAX_FUNDING_RATE_PAYLOAD_BYTES
@@ -124,34 +128,14 @@ impl FundingRateObservationEvidence {
         {
             return Err("invalid funding-rate observation identity, digest, or scope".into());
         }
-        let outer: serde_json::Value = serde_json::from_str(&self.source_payload)
-            .map_err(|_| "funding-rate source payload is not valid JSON".to_string())?;
-        let expected_stream = format!("{}@markPrice@1s", self.symbol.to_lowercase());
-        if outer.get("stream").and_then(serde_json::Value::as_str) != Some(expected_stream.as_str())
-        {
-            return Err("funding-rate source stream does not match retained symbol".into());
-        }
-        let data = outer
-            .get("data")
-            .ok_or_else(|| "funding-rate source payload has no data object".to_string())?;
-        let raw_mark = data
-            .get("p")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|s| s.parse::<Decimal>().ok());
-        let raw_symbol = data.get("s").and_then(serde_json::Value::as_str);
-        let raw_event = data.get("E").and_then(serde_json::Value::as_i64);
-        let raw_rate = data
-            .get("r")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|s| s.parse::<Decimal>().ok());
-        let raw_next = data.get("T").and_then(serde_json::Value::as_i64);
-        if data.get("e").and_then(serde_json::Value::as_str) != Some("markPriceUpdate")
-            || raw_symbol != Some(self.symbol.as_str())
-            || raw_event.and_then(DateTime::<Utc>::from_timestamp_millis) != Some(self.event_time)
-            || raw_rate != Some(self.rate)
-            || raw_mark != Some(self.mark_price)
-            || raw_next.and_then(DateTime::<Utc>::from_timestamp_millis)
-                != Some(self.next_funding_time)
+        let raw = RetainedFundingMark::decode(&self.source_payload).ok_or_else(|| {
+            "funding-rate source payload is not a qualified named mark event".to_string()
+        })?;
+        if raw.symbol != self.symbol
+            || raw.event_time != self.event_time
+            || raw.next_funding_time != self.next_funding_time
+            || raw.rate != self.rate
+            || raw.mark_price != self.mark_price
         {
             return Err("funding-rate payload fields do not match retained observation".into());
         }
@@ -347,3 +331,6 @@ pub(crate) fn settle(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod retained_mark_tests;

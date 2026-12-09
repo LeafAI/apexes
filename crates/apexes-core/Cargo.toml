@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 rust_decimal = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
@@ -14,5 +15,4 @@ async-trait = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 rust_decimal_macros = "1.40"

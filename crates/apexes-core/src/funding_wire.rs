@@ -1,10 +1,11 @@
 //! Strict named-object decoding for retained indicative funding evidence.
 //! A digest binds bytes, but does not establish their semantic identity.
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, de};
 use std::marker::PhantomData;
 
-pub(super) struct Object<T>(pub(super) T);
+struct Object<T>(T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -26,7 +27,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 
 /// No exponent, separator, sign prefix other than minus, or rounding.
 /// Preserve ordinary decimal strings with trailing zeros from the venue.
-pub(super) fn amount(value: &str) -> Option<Decimal> {
+fn amount(value: &str) -> Option<Decimal> {
     let unsigned = value.strip_prefix('-').unwrap_or(value);
     let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
     if value.len() > 64
@@ -38,6 +39,84 @@ pub(super) fn amount(value: &str) -> Option<Decimal> {
         return None;
     }
     Decimal::from_str_exact(value).ok()
+}
+
+pub const BINANCE_USDM_MARK_SOURCE: &str = "binance-usdm-mark-price-1s";
+pub const MAX_MARK_PAYLOAD_BYTES: usize = 4096;
+
+#[derive(Deserialize)]
+struct Envelope {
+    stream: String,
+    data: Object<WireMark>,
+}
+
+#[derive(Deserialize)]
+struct WireMark {
+    #[serde(rename = "e")]
+    event: String,
+    #[serde(rename = "E")]
+    event_ms: i64,
+    #[serde(rename = "s")]
+    symbol: String,
+    #[serde(rename = "p")]
+    price: String,
+    #[serde(rename = "r")]
+    rate: String,
+    #[serde(rename = "T")]
+    boundary_ms: i64,
+}
+
+/// Exact semantic identity of one retained indicative mark event. This
+/// does not verify a digest, receipt clock, instrument or venue signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedFundingMark {
+    pub symbol: String,
+    pub event_time: DateTime<Utc>,
+    pub next_funding_time: DateTime<Utc>,
+    pub mark_price: Decimal,
+    pub rate: Decimal,
+}
+
+impl RetainedFundingMark {
+    /// Strictly decode the named Binance combined-stream object. Reject
+    /// duplicate relevant fields even if their values agree; allow unknown
+    /// venue extension fields. Use the same parser for live and archives.
+    pub fn decode(payload: &str) -> Option<Self> {
+        if payload.len() > MAX_MARK_PAYLOAD_BYTES {
+            return None;
+        }
+        let Object(envelope): Object<Envelope> = serde_json::from_str(payload).ok()?;
+        let Object(raw) = envelope.data;
+        if raw.event != "markPriceUpdate"
+            || raw.symbol.is_empty()
+            || raw.symbol.len() > 128
+            || !raw
+                .symbol
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            || envelope.stream != format!("{}@markPrice@1s", raw.symbol.to_ascii_lowercase())
+        {
+            return None;
+        }
+        let event_time = DateTime::from_timestamp_millis(raw.event_ms)?;
+        let next_funding_time = DateTime::from_timestamp_millis(raw.boundary_ms)?;
+        let mark_price = amount(&raw.price)?;
+        let rate = amount(&raw.rate)?;
+        if event_time >= next_funding_time
+            || next_funding_time.timestamp_subsec_nanos() != 0
+            || mark_price <= Decimal::ZERO
+            || rate.abs() > Decimal::ONE
+        {
+            return None;
+        }
+        Some(Self {
+            symbol: raw.symbol,
+            event_time,
+            next_funding_time,
+            mark_price,
+            rate,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -122,3 +201,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod mark_tests;
