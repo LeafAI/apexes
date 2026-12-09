@@ -779,8 +779,10 @@ class CanarySystemdServiceTests(unittest.TestCase):
         link.symlink_to(source)
         with self.assertRaises(OSError):
             canary_sandbox.read_unit(link)
+        target = self.root / "unit-target.service"
+        target.write_bytes(source.read_bytes())
         hardlink = self.root / "unit-hardlink.service"
-        os.link(source, hardlink)
+        os.link(target, hardlink)
         with self.assertRaisesRegex(ValueError, "singly-linked"):
             canary_sandbox.read_unit(hardlink)
         writable = self.root / "writable.service"
@@ -790,6 +792,7 @@ class CanarySystemdServiceTests(unittest.TestCase):
             canary_sandbox.read_unit(writable)
         oversized = self.root / "oversized.service"
         oversized.write_bytes(b"x" * (canary_sandbox.MAX_UNIT_BYTES + 1))
+        oversized.chmod(0o644)
         with self.assertRaisesRegex(ValueError, "size"):
             canary_sandbox.read_unit(oversized)
 
