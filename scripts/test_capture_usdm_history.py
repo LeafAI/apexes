@@ -192,7 +192,7 @@ class CaptureTests(unittest.TestCase):
                  "tranId": tx, "tradeId": tid}
                 for kind, amount, tx, tid in (
                     ("COMMISSION", "-0.01", 1, "456"),
-                    ("REALIZED_PNL", "-0.25", 2, "456"),
+                    ("REALIZED_PNL", "-0.25", 1, "456"),
                     ("FUNDING_FEE", "0.125", 3, ""),
                 )
             ]

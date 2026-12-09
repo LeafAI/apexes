@@ -308,6 +308,18 @@ class ReviewTests(unittest.TestCase):
             self.assertFalse(receipt.exists())
 
 
+    def test_real_binance_usdm_optional_wire_fields_accepted_and_unknown_refused(self):
+        f = Fixture()
+        f.pages["BTCUSDT"][0].update({"pair": "BTCUSDT", "baseQty": "0", "marginAsset": "USDT"})
+        r = f.review()
+        self.assertTrue(r["identity_review"]["selected_trade_identity_match"])
+        self.assertTrue(r["selected_trade_quote_match"])
+        f2 = Fixture()
+        f2.pages["BTCUSDT"][0]["unexpectedField"] = "x"
+        with self.assertRaisesRegex(ValueError, "unsupported report fields"):
+            f2.review()
+
+
 def sys_executable():
     import sys
     return sys.executable
