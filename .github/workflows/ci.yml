@@ -421,6 +421,12 @@ jobs:
           mkdir -p qualification-evidence
           python3 -m unittest discover -s scripts -p test_postgres_execution_fixture.py -v
           python3 scripts/qualify_postgres_backup.py --pg-bindir "$(pg_config --bindir)" | tee qualification-evidence/synthetic-postgres-recovery.json
+      - name: Exercise pinned paired context capture with isolated PostgreSQL clusters
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          APEXES_CAPTURE_FIXTURE_PG_BINDIR="$(pg_config --bindir)" python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_capture_live_context_pair.py -v
       - name: Qualify PostgreSQL EMS restart recovery
         timeout-minutes: 5
         shell: bash
