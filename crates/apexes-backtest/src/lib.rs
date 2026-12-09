@@ -24,6 +24,7 @@ pub mod control;
 mod diagnostics;
 pub mod evaluation;
 pub mod historical_dataset;
+pub mod historical_rule_coverage;
 pub mod historical_rule_evidence;
 pub mod historical_rule_source;
 pub mod history;

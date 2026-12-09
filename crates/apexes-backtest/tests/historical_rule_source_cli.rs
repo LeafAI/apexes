@@ -139,6 +139,18 @@ fn fixture_and_verify(exercise_attestation: bool) {
         assert!(!bad.status.success());
         assert!(bad.stdout.is_empty());
     }
+    if !exercise_attestation {
+        check_coverage_cli(
+            &dir.0,
+            start,
+            &selection_path,
+            &declaration_path,
+            &response_path,
+            &pin,
+            &archive_pin,
+            &raw,
+        );
+    }
     if exercise_attestation {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../scripts/test_attest_historical_rule_source.py");
@@ -166,4 +178,124 @@ fn fixture_and_verify(exercise_attestation: bool) {
     assert!(!bad.status.success());
     assert!(bad.stdout.is_empty());
     assert_eq!(bad.stderr, b"Historical Spot rule source review refused\n");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_coverage_cli(
+    root: &std::path::Path,
+    start: chrono::DateTime<Utc>,
+    selection_path: &std::path::Path,
+    declaration_path: &std::path::Path,
+    response_path: &std::path::Path,
+    rule_pin: &str,
+    archive_pin: &str,
+    response: &[u8],
+) {
+    use apexes_backtest::{
+        historical_dataset::{
+            DatasetDefinition, DatasetStream, StreamKind, seal_observation_dataset,
+        },
+        historical_rule_coverage::{CoverageSlicePin, RuleCoverageReport, RuleCoverageSelection},
+    };
+    use apexes_core::{MarketEvent, TradeEvent};
+    let archive_root = root.join("archives");
+    let slice = archive_root.join("000");
+    std::fs::create_dir_all(&slice).unwrap();
+    for (source, name) in [
+        (selection_path, "selection.json"),
+        (declaration_path, "declaration.json"),
+        (response_path, "response.json"),
+    ] {
+        std::fs::copy(source, slice.join(name)).unwrap();
+    }
+    let end = start + TimeDelta::days(1);
+    let observations = vec![MarketEvent::Trade(TradeEvent {
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        timestamp: start,
+        price: dec!(100),
+        quantity: Decimal::ONE,
+        trade_id: None,
+        side: None,
+    })];
+    let manifest = seal_observation_dataset(
+        DatasetDefinition {
+            dataset_id: "cli-fixture".into(),
+            version: "1".into(),
+            source_id: "synthetic".into(),
+            start_day: start.date_naive(),
+            end_day_exclusive: end.date_naive(),
+            streams: vec![DatasetStream {
+                venue: Venue::Binance,
+                symbol: "BTCUSDT".into(),
+                kind: StreamKind::Trade,
+            }],
+        },
+        &observations,
+    )
+    .unwrap();
+    let manifest_path = root.join("manifest.json");
+    std::fs::write(&manifest_path, manifest.encode_selected_manifest().unwrap()).unwrap();
+    let raw_events = serde_json::to_vec(&observations).unwrap();
+    let events_path = root.join("events.json");
+    std::fs::write(&events_path, &raw_events).unwrap();
+    let selection = RuleCoverageSelection {
+        schema_version: 1,
+        symbol: "BTCUSDT".into(),
+        base_currency: "BTC".into(),
+        quote_currency: "USDT".into(),
+        from: start,
+        until_exclusive: end,
+        manifest_sha256: manifest.selected_manifest_sha256().unwrap(),
+        events_sha256: sha(&raw_events),
+        slices: vec![CoverageSlicePin {
+            rule_sha256: rule_pin.into(),
+            declaration_sha256: archive_pin.into(),
+            response_sha256: sha(response),
+        }],
+    };
+    let selected_raw = serde_json::to_vec(&selection).unwrap();
+    let selected_path = root.join("coverage-selection.json");
+    std::fs::write(&selected_path, &selected_raw).unwrap();
+    let invoke = |pin: &str| {
+        Command::new(env!("CARGO_BIN_EXE_verify-historical-rule-coverage"))
+            .arg(&selected_path)
+            .arg(pin)
+            .arg(&manifest_path)
+            .arg(&events_path)
+            .arg(&archive_root)
+            .env_clear()
+            .output()
+            .unwrap()
+    };
+    let selected_pin = sha(&selected_raw);
+    let good = invoke(&selected_pin);
+    assert!(
+        good.status.success(),
+        "{}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    let report: RuleCoverageReport = serde_json::from_slice(&good.stdout).unwrap();
+    assert_eq!(report.event_count, 1);
+    assert!(report.selected_observation_rule_coverage_verified);
+    assert!(!report.feature_closure_authorized);
+    assert!(!report.upstream_completeness_verified);
+    let refused = |output: std::process::Output| {
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            b"Historical Spot rule observation coverage refused\n"
+        );
+    };
+    refused(invoke(&"f".repeat(64)));
+    let mut changed = raw_events.clone();
+    changed.push(b' ');
+    std::fs::write(&events_path, changed).unwrap();
+    refused(invoke(&selected_pin));
+    std::fs::write(&events_path, raw_events).unwrap();
+    let mut changed = response.to_vec();
+    changed.push(b' ');
+    std::fs::write(slice.join("response.json"), changed).unwrap();
+    refused(invoke(&selected_pin));
 }
