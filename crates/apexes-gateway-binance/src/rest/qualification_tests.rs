@@ -40,7 +40,10 @@ fn production_constructor_pins_single_mainnet_origin_and_disables_retries() {
         assert_eq!(
             c.base_url(selected),
             match family {
-                ApiFamily::Spot => "https://api.binance.com",
+                ApiFamily::Spot =>
+                    apexes_core::binance_network::BinanceNetwork::Mainnet
+                        .endpoints()
+                        .spot_rest,
                 ApiFamily::Futures => "https://fapi.binance.com",
             }
         );
