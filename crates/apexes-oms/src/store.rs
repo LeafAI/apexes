@@ -626,6 +626,37 @@ impl OrderStore {
     /// `OrderManager` writes the same order multiple times across its
     /// lifecycle: once at creation, again after gateway submission
     /// updates `exchange_order_id`, again on every status change.
+    pub async fn update_amended_order(&self, order: &Order) -> Result<(), OmsError> {
+        let exchange_order_id = order
+            .exchange_order_id
+            .as_deref()
+            .ok_or(OmsError::ExchangeOrderIdUnknown { order_id: order.id })?;
+        let result = sqlx::query(
+            "UPDATE orders
+             SET exchange_order_id = $2,
+                 quantity = $3,
+                 price = $4,
+                 updated_at = $5
+             WHERE id = $1
+               AND status IN ('New', 'PartiallyFilled')
+               AND reduce_only = $6",
+        )
+        .bind(order.id.0)
+        .bind(exchange_order_id)
+        .bind(order.quantity)
+        .bind(order.price)
+        .bind(order.updated_at)
+        .bind(order.reduce_only)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(OmsError::InvalidRow {
+                reason: "amended order update requires an open matching row".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub async fn upsert_order(&self, order: &Order) -> Result<(), OmsError> {
         self.write_order(
             order,

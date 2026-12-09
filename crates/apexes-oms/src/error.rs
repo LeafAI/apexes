@@ -40,6 +40,9 @@ pub enum OmsError {
         current_status: OrderStatus,
     },
 
+    #[error("order {order_id:?} cannot be amended: {reason}")]
+    OrderNotAmendable { order_id: OrderId, reason: String },
+
     #[error(
         "order {order_id:?} has no known exchange_order_id yet (submission outcome was Uncertain) -- wait for reconcile() to resolve it before cancelling"
     )]

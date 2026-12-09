@@ -8,7 +8,7 @@ use apexes_core::{
     AssetClass, Instrument, MarketType, Order, OrderId, OrderStatus, OrderType, Side, Venue,
 };
 use apexes_gateway_binance::{BinanceExecutionGateway, BinanceGatewayConfig};
-use apexes_oms::{ExecutionGateway, GatewayOutcome};
+use apexes_oms::{ExecutionGateway, GatewayOutcome, OrderAmend};
 use chrono::Utc;
 use rust_decimal_macros::dec;
 use uuid::Uuid;
@@ -2340,5 +2340,129 @@ async fn account_read_capabilities_match_exact_product_and_fee_route_without_io(
     let mut invalid = usdm_fee_instrument();
     invalid.multiplier = dec!(2);
     assert!(!full.supports_fee_schedule(&invalid));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn usdm_perpetual_amend_order_sends_put_and_accepts() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("PUT"))
+        .and(path("/fapi/v1/order"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .and(query_param("orderId", "987654"))
+        .and(query_param("side", "BUY"))
+        .and(query_param("quantity", "2"))
+        .and(query_param("price", "61000"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "orderId": 987654,
+            "symbol": "BTCUSDT",
+            "status": "NEW"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let gateway = gateway_against(&server).await;
+    let mut order = sample_order(Uuid::new_v4());
+    order.asset_class = AssetClass::Perpetual;
+    order.order_type = OrderType::Limit;
+    order.price = Some(dec!(60000));
+    order.exchange_order_id = Some("987654".into());
+    assert!(gateway.supports_amend_order(&order));
+
+    let outcome = gateway
+        .amend_order(
+            &order,
+            &OrderAmend {
+                new_quantity: Some(dec!(2)),
+                new_price: Some(dec!(61000)),
+            },
+        )
+        .await;
+    assert_eq!(
+        outcome,
+        GatewayOutcome::Accepted {
+            exchange_order_id: "987654".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn spot_amend_order_sends_cancel_replace_and_returns_new_exchange_id() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    let order_id = Uuid::new_v4();
+    Mock::given(method("POST"))
+        .and(path("/api/v3/order/cancelReplace"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .and(query_param("cancelReplaceMode", "STOP_ON_FAILURE"))
+        .and(query_param("cancelOrderId", "111222"))
+        .and(query_param("cancelOrigClientOrderId", order_id.to_string()))
+        .and(query_param("newClientOrderId", order_id.to_string()))
+        .and(query_param("quantity", "1.5"))
+        .and(query_param("price", "50500"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "cancelResult": "SUCCESS",
+            "newOrderResult": "SUCCESS",
+            "newOrderResponse": {
+                "symbol": "BTCUSDT",
+                "orderId": 333444,
+                "clientOrderId": order_id.to_string()
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let gateway = gateway_against(&server).await;
+    let mut order = sample_order(order_id);
+    order.order_type = OrderType::Limit;
+    order.price = Some(dec!(50000));
+    order.exchange_order_id = Some("111222".into());
+    assert!(gateway.supports_amend_order(&order));
+
+    let outcome = gateway
+        .amend_order(
+            &order,
+            &OrderAmend {
+                new_quantity: Some(dec!(1.5)),
+                new_price: Some(dec!(50500)),
+            },
+        )
+        .await;
+    assert_eq!(
+        outcome,
+        GatewayOutcome::Accepted {
+            exchange_order_id: "333444".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn amend_order_rejects_spot_only_perpetual_and_non_limit_without_io() {
+    let server = MockServer::start().await;
+    let spot = gateway_against(&server).await.spot_only();
+
+    let mut perp = sample_order(Uuid::new_v4());
+    perp.asset_class = AssetClass::Perpetual;
+    perp.order_type = OrderType::Limit;
+    perp.price = Some(dec!(60000));
+    perp.exchange_order_id = Some("987654".into());
+    assert!(!spot.supports_amend_order(&perp));
+    let outcome = spot
+        .amend_order(
+            &perp,
+            &OrderAmend {
+                new_quantity: Some(dec!(2)),
+                new_price: None,
+            },
+        )
+        .await;
+    assert!(matches!(outcome, GatewayOutcome::Rejected { .. }));
+
+    let mut market = sample_order(Uuid::new_v4());
+    market.exchange_order_id = Some("111222".into());
+    assert!(!spot.supports_amend_order(&market));
     assert!(server.received_requests().await.unwrap().is_empty());
 }

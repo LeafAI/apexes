@@ -7,7 +7,8 @@ use apexes_core::{
     OrderStatus, Venue, WalletId,
 };
 use apexes_oms::{
-    ExchangeFill, ExecutionGateway, GatewayOutcome, IndividualOrderQuery, SpotFeeSchedule,
+    ExchangeFill, ExecutionGateway, GatewayOutcome, IndividualOrderQuery, OrderAmend,
+    SpotFeeSchedule,
 };
 use apexes_strategy::{OrderIntent, Position};
 
@@ -1481,6 +1482,169 @@ impl ExecutionGateway for BinanceExecutionGateway {
         wire_order.order_type = apexes_core::OrderType::Limit;
         wire_order.price = Some(cap);
         self.submit_order_wire(&wire_order, true).await
+    }
+
+    fn supports_amend_order(&self, order: &Order) -> bool {
+        if order.venue != Venue::Binance
+            || order.order_type != apexes_core::OrderType::Limit
+            || order.price.is_none()
+            || order.id.0.is_nil()
+            || order.symbol.is_empty()
+            || order.symbol.len() > 128
+            || !order
+                .symbol
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            || (self.spot_only && order.asset_class == AssetClass::Perpetual)
+        {
+            return false;
+        }
+        if order.reduce_only {
+            return !self.spot_only
+                && order.valid_reduce_only_scope()
+                && order
+                    .exchange_order_id
+                    .as_deref()
+                    .is_some_and(valid_futures_order_id);
+        }
+        match order.asset_class {
+            AssetClass::Spot => {
+                spot_order_response::validate_scope(order).is_ok()
+                    && spot_order_response::selected_exchange_id(order).is_ok()
+            }
+            AssetClass::Perpetual => order
+                .exchange_order_id
+                .as_deref()
+                .is_some_and(valid_futures_order_id),
+            _ => false,
+        }
+    }
+
+    async fn amend_order(&self, order: &Order, amend: &OrderAmend) -> GatewayOutcome {
+        if !self.supports_amend_order(order) {
+            return GatewayOutcome::Rejected {
+                reason: "order is not eligible for Binance amend/replace".into(),
+            };
+        }
+        if amend.new_quantity.is_none() && amend.new_price.is_none() {
+            return GatewayOutcome::Rejected {
+                reason: "amend requires new_quantity or new_price".into(),
+            };
+        }
+        let qty = amend.new_quantity.unwrap_or(order.quantity);
+        let Some(price) = amend.new_price.or(order.price) else {
+            return GatewayOutcome::Rejected {
+                reason: "amend requires a limit price".into(),
+            };
+        };
+        if qty <= Decimal::ZERO || price <= Decimal::ZERO {
+            return GatewayOutcome::Rejected {
+                reason: "amended quantity and price must be positive".into(),
+            };
+        }
+        let Some(exchange_order_id) = &order.exchange_order_id else {
+            return GatewayOutcome::Rejected {
+                reason: "cannot amend an order with no known exchange_order_id".into(),
+            };
+        };
+        let family = ApiFamily::from(order.asset_class);
+        let side = match order.side {
+            apexes_core::Side::Buy => "BUY",
+            apexes_core::Side::Sell => "SELL",
+        };
+
+        if family == ApiFamily::Spot {
+            let params = format!(
+                "symbol={}&side={side}&type=LIMIT&timeInForce=GTC&cancelReplaceMode=STOP_ON_FAILURE&cancelOrderId={exchange_order_id}&cancelOrigClientOrderId={}&newClientOrderId={}&quantity={qty}&price={price}",
+                order.symbol, order.id.0, order.id.0
+            );
+            let response = self
+                .rest
+                .signed_request("POST", family, "/api/v3/order/cancelReplace", &params)
+                .await;
+            return match response {
+                Ok((status, body)) if status.is_success() => {
+                    #[derive(serde::Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct NewOrderBody {
+                        symbol: String,
+                        order_id: i64,
+                        client_order_id: String,
+                    }
+                    #[derive(serde::Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct CancelReplaceBody {
+                        cancel_result: String,
+                        new_order_result: String,
+                        new_order_response: Option<NewOrderBody>,
+                    }
+                    match serde_json::from_str::<CancelReplaceBody>(&body) {
+                        Ok(parsed)
+                            if parsed.cancel_result == "SUCCESS"
+                                && parsed.new_order_result == "SUCCESS" =>
+                        {
+                            match parsed.new_order_response {
+                                Some(new_order)
+                                    if new_order.symbol == order.symbol
+                                        && new_order.client_order_id == order.id.0.to_string()
+                                        && new_order.order_id > 0 =>
+                                {
+                                    GatewayOutcome::Accepted {
+                                        exchange_order_id: new_order.order_id.to_string(),
+                                    }
+                                }
+                                _ => GatewayOutcome::Uncertain {
+                                    reason: "Spot cancelReplace response identity mismatch".into(),
+                                },
+                            }
+                        }
+                        Ok(_) => GatewayOutcome::Uncertain {
+                            reason: "Spot cancelReplace returned non-SUCCESS result on 2xx".into(),
+                        },
+                        Err(error) => GatewayOutcome::Uncertain {
+                            reason: format!("could not parse Spot cancelReplace response: {error}"),
+                        },
+                    }
+                }
+                Ok((status, body)) => match Self::map_order_response(status, &body) {
+                    Ok(_) => GatewayOutcome::Uncertain {
+                        reason: "unexpected amend response state".into(),
+                    },
+                    Err(outcome) => outcome,
+                },
+                Err(reason) => GatewayOutcome::Uncertain { reason },
+            };
+        }
+
+        // USDS-M Perpetual native amend: PUT /fapi/v1/order
+        let mut params = format!(
+            "symbol={}&orderId={exchange_order_id}&side={side}&quantity={qty}&price={price}",
+            order.symbol
+        );
+        if order.reduce_only {
+            params.push_str(&format!("&origClientOrderId={}", order.id.0));
+        }
+        let response = self
+            .rest
+            .signed_request("PUT", family, Self::order_path(family), &params)
+            .await;
+        match response {
+            Ok((status, body)) if order.reduce_only && status.is_success() => {
+                match reduce_only_response(&body, order) {
+                    Ok(id) => GatewayOutcome::Accepted {
+                        exchange_order_id: id,
+                    },
+                    Err(reason) => GatewayOutcome::Uncertain { reason },
+                }
+            }
+            Ok((status, body)) => match Self::map_order_response(status, &body) {
+                Ok(parsed) => GatewayOutcome::Accepted {
+                    exchange_order_id: parsed.order_id.to_string(),
+                },
+                Err(outcome) => outcome,
+            },
+            Err(reason) => GatewayOutcome::Uncertain { reason },
+        }
     }
 
     async fn cancel_order(&self, order: &Order) -> GatewayOutcome {

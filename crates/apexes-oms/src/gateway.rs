@@ -19,6 +19,13 @@ pub enum IndividualOrderQuery {
     FillHistory,
 }
 
+/// Parameters for amending or replacing an open resting limit order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderAmend {
+    pub new_quantity: Option<Decimal>,
+    pub new_price: Option<Decimal>,
+}
+
 /// The outcome of a `submit_order`/`cancel_order` call, distinguishing
 /// three cases `OrderManager` must handle differently:
 /// - `Accepted`: the exchange confirmed the action.
@@ -165,6 +172,19 @@ pub trait ExecutionGateway: Send + Sync {
     /// during `apexes-gateway-binance`'s implementation (sub-project
     /// #8) and folded back into this trait rather than worked around.
     async fn cancel_order(&self, order: &Order) -> GatewayOutcome;
+
+    /// Returns true only when this gateway implements native amend/replace
+    /// for `order`. Default returns `false` and `amend_order` fails closed.
+    fn supports_amend_order(&self, _order: &Order) -> bool {
+        false
+    }
+
+    /// Amends or replaces an open resting limit order on the exchange.
+    async fn amend_order(&self, _order: &Order, _amend: &OrderAmend) -> GatewayOutcome {
+        GatewayOutcome::Rejected {
+            reason: "order amend/replace is not supported by this gateway".into(),
+        }
+    }
 
     /// Opt in only when this exact order and query kind select a real
     /// supported exchange route. Default implementations and simulated
