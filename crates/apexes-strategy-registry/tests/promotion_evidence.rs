@@ -505,3 +505,235 @@ fn rejected_walk_forward_receipt_is_refused_for_promotion() {
         .is_err()
     );
 }
+
+#[test]
+fn selected_dataset_review_covers_actual_walk_forward_and_independent_manifest_bytes() {
+    use apexes_strategy_registry::promotion::{
+        DatasetReviewSelection, DatasetRole, SelectedDatasetPeriod, review_selected_datasets,
+    };
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    let plan = validation_plan(&fixture);
+    let script = fixture.root.join("dataset-review.drift");
+    let receipt_id = plan
+        .run(&fixture.store, |input| replay(input, &script))
+        .unwrap();
+    let (receipt, _) = ValidationReceipt::load(&fixture.store, &receipt_id).unwrap();
+    assert_eq!(receipt.verdict, Verdict::Accepted);
+    let digest = |raw: &[u8]| format!("{:x}", Sha256::digest(raw));
+    // Synthetic independent source fixture. Seal the source observations
+    // directly, before comparing with the research artifacts.
+    let mut sources = BTreeMap::new();
+    for start in [0, 61, 122, 183, 244] {
+        let mut observations = training_events();
+        for observation in &mut observations {
+            match observation {
+                MarketEvent::Depth(d) => d.timestamp += Duration::seconds(start),
+                MarketEvent::Trade(t) => t.timestamp += Duration::seconds(start),
+                _ => unreachable!(),
+            }
+        }
+        let manifest = seal_observation_dataset(
+            DatasetDefinition {
+                dataset_id: format!("synthetic-source-{start}"),
+                version: "1".into(),
+                source_id: "independently-selected-synthetic-fixture".into(),
+                start_day: at(start).date_naive(),
+                end_day_exclusive: at(start).date_naive().succ_opt().unwrap(),
+                streams: vec![
+                    DatasetStream {
+                        venue: Venue::Binance,
+                        symbol: "BTCUSDT".into(),
+                        kind: StreamKind::Depth,
+                    },
+                    DatasetStream {
+                        venue: Venue::Binance,
+                        symbol: "BTCUSDT".into(),
+                        kind: StreamKind::Trade,
+                    },
+                ],
+            },
+            &observations,
+        )
+        .unwrap();
+        sources.insert(
+            start,
+            (
+                digest(&serde_json::to_vec(&observations).unwrap()),
+                manifest,
+            ),
+        );
+    }
+    let mut selected = DatasetReviewSelection {
+        schema_version: 1,
+        validation_receipt: receipt_id,
+        validation_plan: receipt.plan_id,
+        periods: Vec::new(),
+    };
+    let roles = [
+        (
+            DatasetRole::FoldTraining { index: 0 },
+            &plan.folds[0].training,
+            0,
+        ),
+        (
+            DatasetRole::FoldForward { index: 0 },
+            &plan.folds[0].forward,
+            61,
+        ),
+        (
+            DatasetRole::FoldTraining { index: 1 },
+            &plan.folds[1].training,
+            61,
+        ),
+        (
+            DatasetRole::FoldForward { index: 1 },
+            &plan.folds[1].forward,
+            122,
+        ),
+        (DatasetRole::FinalTraining, &plan.final_training, 122),
+        (DatasetRole::Holdout, &plan.holdout, 183),
+        (
+            DatasetRole::Regime { index: 1 },
+            match &plan.scenarios[1] {
+                Scenario::Regime { period, .. } => period,
+                _ => unreachable!(),
+            },
+            244,
+        ),
+    ];
+    let mut manifests = BTreeMap::new();
+    for (role, period, start) in roles {
+        let (pin, manifest) = &sources[&start];
+        let manifest_sha256 = manifest.selected_manifest_sha256().unwrap();
+        manifests.insert(
+            manifest_sha256.clone(),
+            manifest.encode_selected_manifest().unwrap(),
+        );
+        selected.periods.push(SelectedDatasetPeriod {
+            role,
+            dataset_id: period.dataset.clone(),
+            window: period.window,
+            content_sha256: pin.clone(),
+            manifest_sha256,
+        });
+    }
+    let missing = || {
+        apexes_strategy_registry::promotion::PromotionError::Invalid(
+            "fixture manifest absent".into(),
+        )
+    };
+    let review = |selection: &DatasetReviewSelection| {
+        let raw = serde_json::to_vec(selection).unwrap();
+        review_selected_datasets(&fixture.store, &raw, &digest(&raw), |sha| {
+            manifests.get(sha).cloned().ok_or_else(missing)
+        })
+    };
+    let report = review(&selected).unwrap();
+    assert_eq!(report.periods.len(), 7);
+    assert_eq!(report.distinct_datasets, 5);
+    assert_eq!(report.cost_scenario_indices, vec![0]);
+    assert!(report.all_selected_periods_verified);
+    assert!(!report.upstream_completeness_verified);
+    assert!(!report.external_source_authenticated);
+    assert!(!report.holdout_blinding_verified);
+    assert!(!report.historical_publication_time_authenticated);
+    assert!(!report.validation_execution_replayed);
+    assert!(!report.promotion_authorized);
+    assert!(
+        report
+            .periods
+            .iter()
+            .all(|r| r.event_count > 0 && !r.identity_policy_verified)
+    );
+
+    for mode in [
+        "missing",
+        "duplicate",
+        "wrong_role",
+        "wrong_plan",
+        "wrong_window",
+        "wrong_dataset",
+        "wrong_bytes",
+        "wrong_manifest",
+        "inconsistent_reuse",
+    ] {
+        let mut bad = selected.clone();
+        match mode {
+            "missing" => {
+                bad.periods.pop();
+            }
+            "duplicate" => {
+                bad.periods.push(bad.periods[0].clone());
+            }
+            "wrong_role" => {
+                bad.periods[0].role = DatasetRole::Regime { index: 0 };
+            }
+            "wrong_plan" => {
+                bad.validation_plan = "a".repeat(64);
+            }
+            "wrong_window" => {
+                bad.periods[0].window.end_ms += 1;
+            }
+            "wrong_dataset" => {
+                bad.periods[0].dataset_id = selected.periods[5].dataset_id.clone();
+            }
+            "wrong_bytes" => {
+                bad.periods[0].content_sha256 = "b".repeat(64);
+            }
+            "wrong_manifest" => {
+                bad.periods[0].manifest_sha256 = selected.periods[5].manifest_sha256.clone();
+            }
+            "inconsistent_reuse" => {
+                bad.periods[1].manifest_sha256 = "c".repeat(64);
+            }
+            _ => unreachable!(),
+        }
+        assert!(review(&bad).is_err(), "{mode}");
+    }
+    let raw = serde_json::to_vec(&selected).unwrap();
+    assert!(
+        review_selected_datasets(&fixture.store, &raw, &"f".repeat(64), |_| panic!(
+            "must not load"
+        ))
+        .is_err()
+    );
+    assert!(
+        review_selected_datasets(&fixture.store, &raw, &digest(&raw), |_| Ok(b"{}".to_vec()))
+            .is_err()
+    );
+
+    // Exercise the actual read-only CLI and verify exact output. The
+    // selected manifest names are derived solely from validated digests.
+    let directory = fixture.root.join("selected-manifests");
+    std::fs::create_dir(&directory).unwrap();
+    for (sha, bytes) in &manifests {
+        std::fs::write(directory.join(format!("{sha}.json")), bytes).unwrap();
+    }
+    let selection_path = fixture.root.join("selected-periods.json");
+    std::fs::write(&selection_path, &raw).unwrap();
+    let invoke = |pin: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_verify-promotion-datasets"))
+            .arg(fixture.root.join("artifacts"))
+            .arg(&selection_path)
+            .arg(pin)
+            .arg(&directory)
+            .output()
+            .unwrap()
+    };
+    let output = invoke(&digest(&raw));
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::to_value(&report).unwrap()
+    );
+    let refused = invoke(&"0".repeat(64));
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    std::fs::remove_file(directory.join(format!("{}.json", selected.periods[0].manifest_sha256)))
+        .unwrap();
+    let refused = invoke(&digest(&raw));
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+}

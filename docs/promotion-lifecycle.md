@@ -300,3 +300,85 @@ monotonic expiry, and OMS mutation refusal with cancellation preserved.
 PostgreSQL tests are synthetic and use the existing hosted service fixture
 (or a separately provisioned private PostgreSQL database via
 `APEXES_PROMOTION_LEASE_POSTGRES_URL`). They do not contact an exchange.
+
+## Independent historical dataset comparison
+
+An accepted validation receipt does not authenticate the historical data.
+For each selected release, obtain independent historical observation
+manifests and content SHA-256 commitments for every dataset used by the
+validation plan. Retain the original canonical manifest bytes and their
+domain-separated selected-manifest digests. Do not generate the trusted
+commitments from the candidate research store after the fact.
+
+The read-only `verify-promotion-datasets` CLI loads the exact independently
+selected accepted validation receipt and plan and enumerates its consuming
+periods. It requires one selection entry for every fold-training,
+fold-forward, final-training, holdout, and regime-stress period, with no
+additional or duplicated role. Cost stress uses the same holdout dataset by
+construction and is recorded separately. Repeated identical periods
+require consistent commitments and are verified once.
+
+Create a selection JSON with this shape (replace the example pins and
+periods with the complete actual independently selected inventory):
+
+```json
+{
+  "schema_version": 1,
+  "validation_receipt": "<64 lowercase hex artifact ID>",
+  "validation_plan": "<64 lowercase hex artifact ID>",
+  "periods": [
+    {
+      "role": {"stage": "fold_training", "index": 0},
+      "dataset_id": "<64 lowercase hex artifact ID>",
+      "window": {"start_ms": 1767225600000, "end_ms": 1767312000000},
+      "content_sha256": "<SHA-256 of exact dataset artifact content>",
+      "manifest_sha256": "<selected manifest digest>"
+    }
+  ]
+}
+```
+
+Role indices are zero-based actual plan indices. Other role values are
+`fold_forward` (index), `final_training`, `holdout`, and `regime` (the
+original scenario index, including intervening cost scenarios). Both
+artifact identities and exact half-open window bounds must match the
+retained plan. The selected source must use the observation-order schema
+(version 2), and its day range must equal the minimal UTC-day cover of
+the exact window. A partial-day window is not a claim of full-day source
+coverage. The manifest verification checks the original event order,
+stream/day partition count and digest, and identity policy if present;
+an absent identity policy is reported as unverified.
+
+Store manifests as `<selected-manifest-digest>.json` in an independently
+retained directory. With the selection file's SHA-256 recorded through
+an independent evidence channel, run from a trusted offline checkout:
+
+```sh
+cargo run --locked -p apexes-strategy-registry --bin verify-promotion-datasets -- \
+  /trusted/research-artifacts selected-periods.json "$SELECTED_SELECTION_SHA256" \
+  /trusted/selected-manifests > dataset-review.json
+```
+
+The verifier opens the existing research store without creating artifacts,
+checks exact selection bytes before decoding, loads the complete retained
+validation receipt, checks each exact dataset content hash, and replays
+the selected manifest comparison natively. It limits selection size,
+period count and aggregate compared input bytes. Any missing, substituted,
+noncanonical or inconsistent evidence refuses the campaign without
+emitting a successful report. Protect the input directories against
+concurrent hostile mutation; this CLI is not a filesystem sandbox.
+
+The report binds the selected receipt, plan, selection digest, all
+periods, source declarations, ordered replay commitments, counts,
+empty partitions, and identity-policy availability. It does not rerun
+economic validation, establish upstream completeness, authenticate the
+source or publication time, prove holdout blinding, or authorize
+promotion. Actual independent historical provenance and live
+rollback/position reconciliation remain separate acceptance requirements.
+
+The real synthetic Drift walk-forward integration fixture exercises all
+seven consuming periods, five distinct datasets, reused training
+observations and cost stress. It verifies the native CLI output and
+rejects wrong selection pins, missing/duplicate roles, substituted plans,
+windows, datasets, content and manifests. Synthetic source commitments
+are not historical exchange evidence.
