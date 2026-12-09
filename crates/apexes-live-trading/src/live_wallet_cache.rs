@@ -59,12 +59,12 @@ impl Projection {
         let first = pairs.values().next()?;
         // A response from before this refresh's request cannot be replayed
         // as fresh gateway evidence, even if still within the age limit.
-        if first.requested_at < started.wall {
+        if first.requested_at() < started.wall {
             return None;
         }
         Some(Self {
-            requested_at: first.requested_at,
-            received_at: first.received_at,
+            requested_at: first.requested_at(),
+            received_at: first.received_at(),
             started,
             pairs,
         })

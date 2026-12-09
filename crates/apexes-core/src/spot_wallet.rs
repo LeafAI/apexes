@@ -15,10 +15,39 @@ pub struct SpotWalletBalance {
 }
 
 impl SpotWalletBalance {
+    /// Exact total of the two independently reported nonnegative amounts.
+    /// Decimal checked_add may silently discard nonzero low-order digits.
+    /// Align normalized mantissas, sum without rounding, then normalize the
+    /// result. A nonrepresentable total is unknown, never a rounded wallet.
+    pub fn total(self) -> Option<Decimal> {
+        const MAX_MANTISSA: u128 = (1u128 << 96) - 1;
+        let free = self.free.normalize();
+        let locked = self.locked.normalize();
+        let mut scale = free.scale().max(locked.scale());
+        let align = |value: Decimal| {
+            u128::try_from(value.mantissa())
+                .ok()?
+                .checked_mul(10u128.checked_pow(scale - value.scale())?)
+        };
+        let mut sum = align(free)?.checked_add(align(locked)?)?;
+        while scale > 0 && sum.is_multiple_of(10) {
+            sum /= 10;
+            scale -= 1;
+        }
+        if sum > MAX_MANTISSA {
+            return None;
+        }
+        Some(Decimal::from_parts(
+            sum as u32,
+            (sum >> 32) as u32,
+            (sum >> 64) as u32,
+            false,
+            scale,
+        ))
+    }
+
     fn valid(self) -> bool {
-        self.free >= Decimal::ZERO
-            && self.locked >= Decimal::ZERO
-            && self.free.checked_add(self.locked).is_some()
+        self.total().is_some()
     }
 }
 
@@ -33,10 +62,10 @@ pub struct SpotWalletSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpotWalletObservation {
-    pub requested_at: DateTime<Utc>,
-    pub received_at: DateTime<Utc>,
-    pub base: SpotWalletBalance,
-    pub quote: SpotWalletBalance,
+    requested_at: DateTime<Utc>,
+    received_at: DateTime<Utc>,
+    base: SpotWalletBalance,
+    quote: SpotWalletBalance,
     symbol: [u8; 32],
     symbol_len: usize,
     base_len: usize,
@@ -45,6 +74,22 @@ pub struct SpotWalletObservation {
 }
 
 impl SpotWalletObservation {
+    pub fn requested_at(self) -> DateTime<Utc> {
+        self.requested_at
+    }
+
+    pub fn received_at(self) -> DateTime<Utc> {
+        self.received_at
+    }
+
+    pub fn base(self) -> SpotWalletBalance {
+        self.base
+    }
+
+    pub fn quote(self) -> SpotWalletBalance {
+        self.quote
+    }
+
     /// The compact private identity prevents reattaching a balance observation
     /// to a different pair (including ambiguous concatenated asset names).
     pub fn matches_at(self, instrument: &Instrument, now: DateTime<Utc>) -> bool {
@@ -365,3 +410,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod exact_wallet_tests;

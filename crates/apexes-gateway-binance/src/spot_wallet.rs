@@ -82,10 +82,10 @@ mod tests {
         )
         .unwrap();
         let view = snapshot.observation(&i, at()).unwrap();
-        assert_eq!(view.base.free, Decimal::ZERO);
-        assert_eq!(view.base.locked, dec!(0.12345678));
-        assert_eq!(view.quote.free, dec!(12.34));
-        assert_eq!(view.quote.locked, dec!(2));
+        assert_eq!(view.base().free, Decimal::ZERO);
+        assert_eq!(view.base().locked, dec!(0.12345678));
+        assert_eq!(view.quote().free, dec!(12.34));
+        assert_eq!(view.quote().locked, dec!(2));
     }
 
     #[test]
@@ -158,5 +158,67 @@ mod tests {
             .collect();
         assert!(parse(&serde_json::json!({"balances": &rows[..MAX_ASSETS]}).to_string()).is_some());
         assert!(parse(&serde_json::json!({"balances": rows}).to_string()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod exact_total_tests {
+    use super::*;
+    use apexes_core::{AssetClass, Instrument, MarketType, Venue};
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+
+    fn parse(raw: &str) -> Option<SpotWalletSnapshot> {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        parse_snapshot(raw, now, now)
+    }
+
+    #[test]
+    fn refuses_individually_valid_decimal_strings_with_inexact_total() {
+        for (free, locked) in [
+            ("10", "0.0000000000000000000000000001"),
+            (
+                "79228162514264337593543950335",
+                "0.0000000000000000000000000001",
+            ),
+            ("7922816251426433759354395033.5", "0.1"),
+        ] {
+            for (a, b) in [(free, locked), (locked, free)] {
+                let raw = serde_json::json!({"balances":[
+                    {"asset":"BTC","free":"1","locked":"0"},
+                    {"asset":"USDT","free":a,"locked":b}
+                ]});
+                assert!(parse(&raw.to_string()).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn exact_large_total_and_independent_zero_row_survive_decoder() {
+        let raw = serde_json::json!({"balances":[
+            {"asset":"BTC","free":"0","locked":"0.0000000000000000000000000001"},
+            {"asset":"USDT","free":"7922816251426433759354395033.5","locked":"0.5"}
+        ]});
+        let snapshot = parse(&raw.to_string()).unwrap();
+        let i = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let view = snapshot.observation(&i, now).unwrap();
+        assert_eq!(view.base().total(), Some(Decimal::new(1, 28)));
+        assert_eq!(
+            view.quote().total(),
+            Some(dec!(7922816251426433759354395034))
+        );
+        assert_eq!(view.base().free, Decimal::ZERO);
     }
 }

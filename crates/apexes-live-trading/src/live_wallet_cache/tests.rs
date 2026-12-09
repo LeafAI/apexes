@@ -78,9 +78,9 @@ fn missing_observation_is_not_zero_and_only_selected_assets_are_retained() {
             .finish(Some(evidence), at())
     );
     let view = cache.observation(&btc, at(), at()).unwrap();
-    assert_eq!(view.base.free, Decimal::ZERO);
-    assert_eq!(view.base.locked, dec!(2));
-    assert_eq!(view.quote.free, dec!(100));
+    assert_eq!(view.base().free, Decimal::ZERO);
+    assert_eq!(view.base().locked, dec!(2));
+    assert_eq!(view.quote().free, dec!(100));
     assert!(cache.observation(&eth, at(), at()).is_none());
     let state = cache.state.read().unwrap();
     assert_eq!(state.projection.as_ref().unwrap().pairs.len(), 1);
@@ -100,7 +100,11 @@ fn exact_instrument_scope_including_increments_is_required() {
     assert!(refresh.finish(Some(btc_snapshot(later, dec!(2))), later));
     assert!(cache.observation(&btc, later, later).is_none());
     assert_eq!(
-        cache.observation(&changed, later, later).unwrap().base.free,
+        cache
+            .observation(&changed, later, later)
+            .unwrap()
+            .base()
+            .free,
         dec!(2)
     );
 }
@@ -134,7 +138,7 @@ fn normalized_scope_is_order_independent_and_single_flight() {
         later
     ));
     assert_eq!(
-        cache.observation(&eth, later, later).unwrap().base.free,
+        cache.observation(&eth, later, later).unwrap().base().free,
         dec!(4)
     );
 }
@@ -164,7 +168,7 @@ fn conflicting_concurrent_scope_revokes_previous_ticket_without_new_query() {
     ));
     assert!(cache.observation(&btc, later, later).is_none());
     assert_eq!(
-        cache.observation(&eth, later, later).unwrap().base.free,
+        cache.observation(&eth, later, later).unwrap().base().free,
         dec!(5)
     );
 }
@@ -182,7 +186,7 @@ fn dropping_active_refresh_clears_amounts_and_releases_slot() {
     let next = cache.begin(std::slice::from_ref(&btc), later).unwrap();
     assert!(next.finish(Some(btc_snapshot(later, dec!(4))), later));
     assert_eq!(
-        cache.observation(&btc, later, later).unwrap().base.free,
+        cache.observation(&btc, later, later).unwrap().base().free,
         dec!(4)
     );
 }
@@ -291,7 +295,7 @@ fn partial_wallet_refresh_never_carries_forward_missing_balances() {
             .finish(Some(btc_snapshot(later, dec!(3))), later)
     );
     assert_eq!(
-        cache.observation(&btc, later, later).unwrap().base.free,
+        cache.observation(&btc, later, later).unwrap().base().free,
         dec!(3)
     );
     assert!(cache.observation(&eth, later, later).is_none());
@@ -557,7 +561,7 @@ fn wall_rollback_revokes_all_pairs_and_requires_newer_request_after_recovery() {
         cache
             .observation_with_clock(&btc, after, || (after, mono + Duration::from_secs(17)))
             .unwrap()
-            .base
+            .base()
             .free,
         dec!(3)
     );
@@ -620,7 +624,7 @@ fn pending_generation_cannot_publish_after_clock_recovers() {
         cache
             .observation_with_clock(&btc, next, || (next, mono + Duration::from_secs(13)))
             .unwrap()
-            .base
+            .base()
             .free,
         dec!(5)
     );
@@ -725,7 +729,7 @@ fn new_scope_cannot_reset_clock_fence_or_reuse_an_old_account_response() {
         cache
             .observation(&eth, recovered, recovered)
             .unwrap()
-            .base
+            .base()
             .free,
         dec!(3)
     );
@@ -810,7 +814,7 @@ fn scope_replacement_cannot_reset_effective_wallet_age() {
             cache
                 .observation_with_clock(&eth, recovered, || (recovered, m))
                 .unwrap()
-                .base
+                .base()
                 .free,
             dec!(3)
         );
@@ -933,7 +937,7 @@ fn rollback_boundary_tracks_projected_clock_not_stalled_wall() {
         cache
             .observation_with_clock(&eth, after, || (after, m))
             .unwrap()
-            .base
+            .base()
             .free,
         dec!(8)
     );
@@ -976,5 +980,93 @@ fn projected_time_does_not_authorize_future_response_or_decision() {
         cache
             .observation_with_clock(&btc, wall, || (wall, m))
             .is_some()
+    );
+}
+
+#[test]
+fn exact_totals_are_immutable_across_cache_projection_and_failed_refresh() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    let eth = pair("ETH", "USDT");
+    let scope = [btc.clone(), eth.clone()];
+    let now = at();
+    let snapshot = SpotWalletSnapshot::new(
+        now,
+        now,
+        [
+            (
+                "BTC".into(),
+                SpotWalletBalance {
+                    free: dec!(0),
+                    locked: dec!(0.125),
+                },
+            ),
+            (
+                "ETH".into(),
+                SpotWalletBalance {
+                    free: dec!(1),
+                    locked: Decimal::new(1, 28),
+                },
+            ),
+            (
+                "USDT".into(),
+                SpotWalletBalance {
+                    free: dec!(7922816251426433759354395033.5),
+                    locked: dec!(0.5),
+                },
+            ),
+        ],
+    )
+    .unwrap();
+    assert!(
+        cache
+            .begin(&scope, now)
+            .unwrap()
+            .finish(Some(snapshot), now)
+    );
+    let btc_view = cache.observation(&btc, now, now).unwrap();
+    let eth_view = cache.observation(&eth, now, now).unwrap();
+    assert_eq!(btc_view.base().total(), Some(dec!(0.125)));
+    assert_eq!(
+        eth_view.base().total(),
+        Some(dec!(1.0000000000000000000000000001))
+    );
+    assert_eq!(btc_view.quote(), eth_view.quote());
+    assert_eq!(
+        btc_view.quote().total(),
+        Some(dec!(7922816251426433759354395034))
+    );
+    let mut detached = btc_view.quote();
+    detached.free = Decimal::ZERO;
+    assert_eq!(detached.total(), Some(dec!(0.5)));
+    assert_eq!(cache.observation(&btc, now, now).unwrap(), btc_view);
+    let later = now + TimeDelta::seconds(1);
+    let invalid = SpotWalletSnapshot::new(
+        later,
+        later,
+        [
+            ("BTC".into(), balances(dec!(1))),
+            (
+                "USDT".into(),
+                SpotWalletBalance {
+                    free: dec!(10),
+                    locked: Decimal::new(1, 28),
+                },
+            ),
+        ],
+    );
+    assert!(invalid.is_none());
+    assert!(!cache.begin(&scope, later).unwrap().finish(invalid, later));
+    // A failed refresh revokes the previous projection for both pairs.
+    assert!(cache.observation(&btc, later, later).is_none());
+    assert!(cache.observation(&eth, later, later).is_none());
+    assert!(
+        cache
+            .observation(
+                &btc,
+                now + SPOT_WALLET_MAX_AGE + TimeDelta::nanoseconds(1),
+                now + SPOT_WALLET_MAX_AGE + TimeDelta::nanoseconds(1)
+            )
+            .is_none()
     );
 }
