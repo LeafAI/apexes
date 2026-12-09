@@ -37,8 +37,12 @@ pub enum SessionCommand {
     /// Resumes `Strategy::on_market_event` dispatch.
     Resume,
     /// Requests the unified loop exit after this tick, equivalent to
-    /// `stop_signal` firing.
+    /// `stop_signal` firing. Does not cancel venue orders or sell holdings.
     Stop,
+    /// Managed live only: halt and verify scoped order cancellation before
+    /// exit. The engine endpoint latches this on the gate, independently of
+    /// market ticks; receiving the command in the loop alone cannot stop it.
+    StopAndCancel,
     /// Engages the live kill switch (blocks new orders, cancels all open
     /// orders) and pauses strategy dispatch. The switch itself is engaged
     /// by the engine's control endpoint directly -- this loop only drains
@@ -363,6 +367,7 @@ impl ControlHandle {
                     SessionCommand::Pause => self.paused = true,
                     SessionCommand::Resume => self.paused = false,
                     SessionCommand::Stop => stop_requested = true,
+                    SessionCommand::StopAndCancel => self.paused = true,
                     SessionCommand::Halt { .. } => self.paused = true,
                     SessionCommand::ResumeTrading => self.paused = false,
                     SessionCommand::ManualOrder {

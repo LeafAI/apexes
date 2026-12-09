@@ -143,6 +143,18 @@ impl Drop for HaltTasks {
     }
 }
 
+/// A natural stream end or legacy Stop must not be reported as a
+/// successful cancel-and-stop if the independently requested sweep never
+/// qualified. The explicit legacy stop still exits, without a clean receipt.
+fn verify_requested_shutdown(gate: Option<&apexes_oms::KillSwitch>) -> Result<(), ApexesError> {
+    if gate.is_some_and(|gate| gate.shutdown_cancel_requested() && !gate.shutdown_cancel_ready()) {
+        return Err(ApexesError::InvalidBacktestConfig {
+            reason: "cancel-and-stop interrupted before scoped order readback completed".into(),
+        });
+    }
+    Ok(())
+}
+
 pub struct LiveTradingReport {
     pub overall: PerformanceSummary,
     pub trades: Vec<Fill>,
@@ -864,6 +876,11 @@ async fn run_live_trading_inner<S: Strategy>(
             Arc::clone(&order_manager),
             flatten,
         ));
+        halt_tasks.push(crate::halt::spawn_shutdown_cancel_task(
+            Arc::clone(kill_switch),
+            Arc::clone(&order_manager),
+            config.instruments.iter().map(|i| i.asset_class).collect(),
+        ));
         if let Some(stale_after) = config.stale_data_timeout {
             halt_tasks.push(crate::halt::spawn_staleness_watchdog(
                 Arc::clone(kill_switch),
@@ -879,6 +896,8 @@ async fn run_live_trading_inner<S: Strategy>(
 
     let explicit_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_observed = explicit_stop.clone();
+    let shutdown_gate = config.kill_switch.clone();
+    let shutdown_completion_gate = shutdown_gate.clone();
     let market_events =
         subscribe_all_venues(registry, &config.instruments, config.kill_switch.clone())
             .await?
@@ -923,7 +942,17 @@ async fn run_live_trading_inner<S: Strategy>(
                 }
             })
             .take_until(Box::pin(async move {
-                if stop_signal.await.is_ok() {
+                let explicit = tokio::select! {
+                    result = stop_signal => result.is_ok(),
+                    () = async {
+                        if let Some(gate) = shutdown_gate {
+                            gate.wait_shutdown_cancel_ready().await;
+                        } else {
+                            futures::future::pending::<()>().await;
+                        }
+                    } => true,
+                };
+                if explicit {
                     stop_observed.store(true, std::sync::atomic::Ordering::Release);
                 }
             }));
@@ -1103,6 +1132,7 @@ async fn run_live_trading_inner<S: Strategy>(
         .await;
         halt_tasks.shutdown().await;
         let report = result?;
+        verify_requested_shutdown(shutdown_completion_gate.as_deref())?;
         let capture = output.ok_or_else(|| ApexesError::InvalidBacktestConfig {
             reason: "missing quiesced timer capture".into(),
         })?;
@@ -1133,7 +1163,9 @@ async fn run_live_trading_inner<S: Strategy>(
         ))
         .await;
         halt_tasks.shutdown().await;
-        result
+        let report = result?;
+        verify_requested_shutdown(shutdown_completion_gate.as_deref())?;
+        Ok::<_, ApexesError>(report)
     }?;
 
     // `UnifiedLoopReport` (a `BacktestReport` alias) carries
@@ -1258,6 +1290,21 @@ mod tests {
     use super::*;
     use apexes_core::{AssetClass, MarketType};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn incomplete_requested_cancel_and_stop_cannot_report_success() {
+        assert!(verify_requested_shutdown(None).is_ok());
+        let gate = apexes_oms::KillSwitch::managed();
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        assert!(verify_requested_shutdown(Some(&gate)).is_ok());
+        gate.request_shutdown_cancel().unwrap();
+        assert!(verify_requested_shutdown(Some(&gate)).is_err());
+        gate.cancel_sweep_complete();
+        assert!(verify_requested_shutdown(Some(&gate)).is_err());
+        gate.shutdown_cancel_complete();
+        assert!(verify_requested_shutdown(Some(&gate)).is_ok());
+    }
 
     fn btc_usdt_instrument(asset_class: AssetClass) -> Instrument {
         Instrument::new(

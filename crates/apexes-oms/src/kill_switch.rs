@@ -46,6 +46,8 @@ struct Health {
 pub struct KillSwitch {
     engaged: AtomicBool,
     flatten_requested: AtomicBool,
+    shutdown_cancel_requested: AtomicBool,
+    shutdown_cancel_ready: AtomicBool,
     reason: Mutex<Option<String>>,
     notify: Notify,
     health: Mutex<Option<Health>>,
@@ -78,11 +80,20 @@ impl KillSwitch {
     }
 
     pub fn health_reason(&self) -> Option<String> {
+        if self.shutdown_cancel_requested() {
+            return Some(if self.shutdown_cancel_ready() {
+                "cancel-and-stop: scoped readback complete".into()
+            } else {
+                "cancel-and-stop: awaiting scoped cancellation readback".into()
+            });
+        }
         self.health_lock().as_ref().map(|h| h.reason.clone())
     }
 
     pub fn blocks_submissions(&self) -> bool {
-        self.is_engaged() || self.phase().is_some_and(|p| p != SessionPhase::Running)
+        self.shutdown_cancel_requested()
+            || self.is_engaged()
+            || self.phase().is_some_and(|p| p != SessionPhase::Running)
     }
 
     /// Coherent read of the submission gate. All gate transitions hold
@@ -102,7 +113,8 @@ impl KillSwitch {
         HealthObservation {
             phase,
             kill_switch_engaged,
-            blocks_submissions: kill_switch_engaged
+            blocks_submissions: self.shutdown_cancel_requested()
+                || kill_switch_engaged
                 || phase.is_some_and(|p| p != HealthPhase::Running),
             open_order_queries: health.as_mut().map(|h| {
                 h.open_order_queries
@@ -280,8 +292,80 @@ impl KillSwitch {
     /// Asks the live runner to also close open positions once the
     /// cancel-all sweep has finished. Call BEFORE [`Self::engage`] so the
     /// runner sees the request when it wakes. Cleared on release.
-    pub fn request_flatten(&self) {
+    pub fn request_flatten(&self) -> bool {
+        let _health = self.health_lock();
+        if self.shutdown_cancel_requested() {
+            return false;
+        }
         self.flatten_requested.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// Irreversible managed-session request: block submissions immediately,
+    /// then let the live runner prove cancellation before stopping. Flatten
+    /// and cancel-only shutdown are mutually exclusive for this process.
+    pub fn request_shutdown_cancel(&self) -> Result<(), &'static str> {
+        {
+            let health = self.health_lock();
+            let Some(h) = health.as_ref() else {
+                return Err("cancel-and-stop requires a managed live session");
+            };
+            if self.flatten_requested() {
+                return Err("flatten was requested; inspect its outcome before stopping");
+            }
+            if matches!(
+                h.phase,
+                SessionPhase::Initializing | SessionPhase::Reconciling
+            ) {
+                return Err("cancel-and-stop unavailable during startup recovery");
+            }
+            self.shutdown_cancel_requested.store(true, Ordering::SeqCst);
+        }
+        self.engage("operator requested cancel-and-stop");
+        self.notify.notify_waiters();
+        Ok(())
+    }
+
+    pub fn shutdown_cancel_requested(&self) -> bool {
+        self.shutdown_cancel_requested.load(Ordering::SeqCst)
+    }
+
+    pub fn shutdown_cancel_ready(&self) -> bool {
+        self.shutdown_cancel_ready.load(Ordering::SeqCst)
+    }
+
+    /// Called only by the live runner after fresh scoped venue queries and
+    /// the local durable/in-memory checks have all succeeded.
+    pub fn shutdown_cancel_complete(&self) {
+        let _health = self.health_lock();
+        if self.shutdown_cancel_requested() && self.is_engaged() && !self.flatten_requested() {
+            self.shutdown_cancel_ready.store(true, Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub async fn wait_shutdown_cancel_requested(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.shutdown_cancel_requested() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub async fn wait_shutdown_cancel_ready(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.shutdown_cancel_ready() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn flatten_requested(&self) -> bool {
@@ -419,6 +503,100 @@ impl Drop for OpenOrderQueryGuard {
     fn drop(&mut self) {
         if !self.finished {
             self.record(OpenOrderQueryOutcome::Cancelled);
+        }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    fn running() -> KillSwitch {
+        let gate = KillSwitch::managed();
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        gate
+    }
+
+    #[test]
+    fn only_managed_ready_or_halted_sessions_may_request_cancel_and_stop() {
+        for gate in [KillSwitch::new(), KillSwitch::managed()] {
+            assert!(gate.request_shutdown_cancel().is_err());
+            assert!(!gate.shutdown_cancel_requested());
+            assert!(!gate.shutdown_cancel_ready());
+        }
+        let gate = KillSwitch::managed();
+        gate.begin_reconciliation();
+        assert!(gate.request_shutdown_cancel().is_err());
+        gate.startup_ready();
+        assert!(gate.request_shutdown_cancel().is_ok());
+        assert!(gate.is_engaged() && gate.blocks_submissions());
+        assert!(gate.try_release().is_err());
+    }
+
+    #[test]
+    fn flatten_and_cancel_and_stop_never_coexist() {
+        let gate = running();
+        assert!(gate.request_flatten());
+        assert!(gate.request_shutdown_cancel().is_err());
+        assert!(!gate.shutdown_cancel_requested());
+
+        let gate = running();
+        gate.request_shutdown_cancel().unwrap();
+        assert!(!gate.request_flatten());
+        assert!(!gate.flatten_requested());
+        assert!(gate.request_shutdown_cancel().is_ok());
+        assert!(!gate.shutdown_cancel_ready());
+    }
+
+    #[tokio::test]
+    async fn only_explicit_completion_releases_shutdown_waiter_even_without_ticks() {
+        let gate = Arc::new(running());
+        gate.shutdown_cancel_complete();
+        assert!(!gate.shutdown_cancel_ready());
+        let request = gate.clone();
+        let requested = tokio::spawn(async move { request.wait_shutdown_cancel_requested().await });
+        gate.request_shutdown_cancel().unwrap();
+        requested.await.unwrap();
+
+        let ready = gate.clone();
+        let waiting = tokio::spawn(async move { ready.wait_shutdown_cancel_ready().await });
+        gate.cancel_sweep_complete();
+        tokio::task::yield_now().await;
+        assert!(
+            !waiting.is_finished(),
+            "local sweep is not scoped venue readback"
+        );
+        gate.shutdown_cancel_complete();
+        waiting.await.unwrap();
+        gate.wait_shutdown_cancel_ready().await;
+        assert!(gate.shutdown_cancel_ready());
+    }
+
+    #[test]
+    fn concurrent_flatten_and_cancel_request_have_exactly_one_winner() {
+        for _ in 0..32 {
+            let gate = Arc::new(running());
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let left = {
+                let gate = gate.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    gate.request_flatten()
+                })
+            };
+            let right = {
+                let gate = gate.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    gate.request_shutdown_cancel().is_ok()
+                })
+            };
+            barrier.wait();
+            assert_ne!(left.join().unwrap(), right.join().unwrap());
+            assert_ne!(gate.flatten_requested(), gate.shutdown_cancel_requested());
         }
     }
 }

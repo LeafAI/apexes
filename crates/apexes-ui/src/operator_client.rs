@@ -375,6 +375,7 @@ mod tests {
                 order_id: "stale-order-id".into(),
             },
             SessionCommand::Stop,
+            SessionCommand::StopAndCancel,
         ] {
             commands_tx
                 .try_send(LinkCommand::new(0, command))

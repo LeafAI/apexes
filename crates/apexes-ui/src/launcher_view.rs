@@ -332,6 +332,9 @@ fn sessions(
                 }
                 if pending_stop == Some(id.as_str()) {
                     ui.colored_label(palette_of(ui.ctx()).danger, "Stop this session?");
+                    ui.label(
+                        "Resting venue orders may remain. Use the live console to cancel first.",
+                    );
                     if ui.button("Yes, stop").clicked() {
                         actions.push(LauncherAction::ConfirmStop {
                             session_id: id.clone(),
