@@ -291,5 +291,23 @@ class SignatureTests(unittest.TestCase):
         self.assertEqual(refused.stderr,b"Submission refusal attestation refused\n")
 
 
+
+    def test_gateway_reason_verified_and_tampering_rejected(self):
+        import hashlib
+        reason = "Binance API error (-2010): Insufficient balance."
+        digest = hashlib.sha256(
+            b"apexes-gateway-submission-refusal-v1\0" + reason.encode("utf-8")
+        ).hexdigest()
+        val = evidence()
+        val["rejected_orders"][2]["gateway_reason_sha256"] = digest
+        val["rejected_orders"][2]["gateway_reason"] = reason
+        statement = tool.validate_export(encode(selection()), encode(val))
+        self.assertEqual(statement["rejected_order_count"], 3)
+        tampered = evidence()
+        tampered["rejected_orders"][2]["gateway_reason_sha256"] = digest
+        tampered["rejected_orders"][2]["gateway_reason"] = "tampered"
+        with self.assertRaises(ValueError):
+            tool.validate_export(encode(selection()), encode(tampered))
+
 if __name__=="__main__":
     unittest.main()

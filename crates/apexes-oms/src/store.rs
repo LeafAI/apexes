@@ -690,25 +690,29 @@ impl OrderStore {
                 reason: "invalid definite submission refusal".into(),
             });
         }
-        let (kind, digest) = match reason {
+        let (kind, digest, bounded_reason) = match reason {
             Some(reason) => {
                 let mut hash = Sha256::new();
                 hash.update(b"apexes-gateway-submission-refusal-v1\0");
                 hash.update(reason.as_bytes());
+                let bounded = bounded_refusal_reason(reason);
                 (
                     "gateway_definite_rejection",
                     Some(format!("{:x}", hash.finalize())),
+                    bounded,
                 )
             }
-            None => ("local_health_gate", None),
+            None => ("local_health_gate", None, None),
         };
         let result = sqlx::query(
             "UPDATE orders SET status='Rejected', submission_state='Rejected',
                  updated_at=$2, submission_refusal_kind=$3,
-                 submission_refusal_sha256=$4, submission_refused_at=$2
+                 submission_refusal_sha256=$4, submission_refusal_reason=$5,
+                 submission_refused_at=$2
              WHERE id=$1 AND status='New' AND submission_state='Submitting'
                  AND exchange_order_id IS NULL AND filled_quantity=0
                  AND submission_refusal_kind IS NULL AND submission_refusal_sha256 IS NULL
+                 AND submission_refusal_reason IS NULL
                  AND submission_refused_at IS NULL AND updated_at <= $2
                  AND NOT EXISTS (SELECT 1 FROM fills WHERE order_id=$1)",
         )
@@ -716,6 +720,7 @@ impl OrderStore {
         .bind(order.updated_at)
         .bind(kind)
         .bind(digest)
+        .bind(bounded_reason)
         .execute(&self.pool)
         .await?;
         if result.rows_affected() != 1 {
@@ -1501,4 +1506,18 @@ mod intent_link_tests {
             assert!(decode_intent_link(scope, ordinal).is_err());
         }
     }
+}
+
+fn bounded_refusal_reason(reason: &str) -> Option<&str> {
+    if reason.is_empty() {
+        return None;
+    }
+    if reason.len() <= 4096 {
+        return Some(reason);
+    }
+    let mut end = 4096;
+    while end > 0 && !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    (end > 0).then(|| &reason[..end])
 }

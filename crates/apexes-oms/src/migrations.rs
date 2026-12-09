@@ -97,6 +97,11 @@ const SUBMISSION_REFUSAL_STATEMENTS: &[&str] = &[
     "ALTER TABLE orders ADD CONSTRAINT orders_submission_refusal_evidence_check CHECK ((submission_refusal_kind IS NULL AND submission_refusal_sha256 IS NULL AND submission_refused_at IS NULL) OR (submission_refusal_kind IS NOT NULL AND submission_refused_at IS NOT NULL AND status='Rejected' AND submission_state='Rejected' AND exchange_order_id IS NULL AND filled_quantity=0 AND submission_refused_at >= created_at AND submission_refused_at <= updated_at AND ((submission_refusal_kind='local_health_gate' AND submission_refusal_sha256 IS NULL) OR (submission_refusal_kind='gateway_definite_rejection' AND submission_refusal_sha256 IS NOT NULL AND submission_refusal_sha256 ~ '^[0-9a-f]{64}$'))))",
 ];
 
+const SUBMISSION_REFUSAL_REASON_STATEMENTS: &[&str] = &[
+    "ALTER TABLE orders ADD COLUMN submission_refusal_reason TEXT",
+    "ALTER TABLE orders ADD CONSTRAINT orders_submission_refusal_reason_check CHECK (submission_refusal_reason IS NULL OR (submission_refusal_kind = 'gateway_definite_rejection' AND octet_length(submission_refusal_reason) BETWEEN 1 AND 4096))",
+];
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -132,6 +137,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 7,
         name: "oms-submission-refusal-provenance",
         statements: SUBMISSION_REFUSAL_STATEMENTS,
+    },
+    Migration {
+        version: 8,
+        name: "oms-submission-refusal-reason",
+        statements: SUBMISSION_REFUSAL_REASON_STATEMENTS,
     },
 ];
 
@@ -851,7 +861,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(count, 7);
+        assert_eq!(count, 8);
         let order_type_check: String = sqlx::query_scalar(
             "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname='oms_pre_trade_risk_refusals_order_type_check'",
         )
@@ -1060,7 +1070,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
         verify_schema_in_pool(&pool).await.unwrap();
         drop_schema(&admin, pool, &schema).await;
     }
