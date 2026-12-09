@@ -353,6 +353,34 @@ reconciliation, restart qualification, exchange price bounds for
 third-asset-funded sells and deployment authorization remain separate
 acceptance gates.
 
+## Stale-process launch refusal
+
+The Spot Testnet launcher rebuilds the release binaries before opening the
+operator UI. A previously started engine or market-data gateway continues to
+execute the binary image it loaded at process start, and the UI can reuse an
+existing gateway for a new session. The launcher therefore runs
+`scripts/testnet_process_guard.py` after the build and before showing the UI.
+
+The guard compares the start time of each managed process whose executable is
+in the exact release directory with the modification time of the corresponding
+freshly built binary. If any process predates its binary beyond the two-second
+process-time granularity allowance, both `--check` and normal launch refuse.
+An incomplete process listing, invalid identity for a managed process, missing
+release binary or failed `ps` inspection also refuses; uncertainty is not
+silently treated as a clean process state. Unrelated binaries and copies from
+other release directories are ignored.
+
+This is an observation-only guard. It never sends signals, kills a process,
+restarts a gateway or changes a session. The operator must inspect affected
+sessions in the Launcher, stop the owning session through its normal Stop path,
+and rerun the preflight before launching against the rebuilt code. In
+particular, do not use a broad `pkill` command against a gateway that may still
+serve a live session. Unit and launcher integration tests cover stale, fresh,
+unrelated, duplicate, malformed and uninspectable process states, and assert
+that refusal does not stop or replace the running process. This guard reduces
+stale-code reuse risk but is not itself a Testnet lifecycle or production
+qualification result.
+
 ## Explicitly authorized Spot Testnet lifecycle drill
 
 The ignored supervisor integration test
