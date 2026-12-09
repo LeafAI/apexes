@@ -18,7 +18,7 @@ impl Fixture {
             .into_iter()
             .map(|(base, quote)| {
                 Instrument::new(
-                    &format!("{base}{quote}"),
+                    format!("{base}{quote}"),
                     MarketType::Crypto,
                     Venue::Binance,
                     AssetClass::Spot,
