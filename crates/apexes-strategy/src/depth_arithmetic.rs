@@ -52,6 +52,47 @@ pub(crate) fn sub(a: Decimal, b: Decimal) -> Option<Decimal> {
     decimal(a.checked_sub(b)?, scale)
 }
 
+/// A bounded exact sum of nonnegative amounts. Accumulate at the maximum
+/// normalized input scale and normalize only at the end. This is independent
+/// of input order, even if a partial sum cannot itself fit Decimal. The
+/// u128 bound can conservatively refuse a representable final sum.
+#[derive(Debug, Default)]
+pub(crate) struct NonnegativeSum {
+    mantissa: u128,
+    scale: u32,
+}
+
+impl NonnegativeSum {
+    pub(crate) fn push(&mut self, value: Decimal) -> Option<()> {
+        let (mantissa, scale) = parts(value)?;
+        let common = self.scale.max(scale);
+        let prior = self
+            .mantissa
+            .checked_mul(10u128.checked_pow(common - self.scale)?)?;
+        let next = mantissa.checked_mul(10u128.checked_pow(common - scale)?)?;
+        self.mantissa = prior.checked_add(next)?;
+        self.scale = common;
+        Some(())
+    }
+
+    pub(crate) fn finish(self) -> Option<Decimal> {
+        decimal(self.mantissa, self.scale)
+    }
+}
+
+/// Exact, nonnegative complementary surplus and deficit. Do not subtract
+/// in the impossible direction or round a low-order reservation digit away.
+pub(crate) fn surplus_deficit(balance: Decimal, reserved: Decimal) -> Option<(Decimal, Decimal)> {
+    if balance < Decimal::ZERO || reserved < Decimal::ZERO {
+        return None;
+    }
+    if balance >= reserved {
+        Some((sub(balance, reserved)?, Decimal::ZERO))
+    } else {
+        Some((Decimal::ZERO, sub(reserved, balance)?))
+    }
+}
+
 /// a*b/10^extra_scale, without a rounded intermediate product. Cancel
 /// cross-operand factors of ten before multiplying; the remaining
 /// mantissa must fit the bounded exact representation.
