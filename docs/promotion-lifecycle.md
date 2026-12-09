@@ -382,3 +382,65 @@ observations and cost stress. It verifies the native CLI output and
 rejects wrong selection pins, missing/duplicate roles, substituted plans,
 windows, datasets, content and manifests. Synthetic source commitments
 are not historical exchange evidence.
+
+## Account-bound mainnet configuration evidence
+
+The canonical mainnet promotion configuration now includes a versioned
+non-secret account scope, derived from the independently selected catalog
+history and exact selected configuration receipt. A valid account with
+identical instruments and risk limits is **not** interchangeable with a
+different account, credential alias or selected configuration revision.
+The account receipt digest binds all of those fields and the retained
+configuration payload. Later appended catalog revisions do not change
+an explicitly retained historical selection.
+
+The release configuration artifact uses schema version 2 with a
+`configuration` object and an `account_scope` object. The scope includes
+the local catalog account UUID, network, exact revision number and
+receipt digest. The inner configuration excludes process identity,
+connection endpoints, credentials reference, source file location,
+registry URL and full catalog history. The authenticated
+`GET /promotion/selection` response exposes the same non-secret scope
+alongside the existing release digest. Approval and activation still
+reload the exact accepted receipt and compare its configuration artifact
+with the same canonical bytes the engine uses at launch.
+
+To prepare the new configuration artifact from a trusted mainnet launch
+file (with its independently retained catalog selection), use the offline
+native exporter. It does not connect to PostgreSQL, ClickHouse, the
+market gateway or the exchange and needs no secrets:
+
+```sh
+umask 077
+apexes-promotion-configuration --launch /trusted/launch.json > release-config.json
+```
+
+Retain the exact bytes, without adding a newline, as the research
+configuration artifact. An independent reviewer with the raw SHA-256
+pin can check the same export before retaining it:
+
+```sh
+apexes-promotion-configuration --launch /trusted/launch.json \
+  --expected-sha256 "$SELECTED_CONFIG_SHA256" > verified-config.json
+```
+
+A mismatched digest, invalid catalog or non-mainnet launch produces no
+configuration output. Exporting a new candidate digest is not independent
+approval. Run validation and approval using the exact new artifact.
+
+This is intentionally a mainnet evidence migration: existing
+account-agnostic mainnet configuration artifacts and journal bindings
+remain readable as historical evidence but cannot match a newly selected
+mainnet launch. No silent fallback or historical journal rewrite is
+provided. Obtain a new accepted validation receipt and authorized
+promotion for the account-bound artifact. An old unscoped release is not
+an eligible runtime rollback target under the new format. Plan migration
+before deploying this engine. Existing unscoped Testnet/research
+configuration bytes remain unchanged.
+
+The catalog UUID is a local administrative identity, not an
+exchange-attested account identifier. The operator must ensure the
+credential alias resolves to the intended exchange account, the runtime
+database is correct and the previous engine has stopped with its orders
+and positions reconciled. This change does not itself qualify exchange
+ownership, database routing or actual live rollback.

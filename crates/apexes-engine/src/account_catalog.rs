@@ -666,10 +666,18 @@ pub(crate) mod runtime_selection_tests {
     use rust_decimal_macros::dec;
 
     pub(crate) fn test_runtime_selection() -> CatalogRuntimeSelection {
+        test_runtime_selection_for(42, "binance-main", false)
+    }
+
+    pub(crate) fn test_runtime_selection_for(
+        account: u128,
+        alias: &str,
+        second_revision: bool,
+    ) -> CatalogRuntimeSelection {
         let identity = AccountIdentity {
-            account_id: Uuid::from_u128(42),
+            account_id: Uuid::from_u128(account),
             network: BinanceNetwork::Mainnet,
-            credentials_ref: "binance-main".into(),
+            credentials_ref: alias.into(),
         };
         let config = AccountConfig {
             symbols: vec!["BTCUSDT".into()],
@@ -690,7 +698,7 @@ pub(crate) mod runtime_selection_tests {
             revision: 1,
             sha256: digest.clone(),
         };
-        CatalogRuntimeSelection {
+        let mut selection = CatalogRuntimeSelection {
             selection: CatalogSelection {
                 identity: identity.clone(),
                 receipts: vec![receipt.clone()],
@@ -698,10 +706,22 @@ pub(crate) mod runtime_selection_tests {
             selected_receipt: receipt,
             evidence: CatalogHistoryEvidence {
                 schema_version: 1,
-                identity,
-                rows: vec![(1, payload, digest)],
+                identity: identity.clone(),
+                rows: vec![(1, payload.clone(), digest)],
             },
+        };
+        if second_revision {
+            let sha256 = revision_hash(&identity, 2, &payload);
+            let receipt = ConfigReceipt {
+                account_id: identity.account_id,
+                revision: 2,
+                sha256: sha256.clone(),
+            };
+            selection.selection.receipts.push(receipt.clone());
+            selection.evidence.rows.push((2, payload, sha256));
+            selection.selected_receipt = receipt;
         }
+        selection
     }
 
     #[test]
