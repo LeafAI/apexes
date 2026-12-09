@@ -252,3 +252,66 @@ read-only key remains mandatory. A venue refusal stays unavailable;
 neither the qualifier nor its tests switch to an alternate route.
 Local wire fixtures verify allowed observations and zero HTTP requests
 for forbidden operations; they are not genuine account evidence.
+
+## Strategy-facing capital views (receipt schema 2)
+
+Wallet transport success is not evidence that a strategy can consume
+that wallet at its callback. The schema-2 native qualifier calls the
+actual `StrategyContext::spot_capital` or `StrategyContext::margin_capital`
+method with the selected instrument and market event. It requires the
+exact same fresh wallet observation to survive the strategy projection
+(including its amounts, checked only in memory) and verifies that the
+opposite product's capital API does not return a view.
+
+The selected isolated callback intentionally has no reconciled local
+positions, balances, reservations, parent orders or margin status.
+A Spot capital view must not report either local reservation row. A USD-M
+margin view must not report a local ledger balance, unallocated quote,
+allocation shortfall or event margin mode. Empty local state is not
+proof of zero exchange exposure or a reconciled allocation. The
+qualifier never serializes private amounts or position counts.
+
+Each schema-2 best callback has a `capital_view` field, null when the
+projection cannot be qualified. When present, its kind is
+`spot_venue_only` or `usdm_margin_venue_only`, and it retains only the
+wallet request/receipt timestamps and three explicit false local
+qualification flags. The native joint-completeness decision requires
+this view; wallet health and successful transport alone are insufficient.
+The offline reviewer checks the correct product, exact request/receipt
+ordering, five-second request bound, thirty-second freshness from
+request start, selected observation interval, strict field inventory
+and absence of local claims. These checks do not independently replay
+the private wallet amounts or authenticate the exchange.
+
+Use both strict options in the independent paired review for new
+qualification attempts:
+
+```sh
+# Supply all of the independently retained selection, receipt and public
+# rule-response pins and native exit codes described above.
+python3 -B scripts/review_context_qualification.py \
+  --require-current-rules --require-capital-views \
+  ...other-required-arguments...
+```
+
+Previously retained schema-1 receipts remain reviewable in their
+original scope. They cannot satisfy the strict capital-view policy.
+The paired capture manifest and independent review separately report
+`both_strategy_capital_view_claims_complete`; neither reports
+`local_capital_reconciliation_verified` as true. A schema-2 partial
+receipt can retain a valid capital projection while failing some other
+joint source check; a complete capital claim alone does not qualify
+the pair. For new closure evidence, require both complete selected source
+claims as well as the two strict flags. Use a freshly selected native
+binary implementing receipt schema 2.
+
+Native tests exercise both real strategy projection methods using
+synthetic authenticated-wallet shapes, exact instrument terms,
+wrong-product callbacks, missing/future/stale observations and
+unreconciled local input. The integrated disposable-PostgreSQL campaign
+also checks the projection in the real managed adapter. Offline tests
+cover older schema compatibility, partial projection, private-field
+rejection, timestamp bounds at nanosecond precision and paired capture
+retention. These fixtures are synthetic; no source authenticity,
+actual production health, independent historical provenance or local
+ledger reconciliation is established by them.

@@ -125,8 +125,34 @@ def age_ok(value, decision, maximum):
     return value is not None and 0 <= decision - value <= maximum
 
 
-def callback(value, product, started, finished):
-    c = fields(value, CALLBACK_FIELDS)
+CAPITAL_FIELDS = {"kind", "wallet_requested_at", "wallet_received_at",
+                  "local_ledger_available", "local_reservations_available",
+                  "local_allocations_qualified"}
+
+
+def capital_view(value, product, decision, wallet_available, started):
+    if value is None:
+        return False
+    view = fields(value, CAPITAL_FIELDS)
+    require(view["kind"] == ("spot_venue_only" if product == "Spot"
+                             else "usdm_margin_venue_only"),
+            "capital view product mismatch")
+    require(wallet_available, "capital view without wallet context")
+    require(all(view[k] is False for k in ("local_ledger_available",
+                                          "local_reservations_available",
+                                          "local_allocations_qualified")),
+            "isolated capital view overclaims local qualification")
+    requested, received = (time_ns(view[k]) for k in
+                           ("wallet_requested_at", "wallet_received_at"))
+    require(started <= requested <= received <= decision
+            and received - requested <= 5 * SECOND
+            and decision - requested <= 30 * SECOND,
+            "capital wallet request/observation outside qualified interval")
+    return True
+
+
+def callback(value, product, started, finished, schema=1):
+    c = fields(value, CALLBACK_FIELDS | ({"capital_view"} if schema == 2 else set()))
     decision = time_ns(c["decision_at"])
     require(started <= decision <= finished, "callback outside selected run")
     for key in ("wallet_transport", "commission_transport"):
@@ -135,6 +161,9 @@ def callback(value, product, started, finished):
     for key in ("isolated_managed_gate_running", "wallet_context_available",
                 "buy_cost_available", "sell_cost_available"):
         boolean(c[key])
+    capital_complete = (capital_view(c["capital_view"], product, decision,
+                                     c["wallet_context_available"], started)
+                        if schema == 2 else True)
     fee = optional_time(c["fee_observed_at"])
     if fee is not None:
         require(age_ok(fee, decision, 300 * SECOND), "stale/future fee evidence")
@@ -182,6 +211,7 @@ def callback(value, product, started, finished):
                             and c["long_funding_scenario_available"]
                             and c["short_funding_scenario_available"])
     return (c["isolated_managed_gate_running"] and c["wallet_context_available"]
+            and capital_complete
             and c["wallet_transport"] == "succeeded"
             and c["commission_transport"] == "succeeded"
             and fee is not None and c["depth_integrity"] in ("contiguous", "verified_ranges")
@@ -294,7 +324,7 @@ def review_one(product, selection_raw, receipt_raw, exit_code, rule_raw=None):
             and envelope["network"] == "mainnet" and envelope["selection_sha256"] == selection_pin,
             "receipt does not bind independent mainnet selection")
     r = fields(envelope["receipt"], REPORT_FIELDS)
-    require(type(r["schema_version"]) is int and r["schema_version"] == 1
+    require(type(r["schema_version"]) is int and r["schema_version"] in (1, 2)
             and r["symbol"] == symbol and r["asset_class"] == product,
             "receipt scope or schema mismatch")
     require(all(r[k] is False for k in LIMITS), "receipt overclaims authority")
@@ -317,7 +347,7 @@ def review_one(product, selection_raw, receipt_raw, exit_code, rule_raw=None):
     c = r["best_joint_callback"]
     if c is not None:
         require(events > 0, "callback without market events")
-        joint = callback(c, product, started, finished)
+        joint = callback(c, product, started, finished, r["schema_version"])
     else:
         joint = False
     if not events:
@@ -345,6 +375,10 @@ def review_one(product, selection_raw, receipt_raw, exit_code, rule_raw=None):
         "started_at": r["started_at"], "finished_at": r["finished_at"],
         "market_events": events, "termination": term,
         "joint_callback_fields_complete": joint, "selected_source_claim_complete": complete,
+        "receipt_schema_version": r["schema_version"],
+        "strategy_capital_view_claim_complete": bool(
+            r["schema_version"] == 2 and c is not None and c["capital_view"] is not None),
+        "local_capital_reconciliation_verified": False,
         "current_rule_response_sha256": current_digest,
         "current_modeled_rule_comparison_verified": current,
     }
@@ -369,6 +403,9 @@ def review_pair(args):
     both_current = all(r["current_modeled_rule_comparison_verified"] for r in results)
     require(not getattr(args, "require_current_rules", False) or both_current,
             "both products require current rule response evidence")
+    both_capital = all(r["strategy_capital_view_claim_complete"] for r in results)
+    require(not getattr(args, "require_capital_views", False) or both_capital,
+            "both products require strategy capital view claims")
     require(results[0]["selection_sha256"] != results[1]["selection_sha256"]
             and results[0]["receipt_sha256"] != results[1]["receipt_sha256"],
             "product evidence must be independently selected")
@@ -380,6 +417,8 @@ def review_pair(args):
                                                     for r in results),
         "retained_receipt_consistency_verified": True,
         "both_current_modeled_rule_comparisons_verified": both_current,
+        "both_strategy_capital_view_claims_complete": both_capital,
+        "local_capital_reconciliation_verified": False,
         "current_full_trading_rules_qualified": False,
         "reported_process_exit_independently_verified": False,
         "runtime_revision_independently_verified": False,
@@ -408,6 +447,7 @@ def parser():
         p.add_argument(f"--{product}-rule-response", type=Path)
         p.add_argument(f"--{product}-rule-response-sha256")
     p.add_argument("--require-current-rules", action="store_true")
+    p.add_argument("--require-capital-views", action="store_true")
     p.add_argument("--output", type=Path)
     return p
 

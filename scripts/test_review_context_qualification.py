@@ -81,7 +81,7 @@ class SingleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 evaluate(selected, envelope)
         for key, value in [("symbol", "ETHUSDT"), ("asset_class", "Perpetual"),
-                           ("schema_version", True), ("schema_version", 2)]:
+                           ("schema_version", True), ("schema_version", 3)]:
             selected, envelope = fixture("Spot")
             envelope["receipt"][key] = value
             with self.assertRaises(ValueError):
