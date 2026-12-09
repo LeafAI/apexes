@@ -4,6 +4,7 @@
 use crate::{
     metrics_monitor::{MetricsFreshness, MetricsState, UserStreamStatus},
     session_overview::SessionOverview,
+    theme,
 };
 
 pub struct WallSession {
@@ -75,18 +76,22 @@ pub fn show_at(ui: &mut egui::Ui, sessions: &[WallSession], now: std::time::Inst
         return;
     }
     let columns = ((ui.available_width() / 360.0).floor() as usize).clamp(1, 4);
-    egui::Grid::new("apexes-monitoring-wall")
-        .num_columns(columns)
-        .spacing([12.0, 12.0])
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, true])
         .show(ui, |ui| {
-            for (index, source) in selected[start..end].iter().copied().enumerate() {
-                ui.push_id(&sessions[source].id, |ui| {
-                    session_card(ui, &sessions[source], summary.excluded[source], now);
+            egui::Grid::new("apexes-monitoring-wall")
+                .num_columns(columns)
+                .spacing([12.0, 12.0])
+                .show(ui, |ui| {
+                    for (index, source) in selected[start..end].iter().copied().enumerate() {
+                        ui.push_id(&sessions[source].id, |ui| {
+                            session_card(ui, &sessions[source], summary.excluded[source], now);
+                        });
+                        if (index + 1) % columns == 0 {
+                            ui.end_row();
+                        }
+                    }
                 });
-                if (index + 1) % columns == 0 {
-                    ui.end_row();
-                }
-            }
         });
 }
 
@@ -147,167 +152,169 @@ fn session_card(
         .last_success
         .as_ref()
         .and_then(|s| now.checked_duration_since(s.scraped_at));
+    let palette = theme::palette_of(ui.ctx());
     ui.group(|ui| {
-        ui.set_min_width(320.0);
-        ui.horizontal(|ui| {
-            ui.strong(&session.id);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                status_label(
-                    ui,
-                    freshness_label(freshness),
-                    freshness_color(ui, freshness),
-                );
+        ui.vertical(|ui| {
+            ui.set_width(340.0);
+            ui.horizontal(|ui| {
+                ui.strong(&session.id);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    status_label(
+                        ui,
+                        freshness_label(freshness),
+                        freshness_color(ui, &palette, freshness),
+                    );
+                });
             });
+            ui.label(format!(
+                "{} · {}",
+                session.overview.heartbeat_label(),
+                session.overview.freshness_label()
+            ));
+            if let Some(reason) = excluded {
+                ui.weak(match reason {
+                    Exclusion::MissingIdentity => {
+                        "Excluded from scope metrics: unknown identity/scope"
+                    }
+                    Exclusion::DuplicateIdentity => {
+                        "Excluded from scope metrics: duplicate engine identity"
+                    }
+                    Exclusion::UnavailableObservation => {
+                        "Excluded from scope metrics: observation unavailable"
+                    }
+                });
+            }
+            if future {
+                ui.weak("Scrape timestamp is in the future.");
+            }
+            if sample.is_none() && session.metrics.last_success.is_some() {
+                ui.weak("Retained scrape is historical; current metric values unavailable.");
+            }
+            ui.separator();
+            egui::Grid::new(format!("metrics-{}", session.id))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    metric_row(
+                        ui,
+                        "Interval submit p95",
+                        sample
+                            .and_then(|s| s.p95_submit_latency_ms)
+                            .map(|v| format_number(v, " ms")),
+                    );
+                    metric_row(
+                        ui,
+                        "Orders / sec",
+                        sample
+                            .and_then(|s| s.orders_per_second)
+                            .map(|v| format_number(v, " /s")),
+                    );
+                    metric_row(
+                        ui,
+                        "Fills / sec",
+                        sample
+                            .and_then(|s| s.fills_per_second)
+                            .map(|v| format_number(v, " /s")),
+                    );
+                    metric_row(
+                        ui,
+                        "Interval order error rate",
+                        sample
+                            .and_then(|s| s.order_error_rate_percent)
+                            .map(|v| format_number(v, "%")),
+                    );
+                    metric_row(
+                        ui,
+                        "Interval REST error rate",
+                        sample
+                            .and_then(|s| s.rest_error_rate_percent)
+                            .map(|v| format_number(v, "%")),
+                    );
+                    metric_row(
+                        ui,
+                        "Market-data idle",
+                        sample
+                            .and_then(|s| s.market_data_idle_seconds)
+                            .map(|v| format_number(v, " s")),
+                    );
+                    metric_row(
+                        ui,
+                        "User stream",
+                        sample.and_then(|s| s.user_stream_status).map(stream_label),
+                    );
+                    metric_row(
+                        ui,
+                        "Stream reconnects",
+                        sample
+                            .and_then(|s| s.user_stream_reconnects)
+                            .map(|v| format_number(v, "")),
+                    );
+                    metric_row(
+                        ui,
+                        "REST rate limits",
+                        sample
+                            .and_then(|s| s.rest_rate_limited)
+                            .map(|v| format_number(v, "")),
+                    );
+                    metric_row(
+                        ui,
+                        "Open orders",
+                        sample
+                            .and_then(|s| s.open_orders)
+                            .map(|v| format_number(v, "")),
+                    );
+                    metric_row(
+                        ui,
+                        "Open positions",
+                        sample
+                            .and_then(|s| s.open_positions)
+                            .map(|v| format_number(v, "")),
+                    );
+                    metric_row(
+                        ui,
+                        "Kill switch",
+                        sample
+                            .and_then(|s| s.kill_switch_engaged)
+                            .map(|v| if v { "ENGAGED".into() } else { "Clear".into() }),
+                    );
+                });
+            if let Some(age) = age {
+                ui.weak(format!("Last scrape {:.1}s ago", age.as_secs_f64()));
+            }
+            if freshness != MetricsFreshness::Fresh {
+                let message = session
+                    .metrics
+                    .last_error
+                    .as_ref()
+                    .map(|error| error.message())
+                    .unwrap_or_else(|| freshness_label(freshness).to_string());
+                ui.colored_label(palette.warn, message);
+            }
+            if session.overview.freshness == crate::operator_monitoring::SnapshotFreshness::Fresh
+                && sample
+                    .and_then(|s| s.market_data_idle_seconds)
+                    .is_some_and(|idle| idle > 5.0)
+            {
+                ui.colored_label(palette.warn, "Market-data feed idle > 5 seconds");
+            }
+            if sample.and_then(|s| s.kill_switch_engaged) == Some(true) {
+                ui.colored_label(palette.danger, "Kill switch engaged");
+            }
+            if sample.and_then(|s| s.user_stream_status) == Some(UserStreamStatus::Partial) {
+                ui.colored_label(palette.warn, "Only some user-data streams are connected");
+            }
+            if sample.and_then(|s| s.user_stream_status) == Some(UserStreamStatus::Disconnected) {
+                ui.colored_label(palette.danger, "User-data streams disconnected");
+            }
+            if session.overview.active_alerts > 0 {
+                ui.colored_label(
+                    palette.danger,
+                    format!(
+                        "{} active operator alert(s), {} unacknowledged",
+                        session.overview.active_alerts, session.overview.unacknowledged_alerts
+                    ),
+                );
+            }
         });
-        ui.label(format!(
-            "{} · {}",
-            session.overview.heartbeat_label(),
-            session.overview.freshness_label()
-        ));
-        if let Some(reason) = excluded {
-            ui.weak(match reason {
-                Exclusion::MissingIdentity => "Excluded from scope metrics: unknown identity/scope",
-                Exclusion::DuplicateIdentity => {
-                    "Excluded from scope metrics: duplicate engine identity"
-                }
-                Exclusion::UnavailableObservation => {
-                    "Excluded from scope metrics: observation unavailable"
-                }
-            });
-        }
-        if future {
-            ui.weak("Scrape timestamp is in the future.");
-        }
-        if sample.is_none() && session.metrics.last_success.is_some() {
-            ui.weak("Retained scrape is historical; current metric values unavailable.");
-        }
-        ui.separator();
-        egui::Grid::new(format!("metrics-{}", session.id))
-            .num_columns(2)
-            .show(ui, |ui| {
-                metric_row(
-                    ui,
-                    "Interval submit p95",
-                    sample
-                        .and_then(|s| s.p95_submit_latency_ms)
-                        .map(|v| format_number(v, " ms")),
-                );
-                metric_row(
-                    ui,
-                    "Orders / sec",
-                    sample
-                        .and_then(|s| s.orders_per_second)
-                        .map(|v| format_number(v, " /s")),
-                );
-                metric_row(
-                    ui,
-                    "Fills / sec",
-                    sample
-                        .and_then(|s| s.fills_per_second)
-                        .map(|v| format_number(v, " /s")),
-                );
-                metric_row(
-                    ui,
-                    "Interval order error rate",
-                    sample
-                        .and_then(|s| s.order_error_rate_percent)
-                        .map(|v| format_number(v, "%")),
-                );
-                metric_row(
-                    ui,
-                    "Interval REST error rate",
-                    sample
-                        .and_then(|s| s.rest_error_rate_percent)
-                        .map(|v| format_number(v, "%")),
-                );
-                metric_row(
-                    ui,
-                    "Market-data idle",
-                    sample
-                        .and_then(|s| s.market_data_idle_seconds)
-                        .map(|v| format_number(v, " s")),
-                );
-                metric_row(
-                    ui,
-                    "User stream",
-                    sample.and_then(|s| s.user_stream_status).map(stream_label),
-                );
-                metric_row(
-                    ui,
-                    "Stream reconnects",
-                    sample
-                        .and_then(|s| s.user_stream_reconnects)
-                        .map(|v| format_number(v, "")),
-                );
-                metric_row(
-                    ui,
-                    "REST rate limits",
-                    sample
-                        .and_then(|s| s.rest_rate_limited)
-                        .map(|v| format_number(v, "")),
-                );
-                metric_row(
-                    ui,
-                    "Open orders",
-                    sample
-                        .and_then(|s| s.open_orders)
-                        .map(|v| format_number(v, "")),
-                );
-                metric_row(
-                    ui,
-                    "Open positions",
-                    sample
-                        .and_then(|s| s.open_positions)
-                        .map(|v| format_number(v, "")),
-                );
-                metric_row(
-                    ui,
-                    "Kill switch",
-                    sample
-                        .and_then(|s| s.kill_switch_engaged)
-                        .map(|v| if v { "ENGAGED".into() } else { "Clear".into() }),
-                );
-            });
-        if let Some(age) = age {
-            ui.weak(format!("Last scrape {:.1}s ago", age.as_secs_f64()));
-        }
-        if freshness != MetricsFreshness::Fresh {
-            let message = session
-                .metrics
-                .last_error
-                .as_ref()
-                .map(|error| error.message())
-                .unwrap_or_else(|| freshness_label(freshness).to_string());
-            ui.colored_label(egui::Color32::from_rgb(205, 145, 45), message);
-        }
-        if session.overview.freshness == crate::operator_monitoring::SnapshotFreshness::Fresh
-            && sample
-                .and_then(|s| s.market_data_idle_seconds)
-                .is_some_and(|idle| idle > 5.0)
-        {
-            ui.colored_label(
-                egui::Color32::from_rgb(205, 145, 45),
-                "Market-data feed idle > 5 seconds",
-            );
-        }
-        if sample.and_then(|s| s.kill_switch_engaged) == Some(true) {
-            ui.colored_label(egui::Color32::from_rgb(205, 100, 75), "Kill switch engaged");
-        }
-        if sample.and_then(|s| s.user_stream_status) == Some(UserStreamStatus::Partial) {
-            ui.colored_label(
-                egui::Color32::from_rgb(205, 145, 45),
-                "Only some user-data streams are connected",
-            );
-        }
-        if session.overview.active_alerts > 0 {
-            ui.colored_label(
-                egui::Color32::from_rgb(205, 100, 75),
-                format!(
-                    "{} active operator alert(s), {} unacknowledged",
-                    session.overview.active_alerts, session.overview.unacknowledged_alerts
-                ),
-            );
-        }
     });
 }
 
@@ -348,14 +355,18 @@ fn freshness_label(freshness: MetricsFreshness) -> &'static str {
     }
 }
 
-fn freshness_color(ui: &egui::Ui, freshness: MetricsFreshness) -> egui::Color32 {
+fn freshness_color(
+    ui: &egui::Ui,
+    palette: &theme::Palette,
+    freshness: MetricsFreshness,
+) -> egui::Color32 {
     match freshness {
         MetricsFreshness::Fresh => ui.visuals().text_color(),
         MetricsFreshness::Waiting => ui.visuals().weak_text_color(),
         MetricsFreshness::Degraded
         | MetricsFreshness::Stale
         | MetricsFreshness::Unauthorized
-        | MetricsFreshness::Unavailable => egui::Color32::from_rgb(205, 145, 45),
+        | MetricsFreshness::Unavailable => palette.warn,
     }
 }
 
@@ -745,5 +756,158 @@ mod tests {
             kill_switch_engaged: None,
         });
         assert_eq!(state.freshness(now), MetricsFreshness::Stale);
+    }
+
+    #[test]
+    fn wall_renders_light_and_dark_themes_and_disconnected_stream_warning() {
+        let now = Instant::now();
+        for choice in [theme::ThemeChoice::Light, theme::ThemeChoice::Dark] {
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1200.0, 800.0))
+                .build_ui(|ui| {
+                    theme::apply(ui.ctx(), choice);
+                    let mut alert_overview = overview("flagged");
+                    alert_overview.active_alerts = 2;
+                    alert_overview.unacknowledged_alerts = 1;
+                    let sessions = [WallSession {
+                        id: "flagged".into(),
+                        overview: alert_overview,
+                        metrics: MetricsState {
+                            last_success: Some(MetricsSnapshot {
+                                scraped_at: now,
+                                orders_per_second: Some(4.0),
+                                fills_per_second: Some(2.0),
+                                order_error_rate_percent: Some(1.5),
+                                rest_error_rate_percent: Some(0.5),
+                                p95_submit_latency_ms: Some(18.0),
+                                market_data_idle_seconds: Some(7.5),
+                                user_stream_status: Some(UserStreamStatus::Disconnected),
+                                user_stream_reconnects: Some(3.0),
+                                rest_rate_limited: Some(1.0),
+                                open_orders: Some(2.0),
+                                open_positions: Some(1.0),
+                                kill_switch_engaged: Some(true),
+                            }),
+                            last_error: None,
+                        },
+                    }];
+                    show_at(ui, &sessions, now);
+                });
+            harness.step();
+            assert!(
+                harness
+                    .query_all_by_label_contains("User-data streams disconnected")
+                    .next()
+                    .is_some()
+            );
+            assert!(
+                harness
+                    .query_all_by_label_contains("Kill switch engaged")
+                    .next()
+                    .is_some()
+            );
+            assert!(
+                harness
+                    .query_all_by_label_contains("Market-data feed idle > 5 seconds")
+                    .next()
+                    .is_some()
+            );
+            assert!(
+                harness
+                    .query_all_by_label_contains("2 active operator alert(s), 1 unacknowledged")
+                    .next()
+                    .is_some()
+            );
+            let header = harness.get_by_label("flagged").rect();
+            let status = harness.get_by_label("Metrics fresh").rect();
+            let heartbeat = harness
+                .get_by_label("Heartbeat fresh · snapshot fresh")
+                .rect();
+            let first_metric = harness.get_by_label("Interval submit p95").rect();
+            let last_scrape = harness.get_by_label("Last scrape 0.0s ago").rect();
+            assert!(
+                status.left() > header.right() && status.right() <= 400.0,
+                "card header should stay bounded: header={header:?}, status={status:?}"
+            );
+            assert!(
+                heartbeat.top() >= header.bottom() - 1.0,
+                "heartbeat should be below header: header={header:?}, heartbeat={heartbeat:?}"
+            );
+            assert!(
+                first_metric.top() >= heartbeat.bottom() - 1.0,
+                "metrics should not overlap heartbeat: heartbeat={heartbeat:?}, first_metric={first_metric:?}"
+            );
+            assert!(
+                last_scrape.top() > first_metric.bottom(),
+                "last scrape should appear below metrics: first_metric={first_metric:?}, last_scrape={last_scrape:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_and_pagination_controls_switch_visible_sessions() {
+        let now = Instant::now();
+        let mut sessions = vec![WallSession {
+            id: "healthy-alpha".into(),
+            overview: overview("healthy-alpha"),
+            metrics: MetricsState {
+                last_success: Some(MetricsSnapshot {
+                    scraped_at: now,
+                    orders_per_second: Some(1.0),
+                    fills_per_second: Some(1.0),
+                    order_error_rate_percent: Some(0.0),
+                    rest_error_rate_percent: Some(0.0),
+                    p95_submit_latency_ms: Some(10.0),
+                    market_data_idle_seconds: Some(0.1),
+                    user_stream_status: Some(UserStreamStatus::Connected),
+                    user_stream_reconnects: Some(0.0),
+                    rest_rate_limited: Some(0.0),
+                    open_orders: Some(0.0),
+                    open_positions: Some(0.0),
+                    kill_switch_engaged: Some(false),
+                }),
+                last_error: None,
+            },
+        }];
+        for index in 0..13 {
+            let id = format!("flagged-{index:02}");
+            sessions.push(WallSession {
+                overview: overview(&id),
+                id,
+                metrics: MetricsState::default(),
+            });
+        }
+        let mut harness = egui_kittest::Harness::builder().build_ui(move |ui| {
+            show_at(ui, &sessions, now);
+        });
+        harness.step();
+        assert!(
+            harness
+                .query_all_by_label_contains("Page 1 / 2")
+                .next()
+                .is_some()
+        );
+        harness.get_by_label("Next").click();
+        harness.step();
+        assert!(
+            harness
+                .query_all_by_label_contains("Page 2 / 2")
+                .next()
+                .is_some()
+        );
+        harness.get_by_label("No flagged condition").click();
+        harness.step();
+        assert!(
+            harness
+                .query_all_by_label_contains("healthy-alpha")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("flagged-00")
+                .next()
+                .is_none()
+        );
     }
 }
