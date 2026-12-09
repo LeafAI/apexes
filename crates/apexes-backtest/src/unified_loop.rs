@@ -1785,7 +1785,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
                 let simulated_rules = market.filter(|m| m.rules().is_none()).and_then(|m| executor.simulated_ioc_rules(m.instrument()));
                 let market = market.map(|m| match simulated_rules.as_ref() { Some(rules) => m.with_simulated_ioc_rules(rules), None => m });
                 let market = market.map(|m| match executor.historical_ioc_rule_context() { Some(evidence) => m.with_historical_ioc_evidence(evidence, timestamp), None => m });
-                let market = market.map(|m| m.with_margin_input_coverage(ledger.margin_input_coverage(&m.instrument().symbol, &mark_prices, &config.margin_tiers)));
+                let market = market.map(|m| m.with_margin_ledger_source(apexes_strategy::MarginLedgerSource::UnifiedLedgerProjection).with_margin_input_coverage(ledger.margin_input_coverage(&m.instrument().symbol, &mark_prices, &config.margin_tiers)));
                 let observed_funding = market.and_then(|m| funding_report.as_ref()?.observed_policy.as_ref()?.callback_observation(m.instrument(), timestamp));
                 let market = market.map(|m| m.with_observed_funding(observed_funding.as_ref(), timestamp));
                 let live_funding = market.and_then(|m| executor.live_next_funding_observation(&event, m.instrument(), timestamp));

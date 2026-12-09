@@ -2488,6 +2488,15 @@ fn margin_capital_observation_matches_actual_leveraged_ledger() {
                     let mc = ctx
                         .margin_capital(event)
                         .expect("flat perpetual margin_capital");
+                    assert_eq!(
+                        mc.local_source,
+                        Some(apexes_strategy::MarginLedgerSource::UnifiedLedgerProjection)
+                    );
+                    assert_eq!(
+                        mc.local_allocation().unwrap().total_allocated_margin,
+                        mc.total_allocated_margin
+                    );
+                    assert!(mc.demo_account.is_none() && mc.venue_position_risk.is_none());
                     assert_eq!(mc.quote_currency, "USDT");
                     assert_eq!(mc.total_allocated_margin, Decimal::ZERO);
                     assert_eq!(mc.scoped_positions, 0);
@@ -2509,6 +2518,15 @@ fn margin_capital_observation_matches_actual_leveraged_ledger() {
                     let mc = ctx
                         .margin_capital(event)
                         .expect("leveraged perpetual margin_capital");
+                    assert_eq!(
+                        mc.local_source,
+                        Some(apexes_strategy::MarginLedgerSource::UnifiedLedgerProjection)
+                    );
+                    assert_eq!(
+                        mc.local_allocation().unwrap().total_allocated_margin,
+                        mc.total_allocated_margin
+                    );
+                    assert!(mc.demo_account.is_none() && mc.venue_position_risk.is_none());
                     let position = &ctx.positions[SYMBOL];
                     assert_eq!(mc.quote_currency, "USDT");
                     assert_eq!(mc.total_allocated_margin, position.allocated_margin);
