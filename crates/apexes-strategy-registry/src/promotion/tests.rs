@@ -8,19 +8,22 @@ use super::*;
 use uuid::Uuid;
 
 fn release(strategy: &str, version: u32) -> VerifiedRelease {
-    VerifiedRelease(ReleaseBinding {
-        strategy: strategy.into(),
-        version,
-        source_hash: format!("source-{version}"),
-        parameters: BTreeMap::new(),
-        strategy_artifact: format!("strategy-{version}"),
-        configuration_artifact: "config".into(),
-        validation_plan: "plan".into(),
-        validation_receipt: format!("receipt-{version}"),
-        frozen_selection: "selection".into(),
-        holdout_dataset: "dataset".into(),
-        runtime: "runtime".into(),
-    })
+    VerifiedRelease(
+        ReleaseBinding {
+            strategy: strategy.into(),
+            version,
+            source_hash: format!("source-{version}"),
+            parameters: BTreeMap::new(),
+            strategy_artifact: format!("strategy-{version}"),
+            configuration_artifact: "config".into(),
+            validation_plan: "plan".into(),
+            validation_receipt: format!("receipt-{version}"),
+            frozen_selection: "selection".into(),
+            holdout_dataset: "dataset".into(),
+            runtime: "runtime".into(),
+        },
+        None,
+    )
 }
 
 fn approval(

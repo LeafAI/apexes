@@ -587,6 +587,12 @@ async fn load_promoted_startup_strategy(
     )
     .map_err(|error| EngineError::Promotion(error.to_string()))?;
 
+    if verified.exchange_account_sha256() != promotion.exchange_account_sha256.as_deref() {
+        return Err(EngineError::Promotion(
+            "verified release account commitment differs from launch selection".into(),
+        ));
+    }
+
     apexes_engine::promotion_dataset::verify_release_dataset_selection(
         *network, promotion, &research, &verified,
     )
@@ -609,6 +615,11 @@ async fn load_promoted_startup_strategy(
         .acquire_runtime_lease(&verified)
         .await
         .map_err(|error| EngineError::Promotion(error.to_string()))?;
+    if promotion.exchange_account_sha256.is_some() && !lease.account_bound() {
+        return Err(EngineError::Promotion(
+            "account-bound runtime lease absent".into(),
+        ));
+    }
 
     let expected_source = verified.binding().source_hash.as_str();
     let startup = build_promoted_startup_with_options(

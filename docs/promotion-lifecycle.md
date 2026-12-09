@@ -608,3 +608,44 @@ at startup, not a transferable exchange signature, external account
 ownership, every future request, API-key rotation safety, or actual
 mainnet rollback qualification. The existing inventory owner and
 runtime lease requirements are unchanged.
+
+### Exclusive account-scoped runtime lease
+
+For releases with an exchange account commitment, the verified release
+also retains the commitment extracted from the exact accepted canonical
+configuration artifact. The engine independently checks that it equals
+its selected launch pin. The runtime promotion lease then holds two
+session-level advisory locks on the same detached PostgreSQL connection:
+the existing strategy lock and an additional account lock.
+
+The account key is derived from SHA-256 over the domain-separated
+"apexes/promotion/exchange-account-lock/v1" label, newline and the
+selected commitment, using the first eight digest bytes in the
+two-integer advisory-lock namespace. It does not include the strategy
+name, catalog UUID, configuration revision or schema. Consequently two
+account-bound sessions in different strategy streams or schemas of the
+same PostgreSQL database contend even when their local catalog records
+differ. Independent account commitments can hold leases concurrently.
+The account acquisition is nonblocking once the active strategy has
+been verified; a busy account refuses startup and closes the detached
+connection. The journal still serializes approval and activation by
+strategy, not by account.
+
+Every existing runtime lease probe now checks both required locks on
+the original backend and in the original database, in their exact
+advisory namespaces. A missing account lock is as fatal as a missing
+strategy lock, even if the other remains held. The existing irreversible
+lease-loss latch and managed dispatch gate apply. Explicit release
+attempts both unlocks and closes the detached session even when an
+unlock fails. No lock returns to a connection pool.
+
+All account-bound engine sessions using a given exchange account must
+use the same PostgreSQL database for this exclusion to be effective.
+Different databases, different clusters, unbound legacy/testnet
+sessions, independent API clients and other external traders do not
+participate. Hash collisions may conservatively refuse unrelated
+accounts. This remains a cooperative database-local fencing mechanism,
+not exchange-side atomic fencing or proof of actual rollback, and
+in-flight requests can outlive detection of a lost lease. Existing
+unbound releases retain strategy-only lease behavior where allowed;
+mainnet admission continues to require a commitment.
