@@ -1,40 +1,15 @@
 //! Prospective funding from the current retained Binance USD-M mark event.
 //! Bounded live continuity is separately admitted; never final settlement or authority.
-use crate::{
-    StrategyContext, funding_arithmetic,
-    funding_wire::{Object, amount},
+use crate::{StrategyContext, funding_arithmetic};
+use apexes_core::funding_wire::{
+    BINANCE_USDM_MARK_SOURCE as SOURCE, MAX_MARK_PAYLOAD_BYTES as MAX_PAYLOAD, RetainedFundingMark,
 };
 use apexes_core::{FuturesFeeSchedule, Instrument, MarkPriceUpdate, MarketEvent, Venue};
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-const SOURCE: &str = "binance-usdm-mark-price-1s";
-const MAX_PAYLOAD: usize = 4096;
 const MAX_AGE: TimeDelta = TimeDelta::seconds(5);
-
-#[derive(Deserialize)]
-struct Envelope {
-    stream: String,
-    data: Object<WireMark>,
-}
-
-#[derive(Deserialize)]
-struct WireMark {
-    #[serde(rename = "e")]
-    event: String,
-    #[serde(rename = "E")]
-    event_ms: i64,
-    #[serde(rename = "s")]
-    symbol: String,
-    #[serde(rename = "p")]
-    price: String,
-    #[serde(rename = "r")]
-    rate: String,
-    #[serde(rename = "T")]
-    boundary_ms: i64,
-}
 
 /// A detached estimate, only available for an admitted mark-price callback.
 /// The raw digest binds locally retained bytes, not an exchange signature.
@@ -138,18 +113,12 @@ impl NextFundingContext {
         {
             return None;
         }
-        // Typed decoding rejects duplicate relevant fields, and requires the
-        // retained decimal strings and timestamps to exactly match the event.
-        let Object(envelope): Object<Envelope> =
-            serde_json::from_str(&funding.source_payload).ok()?;
-        let Object(raw) = envelope.data;
-        if envelope.stream != format!("{}@markPrice@1s", update.symbol.to_ascii_lowercase())
-            || raw.event != "markPriceUpdate"
-            || raw.symbol != update.symbol
-            || DateTime::from_timestamp_millis(raw.event_ms) != Some(update.timestamp)
-            || DateTime::from_timestamp_millis(raw.boundary_ms) != Some(funding.next_funding_time)
-            || amount(&raw.price)? != update.mark_price
-            || amount(&raw.rate)? != funding.rate
+        let raw = RetainedFundingMark::decode(&funding.source_payload)?;
+        if raw.symbol != update.symbol
+            || raw.event_time != update.timestamp
+            || raw.next_funding_time != funding.next_funding_time
+            || raw.mark_price != update.mark_price
+            || raw.rate != funding.rate
         {
             return None;
         }

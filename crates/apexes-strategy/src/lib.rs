@@ -52,7 +52,6 @@ pub use live_depth_cache::LiveDepthCache;
 
 mod funding_arithmetic;
 pub mod funding_context;
-mod funding_wire;
 pub use funding_context::ObservedFundingContext;
 mod live_funding_cache;
 pub mod next_funding_context;
