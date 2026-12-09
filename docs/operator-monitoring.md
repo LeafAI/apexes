@@ -769,3 +769,80 @@ without attempting delivery. A pinned portable inventory distinguishes
 recorded accepted, pending and not-yet-enqueued events, including a
 no-change history suffix. It does not attest receiver acceptance or
 downstream notification.
+
+#### Independently signed receiver acceptance claims
+
+The receiver may independently retain one row per accepted idempotency key
+from its own delivery ledger (not from the sender's preview). To compare
+that evidence with a selected local outbox export, use
+`scripts/review_fleet_receiver.py`. This is an offline comparison, not an
+automatic acknowledgement, delivery retry or receiver implementation.
+
+The receiver inventory is canonical JSON (ASCII, sorted keys, compact
+separators, one trailing LF) with the following fields:
+
+- `schema_version`: integer 1; `kind`: `fleet_receiver_acceptance_inventory`.
+- `fleet_config_sha256`, `delivery_config_sha256`,
+  `baseline_head_sha256`, `selected_head_sha256`: independently selected
+  lowercase SHA-256 digests; `selected_sequence`: selected history sequence.
+- `accepted_events`: strictly increasing rows, each containing exactly
+  `sequence` (sweep sequence), `idempotency_key` and `body_sha256`
+  (SHA-256 of the exact received HTTP body). Repeated retries of the same
+  event do not create new rows. Empty and sparse inventories are allowed;
+  omission is not a negative acknowledgement.
+
+The receiver independently checks the selected scope and exports only its
+own recorded acceptance claims within that scope. It then prepares the
+domain-separated message and signs it with its separately controlled
+Ed25519 key, e.g.:
+
+```sh
+python3 scripts/review_fleet_receiver.py prepare \
+  --receiver-inventory receiver.json --receiver-inventory-sha256 "$RECEIVER_PIN" \
+  --output receiver-message.bin
+openssl pkeyutl -sign -inkey receiver-private.pem -rawin \
+  -in receiver-message.bin -out receiver.sig
+```
+
+The prepare tool validates the exact inventory shape and digest; it does
+not itself inspect the receiver ledger or authenticate the supplied claims.
+Do not transfer the signing private key. Separately retain the receiver
+inventory digest and selected public key's SHA-256 SPKI DER fingerprint.
+
+Export the local sender inventory with `review_fleet_delivery.py export`
+using the selected fleet, delivery configuration and history head. Then
+verify the two independently selected inventories:
+
+```sh
+python3 scripts/review_fleet_receiver.py verify \
+  --config selected-fleet.json --config-sha256 "$FLEET_PIN" \
+  --history /private/fleet/history/incidents.sqlite --head-sha256 "$HEAD" \
+  --delivery-config delivery.json --delivery-config-sha256 "$DELIVERY_PIN" \
+  --sender-inventory sender.json --sender-inventory-sha256 "$SENDER_PIN" \
+  --receiver-inventory receiver.json --receiver-inventory-sha256 "$RECEIVER_PIN" \
+  --public-key receiver.pem --receiver-key-sha256 "$RECEIVER_KEY_PIN" \
+  --signature receiver.sig --output comparison.json
+```
+
+The verifier needs neither the live outbox nor network/engine credentials.
+It replays the selected history and derives exact event keys and body
+digests, checks the selected sender inventory, verifies the receiver
+signature and refuses an invented event, scope or changed digest. It
+distinguishes matching sender-recorded acceptance, sender-recorded
+acceptance without a receiver claim, pending events with or without
+receiver claims, and not-yet-enqueued events with or without claims.
+These may be asynchronous snapshots; a disagreement is not proof of
+receiver loss or sender corruption. Exit 0 is a valid comparison without
+a disagreement (not necessarily complete delivery), exit 2 a valid
+comparison with disagreement, and exit 1 a refusal without a new output.
+Existing outputs are never overwritten.
+
+The signature authenticates only the selected key's statement. The
+comparison does not establish receiver ledger completeness, latest state,
+independent custody, downstream notification, incident resolution or
+authorization to resend or trade. No receiver deployment or live-network
+qualification is implied. The synthetic local HTTPS regression retains
+the actual wire bytes and idempotency key, responds with an uncertain
+status, then verifies an exact retry and the independently signed receiver
+inventory before and after sender acceptance. Physical multi-host drills
+and operational receiver provenance remain outstanding.
