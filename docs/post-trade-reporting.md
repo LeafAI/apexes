@@ -1144,3 +1144,43 @@ and UTC half-open window semantics remain unchanged. Distinct currencies
 are never added or converted, and no new account or venue identity is
 inferred. This is read-only reporting, not a change to order accounting,
 settlement, external custody or regulatory approval.
+
+#### Cross-check retained exception and reservation identities
+
+The independent window partition reviewer checks the native version-3
+exception inventory against complete and window activity identities before
+publishing a receipt (and before the partition replay invokes the selected
+exporter). A recognized order-level diagnostic must identify an order but
+not a fill; a fill-level diagnostic must identify both. Duplicate or
+unsupported exception rows, conflicting fill owners, and mismatched
+reservation, unresolved-submission or unpriced-fee counts are refused.
+Unknown order/submission states must retain their corresponding structural
+diagnostics; a warning-only report cannot claim clean native amounts while
+omitting required status evidence.
+
+Each persisted reservation breach must have exactly one matching warning
+and retain its typed diagnostic fields. Its listed fills must exist in the
+partition and identify the breached order in the correct activity window;
+they cannot be shared between reservations or contradict an exception's
+fill owner. Every window with activity for a breached order must list at
+least one corresponding retained fill. If only breached orders filled in
+a window, every fill must be covered by their retained inventory. An orphan
+order must instead be absent from creation inventory and have explicit
+orphan-fill evidence. An order with activity in an earlier window than its
+creation must retain a matching predating-fill diagnostic. A predating
+diagnostic naming a later window is itself contradictory.
+
+These checks distinguish internally contradictory signed data from genuine
+structural diagnostics. The latter still suppress window amounts and
+produce the existing warning exit status rather than a successful native
+amount match. Warning-only reservation evidence retains native amounts.
+The reviewer also checks that fee/quantity inventories are compatible with
+fill counts and that amount-bearing instrument identities have the native
+producer's recognized venue, product and side. Diagnostic reservation
+values are not interpreted as usable capital.
+
+These are consistency checks over explicitly retained identities, not a
+reconstruction of every order-to-fill relationship: same-window event
+ordering and unlinked fill ownership are not independently proved. Native
+replay remains the additional source check; neither signed review nor
+native replay establishes external venue completeness or custody.
