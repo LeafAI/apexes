@@ -126,6 +126,19 @@ fn universe() -> Vec<Instrument> {
     ]
 }
 
+// The causal-admission matrix includes derivative mark-price events. Use
+// a derivative universe for that matrix, while the unrelated Spot native
+// indicator and capacity fixtures retain their original product.
+fn causal_universe() -> Vec<Instrument> {
+    universe()
+        .into_iter()
+        .map(|mut i| {
+            i.asset_class = AssetClass::Perpetual;
+            i
+        })
+        .collect()
+}
+
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/scoped_observation_admission.drift")
@@ -217,7 +230,7 @@ fn assert_intent(intents: &[OrderIntent], i: &Instrument, quantity: Decimal) {
     let intent = &intents[0];
     assert_eq!(intent.symbol, i.symbol);
     assert_eq!(intent.venue, i.venue);
-    assert_eq!(intent.asset_class, AssetClass::Spot);
+    assert_eq!(intent.asset_class, i.asset_class);
     assert_eq!(intent.side, Side::Buy);
     assert_eq!(intent.quantity, quantity);
 }
@@ -244,7 +257,7 @@ fn compare(a: &[OrderIntent], b: &[OrderIntent]) {
 fn every_event_kind_rejects_one_nanosecond_before_availability() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
-    let u = universe();
+    let u = causal_universe();
     for mode in MODES {
         for kind in KINDS {
             for metadata in [None, Some(&u[0])] {
@@ -277,7 +290,7 @@ fn every_event_kind_rejects_one_nanosecond_before_availability() {
 fn preavailability_refusal_cannot_emit_intent_after_warmup() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
-    let u = universe();
+    let u = causal_universe();
     for mode in MODES {
         for kind in KINDS {
             let mut s = strategy(mode, &u);
@@ -297,7 +310,7 @@ fn preavailability_refusal_cannot_emit_intent_after_warmup() {
 fn invalid_bar_duration_never_enters_any_scoped_domain() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
-    let u = universe();
+    let u = causal_universe();
     for mode in MODES {
         let mut s = strategy(mode, &u);
         let before = snapshot(&s, 1);
@@ -325,7 +338,7 @@ fn invalid_bar_duration_never_enters_any_scoped_domain() {
 fn mixed_instruments_and_event_kinds_match_unpolluted_reference() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
-    let u = universe();
+    let u = causal_universe();
     for mode in MODES {
         let mut a = strategy(mode, &u);
         let mut b = strategy(mode, &u);
@@ -350,7 +363,7 @@ fn mixed_instruments_and_event_kinds_match_unpolluted_reference() {
 fn offline_warmup_and_ordinary_admission_have_matching_boundaries() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
-    let u = universe();
+    let u = causal_universe();
     for mode in MODES {
         let mut warmed = strategy(mode, &u);
         let mut ordinary = strategy(mode, &u);
@@ -376,7 +389,7 @@ fn offline_warmup_and_ordinary_admission_have_matching_boundaries() {
 fn restore_retains_admission_and_per_venue_independence() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
-    let u = universe();
+    let u = causal_universe();
     for mode in MODES {
         let mut original = strategy(mode, &u);
         for (index, i) in u.iter().enumerate() {
@@ -418,7 +431,7 @@ fn restore_retains_admission_and_per_venue_independence() {
 fn legacy_constructor_does_not_change_observation_admission() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
-    let u = universe();
+    let u = causal_universe();
     let mut s = DriftScriptStrategy::from_file(&fixture()).unwrap();
     let first = Kind::Trade.event(&u[0], 2, dec!(100));
     let second = Kind::Trade.event(&u[0], 4, dec!(102));
@@ -431,7 +444,7 @@ fn legacy_constructor_does_not_change_observation_admission() {
 fn delayed_observation_and_equal_decision_clock_remain_supported() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
-    let u = universe();
+    let u = causal_universe();
     for mode in MODES {
         for kind in KINDS {
             let mut s = strategy(mode, &u);
