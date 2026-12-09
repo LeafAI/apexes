@@ -489,3 +489,174 @@ async fn limit_maker_sell_preflight_never_rounds_above_its_execution_price_cap()
     assert_eq!(evidence.market_buy_cap, None);
     assert_eq!(evidence.discount_balance.unwrap().free, dec!(1));
 }
+
+#[tokio::test]
+async fn bounded_market_buy_enforces_limit_notional_even_when_apply_to_market_is_false() {
+    use apexes_core::{AssetClass, OrderType, Side, Venue};
+    use apexes_oms::ExecutionGateway;
+    use apexes_strategy::{OrderIntent, OrderRouting};
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    mount_commission(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/exchangeInfo"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "symbols": [{
+                "symbol": "BTCUSDT", "baseAsset": "BTC", "quoteAsset": "USDT",
+                "status": "TRADING", "isSpotTradingAllowed": true,
+                "orderTypes": ["LIMIT", "MARKET"],
+                "filters": [
+                    {"filterType": "LOT_SIZE", "minQty": "0.01", "maxQty": "100", "stepSize": "0.01"},
+                    {"filterType": "MARKET_LOT_SIZE", "minQty": "0.01", "maxQty": "100", "stepSize": "0.1"},
+                    {"filterType": "PRICE_FILTER", "minPrice": "0.1", "maxPrice": "1000", "tickSize": "0.1"},
+                    {"filterType": "MIN_NOTIONAL", "minNotional": "10", "applyToMarket": false}
+                ]
+            }]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/ticker/price"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"price": "99.99"})),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/account"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "balances": [
+                {"asset": "USDT", "free": "1000", "locked": "0"},
+                {"asset": "BTC", "free": "2", "locked": "0"},
+                {"asset": "BNB", "free": "1", "locked": "0"}
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let gateway = gateway_against(&server).await;
+    let mut intent = OrderIntent {
+        reduce_only: false,
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        asset_class: AssetClass::Spot,
+        side: Side::Buy,
+        order_type: OrderType::Market,
+        // Conforms down to 0.1 under MARKET_LOT_SIZE; cap conforms down to 99.9 => 9.99 < 10.
+        quantity: dec!(0.15),
+        price: None,
+        stop_price: None,
+        execution_algo: None,
+        routing: OrderRouting::Fixed,
+        leverage: None,
+        margin_mode: None,
+    };
+    assert!(
+        gateway
+            .spot_preflight(&intent)
+            .await
+            .unwrap_err()
+            .contains("limit notional bounds")
+    );
+
+    intent.quantity = dec!(0.25);
+    let accepted = gateway.spot_preflight(&intent).await.unwrap();
+    assert_eq!(accepted.quantity, dec!(0.2));
+    assert_eq!(accepted.market_buy_cap, Some(dec!(99.9)));
+}
+
+#[tokio::test]
+async fn limit_maker_sell_enforces_percent_price_by_side_after_downward_tick_rounding() {
+    use apexes_core::{AssetClass, OrderType, Side, Venue};
+    use apexes_oms::ExecutionGateway;
+    use apexes_strategy::{OrderIntent, OrderRouting};
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    mount_commission(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/exchangeInfo"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "symbols": [{
+                "symbol": "BTCUSDT", "baseAsset": "BTC", "quoteAsset": "USDT",
+                "status": "TRADING", "isSpotTradingAllowed": true,
+                "orderTypes": ["LIMIT_MAKER"],
+                "filters": [
+                    {"filterType": "LOT_SIZE", "minQty": "0.01", "maxQty": "100", "stepSize": "0.01"},
+                    {"filterType": "PRICE_FILTER", "minPrice": "0.1", "maxPrice": "1000", "tickSize": "0.1"},
+                    {"filterType": "NOTIONAL", "minNotional": "5", "maxNotional": "10000",
+                     "applyMinToMarket": true, "applyMaxToMarket": true, "avgPriceMins": 0},
+                    {"filterType": "PERCENT_PRICE_BY_SIDE",
+                     "bidMultiplierDown": "0.8", "bidMultiplierUp": "1.1",
+                     "askMultiplierDown": "0.95", "askMultiplierUp": "1.05",
+                     "avgPriceMins": 5}
+                ]
+            }]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/avgPrice"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "mins": 5,
+            "price": "100",
+            "closeTime": chrono::Utc::now().timestamp_millis()
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/account"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "balances": [
+                {"asset": "BTC", "free": "5", "locked": "0"},
+                {"asset": "USDT", "free": "0", "locked": "0"},
+                {"asset": "BNB", "free": "1", "locked": "0"}
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let gateway = gateway_against(&server).await;
+    let mut intent = OrderIntent {
+        reduce_only: false,
+        symbol: "BTCUSDT".into(),
+        venue: Venue::Binance,
+        asset_class: AssetClass::Spot,
+        side: Side::Sell,
+        order_type: OrderType::LimitMaker,
+        quantity: dec!(1),
+        // Downward tick rounding turns 95.09 into 95.0 (right on the 0.95 ask lower bound),
+        // whereas 94.99 rounds to 94.9 and must be refused by PERCENT_PRICE_BY_SIDE.
+        price: Some(dec!(94.99)),
+        stop_price: None,
+        execution_algo: None,
+        routing: OrderRouting::Fixed,
+        leverage: None,
+        margin_mode: None,
+    };
+    assert!(
+        gateway
+            .spot_preflight(&intent)
+            .await
+            .unwrap_err()
+            .contains("percent-price")
+    );
+
+    intent.price = Some(dec!(95.09));
+    let accepted = gateway.spot_preflight(&intent).await.unwrap();
+    assert_eq!(accepted.price, Some(dec!(95.0)));
+    assert_eq!(accepted.reference_price, dec!(95.0));
+}

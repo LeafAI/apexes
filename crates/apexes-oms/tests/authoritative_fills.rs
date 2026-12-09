@@ -1930,3 +1930,122 @@ async fn definite_submission_refusal_write_failure_preserves_unresolved_guard() 
     pool.close().await;
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore]
+async fn third_asset_limit_maker_sell_parent_budget_reuses_unspent_base_and_fee_after_partial_cancel()
+ {
+    let fixture = Fixture::new().await;
+    let pool = PgPool::connect(&fixture.url).await.unwrap();
+    let mut manager = fixture.manager().await;
+    // Seed 3 BTC of durable owned Spot inventory via a confirmed initial buy.
+    let mut buy = intent();
+    buy.order_type = apexes_core::OrderType::Limit;
+    buy.quantity = dec!(3);
+    buy.price = Some(dec!(90));
+    let buy_id = manager
+        .submit_order(buy, &HashMap::new(), &HashMap::new())
+        .await
+        .unwrap();
+    let mut buy_fill = fill("seed-buy", dec!(3), 0);
+    buy_fill.price = dec!(90);
+    buy_fill.fee = Decimal::ZERO;
+    fixture
+        .gateway
+        .set_exchange_state(buy_id, OrderStatus::Filled);
+    fixture.gateway.set_fills_for_order(buy_id, vec![buy_fill]);
+    manager.reconcile().await.unwrap();
+    acknowledge(&mut manager, 1).await;
+
+    fixture.gateway.set_spot_sell_inventory("BTC", dec!(3));
+    fixture
+        .gateway
+        .set_spot_commission(dec!(0.002), Some("BNB"));
+    fixture.gateway.set_spot_discounted_rate(dec!(0.0015));
+    fixture
+        .gateway
+        .set_spot_discount_balance(dec!(1), dec!(300), Utc::now());
+
+    let parent = Uuid::new_v4();
+    let mut sell_parent = intent();
+    sell_parent.side = Side::Sell;
+    sell_parent.order_type = apexes_core::OrderType::LimitMaker;
+    sell_parent.quantity = dec!(3);
+    sell_parent.price = Some(dec!(100));
+    manager
+        .reserve_ems_parent(parent, sell_parent)
+        .await
+        .unwrap();
+
+    // Ordinary LIMIT sells remain refused even under an active third-asset LIMIT_MAKER parent.
+    let mut non_maker_child = intent();
+    non_maker_child.side = Side::Sell;
+    non_maker_child.order_type = apexes_core::OrderType::Limit;
+    non_maker_child.quantity = dec!(1);
+    non_maker_child.price = Some(dec!(100));
+    assert!(
+        manager
+            .submit_allocated_child(parent, non_maker_child)
+            .await
+            .is_err()
+    );
+
+    let mut first_child = intent();
+    first_child.side = Side::Sell;
+    first_child.order_type = apexes_core::OrderType::LimitMaker;
+    first_child.quantity = dec!(1);
+    first_child.price = Some(dec!(100));
+    let first_id = manager
+        .submit_allocated_child(parent, first_child)
+        .await
+        .unwrap();
+
+    // Partially fill 0.4 BTC with 0.0002 BNB fee, then cancel the remainder.
+    let mut partial = fill("sell-maker-partial", dec!(0.4), 1);
+    partial.price = dec!(100);
+    partial.fee = dec!(0.0002);
+    partial.fee_currency = Some("BNB".into());
+    fixture
+        .gateway
+        .set_exchange_state(first_id, OrderStatus::PartiallyFilled);
+    fixture.gateway.set_fills_for_order(first_id, vec![partial]);
+    manager.cancel_order(first_id).await.unwrap();
+    acknowledge(&mut manager, 1).await;
+
+    let after_cancel: (Decimal, Decimal, Decimal) = sqlx::query_as(
+        "SELECT allocated_quantity, allocated_amount, allocated_discount_amount
+         FROM spot_parent_allocations WHERE id=$1",
+    )
+    .bind(parent)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(after_cancel, (dec!(1), dec!(0.4), dec!(0.0002)));
+
+    // Second LIMIT_MAKER child reuses the released 0.6 BTC and 0.0003 BNB budget.
+    fixture.gateway.set_spot_sell_inventory("BTC", dec!(2.6));
+    let mut second_child = intent();
+    second_child.side = Side::Sell;
+    second_child.order_type = apexes_core::OrderType::LimitMaker;
+    second_child.quantity = dec!(2);
+    second_child.price = Some(dec!(100));
+    let second_id = manager
+        .submit_allocated_child(parent, second_child)
+        .await
+        .unwrap();
+    let after_second: (Decimal, Decimal, Decimal) = sqlx::query_as(
+        "SELECT allocated_quantity, allocated_amount, allocated_discount_amount
+         FROM spot_parent_allocations WHERE id=$1",
+    )
+    .bind(parent)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(after_second, (dec!(3), dec!(2.4), dec!(0.0012)));
+
+    manager.cancel_order(second_id).await.unwrap();
+    manager.release_ems_parent(parent).await.unwrap();
+    drop(manager);
+    pool.close().await;
+    fixture.cleanup().await;
+}
