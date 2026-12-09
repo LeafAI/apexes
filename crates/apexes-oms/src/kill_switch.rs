@@ -113,6 +113,18 @@ impl KillSwitch {
             client_id_queries: health
                 .as_mut()
                 .map(|h| h.open_order_queries.snapshot_kind(QueryKind::ClientId, now)),
+            protective_identity_queries: health.as_mut().map(|h| {
+                h.open_order_queries
+                    .snapshot_kind(QueryKind::ProtectiveIdentity, now)
+            }),
+            execution_snapshot_queries: health.as_mut().map(|h| {
+                h.open_order_queries
+                    .snapshot_kind(QueryKind::ExecutionSnapshot, now)
+            }),
+            fill_history_queries: health.as_mut().map(|h| {
+                h.open_order_queries
+                    .snapshot_kind(QueryKind::FillHistory, now)
+            }),
         }
     }
 
@@ -504,6 +516,13 @@ mod tests {
                     open_order_queries: Some(apexes_strategy::OpenOrderQueryHealth::default()),
                     order_status_queries: Some(apexes_strategy::OpenOrderQueryHealth::default()),
                     client_id_queries: Some(apexes_strategy::OpenOrderQueryHealth::default()),
+                    protective_identity_queries: Some(
+                        apexes_strategy::OpenOrderQueryHealth::default()
+                    ),
+                    execution_snapshot_queries: Some(
+                        apexes_strategy::OpenOrderQueryHealth::default()
+                    ),
+                    fill_history_queries: Some(apexes_strategy::OpenOrderQueryHealth::default()),
                 }
             );
             assert_eq!(gate.blocks_submissions(), blocked);
@@ -537,6 +556,9 @@ mod tests {
                 open_order_queries: None,
                 order_status_queries: None,
                 client_id_queries: None,
+                protective_identity_queries: None,
+                execution_snapshot_queries: None,
+                fill_history_queries: None,
             }
         );
         assert_eq!(legacy.health_observation().managed_gate_ready(), None);
@@ -551,6 +573,9 @@ mod tests {
                 open_order_queries: None,
                 order_status_queries: None,
                 client_id_queries: None,
+                protective_identity_queries: None,
+                execution_snapshot_queries: None,
+                fill_history_queries: None,
             }
         );
         legacy.release();

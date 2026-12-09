@@ -211,6 +211,7 @@ fn six_slots_have_distinct_generations_and_do_not_overwrite_other_lookup_kinds()
             QueryKind::OpenOrders => Succeeded,
             QueryKind::ExchangeId => NotFound,
             QueryKind::ClientId => Failed,
+            _ => unreachable!("existing three-kind fixture"),
         };
         tracker.finish_kind(kind, product, id, outcome, offset(t, 1, 1));
     }
@@ -410,6 +411,190 @@ fn accumulated_elapsed_overflow_clears_every_kind_without_wrapping() {
     assert!(
         tracker
             .begin_kind(QueryKind::ExchangeId, Product::Spot, offset(t, 2, 2))
+            .is_none()
+    );
+}
+
+const ALL_KINDS: [QueryKind; 6] = [
+    QueryKind::OpenOrders,
+    QueryKind::ExchangeId,
+    QueryKind::ClientId,
+    QueryKind::ProtectiveIdentity,
+    QueryKind::ExecutionSnapshot,
+    QueryKind::FillHistory,
+];
+
+#[test]
+fn execution_health_twelve_slots_are_independent_and_bounded() {
+    let mut tracker = Tracker::default();
+    let t = base();
+    let mut generations = Vec::new();
+    for kind in ALL_KINDS {
+        for product in [Product::Spot, Product::Perpetual] {
+            generations.push((kind, product, tracker.begin_kind(kind, product, t).unwrap()));
+        }
+    }
+    assert_eq!(generations.len(), 12);
+    for (index, &(kind, product, generation)) in generations.iter().enumerate() {
+        assert_eq!(generation, index as u64 + 1);
+        let outcome = if product == Product::Spot {
+            Succeeded
+        } else {
+            Failed
+        };
+        tracker.finish_kind(kind, product, generation, outcome, offset(t, 1, 1));
+    }
+    for kind in ALL_KINDS {
+        let snapshot = tracker.snapshot_kind(kind, offset(t, 2, 2));
+        assert_eq!(snapshot.spot.unwrap().outcome, Succeeded);
+        assert_eq!(snapshot.perpetual.unwrap().outcome, Failed);
+    }
+    let id = tracker
+        .begin_kind(QueryKind::FillHistory, Product::Spot, offset(t, 3, 3))
+        .unwrap();
+    tracker.finish_kind(
+        QueryKind::ExecutionSnapshot,
+        Product::Spot,
+        id,
+        Succeeded,
+        t,
+    );
+    tracker.finish_kind(QueryKind::FillHistory, Product::Perpetual, id, Failed, t);
+    tracker.finish_kind(
+        QueryKind::FillHistory,
+        Product::Spot,
+        generations[10].2,
+        Cancelled,
+        t,
+    );
+    let view = tracker.snapshot_kind(QueryKind::FillHistory, offset(t, 4, 4));
+    assert_eq!(view.spot.unwrap().outcome, Pending);
+    assert_eq!(view.perpetual.unwrap().outcome, Failed);
+    assert_eq!(
+        tracker
+            .snapshot_kind(QueryKind::ExecutionSnapshot, offset(t, 4, 4))
+            .spot
+            .unwrap()
+            .outcome,
+        Succeeded
+    );
+}
+
+#[test]
+fn execution_health_regression_revokes_every_slot_and_stale_generation() {
+    let t = base();
+    let mut tracker = Tracker::default();
+    let mut generations = Vec::new();
+    for kind in ALL_KINDS {
+        for product in [Product::Spot, Product::Perpetual] {
+            let id = tracker
+                .begin_kind(kind, product, offset(t, 10, 10))
+                .unwrap();
+            generations.push((kind, product, id));
+            if product == Product::Spot {
+                tracker.finish_kind(kind, product, id, Succeeded, offset(t, 10, 10));
+            }
+        }
+    }
+    assert_eq!(
+        tracker.snapshot_kind(QueryKind::FillHistory, offset(t, 9, 11)),
+        OpenOrderQueryHealth::default()
+    );
+    let equal = offset(t, 10, 12);
+    for (kind, product, id) in generations {
+        tracker.finish_kind(kind, product, id, Succeeded, equal);
+        assert_eq!(
+            tracker.snapshot_kind(kind, equal),
+            OpenOrderQueryHealth::default()
+        );
+        assert!(tracker.begin_kind(kind, product, equal).is_none());
+    }
+    let later = offset(t, 11, 13);
+    let fresh = tracker
+        .begin_kind(QueryKind::ProtectiveIdentity, Product::Perpetual, later)
+        .unwrap();
+    tracker.finish_kind(
+        QueryKind::ProtectiveIdentity,
+        Product::Perpetual,
+        fresh,
+        NotFound,
+        later,
+    );
+    let view = tracker.snapshot_kind(QueryKind::ProtectiveIdentity, later);
+    assert_eq!(view.perpetual.unwrap().outcome, NotFound);
+    assert!(view.spot.is_none());
+    assert_eq!(
+        tracker.snapshot_kind(QueryKind::ClientId, later),
+        OpenOrderQueryHealth::default()
+    );
+}
+
+#[test]
+fn execution_health_pending_and_completion_age_share_conservative_clock() {
+    let t = base();
+    let mut tracker = Tracker::default();
+    let fill = tracker
+        .begin_kind(QueryKind::FillHistory, Product::Spot, t)
+        .unwrap();
+    let exec = tracker
+        .begin_kind(QueryKind::ExecutionSnapshot, Product::Spot, t)
+        .unwrap();
+    tracker.finish_kind(
+        QueryKind::ExecutionSnapshot,
+        Product::Spot,
+        exec,
+        Succeeded,
+        t,
+    );
+    tracker
+        .begin_kind(
+            QueryKind::ProtectiveIdentity,
+            Product::Perpetual,
+            offset(t, 20_000, 1),
+        )
+        .unwrap();
+    let boundary = offset(t, 20_000, 10_001);
+    assert_eq!(
+        tracker
+            .snapshot_kind(QueryKind::FillHistory, boundary)
+            .spot
+            .unwrap()
+            .elapsed_ms,
+        30_000
+    );
+    assert_eq!(
+        tracker
+            .snapshot_kind(QueryKind::ExecutionSnapshot, boundary)
+            .spot
+            .unwrap()
+            .age_ms,
+        30_000
+    );
+    let expired = offset(t, 20_001, 10_002);
+    assert!(
+        tracker
+            .snapshot_kind(QueryKind::FillHistory, expired)
+            .spot
+            .is_none()
+    );
+    assert!(
+        tracker
+            .snapshot_kind(QueryKind::ExecutionSnapshot, expired)
+            .spot
+            .is_none()
+    );
+    tracker.finish_kind(QueryKind::FillHistory, Product::Spot, fill, Failed, expired);
+    let observed = tracker
+        .snapshot_kind(QueryKind::FillHistory, expired)
+        .spot
+        .unwrap();
+    assert_eq!(observed.outcome, Failed);
+    assert_eq!(observed.elapsed_ms, 30_001);
+    assert_eq!(observed.age_ms, 0);
+    assert!(
+        tracker
+            .snapshot_kind(QueryKind::ExecutionSnapshot, expired)
+            .spot
             .is_none()
     );
 }
