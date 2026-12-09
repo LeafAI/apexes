@@ -46,6 +46,34 @@ async fn resolve_fee_schedule(
     (instrument.symbol, result)
 }
 
+// Give the request future an explicit owned, static type. Avoid a
+// borrowed async stream closure escaping into the spawned refresh task.
+async fn resolve_position_risk(
+    request: apexes_oms::manager::UsdmPositionRiskRequest,
+) -> Result<apexes_core::UsdmPositionRiskObservation, String> {
+    tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .map_err(|_| "USD-M position risk request timed out".to_owned())?
+}
+
+async fn resolve_position_risk_batch(
+    requests: Vec<apexes_oms::manager::UsdmPositionRiskRequest>,
+) -> Result<Vec<apexes_core::UsdmPositionRiskObservation>, String> {
+    let mut pending = requests.into_iter();
+    let mut tasks = tokio::task::JoinSet::new();
+    for request in pending.by_ref().take(MAX_CONCURRENT_READS) {
+        tasks.spawn(resolve_position_risk(request));
+    }
+    let mut observations = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        observations.push(result.map_err(|_| "USD-M position risk task failed".to_owned())??);
+        if let Some(request) = pending.next() {
+            tasks.spawn(resolve_position_risk(request));
+        }
+    }
+    Ok(observations)
+}
+
 /// Internal, single-run opt-in and acknowledged stop receipt.
 pub(crate) struct StopCheckpoint {
     pub(crate) previous: apexes_strategy::checkpoint::CheckpointReceipt,
@@ -215,35 +243,26 @@ impl OrderManagerExecutor {
         let Some(refresh) = self.usdm_position_risk.begin(Stamp::now) else {
             return false;
         };
-        let requests = tokio::time::timeout(Duration::from_secs(2), async {
-            let manager = self.order_manager.lock().await;
-            refresh
-                .scope()
-                .iter()
-                .map(|instrument| manager.usdm_position_risk_request(instrument.clone()))
-                .collect::<Option<Vec<_>>>()
+        let scope = refresh.scope().to_vec();
+        let manager = Arc::clone(&self.order_manager);
+        let requests = tokio::time::timeout(Duration::from_secs(2), async move {
+            let manager = manager.lock().await;
+            scope
+                .into_iter()
+                .map(|instrument| manager.usdm_position_risk_request(instrument))
+                .collect::<Option<Vec<apexes_oms::manager::UsdmPositionRiskRequest>>>()
         })
         .await
         .ok()
         .flatten();
         let result = match requests {
-            Some(requests) => {
-                tokio::time::timeout(REFRESH_TIMEOUT - Duration::from_secs(2), async {
-                    use futures::TryStreamExt;
-                    futures::stream::iter(requests)
-                        .map(|request| async move {
-                            tokio::time::timeout(Duration::from_secs(5), request)
-                                .await
-                                .map_err(|_| "USD-M position risk request timed out".to_owned())?
-                        })
-                        .buffer_unordered(MAX_CONCURRENT_READS)
-                        .try_collect::<Vec<_>>()
-                        .await
-                })
-                .await
-                .ok()
-                .and_then(Result::ok)
-            }
+            Some(requests) => tokio::time::timeout(
+                REFRESH_TIMEOUT - Duration::from_secs(2),
+                resolve_position_risk_batch(requests),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok),
             None => None,
         };
         let result = result.filter(|_| {
@@ -1593,6 +1612,82 @@ mod tests {
             )
             .ok_or_else(|| "fixture wallet invalid".into())
         }
+    }
+
+    #[tokio::test]
+    async fn position_risk_batch_limits_concurrency_and_returns_every_owned_result() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Perpetual,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.1),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let started = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut requests: Vec<apexes_oms::manager::UsdmPositionRiskRequest> = Vec::new();
+        for _ in 0..MAX_CONCURRENT_READS + 1 {
+            let started = started.clone();
+            let release = release.clone();
+            let instrument = instrument.clone();
+            requests.push(Box::pin(async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                let permit = release.acquire().await.unwrap();
+                permit.forget();
+                let now = Utc::now();
+                Ok(crate::live_usdm_position_risk::tests::fixture(
+                    &instrument,
+                    now,
+                    now,
+                ))
+            }));
+        }
+        let task = tokio::spawn(resolve_position_risk_batch(requests));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while started.load(Ordering::SeqCst) < MAX_CONCURRENT_READS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(started.load(Ordering::SeqCst), MAX_CONCURRENT_READS);
+        release.add_permits(MAX_CONCURRENT_READS + 1);
+        let observations = task.await.unwrap().unwrap();
+        assert_eq!(observations.len(), MAX_CONCURRENT_READS + 1);
+        assert_eq!(started.load(Ordering::SeqCst), MAX_CONCURRENT_READS + 1);
+    }
+
+    #[tokio::test]
+    async fn position_risk_batch_failure_aborts_sibling_requests() {
+        // Owned request futures contain a drop witness, so aborting a
+        // pending sibling must release its future rather than detach it.
+        let (dropped, witness) = tokio::sync::oneshot::channel::<()>();
+        let (ready, entered) = tokio::sync::oneshot::channel::<()>();
+        let requests: Vec<apexes_oms::manager::UsdmPositionRiskRequest> = vec![
+            Box::pin(async move {
+                let _witness = dropped;
+                ready.send(()).unwrap();
+                std::future::pending::<Result<apexes_core::UsdmPositionRiskObservation, String>>()
+                    .await
+            }),
+            Box::pin(async move {
+                entered.await.unwrap();
+                Err("fixture read failure".into())
+            }),
+        ];
+        assert!(resolve_position_risk_batch(requests).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), witness)
+                .await
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[tokio::test]
