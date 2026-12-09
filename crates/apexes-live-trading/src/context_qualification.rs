@@ -5,13 +5,14 @@ use apexes_core::{AssetClass, Instrument, MarketDataProvider, MarketEvent, Side}
 use apexes_oms::{KillSwitch, OrderManager};
 use apexes_strategy::{
     DepthBookIntegrity, InstrumentContext, LiveDepthCostContext, OrderExecutor, StrategyContext,
-    UsdmCostScenario,
-    health_context::{HealthPhase, OpenOrderQueryHealth, OpenOrderQueryOutcome},
+    UsdmCostScenario, health_context::HealthPhase,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
+mod source_window;
 use futures::StreamExt;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use source_window::SourceWindow;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -88,6 +89,9 @@ pub struct CallbackEvidence {
 
 impl CallbackEvidence {
     fn complete(&self, product: AssetClass) -> bool {
+        let Some(decision) = self.decision_at else {
+            return false;
+        };
         self.isolated_managed_gate_running
             && self.wallet_transport == Some("succeeded")
             && self.commission_transport == Some("succeeded")
@@ -102,20 +106,53 @@ impl CallbackEvidence {
                     && !view.local_ledger_available
                     && !view.local_reservations_available
                     && !view.local_allocations_qualified
+                    && view.wallet_requested_at <= view.wallet_received_at
+                    && view.wallet_received_at <= decision
+                    && decision - view.wallet_requested_at <= TimeDelta::seconds(30)
+                    && view.wallet_received_at - view.wallet_requested_at <= TimeDelta::seconds(5)
             })
-            && self.fee_observed_at.is_some()
-            && matches!(self.depth_integrity, Some("contiguous" | "verified_ranges"))
+            && self
+                .fee_observed_at
+                .is_some_and(|at| at <= decision && decision - at <= TimeDelta::seconds(300))
+            && self.depth_sequence.is_some_and(|seq| seq > 0)
+            && self
+                .depth_observed_at
+                .is_some_and(|at| at <= decision && decision - at <= TimeDelta::seconds(1))
+            && matches!(
+                (product, self.depth_source.as_deref(), self.depth_integrity),
+                (
+                    AssetClass::Spot,
+                    Some("BinanceNativeRangeL2"),
+                    Some("verified_ranges")
+                ) | (
+                    AssetClass::Spot | AssetClass::Perpetual,
+                    Some("BinanceBarterSynchronizedL2"),
+                    Some("contiguous")
+                )
+            )
             && self.buy_cost_available
             && self.sell_cost_available
             && match product {
                 AssetClass::Spot => {
                     self.position_risk_context_available.is_none()
+                        && self.funding_received_at.is_none()
+                        && self.funding_payload_sha256.is_none()
+                        && self.funding_boundary.is_none()
                         && self.long_funding_scenario_available.is_none()
                         && self.short_funding_scenario_available.is_none()
                 }
                 AssetClass::Perpetual => {
                     self.position_risk_context_available == Some(true)
-                        && self.funding_payload_sha256.is_some()
+                        && self.funding_received_at.is_some_and(|at| {
+                            at <= decision && decision - at <= TimeDelta::seconds(5)
+                        })
+                        && self.funding_boundary.is_some_and(|at| at > decision)
+                        && self.funding_payload_sha256.as_ref().is_some_and(|sha| {
+                            sha.len() == 64
+                                && sha
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        })
                         && self.long_funding_scenario_available == Some(true)
                         && self.short_funding_scenario_available == Some(true)
                 }
@@ -166,34 +203,6 @@ pub struct ContextQualification {
     pub local_ledger_reconciled_to_venue: bool,
     pub historical_archive_authenticated: bool,
     pub trading_authorization: bool,
-}
-
-fn route(
-    group: Option<OpenOrderQueryHealth>,
-    product: AssetClass,
-    now: DateTime<Utc>,
-) -> Option<&'static str> {
-    let group = group?;
-    let (selected, other) = match product {
-        AssetClass::Spot => (group.spot, group.perpetual),
-        AssetClass::Perpetual => (group.perpetual, group.spot),
-        _ => return None,
-    };
-    // A fresh isolated product session must not report another product.
-    if other.is_some() {
-        return None;
-    }
-    let selected = selected?;
-    if selected.started_at > now || selected.completed_at.is_some_and(|at| at > now) {
-        return None;
-    }
-    Some(match selected.outcome {
-        OpenOrderQueryOutcome::Pending => "pending",
-        OpenOrderQueryOutcome::Succeeded => "succeeded",
-        OpenOrderQueryOutcome::NotFound => "not_found",
-        OpenOrderQueryOutcome::Failed => "failed",
-        OpenOrderQueryOutcome::Cancelled => "cancelled",
-    })
 }
 
 /// Exercise the same capital APIs available to an actual strategy. A
@@ -278,30 +287,62 @@ fn evaluate(
     selected: &ContextSelection,
     event: &MarketEvent,
     ctx: &StrategyContext<'_>,
+    started: DateTime<Utc>,
 ) -> CallbackEvidence {
+    let window = SourceWindow {
+        started,
+        decision: ctx.now,
+    };
     let product = selected.instrument.asset_class;
     let usdm = product == AssetClass::Perpetual;
-    let market = ctx.market_for_event(event);
+    let market = ctx
+        .market_for_event(event)
+        .filter(|m| m.instrument() == &selected.instrument);
     let health = ctx.health;
-    let wallet = market.is_some_and(|m| match product {
-        AssetClass::Spot => m.spot_wallet(ctx.now).is_some(),
-        AssetClass::Perpetual => m.usdm_wallet(ctx.now).is_some(),
-        _ => false,
+    let wallet_interval = market
+        .and_then(|m| match product {
+            AssetClass::Spot => m
+                .spot_wallet(ctx.now)
+                .map(|w| (w.requested_at(), w.received_at())),
+            AssetClass::Perpetual => m
+                .usdm_wallet(ctx.now)
+                .map(|w| (w.requested_at(), w.received_at())),
+            _ => None,
+        })
+        .filter(|(requested, received)| window.contains_interval(*requested, *received));
+    let wallet = wallet_interval.is_some();
+    let position = market
+        .and_then(|m| m.usdm_position_risk(ctx.now))
+        .is_some_and(|r| window.contains_interval(r.requested_at(), r.received_at()));
+    let capital = capital_view(selected, event, ctx).filter(|view| {
+        wallet_interval == Some((view.wallet_requested_at, view.wallet_received_at))
     });
-    let position = market.is_some_and(|m| m.usdm_position_risk(ctx.now).is_some());
     let book = ctx.depth_book.as_ref().filter(|book| {
         book.matches_at(event, ctx.now)
             && book.matches_instrument(&selected.instrument)
             && book.asset_class == Some(product)
+            && window.fresh(book.observed_at, TimeDelta::seconds(1))
+            && market.is_some()
     });
-    let cost = LiveDepthCostContext::for_event(event, ctx);
+    let fee_at = ctx
+        .costs
+        .as_ref()
+        .filter(|c| market.is_some() && c.matches_at(event, &selected.instrument, ctx.now))
+        .and_then(|c| c.observed_at())
+        .filter(|at| window.fresh(*at, TimeDelta::seconds(300)));
+    let cost = LiveDepthCostContext::for_event(event, ctx)
+        .filter(|c| book.is_some() && window.fresh(c.fee_observed_at(), TimeDelta::seconds(300)));
     let buy_cost = cost
         .as_ref()
         .and_then(|c| c.estimate(Side::Buy, selected.order_quantity));
     let sell_cost = cost
         .as_ref()
         .and_then(|c| c.estimate(Side::Sell, selected.order_quantity));
-    let scenario = UsdmCostScenario::for_event(event, ctx);
+    let scenario = UsdmCostScenario::for_event(event, ctx).filter(|s| {
+        cost.is_some()
+            && window.fresh(s.funding().received_at(), TimeDelta::seconds(5))
+            && ctx.now < s.funding().next_boundary()
+    });
     let funding = scenario.as_ref().map(UsdmCostScenario::funding);
     let estimate = |side, exposure| {
         scenario
@@ -311,27 +352,23 @@ fn evaluate(
     };
     CallbackEvidence {
         decision_at: Some(ctx.now),
-        wallet_transport: route(
+        wallet_transport: window.transport(
             health.and_then(|h| h.account_wallet_queries),
             product,
-            ctx.now,
+            wallet_interval,
         ),
-        commission_transport: route(
+        commission_transport: window.transport(
             health.and_then(|h| h.account_commission_queries),
             product,
-            ctx.now,
+            fee_at.map(|at| (at, at)),
         ),
         isolated_managed_gate_running: health.is_some_and(|h| {
             h.phase == Some(HealthPhase::Running) && !h.kill_switch_engaged && !h.blocks_submissions
         }),
         wallet_context_available: wallet,
-        capital_view: capital_view(selected, event, ctx),
+        capital_view: capital,
         position_risk_context_available: usdm.then_some(position),
-        fee_observed_at: ctx
-            .costs
-            .as_ref()
-            .filter(|c| c.matches_at(event, &selected.instrument, ctx.now))
-            .and_then(|c| c.observed_at()),
+        fee_observed_at: fee_at,
         depth_sequence: book.map(|b| b.sequence),
         depth_observed_at: book.map(|b| b.observed_at),
         depth_integrity: book.map(|b| match b.integrity {
@@ -373,6 +410,8 @@ fn callback(
     selected: &ContextSelection,
     event: &MarketEvent,
     now: DateTime<Utc>,
+    started: DateTime<Utc>,
+    health: Option<apexes_strategy::HealthObservation>,
 ) -> (CallbackEvidence, bool) {
     let i = &selected.instrument;
     let rules = HashMap::new();
@@ -405,9 +444,9 @@ fn callback(
             .cost_observation(i)
             .filter(|c| c.matches_at(event, i, now)),
         capital: None,
-        health: executor.health_observation(),
+        health,
     };
-    (evaluate(selected, event, &ctx), tick)
+    (evaluate(selected, event, &ctx, started), tick)
 }
 
 /// Exercise the actual owned live adapter. Caller must supply an isolated
@@ -491,13 +530,20 @@ pub async fn qualify_read_only_context(
                     return;
                 };
                 report.market_events += 1;
+                // Sample transport state before fixing the callback decision
+                // time, so sampled_at is causal rather than future evidence.
+                let health = executor.health_observation();
                 let now = Utc::now();
-                if !event.matches_instrument(i) || available_at(&event) > now {
+                if now < report.started_at
+                    || !event.matches_instrument(i)
+                    || available_at(&event) > now
+                {
                     report.termination = "invalid_market_event_scope_or_time";
                     report.complete_selected_source_observation = false;
                     return;
                 }
-                let (sample, tick) = callback(&executor, selected, &event, now);
+                let (sample, tick) =
+                    callback(&executor, selected, &event, now, report.started_at, health);
                 report.valid_top_of_book_seen |= tick;
                 let complete = sample.complete(i.asset_class);
                 if report

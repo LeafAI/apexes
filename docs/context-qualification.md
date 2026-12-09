@@ -534,3 +534,31 @@ The read-only qualification callback explicitly checks that there is no
 local allocation source; it cannot qualify a tagged empty ledger as
 venue-only. No new margin, collateral, reconciliation or trading
 authorization claim is made by this API.
+
+## Native acquisition-window consistency
+
+The isolated native qualifier samples the managed OMS transport state
+before fixing the callback decision time. A successful wallet or
+commission query qualifies only when the retained source was acquired
+inside that exact completed attempt, in the same isolated run and
+product. Wallet request and receipt times must both be contained; the
+commission observation time must also fall inside its own attempt.
+Another product's query, absent or inconsistent attempt timestamps,
+an expired detached health sample, or a successful request with no
+matching usable response cannot produce a qualified success label.
+Failed, pending and canceled query outcomes remain diagnostic evidence.
+
+Depth, wallet, commission, scoped position risk and funding receipt
+times must fall inside the selected run. Their independent source
+freshness bounds still apply. A complete callback additionally requires
+a positive depth sequence, supported product-specific synchronized
+depth source and integrity, complete causal funding identity with a
+future settlement boundary for USD-M, and no USD-M fields for Spot.
+No absent field is filled using an unrelated observation.
+
+This strengthens native qualification without changing the redacted
+schema-2 receipt. The retained status labels attest these native
+predicates; they do not expose private transport intervals for an
+independent reconstruction. The independent reviewer still checks the
+retained receipt's visible fields and selected evidence. Real authorized
+source acquisition and external authenticity remain separate.
