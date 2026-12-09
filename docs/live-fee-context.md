@@ -322,3 +322,62 @@ quotes. This is not realized funding, P&L, a margin estimate, a
 position forecast, or permission to submit an order. Actual rate,
 mark, holdings and execution at settlement may differ. No matching,
 risk, accounting or order-admission path is changed.
+
+## Archived Spot rule source review
+
+The historical V2 rule selection binds the configured Binance Spot instrument
+inventory and the bounded simulated IOC policy. The separate offline source
+review can additionally compare its five modeled rule fields against exact
+retained Spot `exchangeInfo` response bytes. The caller must independently
+retain the existing V2 rule commitment and the SHA-256 of the archive
+declaration, not derive trusted pins from candidate files at review time.
+
+The declaration is a JSON object with these exact fields:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "binance_spot_archived_exchange_info",
+  "network": "mainnet",
+  "endpoint": "/api/v3/exchangeInfo",
+  "source_id": "selected-archive-id",
+  "captured_at": "2026-01-01T00:00:00Z",
+  "declared_published_at": "2026-01-01T00:00:00Z",
+  "declared_effective_from": "2026-01-01T00:00:00Z",
+  "declared_effective_until_exclusive": "2026-01-02T00:00:00Z",
+  "historical_rule_sha256": "<independently selected V2 rule digest>",
+  "response_sha256": "<exact archived response SHA-256>"
+}
+```
+
+The declared source and publication/effective boundaries must match the
+selected policy exactly. The declared capture must fall between publication
+and the effective start, inclusive. A later current exchangeInfo response
+cannot substitute for a contemporaneous historical capture. The response's
+`serverTime` does not establish rule publication or effective continuity.
+
+```sh
+cargo run --locked -p apexes-backtest --bin verify-historical-rule-source -- \
+  selected-rule.json "$RULE_PIN" archive-declaration.json "$ARCHIVE_PIN" \
+  archived-exchange-info.json
+```
+
+The selection file is the serialized `HistoricalRuleSelection` with explicit
+V2 instrument scope. Selected symbols must be unique, match their explicit
+base and quote identities, be marked Spot-trading eligible and list LIMIT.
+The reviewer requires exact positive decimal strings from LOT_SIZE,
+PRICE_FILTER and exactly one of NOTIONAL or MIN_NOTIONAL; missing, duplicate
+or contradictory modeled filter evidence refuses. Other filters, including
+price bounds, dynamic price bands, maximum notional and market-only limits,
+are not qualified by this review. A full inventory may contain additional
+unselected symbols; its exact bytes remain committed. The declaration is
+bounded to 16 KiB, response to 16 MiB, inventory to 20,000 symbols and selected
+symbol filter/order-type arrays to 64 entries.
+
+The native API and CLI produce a separate descriptive receipt. Matching
+retained bytes and explicit rule fields does not authenticate the archive's
+origin, its claimed publication time, interval continuity, full exchange
+rules, dataset coverage or trading authority. The existing historical event
+qualification and simulated execution behavior are unchanged. No network or
+account credentials are required. External contemporaneous provenance is
+still outstanding.
