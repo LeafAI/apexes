@@ -24,7 +24,8 @@ class LauncherTests(unittest.TestCase):
         self.deploy.mkdir()
         (self.deploy / "strategy.example.drift").write_text("fixture")
         self.launcher = self.scripts / "run-testnet.sh"
-        for name in ("run-testnet.sh", "spot_testnet_preflight.py", "production_release_gate.py"):
+        for name in ("run-testnet.sh", "spot_testnet_preflight.py", "production_release_gate.py",
+                     "testnet_process_guard.py"):
             shutil.copyfile(ROOT / "scripts" / name, self.scripts / name)
         self.config = self.root / "binance.yaml"
         self.config.write_text(f"testnet:\n  hmac-sha256:\n    api-key: {KEY}\n    secret-key: {SECRET}\n")
@@ -49,6 +50,10 @@ esac
         self.fake("nc", """#!/bin/bash
 echo listener >> "$FIXTURE_ROOT/calls"
 exit 0
+""")
+        self.fake("ps", """#!/bin/bash
+[ "${FIXTURE_PS_FAIL:-0}" = 0 ] || exit 1
+printf '%s\n' "${FIXTURE_PS_OUTPUT:-}"
 """)
         self.fake("docker", """#!/bin/bash
 echo "docker $1" >> "$FIXTURE_ROOT/calls"
@@ -133,6 +138,51 @@ chmod +x target/release/apexes-operator
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, ["clock", "ready", "listener", "inventory", "docker ps",
                                  "create", "ready", "build", "operator"])
+
+    def test_stale_gateway_blocks_check_and_normal_launch_without_stopping_it(self):
+        self.state.touch()
+        binary = self.root / "target" / "release" / "apexes-market-data-gateway"
+        row = f"25060 00:10:00 {binary}"
+        for args in (("--check",), ()):
+            with self.subTest(args=args):
+                self.log.unlink(missing_ok=True)
+                result, calls = self.run_launcher(*args, FIXTURE_PS_OUTPUT=row)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("refusing to reuse Apexes processes", result.stderr)
+                self.assertIn("pid 25060", result.stderr)
+                self.assertIn("no new session was started", result.stderr)
+                self.assertEqual(calls, ["clock", "ready", "build"])
+                self.assertTrue(binary.exists(), "guard must not remove or replace a running process")
+
+    def test_fresh_gateway_does_not_block_check_or_launch(self):
+        self.state.touch()
+        binary = self.root / "target" / "release" / "apexes-market-data-gateway"
+        row = f"25061 00:00:00 {binary}"
+        result, calls = self.run_launcher("--check", FIXTURE_PS_OUTPUT=row)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["clock", "ready", "build"])
+        self.assertIn("no managed Apexes process is running", result.stdout)
+
+    def test_unrelated_process_does_not_block_launch(self):
+        self.state.touch()
+        result, calls = self.run_launcher(FIXTURE_PS_OUTPUT="25062 1-00:00:00 /usr/bin/python3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["clock", "ready", "build", "operator"])
+
+    def test_uninspectable_process_table_blocks_launch_fail_closed(self):
+        self.state.touch()
+        result, calls = self.run_launcher(FIXTURE_PS_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("process inspection failed", result.stderr)
+        self.assertIn("no new session was started", result.stderr)
+        self.assertEqual(calls, ["clock", "ready", "build"])
+
+    def test_truncated_managed_process_identity_blocks_launch(self):
+        self.state.touch()
+        result, calls = self.run_launcher(FIXTURE_PS_OUTPUT="25063 1-00:00:00 apexes-market-da")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exact executable path", result.stderr)
+        self.assertEqual(calls, ["clock", "ready", "build"])
 
     def test_clock_refusal_precedes_any_service_operation(self):
         result, calls = self.run_launcher(CLOCK_FAIL="1")

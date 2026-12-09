@@ -3,7 +3,7 @@
 # Futures demo requires an explicit product and operator action; no fallback.
 #
 #   scripts/run-testnet.sh                          # check, build the latest code, open the app
-#   scripts/run-testnet.sh --check                  # check existing DB and build; provision nothing
+#   scripts/run-testnet.sh --check                  # check DB/build/process identity; provision nothing
 #   scripts/run-testnet.sh --strategy FILE.drift    # pre-fill the Spot launcher
 #   scripts/run-testnet.sh --product binance-spot-testnet --check
 #   scripts/run-testnet.sh --product binance-usdm-demo --help
@@ -14,8 +14,9 @@
 # (`cargo build --release`: a no-op of a second or two when nothing changed, a
 # minute or so after a code change). A failed build stops the script, so it can
 # never start binaries that do not match the source. A session or gateway that
-# is already running keeps the code it was started with; the script warns about
-# those, and never stops them.
+# is already running keeps the code it was started with. If it predates the
+# build, the script refuses to open another session and never stops it; the
+# operator must stop it through the Launcher after checking session ownership.
 #
 # --strategy takes a path to any readable file (relative paths are taken from
 # where you run this, not from the repository). It only fills the Launcher's
@@ -159,42 +160,11 @@ for b in apexes-operator apexes-engine apexes-market-data-gateway; do
 done
 ok "release binaries built from the current source"
 
-# A process started before the rebuild keeps running the old code.
-python3 - "$BIN" <<'PY'
-import os, re, subprocess, sys, time
-
-bin_dir = os.path.realpath(sys.argv[1])
-names = ("apexes-operator", "apexes-engine", "apexes-market-data-gateway")
-binary_mtime = {n: os.stat(os.path.join(bin_dir, n)).st_mtime for n in names}
-
-
-def seconds(etime):
-    days, _, rest = etime.rpartition("-")
-    parts = [int(p) for p in rest.split(":")]
-    while len(parts) < 3:
-        parts.insert(0, 0)
-    return int(days or 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
-
-
-now = time.time()
-stale = []
-out = subprocess.run(["ps", "-axo", "pid=,etime=,comm="], capture_output=True, text=True).stdout
-for line in out.splitlines():
-    pid, etime, comm = (line.split(None, 2) + ["", ""])[:3]
-    if not re.fullmatch(r"\d+", pid) or not re.fullmatch(r"[\d:-]+", etime):
-        continue
-    path = os.path.realpath(comm)
-    name = os.path.basename(path)
-    if name in names and os.path.dirname(path) == bin_dir:
-        started = now - seconds(etime)
-        if binary_mtime[name] > started + 2:
-            stale.append((name, pid, time.strftime("%H:%M", time.localtime(started))))
-for name, pid, at in stale:
-    print(f"  WARN {name} (pid {pid}, started {at}) is running OLD code: it predates the build just made")
-if stale:
-    print("       Stop its session in the Launcher (Stop), then launch again. A running gateway is reused by new")
-    print("       sessions on its symbols, so stop it too once no session uses it: pkill -f apexes-market-data-gateway")
-PY
+# A process started before the rebuild keeps running the old code. The UI
+# may reuse an existing gateway, so continuing would silently launch against
+# code different from the binaries built above. Inspect only; never signal it.
+python3 "$ROOT/scripts/testnet_process_guard.py" "$BIN" || fail \
+  "a stale Apexes process exists or process identity could not be verified; no new session was started"
 if [ -n "$STRATEGY" ]; then
   ok "strategy: $STRATEGY"
   case "$STRATEGY" in
