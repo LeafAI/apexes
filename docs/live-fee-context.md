@@ -255,3 +255,33 @@ and explicit live next-funding evidence without inferring replacements.
 This is a read-only qualification: it does not modify matching, admission,
 funding settlement, ledger accounting or event serialization. The original
 historical selection and dataset commitments remain unchanged.
+
+## Account wallet and commission transport observations
+
+Managed OMS health now includes `account_wallet_queries` and
+`account_commission_queries` (Drift sources
+`oms_gateway_account_wallet_query` and
+`oms_gateway_account_commission_query`). Each contains independently
+bounded Spot and perpetual observations of the latest actual owned
+read-only request. A null group denotes unmanaged health; a null product
+denotes unavailable or expired evidence. The commission group is
+product-level transport telemetry, not a per-symbol fee cache.
+
+Constructing a request or dropping an unpolled future is not an attempt.
+The first poll of a capability-qualified route records pending; completion
+records succeeded or failed; dropping a polled in-flight request records
+cancelled. A successful method response is not proof that the live cache
+accepted the payload. Unsupported/default/simulated gateway methods are
+not counted as real transport evidence; invoking an unsupported route
+clears its prior product slot without changing the legacy return value.
+An absent scoped wallet request does not imply a transport failure.
+
+The Binance gateway explicitly opts in only for the actual supported
+wallet product and selected fee instrument route. Spot-only gateways
+cannot claim USD-M request health. There is no new HTTP request, retry,
+polling cadence, balance inference or change to readiness, risk or
+admission. Existing observations retain their independent scopes,
+generation fences and conservative elapsed-clock 30-second expiry.
+No private response, credentials, rates, wallet values, symbol identity
+or error text is projected in these health groups. Authenticated live
+venue qualification remains external.

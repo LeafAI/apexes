@@ -131,6 +131,14 @@ impl KillSwitch {
                 h.open_order_queries
                     .snapshot_kind(QueryKind::ForeignOpenOrders, now)
             }),
+            account_wallet_queries: health.as_mut().map(|h| {
+                h.open_order_queries
+                    .snapshot_kind(QueryKind::AccountWallet, now)
+            }),
+            account_commission_queries: health.as_mut().map(|h| {
+                h.open_order_queries
+                    .snapshot_kind(QueryKind::AccountCommission, now)
+            }),
             user_streams: health.as_mut().map(|h| h.user_streams.snapshot(now)),
         }
     }
@@ -637,6 +645,10 @@ mod tests {
                     foreign_open_order_queries: Some(
                         apexes_strategy::OpenOrderQueryHealth::default()
                     ),
+                    account_wallet_queries: Some(apexes_strategy::OpenOrderQueryHealth::default()),
+                    account_commission_queries: Some(
+                        apexes_strategy::OpenOrderQueryHealth::default()
+                    ),
                     user_streams: Some(apexes_strategy::UserStreamHealth::default()),
                 }
             );
@@ -675,6 +687,8 @@ mod tests {
                 execution_snapshot_queries: None,
                 fill_history_queries: None,
                 foreign_open_order_queries: None,
+                account_wallet_queries: None,
+                account_commission_queries: None,
                 user_streams: None,
             }
         );
@@ -694,6 +708,8 @@ mod tests {
                 execution_snapshot_queries: None,
                 fill_history_queries: None,
                 foreign_open_order_queries: None,
+                account_wallet_queries: None,
+                account_commission_queries: None,
                 user_streams: None,
             }
         );

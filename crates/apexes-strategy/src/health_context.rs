@@ -95,6 +95,12 @@ pub struct HealthObservation {
     /// Capability-qualified foreign-order classification query outcomes.
     /// A successful query is not a count or proof of ownership/reconciliation.
     pub foreign_open_order_queries: Option<OpenOrderQueryHealth>,
+    /// Latest actual capability-qualified read-only account wallet request.
+    /// A success is not spendable balance, cache publication or readiness.
+    pub account_wallet_queries: Option<OpenOrderQueryHealth>,
+    /// Latest actual commission request per product, not per symbol.
+    /// A success is not proof of current fees or a usable cost observation.
+    pub account_commission_queries: Option<OpenOrderQueryHealth>,
     /// Recent actual gateway user-data transport lifecycle, not reconciliation.
     pub user_streams: Option<UserStreamHealth>,
 }
@@ -137,6 +143,8 @@ mod tests {
                         execution_snapshot_queries: None,
                         fill_history_queries: None,
                         foreign_open_order_queries: None,
+                        account_wallet_queries: None,
+                        account_commission_queries: None,
                         user_streams: None,
                     };
                     let expected = phase.map(|p| {

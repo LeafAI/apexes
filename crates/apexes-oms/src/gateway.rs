@@ -196,6 +196,19 @@ pub trait ExecutionGateway: Send + Sync {
         Err("spot sell inventory is not supported".into())
     }
 
+    /// Observational capability only: the exact product must select a real
+    /// authenticated wallet route. Defaults and simulated data are not
+    /// transport evidence. This does not alter legacy request behavior.
+    fn supports_wallet_snapshot(&self, _asset: AssetClass) -> bool {
+        false
+    }
+
+    /// The exact instrument must select a real authenticated commission
+    /// route. Unsupported calls remain unavailable in transport health.
+    fn supports_fee_schedule(&self, _instrument: &Instrument) -> bool {
+        false
+    }
+
     /// Read a bounded authenticated Spot-only account wallet observation.
     /// Unsupported gateways do not imply zero balances.
     async fn spot_wallet_snapshot(&self) -> Result<apexes_core::SpotWalletSnapshot, String> {
