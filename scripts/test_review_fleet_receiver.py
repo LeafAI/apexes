@@ -346,7 +346,13 @@ class ReceiverReviewTests(unittest.TestCase):
         # The receiver inventory is built from actually received HTTP bytes,
         # not copied from the sender preview. A 503 after receiver retention
         # leaves the sender pending; a retry must use identical key/body.
-        received = {}
+        import retain_fleet_receiver as ledger
+        receiver_args = copy.copy(self.args)
+        receiver_args.ledger = self.f.root / "actual-receiver.sqlite"
+        receiver_args.body = self.f.root / "actual-wire-body.json"
+        receiver_args.output = self.f.root / "actual-receiver-export.json"
+        receiver_args.baseline_head_sha256 = self.f.value["baseline_head_sha256"]
+        retained = []
         attempts = []
         status = [503]
         token = "synthetic-receiver-token-0123456789012345"
@@ -362,16 +368,12 @@ class ReceiverReviewTests(unittest.TestCase):
                     return
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 key = self.headers["Idempotency-Key"]
-                row = {
-                    "sequence": json.loads(raw)["sweep_sequence"],
-                    "idempotency_key": key,
-                    "body_sha256": hashlib.sha256(raw).hexdigest(),
-                }
-                if key in received and received[key] != row:
-                    self.send_response(409)
-                    self.end_headers()
-                    return
-                received[key] = row
+                receiver_args.body.write_bytes(raw)
+                receiver_args.body_sha256 = hashlib.sha256(raw).hexdigest()
+                receiver_args.idempotency_key = key
+                receipt = ledger.record(receiver_args)
+                receiver_args.receiver_head_sha256 = receipt["receiver_ledger_head_sha256"]
+                retained.append(receipt["appended"])
                 attempts.append((key, raw))
                 self.send_response(status[0])
                 self.end_headers()
@@ -391,6 +393,9 @@ class ReceiverReviewTests(unittest.TestCase):
             try:
                 self.f.value["webhook"] = f"https://localhost:{server.server_port}/fleet"
                 self.f.select()
+                receiver_args.delivery_config_sha256 = self.f.args.delivery_config_sha256
+                initial = ledger.initialize(receiver_args)
+                receiver_args.receiver_head_sha256 = initial["receiver_ledger_head_sha256"]
                 self.f.halt()
                 self.f.fixture.b.status = 503
                 self.f.record()
@@ -404,9 +409,14 @@ class ReceiverReviewTests(unittest.TestCase):
                     return subprocess.run(command, env=env, capture_output=True, timeout=15)
 
                 def retained_statement():
-                    value = self.statement(accepted=[])
-                    return value | {"accepted_events": sorted(received.values(),
-                                                              key=lambda row: row["sequence"])}
+                    self.select()
+                    receiver_args.head_sha256 = self.args.head_sha256
+                    if receiver_args.output.exists():
+                        receiver_args.output.unlink()
+                    report = ledger.export(receiver_args)
+                    raw = receiver_args.output.read_bytes()
+                    self.assertEqual(report["receiver_inventory_sha256"], hashlib.sha256(raw).hexdigest())
+                    return receiver.inventory(raw)
 
                 first = deliver()
                 self.assertEqual(first.returncode, 2, first.stderr)
@@ -422,7 +432,8 @@ class ReceiverReviewTests(unittest.TestCase):
                 self.assertEqual(second.returncode, 0, second.stderr)
                 self.assertEqual(len(attempts), 3)
                 self.assertEqual(attempts[0], attempts[1])
-                self.assertEqual(len(received), 2)
+                self.assertEqual(retained, [True, False, True])
+                self.assertEqual(ledger.inspect(receiver_args)["retained_claim_count"], 2)
                 result = self.verify(retained_statement())
                 self.assertEqual(result["recorded_accepted_with_receiver_claim"], 2)
                 self.assertTrue(result["all_selected_events_recorded_and_receiver_claimed"])
