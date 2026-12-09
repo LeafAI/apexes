@@ -437,6 +437,114 @@ fn modeled_depth_cost_value(context: &crate::ModeledDepthCostContext) -> DriftVa
     ])
 }
 
+fn usdm_cost_scenario_value(context: crate::UsdmCostScenario) -> DriftValue {
+    let snapshot = context.clone();
+    let estimate: drift_script::NativeFn = Arc::new(move |args| {
+        let snapshot = snapshot.clone();
+        Box::pin(async move {
+            let [
+                DriftValue::String(side),
+                DriftValue::Number(quantity),
+                DriftValue::Number(exposure),
+            ] = args.as_slice()
+            else {
+                return DriftValue::Undefined;
+            };
+            let side = match side.as_str() {
+                "buy" => apexes_core::Side::Buy,
+                "sell" => apexes_core::Side::Sell,
+                _ => return DriftValue::Undefined,
+            };
+            Decimal::try_from(*quantity)
+                .ok()
+                .zip(Decimal::try_from(*exposure).ok())
+                .and_then(|(quantity, exposure)| snapshot.estimate(side, quantity, exposure))
+                .map_or(DriftValue::Null, |result| {
+                    object([
+                        ("order_quantity", number(result.execution.quantity)),
+                        ("execution_vwap", number(result.execution.vwap)),
+                        ("execution_midpoint", number(result.execution.midpoint)),
+                        (
+                            "execution_quote_notional",
+                            number(result.execution.quote_notional),
+                        ),
+                        (
+                            "midpoint_crossing_cost",
+                            number(result.execution.midpoint_crossing_cost),
+                        ),
+                        ("slippage_bps", number(result.execution.slippage_bps)),
+                        (
+                            "taker_fee_quote_equivalent",
+                            number(result.execution.taker_fee_quote_equivalent),
+                        ),
+                        (
+                            "execution_combined_quote_equivalent",
+                            number(result.execution.combined_quote_equivalent),
+                        ),
+                        (
+                            "signed_boundary_quantity",
+                            number(result.signed_boundary_quantity),
+                        ),
+                        (
+                            "indicative_boundary_notional",
+                            number(result.indicative_boundary_notional),
+                        ),
+                        (
+                            "indicative_funding_payment",
+                            number(result.indicative_funding_payment),
+                        ),
+                        (
+                            "net_hypothetical_cost",
+                            number(result.net_hypothetical_cost),
+                        ),
+                    ])
+                })
+        })
+    });
+    let funding = context.funding();
+    let execution = context.execution();
+    object([
+        (
+            "source",
+            string("live_usdm_depth_commission_indicative_funding_scenario"),
+        ),
+        ("symbol", string(funding.symbol())),
+        ("venue", string("binance")),
+        ("asset_class", string("perpetual")),
+        ("quote_currency", string(funding.quote_currency())),
+        ("decision_at", string(&context.decision_at().to_rfc3339())),
+        (
+            "depth_observed_at",
+            string(&execution.book().observed_at.to_rfc3339()),
+        ),
+        (
+            "depth_sequence",
+            string(&execution.book().sequence.to_string()),
+        ),
+        (
+            "fee_observed_at",
+            string(&execution.fee_observed_at().to_rfc3339()),
+        ),
+        ("taker_fee_bps", number(execution.taker_fee_bps())),
+        ("funding_event_at", string(&funding.event_at().to_rfc3339())),
+        (
+            "funding_received_at",
+            string(&funding.received_at().to_rfc3339()),
+        ),
+        ("funding_payload_sha256", string(funding.payload_sha256())),
+        (
+            "next_boundary",
+            string(&funding.next_boundary().to_rfc3339()),
+        ),
+        ("indicative_mark_price", number(funding.mark_price())),
+        ("indicative_funding_rate", number(funding.rate())),
+        ("boundary_exposure_explicit", DriftValue::Bool(true)),
+        ("settlement_verified", DriftValue::Bool(false)),
+        ("trading_authorization", DriftValue::Bool(false)),
+        ("estimate", DriftValue::NativeFunction(estimate)),
+    ])
+}
+
 fn live_depth_cost_value(context: crate::LiveDepthCostContext) -> DriftValue {
     let snapshot = context.clone();
     let estimate: drift_script::NativeFn = Arc::new(move |args| {
@@ -1266,6 +1374,11 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
                 .map_or(DriftValue::Null, live_depth_cost_value),
         );
         fields.insert(
+            "usdm_cost_scenario".into(),
+            crate::UsdmCostScenario::for_event(event, context)
+                .map_or(DriftValue::Null, usdm_cost_scenario_value),
+        );
+        fields.insert(
             "next_funding".into(),
             crate::NextFundingContext::for_event(event, context)
                 .map_or(DriftValue::Null, next_funding_value),
@@ -1841,6 +1954,100 @@ mod tests {
             panic!("context")
         };
         assert!(matches!(fields.get("next_funding"), Some(DriftValue::Null)));
+    }
+
+    #[test]
+    fn usdm_scenario_requires_explicit_exposure_and_preserves_detached_projection() {
+        use crate::usdm_cost_scenario::tests::Fixture;
+        use rust_decimal_macros::dec;
+        let mut fixture = Fixture::new(dec!(0.01));
+        let mut value = DriftValue::Object(HashMap::new());
+        fixture.with_context(|ctx| attach(&mut value, &fixture.event, ctx));
+        let DriftValue::Object(fields) = value else {
+            panic!("context")
+        };
+        let Some(DriftValue::Object(scenario)) = fields.get("usdm_cost_scenario") else {
+            panic!("scenario")
+        };
+        assert_eq!(
+            scenario.get("source"),
+            Some(&string(
+                "live_usdm_depth_commission_indicative_funding_scenario"
+            ))
+        );
+        assert_eq!(scenario.get("quote_currency"), Some(&string("USDT")));
+        assert_eq!(
+            scenario.get("boundary_exposure_explicit"),
+            Some(&DriftValue::Bool(true))
+        );
+        assert_eq!(
+            scenario.get("settlement_verified"),
+            Some(&DriftValue::Bool(false))
+        );
+        assert_eq!(
+            scenario.get("trading_authorization"),
+            Some(&DriftValue::Bool(false))
+        );
+        let Some(DriftValue::NativeFunction(estimate)) = scenario.get("estimate") else {
+            panic!("estimate")
+        };
+        let run = |args| futures::executor::block_on(estimate(args));
+        assert!(matches!(
+            run(vec![string("buy"), DriftValue::Number(1.0)]),
+            DriftValue::Undefined
+        ));
+        assert!(matches!(
+            run(vec![
+                string("other"),
+                DriftValue::Number(1.0),
+                DriftValue::Number(0.0)
+            ]),
+            DriftValue::Undefined
+        ));
+        assert!(matches!(
+            run(vec![
+                string("buy"),
+                DriftValue::Number(6.0),
+                DriftValue::Number(0.0)
+            ]),
+            DriftValue::Null
+        ));
+        assert!(matches!(
+            run(vec![
+                string("buy"),
+                DriftValue::Number(1.0),
+                DriftValue::Number(f64::NAN)
+            ]),
+            DriftValue::Null
+        ));
+        let args = vec![
+            string("buy"),
+            DriftValue::Number(1.0),
+            DriftValue::Number(-2.0),
+        ];
+        let DriftValue::Object(result) = run(args.clone()) else {
+            panic!("estimate result")
+        };
+        assert_eq!(
+            result.get("indicative_funding_payment"),
+            Some(&DriftValue::Number(-20.0))
+        );
+        assert!(
+            matches!(result.get("net_hypothetical_cost"), Some(DriftValue::Number(n)) if (n + 18.899).abs() < 1e-10)
+        );
+        assert_eq!(
+            result.get("signed_boundary_quantity"),
+            Some(&DriftValue::Number(-2.0))
+        );
+        fixture.funding = None;
+        let mut unavailable = DriftValue::Object(HashMap::new());
+        fixture.with_context(|ctx| attach(&mut unavailable, &fixture.event, ctx));
+        let DriftValue::Object(fields) = unavailable else {
+            panic!("context")
+        };
+        assert_eq!(fields.get("usdm_cost_scenario"), Some(&DriftValue::Null));
+        // Existing detached closure is a snapshot, not an ongoing subscription.
+        assert_eq!(run(args), DriftValue::Object(result));
     }
 
     #[test]
@@ -3077,6 +3284,7 @@ mod callback_readback_tests {
             "modeled_crossing",
             "modeled_depth_cost",
             "live_depth_cost",
+            "usdm_cost_scenario",
         ] {
             assert!(matches!(fields.get(name), Some(DriftValue::Null)), "{name}");
         }

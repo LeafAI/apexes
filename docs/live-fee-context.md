@@ -285,3 +285,40 @@ generation fences and conservative elapsed-clock 30-second expiry.
 No private response, credentials, rates, wallet values, symbol identity
 or error text is projected in these health groups. Authenticated live
 venue qualification remains external.
+
+## Explicit USD-M execution and next-funding scenario
+
+The detached `UsdmCostScenario::for_event(event, ctx)` API and
+`ctx.usdm_cost_scenario` Drift projection require all three sources:
+the scoped validated live depth book, matching authenticated USD-M
+commission, and the owned live cache's admitted indicative next-funding
+mark. All must qualify for the same exact instrument and callback
+decision time. No directly decoded simulated mark, frozen fees, Spot
+book, expired mark or explicitly refused live cache entry substitutes
+for a missing component. No additional polling is introduced.
+
+Call the native estimator with the execution side, positive order
+quantity, and **independent signed base-unit quantity hypothetically
+held at the next settlement boundary**. In Drift, use
+`ctx.usdm_cost_scenario.estimate("buy", 1.0, -2.0)` when the context
+is non-null. The example specifies a one-unit buy and a hypothetical
+two-unit short at the boundary; the order alone does not establish
+that position. Explicit zero boundary exposure is supported but
+does not bypass the requirement for valid source evidence.
+
+The estimator retains the depth walk's quote notional, VWAP,
+midpoint crossing and taker fee. It separately values the specified
+boundary quantity at the retained mark and computes the signed
+indicative funding payment (positive paid, negative received).
+The net hypothetical cost is crossing plus fee plus signed funding;
+a credit can exceed execution cost. Unrepresentable exact monetary
+arithmetic and insufficient depth refuse the entire estimate. Drift
+uses the existing floating-point projection of native decimal amounts.
+
+The snapshot exposes the original depth/fee/mark timestamps, depth
+sequence, funding payload digest, and next settlement boundary.
+Retained closures are detached snapshots, not continually refreshed
+quotes. This is not realized funding, P&L, a margin estimate, a
+position forecast, or permission to submit an order. Actual rate,
+mark, holdings and execution at settlement may differ. No matching,
+risk, accounting or order-admission path is changed.

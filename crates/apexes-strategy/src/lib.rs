@@ -63,6 +63,8 @@ pub use cost_context::{CostObservation, CostSource, FeeRole};
 
 pub mod live_depth_cost;
 pub use live_depth_cost::{LiveDepthCostContext, LiveDepthCostEstimate};
+pub mod usdm_cost_scenario;
+pub use usdm_cost_scenario::{UsdmCostScenario, UsdmCostScenarioEstimate};
 
 pub mod crossing_context;
 pub mod modeled_depth_cost;
