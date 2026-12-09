@@ -32,8 +32,8 @@ pub use apexes_core::SpotFeeSchedule;
 pub use error::OmsError;
 pub use exchange_update::ExchangeUpdate;
 pub use gateway::{
-    ExchangeFill, ExecutionGateway, GatewayOutcome, IndividualOrderQuery, OrderExecutionSnapshot,
-    SpotCommission, SpotDiscountBalance, SpotPreflight,
+    ExchangeFill, ExecutionGateway, GatewayOutcome, IndividualOrderQuery, OrderAmend,
+    OrderExecutionSnapshot, SpotCommission, SpotDiscountBalance, SpotPreflight,
 };
 pub use kill_switch::{KillSwitch, SessionPhase};
 pub use manager::{CancelAllReport, FillDeliveryProgress, OrderManager, TerminalDeliveryProgress};

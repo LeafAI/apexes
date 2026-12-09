@@ -2235,6 +2235,100 @@ impl OrderManager {
         result
     }
 
+    /// Amends an open resting limit order's quantity and/or price on the
+    /// exchange and persists the updated parameters on `Accepted`.
+    pub async fn amend_order(
+        &mut self,
+        order_id: OrderId,
+        amend: crate::gateway::OrderAmend,
+    ) -> Result<(), OmsError> {
+        let order = self
+            .open_orders
+            .get(&order_id)
+            .ok_or(OmsError::OrderNotFound { order_id })?;
+
+        if !matches!(
+            order.status,
+            OrderStatus::New | OrderStatus::PartiallyFilled
+        ) {
+            return Err(OmsError::OrderNotAmendable {
+                order_id,
+                reason: format!("status {:?} is not open", order.status),
+            });
+        }
+        if order.order_type != apexes_core::OrderType::Limit || order.price.is_none() {
+            return Err(OmsError::OrderNotAmendable {
+                order_id,
+                reason: "only limit orders with an existing price can be amended".into(),
+            });
+        }
+        if order.exchange_order_id.is_none() {
+            return Err(OmsError::ExchangeOrderIdUnknown { order_id });
+        }
+        if amend.new_quantity.is_none() && amend.new_price.is_none() {
+            return Err(OmsError::OrderNotAmendable {
+                order_id,
+                reason: "amend requires at least one of new_quantity or new_price".into(),
+            });
+        }
+        if let Some(qty) = amend.new_quantity
+            && (qty <= Decimal::ZERO || qty <= order.filled_quantity)
+        {
+            return Err(OmsError::OrderNotAmendable {
+                order_id,
+                reason: "new_quantity must exceed zero and already filled_quantity".into(),
+            });
+        }
+        if let Some(price) = amend.new_price
+            && price <= Decimal::ZERO
+        {
+            return Err(OmsError::OrderNotAmendable {
+                order_id,
+                reason: "new_price must be positive".into(),
+            });
+        }
+        if self.spot_reservations.contains_key(&order_id) {
+            let increases_qty = amend.new_quantity.is_some_and(|qty| qty > order.quantity);
+            let increases_price = amend
+                .new_price
+                .zip(order.price)
+                .is_some_and(|(new_p, old_p)| new_p > old_p);
+            if increases_qty || increases_price {
+                return Err(OmsError::OrderNotAmendable {
+                    order_id,
+                    reason: "cannot increase reserved Spot order quantity or price".into(),
+                });
+            }
+        }
+
+        let order_snapshot = order.clone();
+        match self.gateway.amend_order(&order_snapshot, &amend).await {
+            GatewayOutcome::Accepted { exchange_order_id } => {
+                let mut updated = order_snapshot;
+                if let Some(qty) = amend.new_quantity {
+                    updated.quantity = qty;
+                }
+                if let Some(price) = amend.new_price {
+                    updated.price = Some(price);
+                }
+                updated.exchange_order_id = Some(exchange_order_id);
+                updated.updated_at = Utc::now();
+                self.store.update_amended_order(&updated).await?;
+                self.open_orders.insert(order_id, updated);
+                Ok(())
+            }
+            GatewayOutcome::Rejected { reason } => Err(OmsError::OrderRejected { reason }),
+            GatewayOutcome::Uncertain { reason } => {
+                tracing::warn!(
+                    order_id = ?order_id,
+                    reason,
+                    "order amend outcome uncertain; deferring to reconcile()"
+                );
+                Ok(())
+            }
+        }
+    }
+
     /// Cancels an existing order:
     /// 1. Looks up `order_id` in `open_orders`; returns
     ///    `Err(OmsError::OrderNotFound)` if absent, or
@@ -4631,6 +4725,122 @@ mod tests {
             manager.submit_order(other, &positions, &balances).await,
             Err(OmsError::TradingHalted { .. })
         ));
+    }
+    #[tokio::test]
+    async fn amend_order_updates_open_order_and_store_on_accept() {
+        let gateway = Arc::new(MockExecutionGateway::new());
+        let mut manager = fresh_manager(gateway.clone()).await;
+        let positions = HashMap::new();
+        let balances = HashMap::new();
+
+        let mut intent = sample_intent();
+        intent.order_type = apexes_core::OrderType::Limit;
+        intent.price = Some(Decimal::new(50_000, 0));
+        let id = manager
+            .submit_order(intent.clone(), &positions, &balances)
+            .await
+            .unwrap();
+        let orig_exch_id = manager
+            .open_orders()
+            .get(&id)
+            .unwrap()
+            .exchange_order_id
+            .clone();
+
+        gateway.set_next_amend_outcome(GatewayOutcome::Accepted {
+            exchange_order_id: "mock-amended-1".into(),
+        });
+        manager
+            .amend_order(
+                id,
+                crate::gateway::OrderAmend {
+                    new_quantity: Some(Decimal::new(2, 0)),
+                    new_price: Some(Decimal::new(51_000, 0)),
+                },
+            )
+            .await
+            .unwrap();
+
+        let updated = manager.open_orders().get(&id).unwrap();
+        assert_eq!(updated.quantity, Decimal::new(2, 0));
+        assert_eq!(updated.price, Some(Decimal::new(51_000, 0)));
+        assert_eq!(updated.exchange_order_id.as_deref(), Some("mock-amended-1"));
+        assert_ne!(updated.exchange_order_id, orig_exch_id);
+
+        let persisted = manager.store.get_order(id).await.unwrap().unwrap();
+        assert_eq!(persisted.quantity, Decimal::new(2, 0));
+        assert_eq!(persisted.price, Some(Decimal::new(51_000, 0)));
+        assert_eq!(
+            persisted.exchange_order_id.as_deref(),
+            Some("mock-amended-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn amend_order_handles_reject_uncertain_and_invalid_inputs() {
+        let gateway = Arc::new(MockExecutionGateway::new());
+        let mut manager = fresh_manager(gateway.clone()).await;
+        let positions = HashMap::new();
+        let balances = HashMap::new();
+
+        let mut intent = sample_intent();
+        intent.order_type = apexes_core::OrderType::Limit;
+        intent.price = Some(Decimal::new(50_000, 0));
+        let id = manager
+            .submit_order(intent.clone(), &positions, &balances)
+            .await
+            .unwrap();
+
+        // Empty amend rejected before gateway call.
+        assert!(matches!(
+            manager
+                .amend_order(
+                    id,
+                    crate::gateway::OrderAmend {
+                        new_quantity: None,
+                        new_price: None,
+                    },
+                )
+                .await,
+            Err(OmsError::OrderNotAmendable { .. })
+        ));
+
+        // Gateway rejection leaves order unchanged.
+        gateway.set_next_amend_outcome(GatewayOutcome::Rejected {
+            reason: "post only".into(),
+        });
+        assert!(matches!(
+            manager
+                .amend_order(
+                    id,
+                    crate::gateway::OrderAmend {
+                        new_quantity: None,
+                        new_price: Some(Decimal::new(49_500, 0)),
+                    },
+                )
+                .await,
+            Err(OmsError::OrderRejected { .. })
+        ));
+        assert_eq!(manager.open_orders().get(&id).unwrap().price, intent.price);
+
+        // Gateway uncertain returns Ok(()) and defers to reconcile().
+        gateway.set_next_amend_outcome(GatewayOutcome::Uncertain {
+            reason: "timeout".into(),
+        });
+        manager
+            .amend_order(
+                id,
+                crate::gateway::OrderAmend {
+                    new_quantity: Some(Decimal::new(3, 0)),
+                    new_price: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.open_orders().get(&id).unwrap().quantity,
+            intent.quantity
+        );
     }
 }
 

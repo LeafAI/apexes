@@ -6,11 +6,11 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use apexes_core::{AssetClass, Order, OrderId, OrderStatus};
+use apexes_core::{AssetClass, Order, OrderId, OrderStatus, OrderType};
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::gateway::{ExecutionGateway, GatewayOutcome};
+use crate::gateway::{ExecutionGateway, GatewayOutcome, OrderAmend};
 
 pub struct MockExecutionGateway {
     /// Programmed outcome for the next `submit_order` call, consumed
@@ -19,6 +19,7 @@ pub struct MockExecutionGateway {
     /// care about submission failure paths).
     next_submit_outcome: Mutex<Option<GatewayOutcome>>,
     next_cancel_outcome: Mutex<Option<GatewayOutcome>>,
+    next_amend_outcome: Mutex<Option<GatewayOutcome>>,
     /// Exchange-side authoritative state, keyed by OUR client order ID
     /// (`OrderId`). Each entry stores the exchange-assigned ID string,
     /// current status, and the order's `asset_class` (needed so
@@ -51,6 +52,7 @@ impl MockExecutionGateway {
         Self {
             next_submit_outcome: Mutex::new(None),
             next_cancel_outcome: Mutex::new(None),
+            next_amend_outcome: Mutex::new(None),
             exchange_state: Mutex::new(HashMap::new()),
             fills: Mutex::new(HashMap::new()),
             failing_fill_queries: Mutex::new(0),
@@ -85,6 +87,10 @@ impl MockExecutionGateway {
 
     pub fn set_spot_wallet(&self, snapshot: Option<apexes_core::SpotWalletSnapshot>) {
         *self.spot_wallet.lock().unwrap() = snapshot;
+    }
+
+    pub fn set_next_amend_outcome(&self, outcome: GatewayOutcome) {
+        *self.next_amend_outcome.lock().unwrap() = Some(outcome);
     }
 
     pub fn set_futures_fee_schedule(&self, schedule: apexes_core::FuturesFeeSchedule) {
@@ -293,6 +299,45 @@ impl ExecutionGateway for MockExecutionGateway {
         GatewayOutcome::Accepted { exchange_order_id }
     }
 
+    fn supports_amend_order(&self, order: &Order) -> bool {
+        order.order_type == OrderType::Limit
+            && order.price.is_some()
+            && order.exchange_order_id.is_some()
+    }
+
+    async fn amend_order(&self, order: &Order, amend: &OrderAmend) -> GatewayOutcome {
+        if let Some(outcome) = self.next_amend_outcome.lock().unwrap().take() {
+            return outcome;
+        }
+        if order.order_type != OrderType::Limit || order.price.is_none() {
+            return GatewayOutcome::Rejected {
+                reason: "only limit orders with a price can be amended".into(),
+            };
+        }
+        if amend.new_quantity.is_none() && amend.new_price.is_none() {
+            return GatewayOutcome::Rejected {
+                reason: "amend requires new_quantity or new_price".into(),
+            };
+        }
+        let state = self.exchange_state.lock().unwrap();
+        let exchange_order_id = order.exchange_order_id.as_deref().unwrap_or_default();
+        if let Some((id, status, _)) = state.values().find(|(id, _, _)| id == exchange_order_id) {
+            if matches!(status, OrderStatus::New | OrderStatus::PartiallyFilled) {
+                GatewayOutcome::Accepted {
+                    exchange_order_id: id.clone(),
+                }
+            } else {
+                GatewayOutcome::Rejected {
+                    reason: format!("cannot amend order in status {status:?}"),
+                }
+            }
+        } else {
+            GatewayOutcome::Rejected {
+                reason: format!("no such exchange_order_id: {exchange_order_id}"),
+            }
+        }
+    }
+
     async fn cancel_order(&self, order: &Order) -> GatewayOutcome {
         if let Some(outcome) = self.next_cancel_outcome.lock().unwrap().take() {
             return outcome;
@@ -496,6 +541,47 @@ mod tests {
         order.exchange_order_id = Some("never-submitted".to_string());
         let result = gateway.query_order_status(&order).await.unwrap();
         assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn amend_order_accepts_open_limit_order_and_rejects_terminal() {
+        let gateway = MockExecutionGateway::new();
+        let mut order = sample_order();
+        order.order_type = OrderType::Limit;
+        order.price = Some(dec!(50000));
+        let GatewayOutcome::Accepted { exchange_order_id } = gateway.submit_order(&order).await
+        else {
+            panic!("expected Accepted");
+        };
+        let mut order_with_id = order.clone();
+        order_with_id.exchange_order_id = Some(exchange_order_id.clone());
+        assert!(gateway.supports_amend_order(&order_with_id));
+
+        let amend = OrderAmend {
+            new_quantity: Some(rust_decimal::Decimal::new(2, 0)),
+            new_price: Some(rust_decimal::Decimal::new(51000, 0)),
+        };
+        let outcome = gateway.amend_order(&order_with_id, &amend).await;
+        assert_eq!(
+            outcome,
+            GatewayOutcome::Accepted {
+                exchange_order_id: exchange_order_id.clone()
+            }
+        );
+
+        gateway.set_next_amend_outcome(GatewayOutcome::Uncertain {
+            reason: "timeout".into(),
+        });
+        assert!(matches!(
+            gateway.amend_order(&order_with_id, &amend).await,
+            GatewayOutcome::Uncertain { .. }
+        ));
+
+        let _ = gateway.cancel_order(&order_with_id).await;
+        assert!(matches!(
+            gateway.amend_order(&order_with_id, &amend).await,
+            GatewayOutcome::Rejected { .. }
+        ));
     }
 
     #[tokio::test]
