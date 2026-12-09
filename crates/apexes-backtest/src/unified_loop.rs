@@ -2813,6 +2813,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
         simulated_execution: None,
         trade_print_admission: None,
         historical_rule_selection: None,
+        historical_rule_archive: None,
         simulated_depth: None,
         event_latency: arrivals.map(|q| q.finish()),
         historical_dataset: None,

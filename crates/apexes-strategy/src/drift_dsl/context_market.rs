@@ -58,6 +58,34 @@ fn historical_rules_value(evidence: &crate::HistoricalRuleContext) -> DriftValue
         ),
         ("source_id", string(&evidence.source_id)),
         ("expected_sha256", string(&evidence.expected_sha256)),
+        (
+            "archive",
+            evidence
+                .archive
+                .as_ref()
+                .map_or(DriftValue::Null, |archive| {
+                    object([
+                        (
+                            "historical_rule_sha256",
+                            string(&archive.historical_rule_sha256),
+                        ),
+                        ("declaration_sha256", string(&archive.declaration_sha256)),
+                        ("response_sha256", string(&archive.response_sha256)),
+                        (
+                            "declared_capture_at",
+                            string(&archive.declared_capture_at.to_rfc3339()),
+                        ),
+                        ("selected_modeled_rules_match", DriftValue::Bool(true)),
+                        ("source_authenticity_verified", DriftValue::Bool(false)),
+                        ("publication_time_authenticated", DriftValue::Bool(false)),
+                        (
+                            "effective_interval_continuity_verified",
+                            DriftValue::Bool(false),
+                        ),
+                        ("trading_authorization", DriftValue::Bool(false)),
+                    ])
+                }),
+        ),
         ("published_at", string(&evidence.published_at.to_rfc3339())),
         (
             "effective_from",
@@ -3468,6 +3496,12 @@ mod callback_readback_tests {
             min_notional: dec!(5),
         };
         let evidence = crate::HistoricalRuleContext {
+            archive: Some(crate::HistoricalRuleArchiveContext {
+                historical_rule_sha256: "a".repeat(64),
+                declaration_sha256: "b".repeat(64),
+                response_sha256: "c".repeat(64),
+                declared_capture_at: now,
+            }),
             instrument_scope: Some(scope.to_vec()),
             selected_rules: std::collections::BTreeMap::from([(
                 instrument.symbol.clone(),
@@ -3526,10 +3560,33 @@ mod callback_readback_tests {
         assert!(
             matches!(market_fields.get("rules_source"), Some(DriftValue::String(s)) if s.as_str() == "selected_historical_simulated_ioc")
         );
+        let Some(DriftValue::Object(historical)) = market_fields.get("historical_rules") else {
+            panic!("historical rules");
+        };
+        let Some(DriftValue::Object(archive)) = historical.get("archive") else {
+            panic!("selected historical archive");
+        };
+        assert!(
+            matches!(archive.get("historical_rule_sha256"), Some(DriftValue::String(s)) if s.as_str() == "a".repeat(64))
+        );
+        assert!(
+            matches!(archive.get("declaration_sha256"), Some(DriftValue::String(s)) if s.as_str() == "b".repeat(64))
+        );
+        assert!(
+            matches!(archive.get("response_sha256"), Some(DriftValue::String(s)) if s.as_str() == "c".repeat(64))
+        );
         assert!(matches!(
-            market_fields.get("historical_rules"),
-            Some(DriftValue::Object(_))
+            archive.get("selected_modeled_rules_match"),
+            Some(DriftValue::Bool(true))
         ));
+        for flag in [
+            "source_authenticity_verified",
+            "publication_time_authenticated",
+            "effective_interval_continuity_verified",
+            "trading_authorization",
+        ] {
+            assert!(matches!(archive.get(flag), Some(DriftValue::Bool(false))));
+        }
         assert!(matches!(fields.get("costs"), Some(DriftValue::Object(_))));
         for (changed, decision) in [
             (event.clone(), evidence.effective_until_exclusive),

@@ -2,12 +2,16 @@
 use apexes_backtest::{
     historical_dataset::DatasetManifest,
     historical_rule_evidence::{HistoricalRuleEvidence, HistoricalRuleSelection},
+    historical_rule_source::{
+        MAX_ARCHIVE_DECLARATION_BYTES, MAX_EXCHANGE_INFO_BYTES, VerifiedHistoricalRuleArchive,
+    },
 };
 use apexes_engine::launch_config::{EvidenceFileSelection, LaunchConfig, SessionMode};
 
 pub(crate) struct PreparedEvidence {
     pub manifest: DatasetManifest,
     pub rules: Option<HistoricalRuleSelection>,
+    pub archive: Option<VerifiedHistoricalRuleArchive>,
 }
 
 impl PreparedEvidence {
@@ -18,6 +22,9 @@ impl PreparedEvidence {
         registry.register::<_, ()>((), self.manifest)?;
         if let Some(rules) = self.rules {
             registry.register::<_, ()>((), rules)?;
+        }
+        if let Some(archive) = self.archive {
+            registry.register::<_, ()>((), archive)?;
         }
         Ok(())
     }
@@ -60,7 +67,26 @@ pub(crate) fn prepare(config: &LaunchConfig) -> Result<Option<PreparedEvidence>,
             )
         })
         .transpose()?;
-    Ok(Some(PreparedEvidence { manifest, rules }))
+    let archive = selected
+        .rule_archive
+        .as_ref()
+        .map(|archive| {
+            let rules = rules.as_ref().ok_or("missing selected historical rules")?;
+            VerifiedHistoricalRuleArchive::verify(
+                rules,
+                &rules.expected_sha256,
+                &read_selected(&archive.declaration, MAX_ARCHIVE_DECLARATION_BYTES)?,
+                &archive.declaration.expected_sha256,
+                &read_selected(&archive.response, MAX_EXCHANGE_INFO_BYTES)?,
+                &archive.response.expected_sha256,
+            )
+        })
+        .transpose()?;
+    Ok(Some(PreparedEvidence {
+        manifest,
+        rules,
+        archive,
+    }))
 }
 
 #[cfg(test)]
@@ -159,6 +185,7 @@ mod tests {
                     .selected_sha256(&config.instruments, &execution)
                     .unwrap(),
             }),
+            rule_archive: None,
         };
         config.historical_evidence = Some(selection.clone());
         let prepared = prepare(&config).unwrap().unwrap();
@@ -182,13 +209,24 @@ mod tests {
             .register(&registry)
             .unwrap();
         registry.register::<_, ()>((), execution.clone()).unwrap();
-        struct Probe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        struct Probe(
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            Option<String>,
+        );
         impl apexes_strategy::Strategy for Probe {
             fn on_market_event(
                 &mut self,
-                _: &MarketEvent,
-                _: &apexes_strategy::StrategyContext,
+                event: &MarketEvent,
+                ctx: &apexes_strategy::StrategyContext,
             ) -> Vec<apexes_strategy::OrderIntent> {
+                let archive = ctx
+                    .market_for_event(event)
+                    .and_then(|market| market.historical_rules())
+                    .and_then(|rules| rules.archive.as_ref());
+                assert_eq!(
+                    archive.map(|archive| archive.response_sha256.as_str()),
+                    self.1.as_deref(),
+                );
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Vec::new()
             }
@@ -210,13 +248,247 @@ mod tests {
             backtest(),
             &registry,
             apexes_backtest::InMemoryMarketDataSource::new(vec![event.clone()]),
-            Probe(callbacks.clone()),
+            Probe(callbacks.clone(), None),
         )
         .await
         .unwrap();
         assert_eq!(callbacks.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(report.historical_dataset.unwrap().manifest, manifest);
         assert_eq!(report.historical_rule_selection.unwrap().evidence, evidence);
+        assert!(report.historical_rule_archive.is_none());
+
+        // A complete independently pinned original archive must actually
+        // gate the runner, appear in its callback, and survive report readback.
+        use apexes_backtest::historical_rule_source::ArchivedSpotRuleSource;
+        use apexes_engine::launch_config::HistoricalRuleArchiveSelection;
+        use sha2::{Digest, Sha256};
+        let digest = |raw: &[u8]| format!("{:x}", Sha256::digest(raw));
+        let response = serde_json::json!({"symbols":[{
+            "symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT",
+            "isSpotTradingAllowed":true,"orderTypes":["LIMIT"],
+            "filters":[
+                {"filterType":"LOT_SIZE","stepSize":"0.0001","minQty":"0.0001","maxQty":"100"},
+                {"filterType":"PRICE_FILTER","tickSize":"0.01"},
+                {"filterType":"MIN_NOTIONAL","minNotional":"5"}
+            ]
+        }]});
+        let response_bytes = serde_json::to_vec(&response).unwrap();
+        let response_pin = digest(&response_bytes);
+        let declaration = ArchivedSpotRuleSource {
+            schema_version: 1,
+            kind: "binance_spot_archived_exchange_info".into(),
+            network: "mainnet".into(),
+            endpoint: "/api/v3/exchangeInfo".into(),
+            source_id: evidence.source_id.clone(),
+            captured_at: at,
+            declared_published_at: evidence.published_at,
+            declared_effective_from: evidence.effective_from,
+            declared_effective_until_exclusive: evidence.effective_until_exclusive,
+            historical_rule_sha256: selection.rules.as_ref().unwrap().expected_sha256.clone(),
+            response_sha256: response_pin.clone(),
+        };
+        let declaration_bytes = serde_json::to_vec(&declaration).unwrap();
+        let declaration_path = dir.path().join("archive-declaration.json");
+        let response_path = dir.path().join("exchange-info.json");
+        std::fs::write(&declaration_path, &declaration_bytes).unwrap();
+        std::fs::write(&response_path, &response_bytes).unwrap();
+        let mut archive_config = config.clone();
+        archive_config
+            .historical_evidence
+            .as_mut()
+            .unwrap()
+            .rule_archive = Some(HistoricalRuleArchiveSelection {
+            declaration: EvidenceFileSelection {
+                path: declaration_path.clone(),
+                expected_sha256: digest(&declaration_bytes),
+            },
+            response: EvidenceFileSelection {
+                path: response_path.clone(),
+                expected_sha256: response_pin.clone(),
+            },
+        });
+        let prepared = prepare(&archive_config).unwrap().unwrap();
+        let archive = prepared.archive.clone().unwrap();
+        let selected_rules = prepared.rules.clone().unwrap();
+        assert!(archive.matches_selection(&selected_rules));
+        let archive_registry = apexes_core::registry::Registry::new();
+        prepared.register(&archive_registry).unwrap();
+        archive_registry
+            .register::<_, ()>((), execution.clone())
+            .unwrap();
+        let archive_callbacks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let archived_report = apexes_backtest::run_backtest(
+            backtest(),
+            &archive_registry,
+            apexes_backtest::InMemoryMarketDataSource::new(vec![event.clone()]),
+            Probe(archive_callbacks.clone(), Some(response_pin.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            archive_callbacks.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            archived_report.historical_rule_archive.as_ref(),
+            Some(archive.review())
+        );
+        assert!(!archive.review().independent_external_source_authenticated);
+        assert!(!archive.review().effective_interval_continuity_verified);
+        let report_pin =
+            apexes_backtest::replay_identity::canonical_report_sha256(&archived_report).unwrap();
+        archive
+            .verify_selected_report(
+                &archived_report,
+                &report_pin,
+                &manifest,
+                &config.instruments,
+                &(start..end),
+                std::slice::from_ref(&event),
+            )
+            .unwrap();
+        let raw = serde_json::to_vec(&archived_report).unwrap();
+        let roundtrip: apexes_backtest::BacktestReport = serde_json::from_slice(&raw).unwrap();
+        archive
+            .verify_selected_report(
+                &roundtrip,
+                &report_pin,
+                &manifest,
+                &config.instruments,
+                &(start..end),
+                std::slice::from_ref(&event),
+            )
+            .unwrap();
+        // Re-pinning an edited report does not replace the original archive
+        // comparison. Removal, changed response identity and promoted source
+        // claims are refused independently of the report digest.
+        for mutation in 0..3 {
+            let mut edited = roundtrip.clone();
+            match mutation {
+                0 => edited.historical_rule_archive = None,
+                1 => {
+                    edited
+                        .historical_rule_archive
+                        .as_mut()
+                        .unwrap()
+                        .response_sha256 = "f".repeat(64)
+                }
+                _ => {
+                    edited
+                        .historical_rule_archive
+                        .as_mut()
+                        .unwrap()
+                        .independent_external_source_authenticated = true
+                }
+            }
+            let pin = apexes_backtest::replay_identity::canonical_report_sha256(&edited).unwrap();
+            assert!(
+                archive
+                    .verify_selected_report(
+                        &edited,
+                        &pin,
+                        &manifest,
+                        &config.instruments,
+                        &(start..end),
+                        std::slice::from_ref(&event)
+                    )
+                    .is_err()
+            );
+        }
+        // A registered process-local proof must bind the exact rule selection,
+        // not merely the same symbol and policy. Refuse before any callback.
+        for altered in [
+            None,
+            Some({
+                let mut changed = selected_rules.clone();
+                changed.evidence.source_id = "another selected archive".into();
+                changed.expected_sha256 = changed
+                    .evidence
+                    .selected_sha256(&config.instruments, &execution)
+                    .unwrap();
+                changed
+            }),
+        ] {
+            let mismatched = apexes_core::registry::Registry::new();
+            mismatched.register::<_, ()>((), manifest.clone()).unwrap();
+            mismatched.register::<_, ()>((), execution.clone()).unwrap();
+            mismatched.register::<_, ()>((), archive.clone()).unwrap();
+            if let Some(altered) = altered {
+                mismatched.register::<_, ()>((), altered).unwrap();
+            }
+            assert!(
+                apexes_backtest::run_backtest(
+                    backtest(),
+                    &mismatched,
+                    apexes_backtest::InMemoryMarketDataSource::new(vec![event.clone()]),
+                    Probe(archive_callbacks.clone(), None),
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert_eq!(
+            archive_callbacks.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // Archive selection is mandatory when present: no silent fallback,
+        // even when the local rule commitment still matches.
+        let mut invalid = archive_config.clone();
+        invalid.historical_evidence.as_mut().unwrap().rules = None;
+        assert!(prepare(&invalid).is_err());
+        let mut invalid = archive_config.clone();
+        invalid
+            .historical_evidence
+            .as_mut()
+            .unwrap()
+            .rule_archive
+            .as_mut()
+            .unwrap()
+            .response
+            .expected_sha256 = "0".repeat(64);
+        assert!(prepare(&invalid).is_err());
+        std::fs::write(&response_path, b"{}").unwrap();
+        assert!(prepare(&archive_config).is_err());
+        std::fs::write(&response_path, &response_bytes).unwrap();
+        // A different exact response with a fresh pin still fails unless
+        // the independently selected declaration committed to those bytes.
+        let mut changed_response = response.clone();
+        changed_response["symbols"][0]["filters"][0]["stepSize"] = serde_json::json!("0.001");
+        let changed_raw = serde_json::to_vec(&changed_response).unwrap();
+        std::fs::write(&response_path, &changed_raw).unwrap();
+        let mut invalid = archive_config.clone();
+        invalid
+            .historical_evidence
+            .as_mut()
+            .unwrap()
+            .rule_archive
+            .as_mut()
+            .unwrap()
+            .response
+            .expected_sha256 = digest(&changed_raw);
+        assert!(prepare(&invalid).is_err());
+        std::fs::write(&response_path, &response_bytes).unwrap();
+        // Even a repinned internally consistent declaration+response cannot
+        // replace the selected rule values.
+        std::fs::write(&response_path, &changed_raw).unwrap();
+        let mut changed_declaration = declaration.clone();
+        changed_declaration.response_sha256 = digest(&changed_raw);
+        let changed_decl_raw = serde_json::to_vec(&changed_declaration).unwrap();
+        std::fs::write(&declaration_path, &changed_decl_raw).unwrap();
+        let selected_archive = invalid
+            .historical_evidence
+            .as_mut()
+            .unwrap()
+            .rule_archive
+            .as_mut()
+            .unwrap();
+        selected_archive.declaration.expected_sha256 = digest(&changed_decl_raw);
+        assert!(prepare(&invalid).is_err());
+        std::fs::write(&response_path, &response_bytes).unwrap();
+        std::fs::write(&declaration_path, &declaration_bytes).unwrap();
+        assert!(prepare(&archive_config).is_ok());
+
         let mut changed = event.clone();
         if let MarketEvent::Trade(t) = &mut changed {
             t.price = dec!(101);
@@ -226,7 +498,7 @@ mod tests {
                 backtest(),
                 &registry,
                 apexes_backtest::InMemoryMarketDataSource::new(vec![changed]),
-                Probe(callbacks.clone())
+                Probe(callbacks.clone(), None)
             )
             .await
             .is_err()
@@ -248,7 +520,7 @@ mod tests {
             backtest(),
             &manifest_registry,
             apexes_backtest::InMemoryMarketDataSource::new(vec![event.clone()]),
-            Probe(manifest_callbacks.clone()),
+            Probe(manifest_callbacks.clone(), None),
         )
         .await
         .unwrap();
@@ -294,7 +566,7 @@ mod tests {
                 backtest(),
                 &later_registry,
                 apexes_backtest::InMemoryMarketDataSource::new(vec![event]),
-                Probe(callbacks.clone())
+                Probe(callbacks.clone(), None)
             )
             .await
             .is_err()

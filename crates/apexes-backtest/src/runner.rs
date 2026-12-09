@@ -154,6 +154,23 @@ pub async fn run_backtest(
             .map_err(|reason| ApexesError::InvalidBacktestConfig { reason })?;
     }
 
+    // Only a process-local proof derived from the raw selected archive is
+    // accepted; a serialized comparison cannot be registered as a proof.
+    let historical_rule_archive = registry
+        .try_one::<crate::historical_rule_source::VerifiedHistoricalRuleArchive>()
+        .map_err(|error| ApexesError::InvalidBacktestConfig {
+            reason: format!("historical archive selection lookup: {error}"),
+        })?;
+    if let Some(archive) = &historical_rule_archive
+        && !historical_rule_selection
+            .as_ref()
+            .is_some_and(|rules| archive.matches_selection(rules))
+    {
+        return Err(ApexesError::InvalidBacktestConfig {
+            reason: "historical archive does not match verified replay rules".into(),
+        });
+    }
+
     if let Some(policy) = &observed_funding {
         policy.prepare(
             &config,
@@ -348,7 +365,8 @@ pub async fn run_backtest(
     ));
     let executor: Arc<dyn OrderExecutor> = Arc::new(
         MatchingEngineOrderExecutor::new(Arc::clone(&matching_engine))
-            .with_verified_historical_rules(historical_rule_selection.as_ref()),
+            .with_verified_historical_rules(historical_rule_selection.as_ref())
+            .with_verified_historical_archive(historical_rule_archive.as_ref()),
     );
     let child_order_sink = Arc::new(
         crate::ems_adapter::MatchingEngineChildOrderSink::new(Arc::clone(&matching_engine))
@@ -465,6 +483,8 @@ pub async fn run_backtest(
             .trade_print_admission_report(),
     );
     report.historical_rule_selection = historical_rule_selection;
+    report.historical_rule_archive =
+        historical_rule_archive.map(|archive| archive.review().clone());
     report.simulated_depth = depth;
     if let Some(report) = &mut report.event_latency {
         report.child_orders = child_order_sink.finish_child_latency();

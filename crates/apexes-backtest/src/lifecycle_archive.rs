@@ -377,6 +377,7 @@ mod tests {
             simulated_execution: None,
             trade_print_admission: None,
             historical_rule_selection: None,
+            historical_rule_archive: None,
             simulated_depth: None,
             event_latency: None,
             historical_dataset: None,

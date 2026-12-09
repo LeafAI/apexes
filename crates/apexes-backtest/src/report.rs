@@ -38,6 +38,10 @@ pub struct BacktestReport {
     /// Optional caller-selected rule evidence, checked against loaded observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub historical_rule_selection: Option<crate::historical_rule_evidence::HistoricalRuleSelection>,
+    /// Exact modeled archive comparison used for preflight, not venue
+    /// authenticity or independently verified effective-time continuity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical_rule_archive: Option<crate::historical_rule_source::HistoricalRuleSourceReview>,
     #[serde(default)]
     pub simulated_depth: Option<crate::SimulatedDepthPolicy>,
     #[serde(default)]
@@ -145,6 +149,7 @@ mod schema_tests {
             simulated_execution: None,
             trade_print_admission: None,
             historical_rule_selection: None,
+            historical_rule_archive: None,
             simulated_depth: None,
             event_latency: None,
             historical_dataset: None,

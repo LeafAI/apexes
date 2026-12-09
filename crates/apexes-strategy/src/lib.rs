@@ -35,7 +35,9 @@ pub mod symbol_state;
 pub mod event_time;
 
 pub mod context_market;
-pub use context_market::{HistoricalRuleContext, InstrumentContext, RuleContextSource};
+pub use context_market::{
+    HistoricalRuleArchiveContext, HistoricalRuleContext, InstrumentContext, RuleContextSource,
+};
 
 pub mod book_context;
 pub mod live_ticker_fence;

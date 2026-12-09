@@ -75,6 +75,7 @@ impl MatchingEngineOrderExecutor {
                 return None;
             }
             Some(apexes_strategy::HistoricalRuleContext {
+                archive: None,
                 instrument_scope: s.evidence.instrument_scope.clone(),
                 selected_rules: rules.clone(),
                 max_reference_age_ms: *max_reference_age_ms,
@@ -85,6 +86,28 @@ impl MatchingEngineOrderExecutor {
                 effective_until_exclusive: s.evidence.effective_until_exclusive,
             })
         });
+        self
+    }
+
+    /// Attach only the comparison actually verified before replay. The
+    /// runner separately refuses any selected archive/rule mismatch.
+    pub(crate) fn with_verified_historical_archive(
+        mut self,
+        archive: Option<&crate::historical_rule_source::VerifiedHistoricalRuleArchive>,
+    ) -> Self {
+        if let (Some(archive), Some(context)) = (archive, self.historical_rules.as_mut()) {
+            let review = archive.review();
+            if context.expected_sha256 == review.historical_rule_sha256 {
+                context.archive = Some(apexes_strategy::HistoricalRuleArchiveContext {
+                    historical_rule_sha256: review.historical_rule_sha256.clone(),
+                    declaration_sha256: review.archive_declaration_sha256.clone(),
+                    response_sha256: review.response_sha256.clone(),
+                    declared_capture_at: review.declared_capture_at,
+                });
+            } else {
+                self.historical_rules = None;
+            }
+        }
         self
     }
 

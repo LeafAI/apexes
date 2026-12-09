@@ -174,6 +174,19 @@ pub struct HistoricalEvidenceSelection {
     pub manifest: EvidenceFileSelection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<EvidenceFileSelection>,
+    /// Optional additional mandatory preflight, never a fallback to an
+    /// unverified rule selection when archive inputs are selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_archive: Option<HistoricalRuleArchiveSelection>,
+}
+
+/// Exact original archive declaration and response byte commitments, in
+/// addition to the historical rules' domain-separated commitment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalRuleArchiveSelection {
+    pub declaration: EvidenceFileSelection,
+    pub response: EvidenceFileSelection,
 }
 
 /// The JSON configuration `apexes-ui` hands to a spawned
@@ -423,7 +436,20 @@ impl LaunchConfig {
             if !matches!(self.mode, SessionMode::Backtest { .. }) {
                 return Err(invalid("historical evidence requires Backtest mode"));
             }
-            for file in std::iter::once(&selection.manifest).chain(selection.rules.iter()) {
+            if selection.rule_archive.is_some() && selection.rules.is_none() {
+                return Err(invalid(
+                    "historical archive requires selected historical rules",
+                ));
+            }
+            for file in std::iter::once(&selection.manifest)
+                .chain(selection.rules.iter())
+                .chain(
+                    selection
+                        .rule_archive
+                        .iter()
+                        .flat_map(|archive| [&archive.declaration, &archive.response]),
+                )
+            {
                 if !file.path.is_absolute()
                     || file.expected_sha256.len() != 64
                     || !file
@@ -1269,12 +1295,25 @@ mod historical_selection_tests {
                 expected_sha256: "a".repeat(64),
             },
             rules: None,
+            rule_archive: None,
         };
         config.historical_evidence = Some(selected.clone());
         assert!(config.validate().is_ok());
         let roundtrip: LaunchConfig =
             serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
         assert_eq!(roundtrip.historical_evidence, Some(selected.clone()));
+        let raw = serde_json::to_value(&roundtrip).unwrap();
+        assert!(raw["historical_evidence"].get("rule_archive").is_none());
+        let mut orphan = config.clone();
+        orphan.historical_evidence.as_mut().unwrap().rule_archive =
+            Some(HistoricalRuleArchiveSelection {
+                declaration: selected.manifest.clone(),
+                response: selected.manifest.clone(),
+            });
+        assert!(matches!(
+            orphan.validate(),
+            Err(LaunchConfigError::HistoricalEvidence(_))
+        ));
         config
             .historical_evidence
             .as_mut()

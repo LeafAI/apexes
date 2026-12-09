@@ -381,3 +381,63 @@ rules, dataset coverage or trading authority. The existing historical event
 qualification and simulated execution behavior are unchanged. No network or
 account credentials are required. External contemporaneous provenance is
 still outstanding.
+
+### Require the original archive at replay launch
+
+The previous standalone archive review remains available. To require the
+same original archive comparison in an actual offline engine replay,
+extend the existing `historical_evidence` selection with:
+
+```json
+"rule_archive": {
+  "declaration": {
+    "path": "/private/historical/archive-declaration.json",
+    "expected_sha256": "<independent declaration byte SHA-256>"
+  },
+  "response": {
+    "path": "/private/historical/archived-exchange-info.json",
+    "expected_sha256": "<independent response byte SHA-256>"
+  }
+}
+```
+
+This is an additional optional requirement, not a replacement for
+`historical_evidence.manifest`, `historical_evidence.rules` or the explicit
+bounded simulated execution policy. All paths are absolute. The rules
+selection retains its existing domain-separated V2 commitment; the
+archive declaration and response use exact original byte SHA-256 values.
+The response must also match the declaration's internal commitment.
+V1 policy-only rules, orphan archive selections, changed bytes, changed
+rule values, wrong instrument identity and mismatched declared times
+refuse before the replay starts. No network access or fallback to a
+current rule lookup is performed.
+
+The engine reads bounded regular files and creates an opaque process-local
+`VerifiedHistoricalRuleArchive` proof only by running the original
+source comparison. The offline runner requires that proof to match the
+exact selected policy and verifies the sealed replay events before any
+strategy callback. A serialized review alone cannot substitute for that
+proof. For an archive-bound replay, native
+`ctx.market_for_event(event).historical_rules().archive` (through the
+existing optional context) and Drift `ctx.market.historical_rules.archive`
+retain the rule/declaration/response digests and declared capture time.
+A legacy rule selection exposes no archive (Drift null). The existing
+scope and causal callback checks still remove historical context on
+mismatch or expiry.
+
+The backtest report retains `historical_rule_archive` only for a
+successfully compared archive; it is included in the canonical report
+commitment. For independently selected report verification, reconstruct
+the process-local proof from the original pinned archive files and use
+`VerifiedHistoricalRuleArchive::verify_selected_report` with the original
+manifest, instruments, date range, observations and independently retained
+report digest. The existing rule-only readback verifies its original
+scope; it is not archive readback. A changed or removed archive receipt
+is refused by the archive-aware readback even if the edited report is
+re-pinned.
+
+The selected modeled subset matches retained bytes, not independently
+authenticated source publication, effective interval continuity, full
+venue rules, upstream completeness, fills or performance. Do not label
+a current exchangeInfo response as historical. Actual archival provenance
+must still be established separately.
