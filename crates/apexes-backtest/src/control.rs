@@ -37,8 +37,21 @@ pub enum SessionCommand {
     /// Resumes `Strategy::on_market_event` dispatch.
     Resume,
     /// Requests the unified loop exit after this tick, equivalent to
-    /// `stop_signal` firing.
+    /// `stop_signal` firing. Leaves resting exchange orders open so an
+    /// operator or restarted engine can manage them explicitly; use
+    /// [`SessionCommand::StopAndCancel`] to cancel all open orders on exit.
     Stop,
+    /// Graceful shutdown that also cancels all resting open orders via
+    /// `OrderManager::cancel_all_open` before the live runner exits.
+    StopAndCancel,
+    /// Unwinds free Spot base-asset balances with market sell orders.
+    /// Unlike `Halt { flatten: true }` (which only closes derivative
+    /// positions and leaves Spot holdings untouched), this is an explicit
+    /// operator action. `symbol: None` unwinds all configured Spot symbols.
+    UnwindSpot {
+        #[serde(default)]
+        symbol: Option<String>,
+    },
     /// Engages the live kill switch (blocks new orders, cancels all open
     /// orders) and pauses strategy dispatch. The switch itself is engaged
     /// by the engine's control endpoint directly -- this loop only drains
@@ -362,7 +375,8 @@ impl ControlHandle {
                     }
                     SessionCommand::Pause => self.paused = true,
                     SessionCommand::Resume => self.paused = false,
-                    SessionCommand::Stop => stop_requested = true,
+                    SessionCommand::Stop | SessionCommand::StopAndCancel => stop_requested = true,
+                    SessionCommand::UnwindSpot { .. } => {}
                     SessionCommand::Halt { .. } => self.paused = true,
                     SessionCommand::ResumeTrading => self.paused = false,
                     SessionCommand::ManualOrder {
@@ -790,5 +804,21 @@ mod tests {
         let result = handle.drain_commands(&mut strategy);
 
         assert!(result.stop_requested);
+    }
+    #[test]
+    fn stop_and_cancel_and_unwind_spot_serde_roundtrip() {
+        for cmd in [
+            SessionCommand::StopAndCancel,
+            SessionCommand::UnwindSpot { symbol: None },
+            SessionCommand::UnwindSpot {
+                symbol: Some("BTCUSDT".into()),
+            },
+        ] {
+            let json = serde_json::to_string(&cmd).unwrap();
+            let decoded: SessionCommand = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, cmd);
+        }
+        let default_unwind: SessionCommand = serde_json::from_str(r#"{"UnwindSpot":{}}"#).unwrap();
+        assert_eq!(default_unwind, SessionCommand::UnwindSpot { symbol: None });
     }
 }

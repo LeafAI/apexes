@@ -46,6 +46,9 @@ struct Health {
 pub struct KillSwitch {
     engaged: AtomicBool,
     flatten_requested: AtomicBool,
+    cancel_on_stop: AtomicBool,
+    spot_unwind_request: Mutex<Option<Option<String>>>,
+    spot_unwind_notify: Notify,
     reason: Mutex<Option<String>>,
     notify: Notify,
     health: Mutex<Option<Health>>,
@@ -286,6 +289,49 @@ impl KillSwitch {
 
     pub fn flatten_requested(&self) -> bool {
         self.flatten_requested.load(Ordering::SeqCst)
+    }
+
+    /// Ask the live runner to cancel all resting open orders during graceful
+    /// shutdown (`SessionCommand::StopAndCancel`).
+    pub fn request_cancel_on_stop(&self) {
+        self.cancel_on_stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn cancel_on_stop_requested(&self) -> bool {
+        self.cancel_on_stop.load(Ordering::SeqCst)
+    }
+
+    /// Ask the live runner to unwind Spot balances (`None` = all configured
+    /// Spot instruments, `Some(symbol)` = one Spot symbol).
+    pub fn request_spot_unwind(&self, symbol: Option<String>) {
+        let mut guard = self
+            .spot_unwind_request
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = Some(symbol);
+        self.spot_unwind_notify.notify_waiters();
+    }
+
+    pub fn take_spot_unwind_request(&self) -> Option<Option<String>> {
+        self.spot_unwind_request
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    pub async fn wait_spot_unwind(&self) {
+        loop {
+            let notified = self.spot_unwind_notify.notified();
+            if self
+                .spot_unwind_request
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+            {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Releases the switch; trading may resume.
@@ -754,5 +800,17 @@ mod tests {
         assert!(!task.is_finished());
         ks.fault("startup failure");
         assert!(!task.await.unwrap());
+    }
+    #[test]
+    fn cancel_on_stop_and_spot_unwind_requests_roundtrip() {
+        let ks = KillSwitch::new();
+        assert!(!ks.cancel_on_stop_requested());
+        ks.request_cancel_on_stop();
+        assert!(ks.cancel_on_stop_requested());
+
+        assert_eq!(ks.take_spot_unwind_request(), None);
+        ks.request_spot_unwind(Some("BTCUSDT".into()));
+        assert_eq!(ks.take_spot_unwind_request(), Some(Some("BTCUSDT".into())));
+        assert_eq!(ks.take_spot_unwind_request(), None);
     }
 }

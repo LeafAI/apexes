@@ -2970,6 +2970,10 @@ impl OrderManager {
         self.store.get_order(id).await
     }
 
+    pub fn gateway(&self) -> &Arc<dyn ExecutionGateway> {
+        &self.gateway
+    }
+
     pub fn open_orders(&self) -> &HashMap<OrderId, Order> {
         &self.open_orders
     }

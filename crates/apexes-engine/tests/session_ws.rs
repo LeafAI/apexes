@@ -1058,3 +1058,55 @@ async fn explicit_named_rotation_preserves_websocket_roles_and_audit_attribution
         ws.close(None).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn stop_and_cancel_and_unwind_spot_update_kill_switch_and_stop_signal() {
+    let (command_tx, _command_rx) = mpsc::unbounded_channel::<SessionCommand>();
+    let (_snapshot_tx, snapshot_rx) = watch::channel(empty_snapshot());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let kill_switch = std::sync::Arc::new(apexes_oms::KillSwitch::new());
+
+    let app = apexes_engine::build_app_with_kill_switch(
+        command_tx,
+        snapshot_rx,
+        stop_tx,
+        Some(std::sync::Arc::clone(&kill_switch)),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let (mut ws_stream, _) =
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/session/ws"))
+            .await
+            .unwrap();
+
+    let send = |c: SessionCommand| serde_json::to_string(&SessionMessage::Command(c)).unwrap();
+    ws_stream
+        .send(Message::Text(
+            send(SessionCommand::UnwindSpot {
+                symbol: Some("BTCUSDT".into()),
+            })
+            .into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), kill_switch.wait_spot_unwind())
+        .await
+        .expect("spot unwind was not signalled");
+    assert_eq!(
+        kill_switch.take_spot_unwind_request(),
+        Some(Some("BTCUSDT".into()))
+    );
+
+    ws_stream
+        .send(Message::Text(send(SessionCommand::StopAndCancel).into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), stop_rx)
+        .await
+        .expect("stop_rx did not fire on StopAndCancel")
+        .unwrap();
+    assert!(kill_switch.cancel_on_stop_requested());
+}

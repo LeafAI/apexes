@@ -107,6 +107,8 @@ pub struct LiveTradingConfig {
     /// Engage `kill_switch` automatically if no market event arrives
     /// for this long. Requires `kill_switch`; `None` disables.
     pub stale_data_timeout: Option<Duration>,
+    /// Policy applied when `stale_data_timeout` engages `kill_switch`.
+    pub stale_data_halt_policy: crate::halt::StaleDataHaltPolicy,
     /// Notified when the exchange push stream (re)connects; triggers an
     /// immediate `reconcile()`. `None` relies on `reconcile_interval` only.
     pub resync: Option<Arc<tokio::sync::Notify>>,
@@ -859,16 +861,36 @@ async fn run_live_trading_inner<S: Strategy>(
                 ),
                 config: crate::flatten::FlattenConfig::default(),
             });
+        let spot_unwind = config
+            .instruments
+            .iter()
+            .any(|i| i.asset_class == apexes_core::AssetClass::Spot)
+            .then(|| crate::flatten::SpotUnwindSetup {
+                instruments: Arc::new(
+                    config
+                        .instruments
+                        .iter()
+                        .map(|i| (i.symbol.clone(), i.clone()))
+                        .collect(),
+                ),
+                config: crate::flatten::FlattenConfig::default(),
+            });
         halt_tasks.push(crate::halt::spawn_cancel_all_task(
             Arc::clone(kill_switch),
             Arc::clone(&order_manager),
             flatten,
         ));
+        halt_tasks.push(crate::halt::spawn_spot_unwind_task(
+            Arc::clone(kill_switch),
+            Arc::clone(&order_manager),
+            spot_unwind,
+        ));
         if let Some(stale_after) = config.stale_data_timeout {
-            halt_tasks.push(crate::halt::spawn_staleness_watchdog(
+            halt_tasks.push(crate::halt::spawn_staleness_watchdog_with_policy(
                 Arc::clone(kill_switch),
                 Arc::clone(&activity_clock),
                 stale_after,
+                config.stale_data_halt_policy,
             ));
         }
     } else if config.stale_data_timeout.is_some() {
@@ -902,11 +924,12 @@ async fn run_live_trading_inner<S: Strategy>(
                 let activity_clock = Arc::clone(&activity_clock);
                 let kill_switch = config.kill_switch.clone();
                 let stale_after = config.stale_data_timeout;
+                let stale_policy = config.stale_data_halt_policy;
                 move |event| {
                     // Check before refreshing, so the first event after a long
                     // stall cannot conceal the outage before the strategy runs.
                     if let (Some(ks), Some(limit)) = (&kill_switch, stale_after) {
-                        activity_clock.enforce(ks, limit);
+                        activity_clock.enforce_with_policy(ks, limit, stale_policy);
                     }
                     if let Some(ks) = &kill_switch
                         && matches!(event, MarketEvent::Depth(depth) if depth.is_invalidation())
@@ -1059,6 +1082,7 @@ async fn run_live_trading_inner<S: Strategy>(
         None => BacktestClock::new(ReplaySpeed::AsFastAsPossible),
     };
 
+    let config_kill_switch = config.kill_switch.clone();
     let unified_loop_config = UnifiedLoopConfig {
         instruments: config.instruments,
         initial_balances: config.initial_balances,
@@ -1102,6 +1126,18 @@ async fn run_live_trading_inner<S: Strategy>(
         )
         .await;
         halt_tasks.shutdown().await;
+        if config_kill_switch
+            .as_ref()
+            .is_some_and(|ks| ks.cancel_on_stop_requested())
+        {
+            let cancel_report = order_manager.lock().await.cancel_all_open().await;
+            tracing::warn!(
+                cancelled = cancel_report.cancelled.len(),
+                failed = cancel_report.failed.len(),
+                unresolved = cancel_report.unresolved.len(),
+                "graceful StopAndCancel: cancel-all on shutdown"
+            );
+        }
         let report = result?;
         let capture = output.ok_or_else(|| ApexesError::InvalidBacktestConfig {
             reason: "missing quiesced timer capture".into(),
@@ -1133,6 +1169,18 @@ async fn run_live_trading_inner<S: Strategy>(
         ))
         .await;
         halt_tasks.shutdown().await;
+        if config_kill_switch
+            .as_ref()
+            .is_some_and(|ks| ks.cancel_on_stop_requested())
+        {
+            let cancel_report = order_manager.lock().await.cancel_all_open().await;
+            tracing::warn!(
+                cancelled = cancel_report.cancelled.len(),
+                failed = cancel_report.failed.len(),
+                unresolved = cancel_report.unresolved.len(),
+                "graceful StopAndCancel: cancel-all on shutdown"
+            );
+        }
         result
     }?;
 

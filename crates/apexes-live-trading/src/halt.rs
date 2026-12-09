@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use apexes_oms::{KillSwitch, OrderManager};
 
-use crate::flatten::{FlattenSetup, flatten_positions};
+use crate::flatten::{FlattenSetup, SpotUnwindSetup, flatten_positions, unwind_spot_positions};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -107,6 +107,15 @@ impl ActivityClock {
     }
 
     pub fn enforce(&self, kill_switch: &KillSwitch, stale_after: Duration) {
+        self.enforce_with_policy(kill_switch, stale_after, StaleDataHaltPolicy::HaltOnly);
+    }
+
+    pub fn enforce_with_policy(
+        &self,
+        kill_switch: &KillSwitch,
+        stale_after: Duration,
+        policy: StaleDataHaltPolicy,
+    ) {
         let (instrument, idle) = self.stalest();
         apexes_telemetry::metrics()
             .market_data_idle_seconds
@@ -115,6 +124,9 @@ impl ActivityClock {
             let label = instrument
                 .map(|(venue, symbol)| format!("{venue:?}:{symbol}"))
                 .unwrap_or_else(|| "session".into());
+            if policy == StaleDataHaltPolicy::HaltAndFlatten {
+                kill_switch.request_flatten();
+            }
             kill_switch.engage(format!(
                 "market data stale: {label}, no usable events for {:.1}s (limit {:.1}s)",
                 idle.as_secs_f64(),
@@ -193,10 +205,66 @@ pub fn spawn_cancel_all_task(
     })
 }
 
+/// Policy applied when the market-data staleness watchdog triggers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum StaleDataHaltPolicy {
+    /// Engage the kill switch (cancels open orders and blocks new orders)
+    /// without flattening open derivative positions.
+    #[default]
+    HaltOnly,
+    /// Engage the kill switch AND request derivative position flattening.
+    HaltAndFlatten,
+}
+
+pub fn spawn_spot_unwind_task(
+    kill_switch: Arc<KillSwitch>,
+    order_manager: Arc<tokio::sync::Mutex<OrderManager>>,
+    setup: Option<SpotUnwindSetup>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            kill_switch.wait_spot_unwind().await;
+            let Some(symbol_filter) = kill_switch.take_spot_unwind_request() else {
+                continue;
+            };
+            match &setup {
+                Some(setup) => {
+                    let report =
+                        unwind_spot_positions(setup, &order_manager, symbol_filter.as_deref())
+                            .await;
+                    if !report.is_flat() {
+                        tracing::error!(
+                            remaining = ?report.remaining,
+                            "spot unwind INCOMPLETE -- Spot balances still positive"
+                        );
+                    }
+                }
+                None => {
+                    tracing::error!("spot unwind requested but no Spot instruments are configured")
+                }
+            }
+        }
+    })
+}
+
 pub fn spawn_staleness_watchdog(
     kill_switch: Arc<KillSwitch>,
     clock: Arc<ActivityClock>,
     stale_after: Duration,
+) -> JoinHandle<()> {
+    spawn_staleness_watchdog_with_policy(
+        kill_switch,
+        clock,
+        stale_after,
+        StaleDataHaltPolicy::HaltOnly,
+    )
+}
+
+pub fn spawn_staleness_watchdog_with_policy(
+    kill_switch: Arc<KillSwitch>,
+    clock: Arc<ActivityClock>,
+    stale_after: Duration,
+    policy: StaleDataHaltPolicy,
 ) -> JoinHandle<()> {
     let check_every = (stale_after / 4).max(Duration::from_millis(10));
     tokio::spawn(async move {
@@ -211,7 +279,7 @@ pub fn spawn_staleness_watchdog(
                 clock.reset_grace();
                 continue;
             }
-            clock.enforce(&kill_switch, stale_after);
+            clock.enforce_with_policy(&kill_switch, stale_after, policy);
         }
     })
 }
@@ -422,5 +490,29 @@ mod tests {
         assert!(!clock.all_observed());
         clock.observe(&trade("ETHUSDT"));
         assert!(clock.all_observed());
+    }
+    #[tokio::test]
+    async fn stale_data_halt_policy_controls_flatten_request() {
+        tokio::time::pause();
+        let clock = Arc::new(ActivityClock::new());
+        let ks_only = Arc::new(KillSwitch::new());
+        tokio::time::advance(Duration::from_secs(11)).await;
+
+        clock.enforce_with_policy(
+            &ks_only,
+            Duration::from_secs(10),
+            StaleDataHaltPolicy::HaltOnly,
+        );
+        assert!(ks_only.is_engaged());
+        assert!(!ks_only.flatten_requested());
+
+        let ks_flatten = Arc::new(KillSwitch::new());
+        clock.enforce_with_policy(
+            &ks_flatten,
+            Duration::from_secs(10),
+            StaleDataHaltPolicy::HaltAndFlatten,
+        );
+        assert!(ks_flatten.is_engaged());
+        assert!(ks_flatten.flatten_requested());
     }
 }

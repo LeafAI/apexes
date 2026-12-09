@@ -165,6 +165,119 @@ fn closing_intent(position: &Position, instrument: &Instrument) -> OrderIntent {
     }
 }
 
+/// Configuration for an operator-triggered Spot unwind (`SessionCommand::UnwindSpot`).
+#[derive(Clone)]
+pub struct SpotUnwindSetup {
+    /// symbol -> instrument, for configured Spot instruments.
+    pub instruments: Arc<HashMap<String, Instrument>>,
+    pub config: FlattenConfig,
+}
+
+/// Unwinds free Spot base-asset balances with market sell orders.
+///
+/// Unlike [`flatten_positions`] (which only closes derivative positions and
+/// leaves Spot holdings untouched during a halt), this is invoked only on an
+/// explicit operator `UnwindSpot` command.
+pub async fn unwind_spot_positions(
+    setup: &SpotUnwindSetup,
+    order_manager: &tokio::sync::Mutex<OrderManager>,
+    symbol_filter: Option<&str>,
+) -> FlattenReport {
+    let mut report = FlattenReport::default();
+    let mut in_flight: HashMap<String, OrderId> = HashMap::new();
+    let gateway = {
+        let manager = order_manager.lock().await;
+        Arc::clone(manager.gateway())
+    };
+
+    for round in 0..setup.config.max_rounds {
+        let snapshot = match gateway.spot_wallet_snapshot().await {
+            Ok(snapshot) => snapshot,
+            Err(reason) => {
+                tracing::error!(
+                    reason,
+                    round,
+                    "spot unwind: cannot read spot wallet snapshot; retrying"
+                );
+                tokio::time::sleep(setup.config.poll_interval).await;
+                continue;
+            }
+        };
+
+        let mut targets: Vec<(Instrument, Decimal)> = Vec::new();
+        for instrument in setup.instruments.values() {
+            if instrument.asset_class != apexes_core::AssetClass::Spot {
+                continue;
+            }
+            if symbol_filter.is_some_and(|filter| filter != instrument.symbol) {
+                continue;
+            }
+            let free = snapshot
+                .observation(instrument, chrono::Utc::now())
+                .map(|obs| obs.base().free)
+                .unwrap_or(Decimal::ZERO);
+            if free > Decimal::ZERO {
+                targets.push((instrument.clone(), free));
+            }
+        }
+        targets.sort_by(|a, b| a.0.symbol.cmp(&b.0.symbol));
+
+        if targets.is_empty() {
+            tracing::warn!(
+                orders = report.orders_submitted,
+                "spot unwind: target Spot balances are zero"
+            );
+            report.remaining.clear();
+            return report;
+        }
+        report.remaining = targets.iter().map(|(i, _)| i.symbol.clone()).collect();
+
+        for (instrument, free_qty) in &targets {
+            {
+                let manager = order_manager.lock().await;
+                if let Some(id) = in_flight.get(&instrument.symbol)
+                    && manager.open_orders().contains_key(id)
+                {
+                    continue;
+                }
+            }
+            let intent = OrderIntent {
+                reduce_only: false,
+                symbol: instrument.symbol.clone(),
+                venue: instrument.venue,
+                asset_class: instrument.asset_class,
+                side: Side::Sell,
+                order_type: OrderType::Market,
+                quantity: *free_qty,
+                price: None,
+                stop_price: None,
+                execution_algo: None,
+                routing: OrderRouting::Fixed,
+                leverage: None,
+                margin_mode: None,
+            };
+            match order_manager
+                .lock()
+                .await
+                .submit_flatten_order(intent)
+                .await
+            {
+                Ok(id) => {
+                    in_flight.insert(instrument.symbol.clone(), id);
+                    report.orders_submitted += 1;
+                }
+                Err(error) => {
+                    tracing::error!(?error, symbol = %instrument.symbol, "spot unwind: sell order failed");
+                }
+            }
+        }
+        tokio::time::sleep(setup.config.poll_interval).await;
+    }
+
+    tracing::error!(remaining = ?report.remaining, "spot unwind: gave up with Spot balances still positive");
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

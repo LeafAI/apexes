@@ -509,7 +509,10 @@ async fn forward_command(
                         identity.role.as_str()
                     ));
                 }
-                let is_stop = matches!(command, SessionCommand::Stop);
+                let is_stop = matches!(
+                    command,
+                    SessionCommand::Stop | SessionCommand::StopAndCancel
+                );
                 // Audited BEFORE it takes effect, so the record exists even if
                 // acting on it crashes the process.
                 security.audit(
@@ -537,9 +540,21 @@ async fn forward_command(
                             return Forwarded::Denied(reason.into());
                         }
                     }
-                    (SessionCommand::Halt { .. } | SessionCommand::ResumeTrading, None) => {
+                    (SessionCommand::StopAndCancel, Some(ks)) => {
+                        ks.request_cancel_on_stop();
+                    }
+                    (SessionCommand::UnwindSpot { symbol }, Some(ks)) => {
+                        ks.request_spot_unwind(symbol.clone());
+                    }
+                    (
+                        SessionCommand::Halt { .. }
+                        | SessionCommand::ResumeTrading
+                        | SessionCommand::StopAndCancel
+                        | SessionCommand::UnwindSpot { .. },
+                        None,
+                    ) => {
                         tracing::warn!(
-                            "apexes-engine server: halt/resume received but no kill switch is configured (non-live session)"
+                            "apexes-engine server: kill-switch command received but no kill switch is configured (non-live session)"
                         );
                     }
                     _ => {}
