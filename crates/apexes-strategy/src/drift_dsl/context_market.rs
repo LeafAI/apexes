@@ -48,6 +48,14 @@ fn historical_rules_value(evidence: &crate::HistoricalRuleContext) -> DriftValue
                 1.0
             }),
         ),
+        (
+            "max_reference_age_ms",
+            DriftValue::Number(f64::from(evidence.max_reference_age_ms)),
+        ),
+        (
+            "selected_rule_count",
+            DriftValue::Number(evidence.selected_rules.len() as f64),
+        ),
         ("source_id", string(&evidence.source_id)),
         ("expected_sha256", string(&evidence.expected_sha256)),
         ("published_at", string(&evidence.published_at.to_rfc3339())),

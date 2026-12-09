@@ -2,7 +2,7 @@
 //! A symbol-keyed ledger cannot safely disambiguate duplicate symbols.
 use apexes_core::{Instrument, MarketEvent, SymbolRules};
 use chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Origin of the rules exposed to a callback. Session configuration is
 /// not evidence that the rules were effective at the event timestamp.
@@ -18,6 +18,10 @@ pub enum RuleContextSource {
 pub struct HistoricalRuleContext {
     /// None is legacy policy-only evidence, not an instrument commitment.
     pub instrument_scope: Option<Vec<Instrument>>,
+    /// Exact modeled rules committed by the selected evidence, not a live
+    /// exchange rule lookup. Retained once by the replay executor.
+    pub selected_rules: BTreeMap<String, SymbolRules>,
+    pub max_reference_age_ms: u32,
     pub source_id: String,
     pub expected_sha256: String,
     pub published_at: DateTime<Utc>,
@@ -58,6 +62,60 @@ impl HistoricalRuleContext {
         true
     }
 
+    /// Match the complete selected policy to the configured inventory and
+    /// the exact rule values exposed to this callback. V1 remains policy-only;
+    /// it cannot be promoted to V2 instrument identity by this comparison.
+    pub fn matches_rules(
+        &self,
+        instruments: &[Instrument],
+        instrument: &Instrument,
+        rules: &SymbolRules,
+    ) -> bool {
+        use apexes_core::{AssetClass, Venue};
+        use rust_decimal::Decimal;
+        if self.max_reference_age_ms == 0
+            || instruments.is_empty()
+            || instruments.len() > 128
+            || self.selected_rules.len() != instruments.len()
+            || !self.matches_scope(instruments)
+            || self.selected_rules.get(&instrument.symbol) != Some(rules)
+        {
+            return false;
+        }
+        // Sort bounded borrowed keys without allocating. Equality with the
+        // map's canonical keys rejects both duplicate and missing symbols.
+        let mut keys = [""; 128];
+        let mut matched_event = false;
+        for (index, configured) in instruments.iter().enumerate() {
+            if configured.venue != Venue::Binance || configured.asset_class != AssetClass::Spot {
+                return false;
+            }
+            let Some(selected) = self.selected_rules.get(&configured.symbol) else {
+                return false;
+            };
+            if selected.price_tick <= Decimal::ZERO
+                || selected.quantity_step <= Decimal::ZERO
+                || selected.min_quantity <= Decimal::ZERO
+                || selected.max_quantity < selected.min_quantity
+                || selected.min_notional < Decimal::ZERO
+                || (self.instrument_scope.is_some()
+                    && (selected.price_tick != configured.tick_size
+                        || selected.quantity_step != configured.lot_size))
+            {
+                return false;
+            }
+            keys[index] = &configured.symbol;
+            matched_event |= configured == instrument;
+        }
+        let keys = &mut keys[..instruments.len()];
+        keys.sort_unstable();
+        matched_event
+            && keys
+                .iter()
+                .copied()
+                .eq(self.selected_rules.keys().map(String::as_str))
+    }
+
     pub fn covers(&self, now: DateTime<Utc>) -> bool {
         !self.source_id.is_empty()
             && self.source_id.len() <= 256
@@ -74,9 +132,30 @@ impl HistoricalRuleContext {
     }
 }
 
+/// Historical Spot provenance cannot be attached to a Futures mark or
+/// an explicit non-Spot depth event. Unscoped observations still rely on
+/// the independently selected local dataset, not authenticated product data.
+fn historical_spot_event_at(event: &MarketEvent) -> Option<DateTime<Utc>> {
+    use apexes_core::AssetClass;
+    match event {
+        MarketEvent::Tick(tick) => Some(tick.timestamp),
+        MarketEvent::Trade(trade) => Some(trade.timestamp),
+        MarketEvent::Depth(depth)
+            if depth
+                .asset_class
+                .is_none_or(|asset| asset == AssetClass::Spot) =>
+        {
+            Some(depth.timestamp)
+        }
+        MarketEvent::Bar(bar) if bar.open_time <= bar.close_time => Some(bar.close_time),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct InstrumentContext<'a> {
     instrument: &'a Instrument,
+    historical_event_at: Option<DateTime<Utc>>,
     instruments: &'a [Instrument],
     rules: Option<&'a SymbolRules>,
     rules_source: Option<RuleContextSource>,
@@ -109,6 +188,7 @@ impl<'a> InstrumentContext<'a> {
         }
         Some(Self {
             instrument,
+            historical_event_at: historical_spot_event_at(event),
             instruments,
             historical_rules: None,
             margin_input_coverage: None,
@@ -176,7 +256,12 @@ impl<'a> InstrumentContext<'a> {
             )
         ) {
             self.historical_rules = (evidence.covers(now)
-                && evidence.matches_scope(self.instruments))
+                && self
+                    .historical_event_at
+                    .is_some_and(|observed| observed <= now && evidence.covers(observed))
+                && self.rules.is_some_and(|rules| {
+                    evidence.matches_rules(self.instruments, self.instrument, rules)
+                }))
             .then_some(evidence);
             self.rules_source = Some(if self.historical_rules.is_some() {
                 RuleContextSource::SelectedHistoricalSimulatedIoc
@@ -310,6 +395,8 @@ mod tests {
         let start = DateTime::from_timestamp(100, 0).unwrap();
         let valid = HistoricalRuleContext {
             instrument_scope: None,
+            selected_rules: BTreeMap::new(),
+            max_reference_age_ms: 1000,
             source_id: "fixture".into(),
             expected_sha256: "a".repeat(64),
             published_at: start,
@@ -354,8 +441,10 @@ mod tests {
         use rust_decimal::Decimal;
         let start = DateTime::from_timestamp(100, 0).unwrap();
         let end = start + TimeDelta::seconds(1);
-        let evidence = HistoricalRuleContext {
+        let mut evidence = HistoricalRuleContext {
             instrument_scope: None,
+            selected_rules: BTreeMap::new(),
+            max_reference_age_ms: 1000,
             source_id: "fixture".into(),
             expected_sha256: "a".repeat(64),
             published_at: start,
@@ -377,12 +466,16 @@ mod tests {
         let rules = SymbolRules {
             quantity_step: Decimal::ONE,
             min_quantity: Decimal::ONE,
-            max_quantity: Decimal::ZERO,
+            max_quantity: Decimal::ONE,
             price_tick: Decimal::ONE,
             min_notional: Decimal::ONE,
         };
+        evidence
+            .selected_rules
+            .insert(instrument.symbol.clone(), rules.clone());
         let base = InstrumentContext {
             instrument: &instrument,
+            historical_event_at: Some(start),
             instruments: std::slice::from_ref(&instrument),
             rules: Some(&rules),
             rules_source: Some(RuleContextSource::SimulatedBoundedSpotIoc),
@@ -438,6 +531,8 @@ mod tests {
         eth.base_currency = Some("ETH".into());
         let evidence = HistoricalRuleContext {
             instrument_scope: Some(vec![instrument.clone(), eth.clone()]),
+            selected_rules: BTreeMap::new(),
+            max_reference_age_ms: 1000,
             source_id: "fixture".into(),
             expected_sha256: "a".repeat(64),
             published_at: start,
@@ -482,6 +577,8 @@ mod tests {
             .collect();
         let evidence = HistoricalRuleContext {
             instrument_scope: Some(scope.clone()),
+            selected_rules: BTreeMap::new(),
+            max_reference_age_ms: 1000,
             source_id: "fixture".into(),
             expected_sha256: "a".repeat(64),
             published_at: start,
@@ -508,6 +605,8 @@ mod tests {
         let end = start + TimeDelta::seconds(1);
         let mut evidence = HistoricalRuleContext {
             instrument_scope: None,
+            selected_rules: BTreeMap::new(),
+            max_reference_age_ms: 1000,
             source_id: "fixture".into(),
             expected_sha256: "a".repeat(64),
             published_at: start,
@@ -522,3 +621,6 @@ mod tests {
         assert!(!evidence.covers(start));
     }
 }
+
+#[cfg(test)]
+mod historical_policy_tests;

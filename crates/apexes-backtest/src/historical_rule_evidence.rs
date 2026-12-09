@@ -264,14 +264,14 @@ impl HistoricalRuleEvidence {
                 || !instruments.iter().any(|i| {
                     i.symbol == event.symbol()
                         && i.venue == event.venue()
-                        && (self.instrument_scope.is_none()
-                            || match event {
-                                MarketEvent::Depth(depth) => depth
-                                    .asset_class
-                                    .is_none_or(|product| product == i.asset_class),
-                                MarketEvent::MarkPrice(_) => false,
-                                _ => true,
-                            })
+                        && match event {
+                            MarketEvent::Depth(depth) => depth
+                                .asset_class
+                                .is_none_or(|product| product == i.asset_class),
+                            MarketEvent::MarkPrice(_) => false,
+                            MarketEvent::Bar(bar) => bar.open_time <= bar.close_time,
+                            _ => true,
+                        }
                 })
             {
                 return Err("event outside historical rule scope or effective interval".into());
