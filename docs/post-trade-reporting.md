@@ -1492,11 +1492,26 @@ PostgreSQL login role (`apexes_report_reader`, `SELECT`-only on `orders`,
 - **Read-only USD-M Demo capture (`capture_usdm_history.py`)**: Queried
   `https://demo-fapi.binance.com/fapi/v1/userTrades` and `/fapi/v1/income`
   for `BTCUSDT` over the same UTC window (exit 0, 2 trade rows, 3 income rows).
-- **Trade and income reviews (`review_usdm_trade_evidence.py`, `review_usdm_income.py`)**:
-  Both exited 0 with `selected_trade_identity_match=true`,
-  `selected_trade_quote_match=true`, `fully_matched_trade_count=2`, and
-  `venue_reported_realized_pnl_by_asset` `USDT` `signed_net=-0.06`.
+- **Trade, income, realized P&L, and mark-to-market reviews (`review_usdm_trade_evidence.py`, `review_usdm_income.py`, `review_usdm_realized_pnl.py`, `review_usdm_mark_to_market.py`)**:
+  All exited 0 with `selected_trade_identity_match=true`,
+  `selected_trade_quote_match=true`, `fully_matched_trade_count=2`,
+  `all_selected_realized_pnl_values_match=true` (`2/2` matched, `0`
+  disagreements), `venue_reported_realized_pnl_by_asset` `USDT`
+  `signed_net=-0.06`, and ending flat `BTCUSDT` mark-to-market valuation
+  replayed against `https://demo-fapi.binance.com/fapi/v1/markPriceKlines`.
+- **Dual-key Ed25519 income attestation and raw gateway rejection attestation (`attest_usdm_income_review.py`, `attest_submission_refusals.py`)**:
+  Verified `prepare-capture`, `prepare-review`, and `verify` with distinct
+  Ed25519 collector/reviewer keys (`distinct_key_pins_verified=true`,
+  `collector_signature_verified=true`, `reviewer_signature_verified=true`),
+  and verified OMS Migration 8 `submission_refusal_reason` export and Ed25519
+  attestation (`signature_verified=true`).
+- **Deterministic compliance bundle (`format_compliance_report.py`)**:
+  Formatted pinned selection, execution report, realized P&L, and mark-to-market
+  artifacts into canonical JSON (`apexes_post_trade_compliance_bundle`) and
+  CSV-injection-safe CSV with `regulatory_certification=false` and
+  `submission_authorized=false`.
 
 This qualifies interoperability against real USD-M Demo wire responses and a
 restricted PostgreSQL principal; live-engine USD-M session execution, external S3
-COMPLIANCE retention, and regulatory certification remain separate.
+COMPLIANCE retention, Linux `memfd_create` replay, and regulatory certification
+remain separate.
