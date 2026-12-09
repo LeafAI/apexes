@@ -111,6 +111,9 @@ impl LaunchRequest {
             promotion
                 .require_dataset_selection(self.network)
                 .map_err(|error| RequestError::Config(error.to_string()))?;
+            promotion
+                .require_exchange_account(self.network)
+                .map_err(|error| RequestError::Config(error.to_string()))?;
         }
         Ok(ValidRequest {
             request: self,
@@ -257,6 +260,7 @@ pub(crate) mod tests {
                 strategy_name: "strategy".into(),
                 version: 1,
                 validation_receipt_id: "receipt".into(),
+                exchange_account_sha256: None,
                 dataset_selection: None,
                 catalog_selection: None,
             }),

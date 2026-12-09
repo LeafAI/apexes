@@ -531,6 +531,7 @@ async fn load_promoted_startup_strategy(
         ));
     };
     promotion.require_dataset_selection(*network)?;
+    promotion.require_exchange_account(*network)?;
     let apexes_strategy_loader::StrategyRef::DriftScript { path: script } = &config.strategy_ref
     else {
         return Err(EngineError::Promotion(
@@ -1638,6 +1639,24 @@ async fn run_live_mode(
             }
         };
 
+    // Check the release-bound exchange account before opening a stream
+    // or touching the managed inventory. Repeat on both handoff reads.
+    let expected_account = launch_config
+        .promotion
+        .as_ref()
+        .and_then(|p| p.exchange_account_sha256.as_deref());
+    if let Some(pin) = expected_account
+        && binance_gateway
+            .spot_wallet_snapshot_for_account(pin)
+            .await
+            .is_err()
+    {
+        kill_switch.fault("promoted exchange account identity preflight refused");
+        return Err(EngineError::Promotion(
+            "promoted exchange account identity preflight refused".into(),
+        ));
+    }
+
     // Resolve and compare the actual credential/network/strategy/instrument
     // owner before opening a user-data stream, touching the database or
     // registering any live execution components. The durable claim will
@@ -1802,7 +1821,12 @@ async fn run_live_mode(
             &mut order_manager,
             &launch_config.instruments,
             &kill_switch,
-            || binance_gateway.spot_wallet_snapshot(),
+            || async {
+                match expected_account {
+                    Some(pin) => binance_gateway.spot_wallet_snapshot_for_account(pin).await,
+                    None => binance_gateway.spot_wallet_snapshot().await,
+                }
+            },
         )
         .await?;
         tracing::info!("promoted startup: verified bounded inventory handoff");

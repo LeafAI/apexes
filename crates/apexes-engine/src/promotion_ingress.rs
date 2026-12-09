@@ -584,6 +584,9 @@ pub async fn build_promotion_app(
     promotion
         .require_dataset_selection(*network)
         .map_err(|_| "independent dataset selection required or invalid")?;
+    promotion
+        .require_exchange_account(*network)
+        .map_err(|_| "independent exchange account commitment required or invalid")?;
     if !engine.is_absolute() {
         return Err("absolute engine path required");
     }

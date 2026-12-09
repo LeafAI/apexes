@@ -151,7 +151,8 @@ impl QualificationScope {
             }
             (ApiFamily::Spot, "/api/v3/account/commission")
             | (ApiFamily::Futures, "/fapi/v1/commissionRate" | "/fapi/v2/positionRisk") => {
-                params.strip_prefix("symbol=") == Some(self.symbol.as_str())
+                !self.symbol.is_empty()
+                    && params.strip_prefix("symbol=") == Some(self.symbol.as_str())
             }
             _ => false,
         }
@@ -264,6 +265,30 @@ impl BinanceRestClient {
             spot_clock: Arc::new(tokio::sync::Mutex::new(ClockState::default())),
             futures_clock: Arc::new(tokio::sync::Mutex::new(ClockState::default())),
         })
+    }
+
+    /// Clone the exact credential and selected Spot network, while narrowing
+    /// the authenticated route to account GET and the same-family clock.
+    /// Share rate-limit and clock state with the runtime.
+    pub(crate) fn for_spot_account_evidence(&self) -> Result<Self, &'static str> {
+        self.spot_network()
+            .ok_or("unqualified Spot account endpoint")?;
+        let http = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|_| "account evidence HTTP client unavailable")?;
+        let mut selected = self.clone();
+        selected.http = http;
+        selected.qualification_scope = Some(QualificationScope {
+            family: ApiFamily::Spot,
+            symbol: String::new(),
+        });
+        selected.retry.max_retries = 0;
+        Ok(selected)
     }
 
     #[cfg(test)]

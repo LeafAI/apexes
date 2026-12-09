@@ -132,6 +132,7 @@ fn request(network: BinanceNetwork, id: &str, symbols: &[&str]) -> LaunchRequest
             strategy_name: "strategy".into(),
             version: 1,
             validation_receipt_id: "receipt".into(),
+            exchange_account_sha256: Some("a".repeat(64)),
             dataset_selection: Some(apexes_engine::launch_config::PromotionDatasetSelection {
                 selection_path: PathBuf::from("/trusted/selection.json"),
                 selection_sha256: "a".repeat(64),

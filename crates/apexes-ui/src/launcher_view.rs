@@ -202,6 +202,9 @@ fn form_fields(ui: &mut egui::Ui, state: &mut LauncherState, actions: &mut Vec<L
                 .spacing([16.0, 6.0])
                 .show(ui, |ui| {
                     let form = &mut state.form;
+                    ui.label("Exchange account SHA-256");
+                    ui.text_edit_singleline(&mut form.promotion_exchange_account_sha256);
+                    ui.end_row();
                     ui.label("Independent dataset selection JSON");
                     ui.text_edit_singleline(&mut form.promotion_dataset_selection_path);
                     ui.end_row();
