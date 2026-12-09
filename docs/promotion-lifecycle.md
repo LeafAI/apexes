@@ -717,3 +717,40 @@ path never treats missing rows as zero. Refusal latches the existing
 handoff gate before the second wallet request or any trading admission.
 These checks are local arithmetic and selected-source predicates, not
 production rollback qualification or exchange-side fencing.
+
+### Locked promoted journal witness
+
+The promoted inventory baseline now derives fills, delivery sequence
+maxima and the absence of parent allocations from one transaction on
+the original inventory-bound PostgreSQL session. The same locked
+journal quiescence predicates apply at initialization and final
+verification. In addition to the OMS/EMS relations, the persisted
+inventory owner relation is protected against concurrent writers, and
+each selected relation must be an ordinary table in the bound schema.
+The original granted advisory lock and owner are checked before and
+after the read. Refusal explicitly rolls back the read transaction.
+
+The in-memory witness uses domain-separated SHA-256 commitments of the
+full database rows (UTC timestamp rendering, stable primary-key order),
+including fill exchange trade identifiers and delivery sequences,
+terminal orders, allocations, and optional EMS parent and child rows.
+An absent EMS schema differs from a present empty one. Equal projected
+fills and sequence maxima cannot hide a changed historical terminal
+row, a changed trade identifier or a changed settled parent budget.
+A changed witness refuses the handoff instead of reseeding delivery
+progress. This witness is process-local, not a portable signed receipt.
+
+The bounded snapshot refuses more than 100,000 combined journal rows
+or a read exceeding five seconds, rather than truncating recovery.
+Malformed order/fill relationships, invalid amounts, nonfinite values,
+nonpositive delivery sequence values, and fill decimals that cannot
+be represented exactly in the native Decimal model also refuse.
+The ordinary unpromoted recovery path keeps its existing baseline
+semantics. Promotion verification requires an actual promoted
+witness, unchanged initial delivery progress, and no staged or failed
+callbacks.
+
+This detects differences between the two locked local observations.
+It does not prove that there was no transient mutation between them,
+the venue's history is complete, or a successor is safe to start
+without independent reconciliation of the stopped predecessor.

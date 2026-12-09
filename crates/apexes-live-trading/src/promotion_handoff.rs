@@ -57,7 +57,7 @@ impl PromotionHandoffOrders for OrderManager {
         self.verify_promotion_orders_quiescent().await
     }
     async fn initialize_inventory_baseline(&mut self) -> Result<Vec<Fill>, OmsError> {
-        self.spot_inventory_fills().await
+        self.promoted_inventory_fills().await
     }
     async fn verify_inventory_baseline(&mut self, fills: &[Fill]) -> Result<bool, OmsError> {
         self.verify_recovered_inventory_baseline(fills).await

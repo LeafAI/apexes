@@ -47,6 +47,8 @@ mod fill_reconciliation;
 mod migrations;
 #[path = "parent_capital.rs"]
 mod parent_capital;
+#[path = "promotion_journal.rs"]
+mod promotion_journal;
 #[path = "promotion_quiescence.rs"]
 mod promotion_quiescence;
 use crate::schema::{FillRow, OrderRow};

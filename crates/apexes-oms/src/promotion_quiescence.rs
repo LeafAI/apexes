@@ -6,7 +6,7 @@ use super::{INVENTORY_LEASE_KEY, OrderStore, checkpoint_store::lock_checkpoint_j
 use crate::OmsError;
 use sqlx::{Connection, Postgres, Transaction};
 
-fn refused() -> OmsError {
+pub(super) fn refused() -> OmsError {
     OmsError::InvalidRow {
         reason: "promoted handoff durable journal qualification refused".into(),
     }
@@ -124,7 +124,7 @@ const EMS_CONFLICT: &str = "
             OR COUNT(DISTINCT sequence_number) <> COUNT(*)
     )";
 
-async fn inventory_lock_held(
+pub(super) async fn inventory_lock_held(
     tx: &mut Transaction<'_, Postgres>,
     owner: &str,
 ) -> Result<bool, OmsError> {
@@ -142,21 +142,43 @@ async fn inventory_lock_held(
     .await?)
 }
 
-async fn journal_quiescent(tx: &mut Transaction<'_, Postgres>) -> Result<bool, OmsError> {
-    let has_ems = lock_checkpoint_journal(tx).await.map_err(|_| refused())?;
-    if has_ems {
-        let same_schema: bool = sqlx::query_scalar(
-            "SELECT COUNT(*)=2 FROM pg_catalog.pg_class c
-             JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-             WHERE c.oid IN (to_regclass('parent_orders'),to_regclass('parent_order_children'))
-             AND n.nspname=current_schema() AND c.relkind='r'",
-        )
-        .fetch_one(&mut **tx)
+pub(super) async fn lock_promotion_journal(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<bool, OmsError> {
+    sqlx::query("SET LOCAL lock_timeout = '250ms'")
+        .execute(&mut **tx)
         .await?;
-        if !same_schema {
-            return Ok(false);
-        }
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SET LOCAL TIME ZONE 'UTC'")
+        .execute(&mut **tx)
+        .await?;
+    let has_ems = lock_checkpoint_journal(tx).await.map_err(|_| refused())?;
+    sqlx::query("LOCK TABLE spot_inventory_owner IN SHARE MODE NOWAIT")
+        .execute(&mut **tx)
+        .await?;
+    let same_schema: bool = sqlx::query_scalar(
+        "SELECT COUNT(*)=$1 FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+         WHERE c.oid IN (to_regclass('orders'),to_regclass('fills'),
+             to_regclass('spot_parent_allocations'),to_regclass('spot_inventory_owner'),
+             to_regclass('parent_orders'),to_regclass('parent_order_children'))
+         AND n.nspname=current_schema() AND c.relkind='r'",
+    )
+    .bind(if has_ems { 6_i64 } else { 4_i64 })
+    .fetch_one(&mut **tx)
+    .await?;
+    if !same_schema {
+        return Err(refused());
     }
+    Ok(has_ems)
+}
+
+pub(super) async fn journal_quiescent(
+    tx: &mut Transaction<'_, Postgres>,
+    has_ems: bool,
+) -> Result<bool, OmsError> {
     let conflict: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM orders
          WHERE status NOT IN ('Filled','Cancelled','Rejected')
@@ -193,23 +215,19 @@ impl OrderStore {
         let owner = self.inventory_owner.as_deref().ok_or_else(refused)?;
         let conn = self.inventory_lease.as_mut().ok_or_else(refused)?;
         let mut tx = conn.begin().await?;
-        sqlx::query("SET LOCAL lock_timeout = '250ms'")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SET LOCAL statement_timeout = '5s'")
-            .execute(&mut *tx)
-            .await?;
-        // SHARE locks require a read-write transaction even though this
-        // verifier never performs DML. Check the exact lock before and
-        // after the read rather than treating SELECT 1 as proof.
-        if !inventory_lock_held(&mut tx, owner).await? {
-            return Err(refused());
+        let result = async {
+            let has_ems = lock_promotion_journal(&mut tx).await?;
+            if !inventory_lock_held(&mut tx, owner).await? {
+                return Err(refused());
+            }
+            let clean = journal_quiescent(&mut tx, has_ems).await?;
+            if !inventory_lock_held(&mut tx, owner).await? {
+                return Err(refused());
+            }
+            Ok(clean)
         }
-        let clean = journal_quiescent(&mut tx).await?;
-        if !inventory_lock_held(&mut tx, owner).await? {
-            return Err(refused());
-        }
+        .await;
         tx.rollback().await?;
-        Ok(clean)
+        result
     }
 }

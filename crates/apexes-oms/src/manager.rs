@@ -109,6 +109,7 @@ pub struct TerminalDeliveryProgress {
 }
 
 struct FillDelivery {
+    promotion_witness: Option<[u8; 32]>,
     recovered_checkpoint: i64,
     checkpoint: i64,
     notification_checkpoint: i64,
@@ -457,28 +458,41 @@ impl OrderManager {
 
     /// The bound store's persisted spot fills after startup reconciliation.
     pub async fn spot_inventory_fills(&mut self) -> Result<Vec<Fill>, OmsError> {
-        // Resetting a running manager would silently skip unacknowledged
-        // executions and erase callback receipt faults. A fresh owner must
-        // reconstruct the ledger before establishing a new baseline.
+        self.require_uninitialized_inventory()?;
+        self.store.verify_inventory_lease().await?;
+        let fills = self.store.spot_inventory_fills().await?;
+        let checkpoint = self.store.latest_fill_sequence().await?;
+        let terminal_checkpoint = self.store.latest_terminal_sequence().await?;
+        let parent_free = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            self.store.no_spot_parent_allocations(),
+        )
+        .await
+        .is_ok_and(|result| matches!(result, Ok(true)));
+        self.install_inventory_baseline(checkpoint, terminal_checkpoint, parent_free, None);
+        Ok(fills)
+    }
+
+    fn require_uninitialized_inventory(&self) -> Result<(), OmsError> {
         if self.fill_delivery.is_some() {
             self.report_health_fault("live lifecycle recovery baseline already initialized");
             return Err(OmsError::InvalidRow {
                 reason: "lifecycle recovery baseline already initialized; restart required".into(),
             });
         }
-        self.store.verify_inventory_lease().await?;
-        let fills = self.store.spot_inventory_fills().await?;
-        // Before any background task or new submission is allowed, all
-        // persisted fills are represented by the recovered ledger.
-        let checkpoint = self.store.latest_fill_sequence().await?;
-        let terminal_checkpoint = self.store.latest_terminal_sequence().await?;
-        self.direct_capital_parent_free = tokio::time::timeout(
-            std::time::Duration::from_millis(250),
-            self.store.no_spot_parent_allocations(),
-        )
-        .await
-        .is_ok_and(|result| matches!(result, Ok(true)));
+        Ok(())
+    }
+
+    fn install_inventory_baseline(
+        &mut self,
+        checkpoint: i64,
+        terminal_checkpoint: i64,
+        parent_free: bool,
+        promotion_witness: Option<[u8; 32]>,
+    ) {
+        self.direct_capital_parent_free = parent_free;
         self.fill_delivery = Some(FillDelivery {
+            promotion_witness,
             recovered_checkpoint: checkpoint,
             checkpoint,
             notification_checkpoint: checkpoint,
@@ -492,29 +506,65 @@ impl OrderManager {
             dirty: false,
             failed: false,
         });
-        Ok(fills)
     }
 
-    /// Confirm the just-recovered inventory baseline is still the exact
-    /// durable fill and terminal prefix. No baseline is reset here.
+    /// Initialize the promoted delivery baseline using one locked journal
+    /// observation on the original inventory lease, not separate pool reads.
+    pub async fn promoted_inventory_fills(&mut self) -> Result<Vec<Fill>, OmsError> {
+        self.require_uninitialized_inventory()?;
+        let snapshot = self
+            .store
+            .promotion_journal_snapshot()
+            .await
+            .inspect_err(|_| {
+                self.report_health_fault("promoted journal snapshot refused");
+            })?;
+        self.install_inventory_baseline(
+            snapshot.fill_sequence,
+            snapshot.terminal_sequence,
+            snapshot.parent_free,
+            Some(snapshot.witness),
+        );
+        Ok(snapshot.fills)
+    }
+
+    /// Re-observe the exact full promoted journal, including terminal and
+    /// EMS rows that do not advance the delivery high-water marks.
     pub async fn verify_recovered_inventory_baseline(
         &mut self,
         expected: &[Fill],
     ) -> Result<bool, OmsError> {
-        self.store.verify_inventory_lease().await?;
         let Some(delivery) = self.fill_delivery.as_ref() else {
             return Ok(false);
         };
-        if delivery.dirty || delivery.failed || delivery.notification_failed {
+        let Some(witness) = delivery.promotion_witness else {
+            return Ok(false);
+        };
+        if delivery.dirty
+            || delivery.failed
+            || delivery.notification_failed
+            || delivery.terminal_failed
+            || delivery.pending.is_some()
+            || delivery.notification_pending.is_some()
+            || delivery.terminal_pending.is_some()
+            || delivery.checkpoint != delivery.recovered_checkpoint
+            || delivery.notification_checkpoint != delivery.recovered_checkpoint
+            || delivery.terminal_checkpoint != delivery.recovered_terminal_checkpoint
+        {
             return Ok(false);
         }
-        let fills = self.store.spot_inventory_fills().await?;
-        let sequence = self.store.latest_fill_sequence().await?;
-        let terminal = self.store.latest_terminal_sequence().await?;
-        self.store.verify_inventory_lease().await?;
-        Ok(fills == expected
-            && sequence == delivery.recovered_checkpoint
-            && terminal == delivery.recovered_terminal_checkpoint)
+        let snapshot = self
+            .store
+            .promotion_journal_snapshot()
+            .await
+            .inspect_err(|_| {
+                self.report_health_fault("promoted journal snapshot refused");
+            })?;
+        Ok(snapshot.fills == expected
+            && snapshot.witness == witness
+            && snapshot.fill_sequence == delivery.recovered_checkpoint
+            && snapshot.terminal_sequence == delivery.recovered_terminal_checkpoint
+            && snapshot.parent_free == self.direct_capital_parent_free)
     }
 
     /// Legacy managed runners must not bypass an existing checkpoint or
