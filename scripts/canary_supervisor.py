@@ -536,12 +536,14 @@ def switch_shadow(database, genesis, artifact_root, state_path, lock_path, workd
     before stopping the old process and again by start_locked before launch.
     """
     with SupervisorLock(lock_path):
-        if expected_policy is not None or selected_approval is not None:
-            observed_policy = inspect_policy(database, genesis, selected_approval)
-            if expected_policy is not None:
-                require(observed_policy == expected_policy,
-                        "canary policy changed before fenced shadow switch")
+        observed_policy = inspect_policy(database, genesis, selected_approval)
+        if expected_policy is not None:
+            require(observed_policy == expected_policy,
+                    "canary policy changed before fenced shadow switch")
+        selected = select_release(observed_policy, role)
+        artifact_paths(artifact_root, selected)
         state = read_state(state_path)
+        require(state["fence"] + 1 <= 2**63 - 1, "fencing generation exhausted")
         require_selected_process(state, expected_process)
         if state["phase"] != "stopped":
             require(process_matches(state), "recorded shadow process is absent or has been replaced")
