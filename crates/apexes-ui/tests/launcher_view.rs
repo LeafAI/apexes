@@ -210,6 +210,7 @@ fn historical_dataset_fields_are_accessible_without_moving_account_actions() {
     let mut state = LauncherState::default();
     state.form.set_network(BinanceNetwork::Mainnet);
     let mut h = harness(state, None);
+    h.set_size(egui::vec2(1000.0, 1000.0));
     h.run();
     assert!(!has(&h, "Independent dataset selection SHA-256"));
     h.get_by_label("Historical dataset evidence").click();
