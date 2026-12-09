@@ -275,22 +275,20 @@ fn commission_side_rates(
         .as_bool()
         .ok_or("missing symbol fee discount state")?;
     let discount_enabled = account && symbol_enabled;
-    let discount_rate = if discount_enabled {
-        let rate = number(discount, "discount")?;
-        if rate < Decimal::ZERO || rate > Decimal::ONE {
-            return Err("invalid discount rate".into());
-        }
-        rate
-    } else {
-        Decimal::ZERO
-    };
-    // Binance may omit discountAsset and discount entirely when the account
-    // or symbol is not eligible. Spot Testnet also returns enabled=true with
-    // discountAsset: null and discount: "0.00000000" when no third-asset
-    // discount is active.
-    let (discount_enabled, asset) = if discount_enabled {
-        if discount["discountAsset"].is_null() && discount_rate.is_zero() {
-            (false, None)
+    let (discount_enabled, asset, discount_rate) = if discount_enabled {
+        if discount["discountAsset"].is_null() {
+            let rate = number(discount, "discount")?;
+            if rate < Decimal::ZERO || rate > Decimal::ONE {
+                return Err("invalid discount rate".into());
+            }
+            if rate.is_zero() {
+                (false, None, Decimal::ZERO)
+            } else {
+                return Err(format!(
+                    "invalid discount asset for enabled discount (account={account}, symbol={symbol_enabled}, value={:?})",
+                    discount["discountAsset"]
+                ));
+            }
         } else {
             let asset = discount["discountAsset"]
                 .as_str()
@@ -307,10 +305,14 @@ fn commission_side_rates(
                     )
                 })?
                 .to_owned();
-            (true, Some(asset))
+            let rate = number(discount, "discount")?;
+            if rate < Decimal::ZERO || rate > Decimal::ONE {
+                return Err("invalid discount rate".into());
+            }
+            (true, Some(asset), rate)
         }
     } else {
-        (false, None)
+        (false, None, Decimal::ZERO)
     };
     let discounted_maker = if discount_enabled {
         standard
