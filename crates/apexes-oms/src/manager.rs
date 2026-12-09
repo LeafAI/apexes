@@ -137,6 +137,14 @@ pub(crate) struct SpotReservation {
     pub(crate) discount_fee_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+#[derive(Default)]
+enum ParentProjectionCache {
+    #[default]
+    Dirty,
+    Ready(Box<crate::store::ParentHoldProjection>),
+    Refused,
+}
+
 pub struct OrderManager {
     store: OrderStore,
     gateway: Arc<dyn ExecutionGateway>,
@@ -154,9 +162,10 @@ pub struct OrderManager {
     // Recovery remains quiescent; unknown recovered reservations refuse orders.
     spot_reservations: HashMap<OrderId, SpotReservation>,
     reservation_breached: bool,
-    // Conservative one-process direct-order-only coverage. Once a
-    // parent mutation is attempted, local projection remains unknown.
+    // An independently observed empty parent table is a cheap hot path.
+    // Otherwise cache a bounded durable snapshot until a managed mutation.
     direct_capital_parent_free: bool,
+    parent_capital_projection: ParentProjectionCache,
     /// Age threshold for an unresolved-submission warning, not an expiry.
     unsent_order_grace: std::time::Duration,
 }
@@ -396,12 +405,14 @@ impl OrderManager {
             spot_reservations,
             reservation_breached,
             direct_capital_parent_free: false,
+            parent_capital_projection: ParentProjectionCache::Dirty,
             unsent_order_grace: DEFAULT_UNSENT_ORDER_GRACE,
         })
     }
 
     /// Restrict managed order identity to the configured live instruments.
     pub fn with_spot_scope(mut self, instruments: &[apexes_core::Instrument]) -> Self {
+        self.invalidate_parent_projection();
         self.spot_scope = Some(
             instruments
                 .iter()
@@ -1449,6 +1460,7 @@ impl OrderManager {
         mut intent: OrderIntent,
     ) -> Result<(), OmsError> {
         self.direct_capital_parent_free = false;
+        self.invalidate_parent_projection();
         if !self.store.inventory_bound() {
             return Ok(());
         }
@@ -1581,6 +1593,7 @@ impl OrderManager {
     /// retain the lock; the fill-delivery gate protects final proceeds.
     pub async fn release_ems_parent(&mut self, id: Uuid) -> Result<(), OmsError> {
         self.direct_capital_parent_free = false;
+        self.invalidate_parent_projection();
         if !self.store.inventory_bound() {
             return Ok(());
         }
@@ -1594,6 +1607,7 @@ impl OrderManager {
         intent: OrderIntent,
     ) -> Result<OrderId, OmsError> {
         self.direct_capital_parent_free = false;
+        self.invalidate_parent_projection();
         let parent = self.store.inventory_bound().then_some(parent);
         self.submit_order_inner(
             intent,
@@ -1614,6 +1628,7 @@ impl OrderManager {
         intent: OrderIntent,
     ) -> Result<OrderId, OmsError> {
         self.direct_capital_parent_free = false;
+        self.invalidate_parent_projection();
         let link = link.validate()?;
         if let Some(existing) = self.store.client_order_for_dispatch(link).await? {
             return Ok(existing);
@@ -1653,6 +1668,7 @@ impl OrderManager {
         parent: Option<Uuid>,
         correlation: (Option<crate::IntentLink>, Option<crate::ChildLink>),
     ) -> Result<OrderId, OmsError> {
+        self.invalidate_parent_projection();
         apexes_telemetry::trace::observe(apexes_telemetry::trace::Operation::OmsSubmit, async {
             let (link, child) = correlation;
             if let Some(kill_switch) = &self.kill_switch
@@ -2296,6 +2312,7 @@ impl OrderManager {
         order_id: OrderId,
         amend: crate::gateway::OrderAmend,
     ) -> Result<(), OmsError> {
+        self.invalidate_parent_projection();
         if self
             .kill_switch
             .as_ref()
@@ -2479,6 +2496,7 @@ impl OrderManager {
         exchange_order_id: Option<String>,
         status: OrderStatus,
     ) -> Result<Vec<Fill>, OmsError> {
+        self.invalidate_parent_projection();
         let result = self
             .apply_exchange_update_inner(client_order_id, exchange_order_id, status)
             .await;
@@ -2761,6 +2779,7 @@ impl OrderManager {
     /// what changed and apply any new `Fill`s to its own portfolio
     /// tracking.
     pub async fn reconcile(&mut self) -> Result<Vec<(OrderId, Vec<Fill>)>, OmsError> {
+        self.invalidate_parent_projection();
         let telemetry = apexes_telemetry::metrics();
         if self.store.verify_inventory_lease().await.is_err() {
             // Still reconcile/cancel existing orders; losing the ownership
@@ -3092,25 +3111,18 @@ impl OrderManager {
         &self.gateway
     }
 
-    /// A modeled local view, not venue free funds or a reconciliation
-    /// certificate. Caller holds the manager lock; no network or DB
-    /// requests on the callback hot path. See the direct-only coverage
-    /// boundary in local_capital.
-    pub fn callback_local_capital(
-        &self,
-        instruments: &[apexes_core::Instrument],
-        balances: &HashMap<String, Decimal>,
-        has_open_parents: bool,
-    ) -> Option<HashMap<String, apexes_strategy::CapitalObservation>> {
-        if has_open_parents
-            || !self.direct_capital_parent_free
-            || !self.store.inventory_bound()
-            || self.reservation_breached
-            || !self.matches_restored_spot_scope(instruments)
-            || !self.kill_switch.as_ref().is_some_and(|g| {
+    fn invalidate_parent_projection(&mut self) {
+        self.parent_capital_projection = ParentProjectionCache::Dirty;
+    }
+
+    fn local_capital_ready(&self, instruments: &[apexes_core::Instrument]) -> bool {
+        self.store.inventory_bound()
+            && !self.reservation_breached
+            && self.matches_restored_spot_scope(instruments)
+            && self.kill_switch.as_ref().is_some_and(|g| {
                 g.phase() == Some(crate::SessionPhase::Running) && !g.blocks_submissions()
             })
-            || !self.fill_delivery.as_ref().is_some_and(|d| {
+            && self.fill_delivery.as_ref().is_some_and(|d| {
                 !d.dirty
                     && !d.failed
                     && !d.notification_failed
@@ -3120,14 +3132,61 @@ impl OrderManager {
                     && d.terminal_pending.is_none()
                     && d.checkpoint == d.notification_checkpoint
             })
-        {
+    }
+
+    /// A modeled local view, not venue free funds or a reconciliation
+    /// certificate. The manager lock covers both orders and the cache.
+    /// A parent mutation invalidates the cache before doing any work;
+    /// the next eligible callback may make one bounded read-only refresh.
+    pub async fn callback_local_capital(
+        &mut self,
+        instruments: &[apexes_core::Instrument],
+        balances: &HashMap<String, Decimal>,
+        parents: &HashMap<apexes_strategy::ParentOrderId, apexes_strategy::ParentOrderStatus>,
+    ) -> Option<HashMap<String, apexes_strategy::CapitalObservation>> {
+        if !self.local_capital_ready(instruments) {
             return None;
         }
-        local_capital::project(
+        if self.direct_capital_parent_free {
+            if !parents.is_empty() {
+                return None;
+            }
+            return local_capital::project(
+                instruments,
+                balances,
+                &self.open_orders,
+                &self.spot_reservations,
+            );
+        }
+        if matches!(self.parent_capital_projection, ParentProjectionCache::Dirty) {
+            // Set Refused first, including if the awaiting callback is
+            // cancelled. Retry only on a subsequent managed mutation.
+            self.parent_capital_projection = ParentProjectionCache::Refused;
+            let projection = tokio::time::timeout(std::time::Duration::from_millis(50), async {
+                self.store.verify_inventory_lease().await?;
+                self.store.read_parent_hold_projection(instruments).await
+            })
+            .await;
+            if let Ok(Ok(projection)) = projection {
+                self.parent_capital_projection = ParentProjectionCache::Ready(Box::new(projection));
+            }
+        }
+        if !self.local_capital_ready(instruments) {
+            return None;
+        }
+        let ParentProjectionCache::Ready(projection) = &self.parent_capital_projection else {
+            return None;
+        };
+        if !projection.matches_parents(parents) {
+            return None;
+        }
+        let additional = projection.additional_holds(&self.open_orders, &self.spot_reservations)?;
+        local_capital::project_with_parents(
             instruments,
             balances,
             &self.open_orders,
             &self.spot_reservations,
+            additional,
         )
     }
 

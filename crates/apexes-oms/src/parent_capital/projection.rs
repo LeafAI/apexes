@@ -63,6 +63,7 @@ pub(crate) struct ParentHoldProjection {
     // Parent admission excludes overlapping spend, receipt and discount
     // assets, even if only one of them currently has a positive hold.
     exclusive: HashMap<String, Uuid>,
+    unreleased: HashSet<Uuid>,
 }
 
 fn exact_sum(values: impl IntoIterator<Item = Decimal>) -> Option<Decimal> {
@@ -247,6 +248,7 @@ fn project(
             }
         }
         if !p.release_requested {
+            result.unreleased.insert(p.id);
             result
                 .additional
                 .entry(spend.to_owned())
@@ -268,6 +270,20 @@ fn project(
 }
 
 impl ParentHoldProjection {
+    /// The caller's parent lifecycle map must agree exactly with the
+    /// currently unreleased durable parent allocations. A transition in
+    /// progress is not proof of a complete local budget view.
+    pub(crate) fn matches_parents(
+        &self,
+        parents: &HashMap<apexes_strategy::ParentOrderId, apexes_strategy::ParentOrderStatus>,
+    ) -> bool {
+        self.unreleased.len() == parents.len()
+            && parents.iter().all(|(id, status)| {
+                matches!(status, apexes_strategy::ParentOrderStatus::Scheduling)
+                    && self.unreleased.contains(&id.0)
+            })
+    }
+
     /// Verify durable working children against the current in-process
     /// manager map, then return only extra parent holds. The caller
     /// already counts all working orders, so never add child holds again.
@@ -352,4 +368,5 @@ impl OrderStore {
 }
 
 #[cfg(test)]
+#[path = "projection/tests.rs"]
 mod tests;

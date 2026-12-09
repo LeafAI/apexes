@@ -965,23 +965,21 @@ impl OrderExecutor for OrderManagerExecutor {
         &self,
         instruments: &[Instrument],
         balances: &HashMap<String, Decimal>,
-        has_open_parents: bool,
+        parents: &HashMap<apexes_strategy::ParentOrderId, apexes_strategy::ParentOrderStatus>,
     ) -> apexes_strategy::CallbackOrderState {
         // Do not perform an extra manager lock acquisition after reading
         // orders. A cached fallback carries orders only, never capital.
         match tokio::time::timeout(OPEN_ORDERS_LOCK_WAIT, self.order_manager.lock()).await {
-            Ok(manager) => {
+            Ok(mut manager) => {
                 let open_orders = manager.open_orders().clone();
                 if let Ok(mut cache) = self.last_open_orders.lock() {
                     *cache = open_orders.clone();
                 }
                 apexes_strategy::CallbackOrderState {
                     open_orders,
-                    local_capital: manager.callback_local_capital(
-                        instruments,
-                        balances,
-                        has_open_parents,
-                    ),
+                    local_capital: manager
+                        .callback_local_capital(instruments, balances, parents)
+                        .await,
                 }
             }
             Err(_) => apexes_strategy::CallbackOrderState {

@@ -1778,7 +1778,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
                 } else {
                 // `open_orders` comes from the executor, fetched fresh --
                 // this loop no longer keeps its own map.
-                let callback_orders = executor.callback_order_state(&config.instruments, ledger.balances(), !open_parent_orders.is_empty()).await;
+                let callback_orders = executor.callback_order_state(&config.instruments, ledger.balances(), &open_parent_orders).await;
                 let open_orders = callback_orders.open_orders;
                 let arrived_margin_status = arrivals.as_ref().map(|_| ledger.margin_status(&mark_prices, &config.margin_tiers));
                 let market = apexes_strategy::InstrumentContext::for_event(&event, &config.instruments, &config.symbol_rules);

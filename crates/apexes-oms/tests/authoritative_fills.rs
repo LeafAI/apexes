@@ -2049,3 +2049,86 @@ async fn third_asset_limit_maker_sell_parent_budget_reuses_unspent_base_and_fee_
     pool.close().await;
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore]
+async fn managed_parent_capital_projection_tracks_reserve_child_release_and_cancel() {
+    use apexes_core::{Instrument, MarketType};
+    use apexes_strategy::{ParentOrderId, ParentOrderStatus};
+    let fixture = Fixture::new().await;
+    fixture.gateway.set_spot_free_quote(dec!(1000));
+    fixture.gateway.set_spot_commission(dec!(0.001), None);
+    let instruments = vec![
+        Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap(),
+    ];
+    let balances = HashMap::from([("BTC".into(), Decimal::ZERO), ("USDT".into(), dec!(1000))]);
+    let mut manager = fixture.manager().await.with_spot_scope(&instruments);
+    let no_parents = HashMap::new();
+    let empty = manager
+        .callback_local_capital(&instruments, &balances, &no_parents)
+        .await
+        .unwrap();
+    assert_eq!(empty["USDT"].reserved, Decimal::ZERO);
+    let parent = Uuid::new_v4();
+    let parents = HashMap::from([(ParentOrderId(parent), ParentOrderStatus::Scheduling)]);
+    manager.reserve_ems_parent(parent, intent()).await.unwrap();
+    let reserved = manager
+        .callback_local_capital(&instruments, &balances, &parents)
+        .await
+        .unwrap();
+    assert_eq!(reserved["USDT"].reserved, dec!(300.3));
+    assert_eq!(reserved["USDT"].unreserved, dec!(699.7));
+    assert!(
+        manager
+            .callback_local_capital(&instruments, &balances, &no_parents)
+            .await
+            .is_none()
+    );
+
+    let mut child = intent();
+    child.quantity = dec!(1);
+    let id = manager
+        .submit_allocated_child(parent, child.clone())
+        .await
+        .unwrap();
+    let held = manager
+        .callback_local_capital(&instruments, &balances, &parents)
+        .await
+        .unwrap();
+    assert_eq!(held["USDT"].reserved, dec!(300.3));
+    assert_eq!(manager.open_orders().len(), 1);
+    // Released parent has no remaining discretionary hold; the working
+    // child must still be fully reserved until authoritative terminal.
+    manager.release_ems_parent(parent).await.unwrap();
+    assert!(
+        manager
+            .callback_local_capital(&instruments, &balances, &parents)
+            .await
+            .is_none()
+    );
+    let released = manager
+        .callback_local_capital(&instruments, &balances, &no_parents)
+        .await
+        .unwrap();
+    assert_eq!(released["USDT"].reserved, dec!(100.1));
+    manager.cancel_order(id).await.unwrap();
+    let cancelled = manager
+        .callback_local_capital(&instruments, &balances, &no_parents)
+        .await
+        .unwrap();
+    assert_eq!(cancelled["USDT"].reserved, Decimal::ZERO);
+    assert!(manager.open_orders().is_empty());
+    drop(manager);
+    fixture.cleanup().await;
+}

@@ -332,3 +332,33 @@ fn exact_arithmetic_refuses_unrepresentable_aggregate_and_remainder() {
     children[0].reserved_amount = Some(Decimal::MAX);
     assert!(project(&[p], children, &scope()).is_none());
 }
+
+#[test]
+fn callback_parent_ids_and_phases_must_match_unreleased_durable_allocations() {
+    use apexes_strategy::{ParentOrderId, ParentOrderStatus};
+    let (p, children) = fixture();
+    let id = ParentOrderId(p.id);
+    let map = HashMap::from([(id, ParentOrderStatus::Scheduling)]);
+    let result = project(&[p], children, &scope()).unwrap();
+    assert!(result.matches_parents(&map));
+    assert!(!result.matches_parents(&HashMap::new()));
+    for status in [
+        ParentOrderStatus::Completed,
+        ParentOrderStatus::Cancelled,
+        ParentOrderStatus::Failed {
+            reason: "fixture".into(),
+        },
+    ] {
+        assert!(!result.matches_parents(&HashMap::from([(id, status)])));
+    }
+    assert!(!result.matches_parents(&HashMap::from([(
+        ParentOrderId(Uuid::new_v4()),
+        ParentOrderStatus::Scheduling
+    )])));
+    let (mut released, children) = fixture();
+    released.release_requested = true;
+    let id = ParentOrderId(released.id);
+    let result = project(&[released], children, &scope()).unwrap();
+    assert!(result.matches_parents(&HashMap::new()));
+    assert!(!result.matches_parents(&HashMap::from([(id, ParentOrderStatus::Scheduling)])));
+}
