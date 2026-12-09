@@ -979,7 +979,8 @@ impl OrderExecutor for OrderManagerExecutor {
                     open_orders,
                     local_capital: manager
                         .callback_local_capital(instruments, balances, parents)
-                        .await,
+                        .await
+                        .map(apexes_strategy::CapitalSnapshot::managed_oms),
                 }
             }
             Err(_) => apexes_strategy::CallbackOrderState {

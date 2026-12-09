@@ -145,7 +145,7 @@ impl Fixture {
             book: None,
             depth_book: None,
             costs: None,
-            capital: self.capital.clone(),
+            capital: self.capital.clone().map(CapitalSnapshot::simulated),
             health: None,
         };
         (

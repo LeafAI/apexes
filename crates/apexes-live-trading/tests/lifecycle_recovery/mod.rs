@@ -574,7 +574,74 @@ async fn live_callback_direct_capital_uses_owned_oms_holds_and_refuses_unknown_p
         .callback_order_state(&instruments, &balances, &HashMap::new())
         .await;
     assert!(empty.open_orders.is_empty());
-    assert_eq!(empty.local_capital.unwrap()["USDT"].reserved, dec!(0));
+    let snapshot = empty.local_capital.unwrap();
+    assert_eq!(
+        snapshot.source(),
+        apexes_strategy::CapitalSource::ManagedOmsSpotReservations
+    );
+    assert_eq!(snapshot.rows()["USDT"].reserved, dec!(0));
+    // Compare the actual managed OMS projection with a separate
+    // synthetic wallet observation. No venue reconciliation is implied.
+    {
+        use apexes_core::{SpotWalletBalance, SpotWalletSnapshot, Tick};
+        use apexes_strategy::{InstrumentContext, StrategyContext};
+        let now = Utc::now();
+        let event = apexes_core::MarketEvent::Tick(Tick {
+            symbol: instruments[0].symbol.clone(),
+            venue: instruments[0].venue,
+            timestamp: now,
+            bid_price: dec!(99),
+            ask_price: dec!(101),
+            bid_size: dec!(1),
+            ask_size: dec!(1),
+        });
+        let wallet = SpotWalletSnapshot::new(
+            now,
+            now,
+            [
+                (
+                    "BTC".into(),
+                    SpotWalletBalance {
+                        free: dec!(0),
+                        locked: dec!(0),
+                    },
+                ),
+                (
+                    "USDT".into(),
+                    SpotWalletBalance {
+                        free: dec!(999),
+                        locked: dec!(0),
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        let rules = HashMap::new();
+        let market = InstrumentContext::for_event(&event, &instruments, &rules)
+            .unwrap()
+            .with_spot_wallet(wallet.observation(&instruments[0], now), now);
+        let ctx = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &balances,
+            open_orders: &empty.open_orders,
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now,
+            market: Some(market),
+            book: None,
+            depth_book: None,
+            costs: None,
+            capital: Some(snapshot),
+            health: Some(gate.health_observation()),
+        };
+        let comparison = ctx.spot_capital_comparison(&event).unwrap();
+        assert!(!comparison.amounts_match());
+        assert_eq!(
+            comparison.quote.difference,
+            apexes_strategy::CapitalDifference::LocalExcess
+        );
+        assert_eq!(comparison.quote.absolute_difference, dec!(1));
+    }
 
     let mut intent = callback_probe_intent(false);
     intent.order_type = OrderType::Limit;
@@ -590,7 +657,12 @@ async fn live_callback_direct_capital_uses_owned_oms_holds_and_refuses_unknown_p
         .await;
     assert_eq!(held.open_orders.len(), 1);
     assert!(held.open_orders.contains_key(&id));
-    let capital = held.local_capital.unwrap();
+    let snapshot = held.local_capital.unwrap();
+    assert_eq!(
+        snapshot.source(),
+        apexes_strategy::CapitalSource::ManagedOmsSpotReservations
+    );
+    let capital = snapshot.rows();
     assert_eq!(capital["USDT"].reserved, dec!(100.1));
     assert_eq!(capital["USDT"].unreserved, dec!(899.9));
     assert_eq!(capital["BTC"].reserved, dec!(0));
@@ -622,7 +694,7 @@ async fn live_callback_direct_capital_uses_owned_oms_holds_and_refuses_unknown_p
         .callback_order_state(&instruments, &balances, &HashMap::new())
         .await;
     if let Some(rows) = after.local_capital {
-        assert_eq!(rows["USDT"].reserved, dec!(100.1));
+        assert_eq!(rows.rows()["USDT"].reserved, dec!(100.1));
     }
     gate.fault("synthetic local capital gate fault");
     assert!(

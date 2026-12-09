@@ -21,7 +21,7 @@ use crate::{OrderIntent, ParentOrderId, ParentPhase, Position};
 #[derive(Debug, Default)]
 pub struct CallbackOrderState {
     pub open_orders: HashMap<OrderId, Order>,
-    pub local_capital: Option<HashMap<String, crate::CapitalObservation>>,
+    pub local_capital: Option<crate::CapitalSnapshot>,
 }
 
 /// Parent lifecycle state captured only after its synchronous strategy

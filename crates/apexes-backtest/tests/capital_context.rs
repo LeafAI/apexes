@@ -24,7 +24,13 @@ impl Strategy for Probe {
             assert!(ctx.capital.is_none());
             assert!(ctx.spot_capital(event).is_none());
         } else {
-            let capital = ctx.capital.as_ref().unwrap();
+            let snapshot = ctx.capital.as_ref().unwrap();
+            assert_eq!(
+                snapshot.source(),
+                apexes_strategy::CapitalSource::SimulatedSpotReservations
+            );
+            assert!(ctx.spot_capital_comparison(event).is_none());
+            let capital = snapshot.rows();
             let cash = capital.get("USDT").unwrap();
             let scoped = ctx.spot_capital(event).unwrap();
             assert_eq!(scoped.quote_currency, "USDT");

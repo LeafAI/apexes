@@ -1,4 +1,4 @@
-//! F04.03 — Local simulated Spot capital after tracked order reservations.
+//! F04.03 — Local Spot capital after tracked simulated or managed OMS reservations.
 //! This is neither an exchange free-balance query nor an admission decision.
 use crate::StrategyContext;
 use apexes_core::{AssetClass, MarketEvent, SpotWalletObservation};
@@ -46,12 +46,61 @@ impl CapitalObservation {
     }
 }
 
+/// Source provenance of the whole local reservation snapshot. A managed
+/// observation is still modeled local capital, not exchange reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapitalSource {
+    SimulatedSpotReservations,
+    ManagedOmsSpotReservations,
+}
+
+impl CapitalSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SimulatedSpotReservations => "simulated_spot_reservations",
+            Self::ManagedOmsSpotReservations => "managed_oms_spot_reservations",
+        }
+    }
+}
+
+/// Keep source and amounts together, including an explicitly empty map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapitalSnapshot {
+    source: CapitalSource,
+    rows: std::collections::HashMap<String, CapitalObservation>,
+}
+
+impl CapitalSnapshot {
+    pub fn simulated(rows: std::collections::HashMap<String, CapitalObservation>) -> Self {
+        Self {
+            source: CapitalSource::SimulatedSpotReservations,
+            rows,
+        }
+    }
+
+    pub fn managed_oms(rows: std::collections::HashMap<String, CapitalObservation>) -> Self {
+        Self {
+            source: CapitalSource::ManagedOmsSpotReservations,
+            rows,
+        }
+    }
+
+    pub fn source(&self) -> CapitalSource {
+        self.source
+    }
+
+    pub fn rows(&self) -> &std::collections::HashMap<String, CapitalObservation> {
+        &self.rows
+    }
+}
+
 /// Pair-scoped view of independently sourced Spot capital. Local modeled
 /// reservations and account wallet balances are not interchangeable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpotCapitalObservation {
     pub base_currency: String,
     pub quote_currency: String,
+    pub local_source: Option<CapitalSource>,
     pub local_base: Option<CapitalObservation>,
     pub local_quote: Option<CapitalObservation>,
     pub venue_wallet: Option<SpotWalletObservation>,
@@ -64,7 +113,7 @@ impl StrategyContext<'_> {
         if asset.is_empty() {
             return None;
         }
-        let row = *self.capital.as_ref()?.get(asset)?;
+        let row = *self.capital.as_ref()?.rows().get(asset)?;
         (self.ledger_balance(asset) == Some(row.ledger_balance)
             && row.reservation_shortfall().is_some())
         .then_some(row)
@@ -105,6 +154,11 @@ impl StrategyContext<'_> {
         Some(SpotCapitalObservation {
             base_currency: base.into(),
             quote_currency: quote.into(),
+            local_source: if local_base.is_some() || local_quote.is_some() {
+                self.capital.as_ref().map(CapitalSnapshot::source)
+            } else {
+                None
+            },
             local_base,
             local_quote,
             venue_wallet,

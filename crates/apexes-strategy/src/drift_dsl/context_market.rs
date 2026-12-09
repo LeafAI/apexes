@@ -1067,11 +1067,9 @@ fn spot_capital_value(capital: crate::SpotCapitalObservation) -> DriftValue {
         ("quote_currency", string(&capital.quote_currency)),
         (
             "local_source",
-            if capital.local_base.is_some() || capital.local_quote.is_some() {
-                string("simulated_spot_reservations")
-            } else {
-                DriftValue::Null
-            },
+            capital
+                .local_source
+                .map_or(DriftValue::Null, |source| string(source.as_str())),
         ),
         (
             "local_base",
@@ -1096,6 +1094,43 @@ fn spot_capital_value(capital: crate::SpotCapitalObservation) -> DriftValue {
     ])
 }
 
+fn capital_comparison_value(comparison: crate::SpotCapitalComparison) -> DriftValue {
+    fn row(value: crate::CapitalAmountComparison) -> DriftValue {
+        object([
+            ("ledger_balance", number(value.ledger_balance)),
+            ("venue_total", number(value.venue_total)),
+            ("difference", string(value.difference.as_str())),
+            // Decimal strings retain exact differences even where the DSL's
+            // floating-point numeric representation cannot.
+            (
+                "absolute_difference",
+                string(&value.absolute_difference.to_string()),
+            ),
+        ])
+    }
+    object([
+        ("source", string("managed_oms_quiescent_wallet_comparison")),
+        ("base_currency", string(&comparison.base_currency)),
+        ("quote_currency", string(&comparison.quote_currency)),
+        ("decision_at", string(&comparison.decision_at.to_rfc3339())),
+        (
+            "wallet_requested_at",
+            string(&comparison.wallet_requested_at.to_rfc3339()),
+        ),
+        (
+            "wallet_received_at",
+            string(&comparison.wallet_received_at.to_rfc3339()),
+        ),
+        ("base", row(comparison.base)),
+        ("quote", row(comparison.quote)),
+        (
+            "amounts_match",
+            DriftValue::Bool(comparison.amounts_match()),
+        ),
+        ("reconciliation_verified", DriftValue::Bool(false)),
+    ])
+}
+
 fn capital_value(context: &StrategyContext<'_>) -> DriftValue {
     let Some(capital) = context.capital.as_ref() else {
         return DriftValue::Null;
@@ -1104,6 +1139,7 @@ fn capital_value(context: &StrategyContext<'_>) -> DriftValue {
     // the live context, and an empty managed map is distinct from null.
     let snapshot = Arc::new(
         capital
+            .rows()
             .keys()
             .filter_map(|asset| context.local_capital(asset).map(|row| (asset.clone(), row)))
             .collect::<HashMap<_, _>>(),
@@ -1120,7 +1156,7 @@ fn capital_value(context: &StrategyContext<'_>) -> DriftValue {
         })
     });
     object([
-        ("source", string("simulated_spot_reservations")),
+        ("source", string(capital.source().as_str())),
         ("get", DriftValue::NativeFunction(lookup)),
     ])
 }
@@ -1462,6 +1498,12 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
                 .map_or(DriftValue::Null, spot_capital_value),
         );
         fields.insert(
+            "spot_capital_comparison".into(),
+            context
+                .spot_capital_comparison(event)
+                .map_or(DriftValue::Null, capital_comparison_value),
+        );
+        fields.insert(
             "usdm_wallet".into(),
             market
                 .and_then(|m| m.usdm_wallet(context.now))
@@ -1551,6 +1593,179 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
 #[cfg(test)]
 mod tests {
     #[test]
+    fn managed_capital_source_and_comparison_are_distinct_from_simulated_and_venue_only() {
+        use crate::{CapitalObservation, CapitalSnapshot, HealthObservation, HealthPhase};
+        use apexes_core::{
+            AssetClass, Instrument, MarketType, SpotWalletBalance, SpotWalletSnapshot, Tick,
+        };
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let now = Utc::now();
+        let event = MarketEvent::Tick(Tick {
+            symbol: instrument.symbol.clone(),
+            venue: instrument.venue,
+            timestamp: now,
+            bid_price: dec!(99),
+            ask_price: dec!(101),
+            bid_size: Decimal::ONE,
+            ask_size: Decimal::ONE,
+        });
+        let rules = HashMap::new();
+        let wallet = SpotWalletSnapshot::new(
+            now,
+            now,
+            [
+                (
+                    "BTC".into(),
+                    SpotWalletBalance {
+                        free: dec!(2),
+                        locked: Decimal::ZERO,
+                    },
+                ),
+                (
+                    "USDT".into(),
+                    SpotWalletBalance {
+                        free: Decimal::new(1, 28),
+                        locked: Decimal::ZERO,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        let market =
+            InstrumentContext::for_event(&event, std::slice::from_ref(&instrument), &rules)
+                .unwrap()
+                .with_spot_wallet(wallet.observation(&instrument, now), now);
+        let balances = HashMap::from([("BTC".into(), dec!(2)), ("USDT".into(), dec!(2))]);
+        let rows = balances
+            .iter()
+            .map(|(asset, amount): (&String, &Decimal)| {
+                (
+                    asset.clone(),
+                    CapitalObservation::from_balances(*amount, Decimal::ZERO).unwrap(),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let mut context = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &balances,
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now,
+            market: Some(market),
+            book: None,
+            depth_book: None,
+            costs: None,
+            capital: Some(CapitalSnapshot::managed_oms(rows.clone())),
+            health: Some(HealthObservation {
+                phase: Some(HealthPhase::Running),
+                kill_switch_engaged: false,
+                blocks_submissions: false,
+                open_order_queries: None,
+                order_status_queries: None,
+                client_id_queries: None,
+                protective_identity_queries: None,
+                execution_snapshot_queries: None,
+                fill_history_queries: None,
+                foreign_open_order_queries: None,
+                account_wallet_queries: None,
+                account_commission_queries: None,
+                user_streams: None,
+            }),
+        };
+        let get_fields = |ctx: &StrategyContext<'_>| {
+            let mut projected = DriftValue::Object(HashMap::new());
+            attach(&mut projected, &event, ctx);
+            let DriftValue::Object(fields) = projected else {
+                panic!("context")
+            };
+            fields
+        };
+        let fields = get_fields(&context);
+        let Some(DriftValue::Object(capital)) = fields.get("capital") else {
+            panic!("capital")
+        };
+        assert_eq!(
+            capital.get("source"),
+            Some(&string("managed_oms_spot_reservations"))
+        );
+        let Some(DriftValue::Object(pair)) = fields.get("spot_capital") else {
+            panic!("pair")
+        };
+        assert_eq!(
+            pair.get("local_source"),
+            Some(&string("managed_oms_spot_reservations"))
+        );
+        let Some(DriftValue::Object(comparison)) = fields.get("spot_capital_comparison") else {
+            panic!("comparison")
+        };
+        assert_eq!(
+            comparison.get("reconciliation_verified"),
+            Some(&DriftValue::Bool(false))
+        );
+        assert_eq!(
+            comparison.get("amounts_match"),
+            Some(&DriftValue::Bool(false))
+        );
+        let Some(DriftValue::Object(quote)) = comparison.get("quote") else {
+            panic!("quote")
+        };
+        assert_eq!(quote.get("difference"), Some(&string("local_excess")));
+        assert_eq!(
+            quote.get("absolute_difference"),
+            Some(&string("1.9999999999999999999999999999"))
+        );
+
+        context.capital = Some(CapitalSnapshot::simulated(rows));
+        let fields = get_fields(&context);
+        let Some(DriftValue::Object(pair)) = fields.get("spot_capital") else {
+            panic!("pair")
+        };
+        assert_eq!(
+            pair.get("local_source"),
+            Some(&string("simulated_spot_reservations"))
+        );
+        assert_eq!(
+            fields.get("spot_capital_comparison"),
+            Some(&DriftValue::Null)
+        );
+        context.capital = None;
+        let fields = get_fields(&context);
+        let Some(DriftValue::Object(pair)) = fields.get("spot_capital") else {
+            panic!("venue")
+        };
+        assert_eq!(pair.get("local_source"), Some(&DriftValue::Null));
+        assert_eq!(
+            fields.get("spot_capital_comparison"),
+            Some(&DriftValue::Null)
+        );
+        context.capital = Some(CapitalSnapshot::managed_oms(HashMap::new()));
+        let fields = get_fields(&context);
+        let Some(DriftValue::Object(capital)) = fields.get("capital") else {
+            panic!("empty managed")
+        };
+        assert_eq!(
+            capital.get("source"),
+            Some(&string("managed_oms_spot_reservations"))
+        );
+        assert_eq!(
+            fields.get("spot_capital_comparison"),
+            Some(&DriftValue::Null)
+        );
+    }
+
+    #[test]
     fn local_capital_lookup_and_frozen_drift_view_refuse_inconsistent_rows() {
         use crate::CapitalObservation;
         use rust_decimal_macros::dec;
@@ -1589,7 +1804,7 @@ mod tests {
             book: None,
             depth_book: None,
             costs: None,
-            capital: Some(rows),
+            capital: Some(crate::CapitalSnapshot::simulated(rows)),
             health: None,
         };
         assert_eq!(context.local_capital("USDT"), Some(valid));
@@ -1622,7 +1837,7 @@ mod tests {
             row.get("reservation_shortfall"),
             Some(&DriftValue::Number(0.0))
         );
-        context.capital = Some(HashMap::new());
+        context.capital = Some(crate::CapitalSnapshot::simulated(HashMap::new()));
         let DriftValue::Object(fields) = capital_value(&context) else {
             panic!("managed empty")
         };
