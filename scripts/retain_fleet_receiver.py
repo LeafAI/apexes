@@ -98,9 +98,14 @@ def wire(raw, key, selected):
 
 
 def row_digest(selected, ordinal, previous, seq, key, raw):
+    return digest_row(selected, ordinal, previous, seq, key, history.sha(raw))
+
+
+def digest_row(selected, ordinal, previous, seq, key, body_sha256):
+    """The existing ledger chain commits body digests, not database layout."""
     return history.sha(ROW_DOMAIN + audit.canonical({
         "scope": selected, "ordinal": ordinal, "previous_sha256": previous,
-        "sequence": seq, "idempotency_key": key, "body_sha256": history.sha(raw),
+        "sequence": seq, "idempotency_key": key, "body_sha256": audit.sha(body_sha256),
     }))
 
 

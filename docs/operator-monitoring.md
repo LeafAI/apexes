@@ -920,3 +920,80 @@ The local HTTPS drill now uses the actual durable receiver ledger and
 signs its exported claims after an uncertain response and an exact retry.
 Deployment-specific custody, authenticated receiver integration and
 multi-host qualification remain external.
+
+#### Signed receiver checkpoint continuity
+
+For repeated independent reviews, the receiver can also export an ordered
+checkpoint rather than just the sorted acceptance inventory. The new
+`scripts/review_fleet_receiver_checkpoint.py` tool uses the existing ledger
+chain domain and the existing immutable body digests. It exports each
+arrival ordinal, sweep sequence, delivery key, body digest and chain head,
+not the private database or raw body bytes. At export it first checks
+the private ledger and exact wire bodies against the selected history.
+A verifier later reconstructs the chain and independently reconstructs
+the matching canonical event bodies from that selected history.
+
+Retain a prior verified receiver head **and** its claim count independently.
+For the first checkpoint use the initialized genesis head and count zero.
+For subsequent checkpoints, use the prior independently verified head and
+claim count; do not read the prior pin from the new checkpoint itself.
+The new head must also be independently selected. An unchanged head is
+valid as a no-new-claims checkpoint, not an affirmative delivery claim.
+
+For all three commands, use the same independently chosen scope and head
+pins (the Bash array below avoids accidentally changing the scope):
+
+```sh
+pins=(
+  --config-sha256 "$FLEET_PIN"
+  --delivery-config-sha256 "$DELIVERY_PIN"
+  --baseline-head-sha256 "$BASELINE"
+  --head-sha256 "$HEAD"
+  --prior-receiver-head-sha256 "$PRIOR_RECEIVER_HEAD"
+  --prior-claim-count "$PRIOR_COUNT"
+  --receiver-head-sha256 "$RECEIVER_HEAD"
+)
+history_args=(
+  --config selected-fleet.json --delivery-config delivery.json
+  --history selected-history.sqlite
+)
+python3 scripts/review_fleet_receiver_checkpoint.py export "${pins[@]}" \
+  "${history_args[@]}" --ledger /private/receiver/claims.sqlite \
+  --output checkpoint.json
+python3 scripts/review_fleet_receiver_checkpoint.py prepare "${pins[@]}" \
+  --checkpoint checkpoint.json --checkpoint-sha256 "$CHECKPOINT_PIN" \
+  --output checkpoint.message
+# Sign checkpoint.message with the independently held receiver Ed25519 key.
+# Transfer checkpoint.json, raw signature and public key to the reviewer.
+python3 scripts/review_fleet_receiver_checkpoint.py verify "${pins[@]}" \
+  "${history_args[@]}" \
+  --checkpoint checkpoint.json --checkpoint-sha256 "$CHECKPOINT_PIN" \
+  --sender-inventory sender.json --sender-inventory-sha256 "$SENDER_PIN" \
+  --public-key receiver.pem --receiver-key-sha256 "$RECEIVER_KEY_PIN" \
+  --signature checkpoint.sig --output checkpoint-review.json
+```
+
+The receiver signing message is domain-separated from the original
+acceptance inventory; signatures are not interchangeable. The verifier
+requires the exact selected checkpoint, public-key fingerprint, sender
+inventory, baseline, fleet/delivery scope, selected history and both
+receiver head pins. It rejects a validly signed alternative arrival
+order or rewritten prefix even if the new final head is independently
+selected, unless the old independently pinned prefix also matches.
+All rows, including the retained old prefix, must correspond to actual
+events in the selected suffix. Sparse claims and out-of-sweep-order
+arrival remain explicit; export and review never silently discard
+claims. The verifier reports disagreements with exit two, refusal with
+exit one and no new receipt, and no disagreement with exit zero.
+
+Checkpoint verification is a commitment-continuity check, conditional
+on the independently retained prior head and new head. It is not proof
+of a complete receiver inventory, physical custody, simultaneous
+capture, authenticated HTTP origin, downstream delivery, recovery,
+acknowledgement or retry/trading authorization. Signing preparation
+checks the chain and pins but does not verify the selected history.
+The reviewer need not possess the receiver SQLite file or private key.
+Independent head publication and authenticated application acceptance
+are still deployment responsibilities. The local HTTPS test now checks
+a signed checkpoint after an uncertain response and a second extending
+checkpoint after an exact retry and new accepted event.
