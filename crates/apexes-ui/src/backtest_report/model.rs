@@ -228,11 +228,11 @@ impl ReportModel {
             || report.trades.iter().any(|t| {
                 t.price <= Decimal::ZERO
                     || t.quantity <= Decimal::ZERO
-                    || t.symbol.is_empty()
+                    || t.symbol.trim().is_empty()
                     || t.symbol.len() > 128
                     || t.symbol.chars().any(char::is_control)
                     || t.fee_currency.as_ref().is_some_and(|c| {
-                        c.is_empty() || c.len() > 128 || c.chars().any(char::is_control)
+                        c.trim().is_empty() || c.len() > 128 || c.chars().any(char::is_control)
                     })
             })
         {
@@ -360,5 +360,78 @@ impl ReportModel {
             return Err(ReportError::IncompatibleComparison);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apexes_research::{Artifact, ArtifactKind};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn store_report(store: &ResearchStore, symbol: &str, fee_currency: Option<&str>) -> String {
+        let retain = |kind, name: &str| {
+            store
+                .put(
+                    &Artifact::new(kind, name, "1", BTreeMap::new(), name.as_bytes().to_vec())
+                        .unwrap(),
+                )
+                .unwrap()
+        };
+        let experiment = Experiment::new(
+            retain(ArtifactKind::Strategy, "s"),
+            retain(ArtifactKind::Dataset, "d"),
+            retain(ArtifactKind::Hypothesis, "h"),
+            retain(ArtifactKind::Configuration, "c"),
+            "runtime",
+            1,
+        )
+        .unwrap();
+        store
+            .run(&experiment, |_| {
+                Ok(serde_json::to_vec(&json!({
+                    "producer": apexes_backtest::report::REPORT_PRODUCER,
+                    "schema_version": apexes_backtest::report::REPORT_SCHEMA_VERSION,
+                    "overall": {
+                        "total_pnl": "1", "sharpe": "0", "sortino": "0", "calmar": "0",
+                        "max_drawdown": "0", "win_rate": "1", "profit_factor": "1",
+                        "turnover": "1", "trade_count": 1
+                    },
+                    "equity_curve": [
+                        ["2026-01-01T00:00:00Z", "100"],
+                        ["2026-01-01T00:01:00Z", "101"]
+                    ],
+                    "trades": [{
+                        "filled_at": "2026-01-01T00:01:00Z",
+                        "symbol": symbol,
+                        "venue": "Binance",
+                        "side": "Buy",
+                        "price": "100",
+                        "quantity": "0.01",
+                        "fee": "0.001",
+                        "fee_currency": fee_currency
+                    }]
+                }))
+                .unwrap())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn whitespace_only_symbol_or_fee_currency_is_refused() {
+        let root = std::env::temp_dir().join(format!("apexes-report-model-{}", Uuid::new_v4()));
+        let store = ResearchStore::new(&root).unwrap();
+        let bad_symbol = store_report(&store, "   ", Some("USDT"));
+        assert_eq!(
+            ReportModel::load(&store, &bad_symbol).unwrap_err(),
+            ReportError::InvalidSeries
+        );
+        let bad_fee_currency = store_report(&store, "BTCUSDT", Some(" \t "));
+        assert_eq!(
+            ReportModel::load(&store, &bad_fee_currency).unwrap_err(),
+            ReportError::InvalidSeries
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
