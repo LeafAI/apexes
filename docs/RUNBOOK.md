@@ -35,6 +35,10 @@ gateway starts for exactly its symbols, so a BTCUSDT session and an ETHUSDT
 session run side by side and neither is restarted. Each engine receives only its
 own symbols. Gateway files live in `~/.apexes/gateways/<network>-<id>.*`; files
 of a gateway that has been dead for 10 minutes are tidied at the next launch.
+Reuse also requires the current gateway executable's SHA-256 identity and a
+verified process command line, so two checkouts with different builds do not
+attach new sessions to each other's gateway. Existing sessions are not killed
+during a build change. See the [gateway identity and upgrade contract](supervisor-gateway-identity.md) before manually cleaning up gateway files.
 
 **Mainnet** is the same flow with the Network switched and the word `MAINNET`
 typed to confirm. It trades real funds; do not use it until a testnet run has

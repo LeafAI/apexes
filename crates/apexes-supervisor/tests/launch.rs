@@ -61,6 +61,41 @@ fn fixture(vars: &[(&str, &str)]) -> Fixture {
     Fixture { home, supervisor }
 }
 
+fn supervisor_with_gateway(home: &std::path::Path, gateway: PathBuf) -> Supervisor {
+    let map: HashMap<String, String> = testnet_vars()
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    let env: EnvLookup = Arc::new(move |name| map.get(name).cloned());
+    Supervisor::with_env(home, env)
+        .with_binaries(bin("engine"), gateway)
+        .with_timing(
+            Duration::from_secs(20),
+            Duration::from_millis(900),
+            Duration::from_millis(50),
+        )
+}
+
+fn alternate_gateway_binary(home: &std::path::Path, different_bytes: bool) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = home.join("alternate-checkout");
+    std::fs::create_dir_all(&directory).unwrap();
+    let destination = directory.join("fake-gateway");
+    let original = bin("gateway");
+    if different_bytes {
+        let quoted = format!("'{}'", original.to_string_lossy().replace('\'', "'\\''"));
+        std::fs::write(
+            &destination,
+            format!("#!/bin/sh\n# distinct checkout wrapper identity\nexec {quoted} \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755)).unwrap();
+    } else {
+        std::fs::copy(original, &destination).unwrap();
+    }
+    destination
+}
+
 fn testnet_vars() -> Vec<(&'static str, &'static str)> {
     vec![
         ("PATH", "/usr/bin:/bin"),
@@ -480,6 +515,214 @@ fn a_second_session_on_covered_symbols_reuses_the_gateway() {
 
 /// The reported bug: with a BTCUSDT session running, launching ETHUSDT failed
 /// with "a gateway is already running with instruments [BTCUSDT]".
+#[test]
+fn an_identical_gateway_binary_in_another_checkout_can_be_reused() {
+    let f = fixture(&testnet_vars());
+    let _cleanup = Cleanup(&f);
+    let first = f
+        .supervisor
+        .launch(request(
+            BinanceNetwork::Testnet,
+            "t-identical-first",
+            &["BTCUSDT"],
+        ))
+        .unwrap();
+    let copied = alternate_gateway_binary(&f.home, false);
+    let other_checkout = supervisor_with_gateway(&f.home, copied);
+    let second = other_checkout
+        .launch(request(
+            BinanceNetwork::Testnet,
+            "t-identical-second",
+            &["BTCUSDT"],
+        ))
+        .unwrap();
+
+    assert!(first.gateway.started);
+    assert!(
+        !second.gateway.started,
+        "identical executable bytes remain reusable across paths"
+    );
+    assert_eq!(first.gateway.port, second.gateway.port);
+    assert_eq!(gateway_files(&f, "pid").len(), 1);
+}
+
+#[test]
+fn a_gateway_metadata_port_mismatch_is_not_reused_or_allowed_to_block_launch() {
+    let f = fixture(&testnet_vars());
+    let _cleanup = Cleanup(&f);
+    let first = f
+        .supervisor
+        .launch(request(
+            BinanceNetwork::Testnet,
+            "t-meta-port-first",
+            &["BTCUSDT"],
+        ))
+        .unwrap();
+    let files = files_of_gateway(&f, first.gateway.port);
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&files.meta).unwrap()).unwrap();
+    let recorded = meta["port"].as_u64().unwrap();
+    meta["port"] = serde_json::json!(if recorded == 65535 {
+        65534
+    } else {
+        recorded + 1
+    });
+    std::fs::write(&files.meta, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+    let second = f
+        .supervisor
+        .launch(request(
+            BinanceNetwork::Testnet,
+            "t-meta-port-second",
+            &["BTCUSDT"],
+        ))
+        .unwrap();
+    assert!(second.gateway.started);
+    assert_ne!(first.gateway.port, second.gateway.port);
+    assert_eq!(gateway_files(&f, "pid").len(), 2);
+    assert_eq!(alive_sessions(&f), 2);
+}
+
+#[test]
+fn a_different_gateway_binary_from_another_checkout_is_not_reused() {
+    let f = fixture(&testnet_vars());
+    let _cleanup = Cleanup(&f);
+    let first = f
+        .supervisor
+        .launch(request(
+            BinanceNetwork::Testnet,
+            "t-different-first",
+            &["BTCUSDT"],
+        ))
+        .unwrap();
+    let alternate = alternate_gateway_binary(&f.home, true);
+    let other_checkout = supervisor_with_gateway(&f.home, alternate);
+    let second = other_checkout
+        .launch(request(
+            BinanceNetwork::Testnet,
+            "t-different-second",
+            &["BTCUSDT"],
+        ))
+        .unwrap();
+
+    assert!(first.gateway.started);
+    assert!(
+        second.gateway.started,
+        "another checkout's binary must not be silently reused"
+    );
+    assert_ne!(first.gateway.port, second.gateway.port);
+    assert_eq!(gateway_files(&f, "pid").len(), 2);
+    assert_eq!(alive_sessions(&f), 2);
+
+    // The second checkout can reuse its own gateway on subsequent launches.
+    // Binary identity partitions the shared directory; it does not disable
+    // normal reuse for that executable.
+    let third = other_checkout
+        .launch(request(
+            BinanceNetwork::Testnet,
+            "t-different-third",
+            &["BTCUSDT"],
+        ))
+        .unwrap();
+    assert!(!third.gateway.started);
+    assert_eq!(third.gateway.port, second.gateway.port);
+    assert_eq!(gateway_files(&f, "pid").len(), 2);
+    assert_eq!(alive_sessions(&f), 3);
+}
+
+#[test]
+fn legacy_gateway_metadata_without_binary_identity_is_not_reused_but_remains_stoppable() {
+    let f = fixture(&testnet_vars());
+    let _cleanup = Cleanup(&f);
+    let first = f
+        .supervisor
+        .launch(request(
+            BinanceNetwork::Testnet,
+            "t-legacy-first",
+            &["BTCUSDT"],
+        ))
+        .unwrap();
+    let files = files_of_gateway(&f, first.gateway.port);
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&files.meta).unwrap()).unwrap();
+    meta.as_object_mut().unwrap().remove("binary_sha256");
+    std::fs::write(&files.meta, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+    let second = f
+        .supervisor
+        .launch(request(
+            BinanceNetwork::Testnet,
+            "t-legacy-second",
+            &["BTCUSDT"],
+        ))
+        .unwrap();
+    assert!(
+        second.gateway.started,
+        "unidentified legacy process must not be reused"
+    );
+    assert_ne!(first.gateway.port, second.gateway.port);
+    assert_eq!(gateway_files(&f, "pid").len(), 2);
+
+    // Legacy metadata excludes reuse but does not prevent cleanup once both
+    // sessions have been stopped.
+    let first_id = SessionId::parse("t-legacy-first").unwrap();
+    let second_id = SessionId::parse("t-legacy-second").unwrap();
+    f.supervisor
+        .request_stop(&first_id, Duration::from_secs(3), true)
+        .unwrap();
+    f.supervisor
+        .request_stop(&second_id, Duration::from_secs(3), true)
+        .unwrap();
+    f.supervisor.stop_gateway(BinanceNetwork::Testnet).unwrap();
+}
+
+#[test]
+fn a_noncanonical_gateway_binary_digest_is_not_reused_but_remains_stoppable() {
+    let f = fixture(&testnet_vars());
+    let _cleanup = Cleanup(&f);
+    let first = f
+        .supervisor
+        .launch(request(
+            BinanceNetwork::Testnet,
+            "t-invalid-digest-first",
+            &["BTCUSDT"],
+        ))
+        .unwrap();
+    let files = files_of_gateway(&f, first.gateway.port);
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&files.meta).unwrap()).unwrap();
+    meta["binary_sha256"] = serde_json::json!("A".repeat(64));
+    std::fs::write(&files.meta, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+    let second = f
+        .supervisor
+        .launch(request(
+            BinanceNetwork::Testnet,
+            "t-invalid-digest-second",
+            &["BTCUSDT"],
+        ))
+        .unwrap();
+    assert!(second.gateway.started);
+    assert_ne!(first.gateway.port, second.gateway.port);
+    assert_eq!(gateway_files(&f, "pid").len(), 2);
+
+    f.supervisor
+        .request_stop(
+            &SessionId::parse("t-invalid-digest-first").unwrap(),
+            Duration::from_secs(3),
+            true,
+        )
+        .unwrap();
+    f.supervisor
+        .request_stop(
+            &SessionId::parse("t-invalid-digest-second").unwrap(),
+            Duration::from_secs(3),
+            true,
+        )
+        .unwrap();
+    f.supervisor.stop_gateway(BinanceNetwork::Testnet).unwrap();
+}
+
 #[test]
 fn a_symbol_no_gateway_carries_gets_its_own_gateway_and_nothing_is_disturbed() {
     let f = fixture(&testnet_vars());
