@@ -61,8 +61,30 @@ umask 077
 cargo run --locked -p apexes-engine --bin apexes-context-qualification -- \
   --mainnet-read-only \
   --selection selected.json --selection-sha256 "$SELECTION_PIN" \
+  --current-rule-response current-exchange-info.json \
   > context-receipt.json
 ```
+
+Before reading account credentials or initializing the OMS, the executable
+fetches current public exchangeInfo from the fixed product-specific mainnet
+route (Spot symbol query or USD-M exchange-wide query). This unauthenticated
+GET uses no redirects, proxy override, alternate host or retry on failure.
+The response is bounded to 8 MiB and ten seconds. The selected exact native
+symbol must have one trading row with the correct base/quote identity and
+Spot permission or linear perpetual contract/margin-asset identity. Exactly
+one PRICE_FILTER and LOT_SIZE must supply positive exact decimal increments
+matching the selection. The hypothetical order quantity must lie within
+the lot bounds and on the lot grid. Other filters, market lots, notional
+limits, account permissions and trading admission are not qualified here.
+
+The original public response is retained at the new, exclusive private
+`--current-rule-response` destination. The receipt binds its SHA-256,
+product route, selected modeled rule values and request/receipt times;
+the response must precede the observation and remain within sixty seconds
+of request at observation completion. Record the raw response and receipt
+pins independently. Unavailable, ambiguous, stale or mismatched metadata
+refuses qualification (exit 1), without substituting a different network
+or treating present-day exchangeInfo as a historical archive.
 
 Only the explicit Binance mainnet routes are used. The command obtains
 one scoped wallet and commission refresh and, for USD-M, position-risk
@@ -126,19 +148,22 @@ fixture independently from the shared database-backed tests.
 
 The offline reviewer independently checks the consistency of the redacted
 Spot and USD-M receipts produced by the selected qualification executable.
-Use the original bytes and separately recorded SHA-256 pins for all four
-files, the exact selected Git revision, and each observed executable exit
+Use the original bytes and separately recorded SHA-256 pins for all six
+files (two selections, two public rule responses and two receipts),
+the exact selected Git revision, and each observed executable exit
 code (not the exit code of a pipe or shell wrapper). Do not calculate trusted
 pins from untrusted candidate files during review.
 
 ```sh
 python3 -B scripts/review_context_qualification.py \
-  --revision "$SELECTED_GIT_REVISION" \
+  --revision "$SELECTED_GIT_REVISION" --require-current-rules \
   --spot-selection spot-selected.json --spot-selection-sha256 "$SPOT_SELECTION_PIN" \
   --spot-receipt spot-receipt.json --spot-receipt-sha256 "$SPOT_RECEIPT_PIN" \
+  --spot-rule-response spot-current-exchange-info.json --spot-rule-response-sha256 "$SPOT_RULE_PIN" \
   --spot-exit "$SPOT_EXIT" \
   --usdm-selection usdm-selected.json --usdm-selection-sha256 "$USDM_SELECTION_PIN" \
   --usdm-receipt usdm-receipt.json --usdm-receipt-sha256 "$USDM_RECEIPT_PIN" \
+  --usdm-rule-response usdm-current-exchange-info.json --usdm-rule-response-sha256 "$USDM_RULE_PIN" \
   --usdm-exit "$USDM_EXIT" --output paired-context-review.json
 ```
 
@@ -149,6 +174,17 @@ boundary magnitude; Spot requires null. Use the documented decimal strings,
 not JSON floats. A reviewed receipt must bind the exact selected file digest,
 product and symbol, use the supported schema, preserve the negative
 qualification flags, and contain no additional fields or private amounts.
+
+For current-rule receipts the reviewer independently parses the retained
+public bytes and checks selected product identity, status, modeled tick
+and lot rules, quantity grid, receipt values and original run freshness.
+It refuses missing, changed, duplicated or mismatched evidence even if
+an untrusted candidate receipt is re-pinned. Older envelopes without
+current-rule evidence remain reviewable for their original scope only:
+`both_current_modeled_rule_comparisons_verified` is false, and
+`--require-current-rules` refuses that legacy pair. This review does not
+establish full trading-rule admission, exchange origin or historical
+continuity.
 
 The reviewer checks the joint callback against the original decision time
 using exact UTC nanosecond comparisons: fee age at most five minutes,

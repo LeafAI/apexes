@@ -288,7 +288,7 @@ jobs:
       - name: Reconcile retained Spot gross quote amounts
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_spot_trade_quote.py -v
       - name: Review retained paired live context qualification
-        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_context_qualification.py -v
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p 'test_review_context*.py' -v
       - name: Verify historical Spot archive custody attestations
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_attest_historical_rule_source.py -v
       - name: Verify dual-role retained USD-M income attestations

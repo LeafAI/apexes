@@ -10,6 +10,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod context_rules;
 pub mod error;
 pub mod futures_demo_account;
 pub mod futures_demo_rules;
