@@ -2,6 +2,8 @@
 //! Simulated liquidity reflects that executor's consumption overlay, not
 //! an exchange promise or independent source-completeness attestation.
 
+use crate::depth_arithmetic as exact;
+use crate::depth_walk::{Walk, walk};
 use apexes_core::{MarketEvent, PriceLevel, Side, Venue};
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
@@ -142,23 +144,20 @@ impl BookObservation {
         if !self.is_fresh_and_valid() {
             return None;
         }
-        self.best_ask?.price.checked_sub(self.best_bid?.price)
+        exact::sub(self.best_ask?.price, self.best_bid?.price)
     }
 
     /// Hypothetical spread-crossing cost in basis points relative to the
     /// observed midpoint, at this snapshot's decision time. Only quantities
     /// fully covered by the selected observed best level qualify. This is
     /// not a multi-level fill, live execution quote, fee or funding estimate.
+    /// Quote amounts and midpoint must be exact; ratios may round.
     pub fn estimate_top_of_book_slippage_bps(
         &self,
         side: Side,
         quantity: Decimal,
     ) -> Option<Decimal> {
-        let (half_spread, midpoint) = self.crossing_inputs(side, quantity)?;
-        half_spread
-            .checked_div(midpoint)?
-            .checked_mul(Decimal::from(10000))
-            .filter(|bps| *bps > Decimal::ZERO)
+        Some(self.walk_top(side, quantity)?.slippage_bps)
     }
 
     /// Hypothetical cost of crossing half the spread for the full requested
@@ -169,34 +168,23 @@ impl BookObservation {
         side: Side,
         quantity: Decimal,
     ) -> Option<Decimal> {
-        let (half_spread, _) = self.crossing_inputs(side, quantity)?;
-        half_spread
-            .checked_mul(quantity)
-            .filter(|cost| *cost > Decimal::ZERO)
+        Some(self.walk_top(side, quantity)?.midpoint_crossing_cost)
     }
 
-    fn crossing_inputs(&self, side: Side, quantity: Decimal) -> Option<(Decimal, Decimal)> {
-        if quantity <= Decimal::ZERO || !self.is_fresh_and_valid() {
+    /// Single-level walk through the exact same arithmetic as admitted
+    /// multi-level observations, without expanding the retained capacity.
+    pub(crate) fn walk_top(&self, side: Side, quantity: Decimal) -> Option<Walk> {
+        if !self.is_fresh_and_valid() {
             return None;
         }
         let bid = self.best_bid?;
         let ask = self.best_ask?;
-        let available = match side {
-            Side::Buy => ask.quantity,
-            Side::Sell => bid.quantity,
-        };
-        if quantity > available {
-            return None;
-        }
-        let half_spread = ask
-            .price
-            .checked_sub(bid.price)?
-            .checked_div(Decimal::TWO)?;
-        let midpoint = bid.price.checked_add(half_spread)?;
-        if half_spread <= Decimal::ZERO || midpoint <= bid.price || midpoint >= ask.price {
-            return None;
-        }
-        Some((half_spread, midpoint))
+        walk(
+            std::slice::from_ref(&bid),
+            std::slice::from_ref(&ask),
+            side,
+            quantity,
+        )
     }
 }
 
@@ -373,4 +361,5 @@ mod tests {
             );
         }
     }
+    mod exact_estimate_tests;
 }
