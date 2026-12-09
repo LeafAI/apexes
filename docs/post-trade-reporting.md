@@ -1517,7 +1517,15 @@ PostgreSQL login role (`apexes_report_reader`, `SELECT`-only on `orders`,
   `test_review_execution_replay_bundle.py`, and `test_retain_*.py` (80/80)
   inside a Linux container with `os.memfd_create` and `F_ADD_SEALS`.
 
+- **Local MinIO S3 Object Lock `COMPLIANCE` retention (`apexes-minio` over HTTPS)**:
+  Qualified `retain_execution_export.py` (`archive` + `retrieve`,
+  `object_lock_mode=COMPLIANCE`) and `retain_submission_refusals.py` (`archive` +
+  `retrieve`, `object_lock_mode=COMPLIANCE`) against a live TLS-enabled MinIO
+  container (`cgr.dev/chainguard/minio:latest`, Object Lock enabled) with
+  exact-version readback and Ed25519 signature verification.
+
 This qualifies interoperability against real USD-M Demo wire responses, a
-restricted PostgreSQL principal, and Linux `memfd_create` replay; live-engine
-USD-M session execution, external S3 COMPLIANCE retention, and regulatory
-certification remain separate.
+restricted PostgreSQL principal, Linux `memfd_create` replay, and local MinIO
+S3 Object Lock `COMPLIANCE` retention; external multi-account AWS S3 custody,
+live-engine USD-M session execution, and regulatory certification remain
+separate.
