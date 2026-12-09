@@ -9,6 +9,16 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 
+/// Individual read-only query routes, used to qualify transport
+/// observations independently of the method's legacy return value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndividualOrderQuery {
+    ExchangeId,
+    ClientId,
+    ExecutionSnapshot,
+    FillHistory,
+}
+
 /// The outcome of a `submit_order`/`cancel_order` call, distinguishing
 /// three cases `OrderManager` must handle differently:
 /// - `Accepted`: the exchange confirmed the action.
@@ -155,6 +165,18 @@ pub trait ExecutionGateway: Send + Sync {
     /// during `apexes-gateway-binance`'s implementation (sub-project
     /// #8) and folded back into this trait rather than worked around.
     async fn cancel_order(&self, order: &Order) -> GatewayOutcome;
+
+    /// Opt in only when this exact order and query kind select a real
+    /// supported exchange route. Default implementations and simulated
+    /// gateways do not constitute transport evidence. This is observational:
+    /// callers still invoke the legacy method even when this returns false.
+    fn supports_individual_order_query(
+        &self,
+        _query: IndividualOrderQuery,
+        _order: &Order,
+    ) -> bool {
+        false
+    }
 
     /// Queries the exchange's current authoritative status for a
     /// single order. Takes the full `Order` for the same
