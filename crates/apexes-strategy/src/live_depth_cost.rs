@@ -1,6 +1,7 @@
 //! Read-only hypothetical Spot and linear USD-M execution costs from a validated live depth book
 //! and independently fresh authenticated commission evidence. No trading authority.
-use crate::{CostObservation, CostSource, DepthBookObservation, FeeRole, StrategyContext};
+use crate::depth_arithmetic as exact;
+use crate::{CostObservation, CostSource, DepthBookObservation, StrategyContext};
 use apexes_core::{AssetClass, MarketEvent, Side, Venue};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -84,41 +85,18 @@ impl LiveDepthCostContext {
     /// This ignores future market movements, fee rounding per actual fill,
     /// fee-asset conversion, other orders, network latency and market impact.
     pub fn estimate(&self, side: Side, quantity: Decimal) -> Option<LiveDepthCostEstimate> {
-        let (quote_notional, vwap, midpoint) = self.book.walk_inputs(side, quantity)?;
-        let midpoint_notional = midpoint.checked_mul(quantity)?;
-        if midpoint_notional <= Decimal::ZERO {
-            return None;
-        }
-        let midpoint_crossing_cost = match side {
-            Side::Buy => quote_notional.checked_sub(midpoint_notional)?,
-            Side::Sell => midpoint_notional.checked_sub(quote_notional)?,
-        };
-        if midpoint_crossing_cost <= Decimal::ZERO {
-            return None;
-        }
-        let slippage_bps = midpoint_crossing_cost
-            .checked_div(midpoint_notional)?
-            .checked_mul(Decimal::from(10_000))?;
-        if slippage_bps <= Decimal::ZERO {
-            return None;
-        }
-        let taker_fee_quote_equivalent = self.costs.estimate_fee(quote_notional, FeeRole::Taker)?;
+        let walk = self.book.walk_inputs(side, quantity)?;
+        let taker_fee_quote_equivalent =
+            exact::mul_scaled(walk.quote_notional, self.costs.taker_fee_bps(), 4)?;
         let combined_quote_equivalent =
-            midpoint_crossing_cost.checked_add(taker_fee_quote_equivalent)?;
-        if combined_quote_equivalent <= taker_fee_quote_equivalent
-            || combined_quote_equivalent < midpoint_crossing_cost
-            || (taker_fee_quote_equivalent > Decimal::ZERO
-                && combined_quote_equivalent == midpoint_crossing_cost)
-        {
-            return None;
-        }
+            exact::add(walk.midpoint_crossing_cost, taker_fee_quote_equivalent)?;
         Some(LiveDepthCostEstimate {
             quantity,
-            vwap,
-            midpoint,
-            quote_notional,
-            midpoint_crossing_cost,
-            slippage_bps,
+            vwap: walk.vwap,
+            midpoint: walk.midpoint,
+            quote_notional: walk.quote_notional,
+            midpoint_crossing_cost: walk.midpoint_crossing_cost,
+            slippage_bps: walk.slippage_bps,
             taker_fee_quote_equivalent,
             combined_quote_equivalent,
         })
@@ -278,6 +256,8 @@ mod tests {
         let future = futures_instrument();
         let mut depth = book();
         depth.asset_class = Some(AssetClass::Perpetual);
+        depth.source = DepthBookSource::BinanceBarterSynchronizedL2;
+        depth.integrity = DepthBookIntegrity::Contiguous;
         let context = snapshot(
             &event(),
             std::slice::from_ref(&future),
@@ -317,6 +297,8 @@ mod tests {
             for product in [None, Some(AssetClass::Spot), Some(AssetClass::Perpetual)] {
                 let mut depth = book();
                 depth.asset_class = product;
+                depth.source = DepthBookSource::BinanceBarterSynchronizedL2;
+                depth.integrity = DepthBookIntegrity::Contiguous;
                 let matches = product == Some(instrument.asset_class);
                 assert_eq!(
                     snapshot(
@@ -348,6 +330,8 @@ mod tests {
         let future = futures_instrument();
         let mut depth = book();
         depth.asset_class = Some(AssetClass::Perpetual);
+        depth.source = DepthBookSource::BinanceBarterSynchronizedL2;
+        depth.integrity = DepthBookIntegrity::Contiguous;
         for (offset, admitted) in [(-300_001, false), (-300_000, true), (0, true), (1, false)] {
             assert_eq!(
                 snapshot(
@@ -643,5 +627,81 @@ mod tests {
             ctx.estimate(Side::Buy, dec!(0.0000000000000000000000000001))
                 .is_none()
         );
+    }
+    #[test]
+    fn combined_walk_reuses_exact_standalone_slippage_and_notional() {
+        let ctx = context(book(), dec!(0.001));
+        for side in [Side::Buy, Side::Sell] {
+            for quantity in [dec!(0.125), dec!(2), dec!(3), dec!(5)] {
+                let estimate = ctx.estimate(side, quantity).unwrap();
+                assert_eq!(
+                    Some(estimate.slippage_bps),
+                    ctx.book().estimate_walk_slippage_bps(side, quantity)
+                );
+                assert_eq!(
+                    Some(estimate.quote_notional),
+                    ctx.book().estimate_walk_quote_notional(side, quantity)
+                );
+                assert_eq!(
+                    estimate.combined_quote_equivalent,
+                    estimate.midpoint_crossing_cost + estimate.taker_fee_quote_equivalent
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fee_amount_must_be_exact_and_zero_fee_is_not_inferred() {
+        let mut depth = book();
+        depth.bids = vec![PriceLevel {
+            price: dec!(1),
+            quantity: dec!(1),
+        }];
+        depth.asks = vec![PriceLevel {
+            price: dec!(3),
+            quantity: dec!(1),
+        }];
+        let tiny = dec!(0.0000000000000000000000000001);
+        let ctx = context(depth.clone(), dec!(0.001));
+        assert_eq!(
+            ctx.book().estimate_walk_quote_notional(Side::Buy, tiny),
+            Some(tiny * dec!(3))
+        );
+        assert!(ctx.estimate(Side::Buy, tiny).is_none());
+        let zero = context(depth, Decimal::ZERO);
+        let amount = zero.estimate(Side::Buy, tiny).unwrap();
+        assert_eq!(amount.taker_fee_quote_equivalent, Decimal::ZERO);
+        assert_eq!(amount.combined_quote_equivalent, tiny);
+    }
+
+    #[test]
+    fn detached_native_range_perpetual_cannot_supply_live_usdm_cost() {
+        let instrument = futures_instrument();
+        let mut depth = book();
+        depth.asset_class = Some(AssetClass::Perpetual);
+        let fees = futures_costs(&instrument, at(), dec!(0.0004));
+        assert!(
+            snapshot(
+                &event(),
+                std::slice::from_ref(&instrument),
+                Some(depth.clone()),
+                Some(fees.clone()),
+                at()
+            )
+            .is_none()
+        );
+        depth.integrity = DepthBookIntegrity::SnapshotOnly;
+        assert!(
+            snapshot(
+                &event(),
+                std::slice::from_ref(&instrument),
+                Some(depth.clone()),
+                Some(fees.clone()),
+                at()
+            )
+            .is_none()
+        );
+        depth.source = DepthBookSource::BinanceBarterSynchronizedL2;
+        assert!(snapshot(&event(), &[instrument], Some(depth), Some(fees), at()).is_some());
     }
 }

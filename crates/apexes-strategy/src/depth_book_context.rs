@@ -5,6 +5,7 @@
 //! keeps a bounded local book, and drops the book on every ambiguity. It does
 //! not authorize orders or claim that the exchange will execute at these levels.
 
+use crate::depth_arithmetic as exact;
 use apexes_core::{AssetClass, DepthSource, DepthUpdate, MarketEvent, PriceLevel, Side, Venue};
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
@@ -50,6 +51,26 @@ pub struct DepthBookObservation {
     pub asks: Vec<PriceLevel>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Walk {
+    pub(crate) quote_notional: Decimal,
+    pub(crate) vwap: Decimal,
+    pub(crate) midpoint: Decimal,
+    pub(crate) midpoint_crossing_cost: Decimal,
+    pub(crate) slippage_bps: Decimal,
+}
+
+fn source_matches_product(source: DepthBookSource, asset: Option<AssetClass>) -> bool {
+    match source {
+        DepthBookSource::BinanceBarterSynchronizedL2 => {
+            matches!(asset, None | Some(AssetClass::Spot | AssetClass::Perpetual))
+        }
+        // Legacy unscoped range captures remain displayable, not eligible
+        // for authenticated live cost estimates.
+        DepthBookSource::BinanceNativeRangeL2 => matches!(asset, None | Some(AssetClass::Spot)),
+    }
+}
+
 impl DepthBookObservation {
     pub fn matches_at(&self, event: &MarketEvent, now: DateTime<Utc>) -> bool {
         self.symbol == event.symbol()
@@ -92,10 +113,7 @@ impl DepthBookObservation {
             && self.max_age_ms == LIVE_DEPTH_MAX_AGE_MS
             && valid_symbol(&self.symbol)
             && self.venue == Venue::Binance
-            && matches!(
-                self.asset_class,
-                None | Some(AssetClass::Spot | AssetClass::Perpetual)
-            )
+            && source_matches_product(self.source, self.asset_class)
             && self.sequence > 0
             && self.observed_at <= self.decision_at
             && self.decision_at - self.observed_at
@@ -123,31 +141,15 @@ impl DepthBookObservation {
     /// current midpoint. Returns None if the requested quantity exceeds the
     /// captured book; it never extrapolates beyond observed liquidity.
     pub fn estimate_walk_slippage_bps(&self, side: Side, quantity: Decimal) -> Option<Decimal> {
-        let (_, vwap, midpoint) = self.walk_inputs(side, quantity)?;
-        let adverse = match side {
-            Side::Buy => vwap.checked_sub(midpoint)?,
-            Side::Sell => midpoint.checked_sub(vwap)?,
-        };
-        if adverse <= Decimal::ZERO || midpoint <= Decimal::ZERO {
-            return None;
-        }
-        adverse
-            .checked_div(midpoint)?
-            .checked_mul(Decimal::from(10_000))
-            .filter(|bps| *bps > Decimal::ZERO)
+        Some(self.walk_inputs(side, quantity)?.slippage_bps)
     }
 
     /// Quote notional consumed by a hypothetical walk of the retained levels.
     pub fn estimate_walk_quote_notional(&self, side: Side, quantity: Decimal) -> Option<Decimal> {
-        let (notional, _, _) = self.walk_inputs(side, quantity)?;
-        (notional > Decimal::ZERO).then_some(notional)
+        Some(self.walk_inputs(side, quantity)?.quote_notional)
     }
 
-    pub(crate) fn walk_inputs(
-        &self,
-        side: Side,
-        quantity: Decimal,
-    ) -> Option<(Decimal, Decimal, Decimal)> {
+    pub(crate) fn walk_inputs(&self, side: Side, quantity: Decimal) -> Option<Walk> {
         if quantity <= Decimal::ZERO || !self.is_fresh_and_valid() {
             return None;
         }
@@ -159,9 +161,9 @@ impl DepthBookObservation {
         let mut notional = Decimal::ZERO;
         for level in levels {
             let taken = remaining.min(level.quantity);
-            let amount = level.price.checked_mul(taken)?;
-            let next_notional = notional.checked_add(amount)?;
-            let next_remaining = remaining.checked_sub(taken)?;
+            let amount = exact::mul(level.price, taken)?;
+            let next_notional = exact::add(notional, amount)?;
+            let next_remaining = exact::sub(remaining, taken)?;
             if amount <= Decimal::ZERO
                 || next_notional <= notional
                 || next_notional < amount
@@ -182,9 +184,36 @@ impl DepthBookObservation {
         let vwap = notional.checked_div(quantity)?;
         let bid = self.bids.first()?.price;
         let ask = self.asks.first()?.price;
-        let midpoint = bid.checked_add(ask)?.checked_div(Decimal::TWO)?;
-        (midpoint > bid && midpoint < ask && vwap > Decimal::ZERO)
-            .then_some((notional, vwap, midpoint))
+        let midpoint = exact::midpoint(bid, ask)?;
+        if midpoint <= bid || midpoint >= ask || vwap <= Decimal::ZERO {
+            return None;
+        }
+        let midpoint_notional = exact::mul(midpoint, quantity)?;
+        if midpoint_notional <= Decimal::ZERO {
+            return None;
+        }
+        let midpoint_crossing_cost = match side {
+            Side::Buy => exact::sub(notional, midpoint_notional)?,
+            Side::Sell => exact::sub(midpoint_notional, notional)?,
+        };
+        if midpoint_crossing_cost <= Decimal::ZERO {
+            return None;
+        }
+        // Use one notional-based ratio in both public estimates. VWAP
+        // rounding is presentation only, never a second slippage basis.
+        let slippage_bps = midpoint_crossing_cost
+            .checked_div(midpoint_notional)?
+            .checked_mul(Decimal::from(10_000))?;
+        if slippage_bps <= Decimal::ZERO {
+            return None;
+        }
+        Some(Walk {
+            quote_notional: notional,
+            vwap,
+            midpoint,
+            midpoint_crossing_cost,
+            slippage_bps,
+        })
     }
 }
 
@@ -298,10 +327,7 @@ impl LiveDepthBook {
         }
         if !valid_symbol(&update.symbol)
             || update.venue != Venue::Binance
-            || !matches!(
-                update.asset_class,
-                None | Some(AssetClass::Spot | AssetClass::Perpetual)
-            )
+            || !source_matches_product(source, update.asset_class)
             || update.timestamp > now
             || now - update.timestamp > TimeDelta::milliseconds(i64::from(LIVE_DEPTH_MAX_AGE_MS))
             || update.validate_live_source().is_err()
@@ -703,14 +729,15 @@ mod tests {
                 .is_none()
         );
         first.asset_class = Some(AssetClass::Perpetual);
+        assert!(
+            book.observe_native_range(&MarketEvent::Depth(first.clone()), now)
+                .is_none()
+        );
         let initial = book
-            .observe_native_range(&MarketEvent::Depth(first), now)
+            .observe_barter(&MarketEvent::Depth(first), now)
             .unwrap();
         assert_eq!(initial.asset_class, Some(AssetClass::Perpetual));
-        let observed = book
-            .observe_native_range(&MarketEvent::Depth(wrong.clone()), now)
-            .unwrap();
-        assert_eq!(observed.asset_class, Some(AssetClass::Perpetual));
+        assert_eq!(initial.source, DepthBookSource::BinanceBarterSynchronizedL2);
         wrong.asset_class = None;
         wrong.sequence = Some(13);
         wrong.source_range = Some(DepthSourceRange {
@@ -719,7 +746,7 @@ mod tests {
             previous_final: Some(12),
         });
         assert!(
-            book.observe_native_range(&MarketEvent::Depth(wrong), now)
+            book.observe_barter(&MarketEvent::Depth(wrong), now)
                 .is_none()
         );
     }
@@ -1167,3 +1194,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod exact_walk_tests;
