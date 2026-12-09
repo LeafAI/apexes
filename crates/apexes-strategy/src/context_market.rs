@@ -166,6 +166,7 @@ pub struct InstrumentContext<'a> {
     live_next_funding: Option<Option<&'a crate::NextFundingContext>>,
     spot_wallet: Option<apexes_core::SpotWalletObservation>,
     usdm_wallet: Option<&'a apexes_core::UsdmWalletObservation>,
+    usdm_position_risk: Option<&'a apexes_core::UsdmPositionRiskObservation>,
     demo_account: Option<&'a crate::DemoAccountObservation>,
 }
 
@@ -194,6 +195,7 @@ impl<'a> InstrumentContext<'a> {
             live_next_funding: None,
             spot_wallet: None,
             usdm_wallet: None,
+            usdm_position_risk: None,
             demo_account: None,
             rules: rules.get(&instrument.symbol),
             rules_source: rules
@@ -363,6 +365,25 @@ impl<'a> InstrumentContext<'a> {
             .filter(|w| w.matches_at(self.instrument, now))
     }
 
+    /// Attach independently acquired scoped read-only position-risk evidence.
+    /// Never modify the local ledger or infer a flat position on absence.
+    pub fn with_usdm_position_risk(
+        mut self,
+        observation: Option<&'a apexes_core::UsdmPositionRiskObservation>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        self.usdm_position_risk = observation.filter(|o| o.matches_at(self.instrument, now));
+        self
+    }
+
+    pub fn usdm_position_risk(
+        self,
+        now: DateTime<Utc>,
+    ) -> Option<&'a apexes_core::UsdmPositionRiskObservation> {
+        self.usdm_position_risk
+            .filter(|o| o.matches_at(self.instrument, now))
+    }
+
     /// Only the owned demo executor attaches this reconciled snapshot.
     pub fn with_demo_account(
         mut self,
@@ -413,6 +434,7 @@ impl<'a> InstrumentContext<'a> {
         });
         self.spot_wallet = self.spot_wallet(now);
         self.usdm_wallet = self.usdm_wallet(now);
+        self.usdm_position_risk = self.usdm_position_risk(now);
         self.demo_account = self.demo_account(now);
         Some(self)
     }
@@ -523,6 +545,7 @@ mod tests {
             live_next_funding: None,
             spot_wallet: None,
             usdm_wallet: None,
+            usdm_position_risk: None,
             demo_account: None,
         };
         let selected = base.with_historical_ioc_evidence(&evidence, start);

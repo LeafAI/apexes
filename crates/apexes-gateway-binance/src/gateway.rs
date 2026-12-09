@@ -13,6 +13,8 @@ use apexes_strategy::{OrderIntent, Position};
 
 #[path = "spot_wallet.rs"]
 mod spot_wallet;
+#[path = "usdm_position_risk.rs"]
+mod usdm_position_risk;
 #[path = "usdm_wallet.rs"]
 mod usdm_wallet;
 #[path = "wallet_wire.rs"]
@@ -1255,6 +1257,37 @@ impl ExecutionGateway for BinanceExecutionGateway {
         }
         spot_wallet::parse_snapshot(&body, requested_at, received_at)
             .ok_or_else(|| "invalid or stale authenticated Spot wallet observation".into())
+    }
+
+    fn supports_usdm_position_risk(&self, instrument: &Instrument) -> bool {
+        !self.spot_only && apexes_core::UsdmPositionRiskObservation::supports(instrument)
+    }
+
+    async fn usdm_position_risk(
+        &self,
+        instrument: &Instrument,
+    ) -> Result<apexes_core::UsdmPositionRiskObservation, String> {
+        if !self.supports_usdm_position_risk(instrument) {
+            return Err("authenticated USD-M position risk unavailable for this scope".into());
+        }
+        let requested_at = Utc::now();
+        let started = std::time::Instant::now();
+        // The exact supported symbol consists only of ASCII alphanumerics.
+        let params = format!("symbol={}", instrument.symbol);
+        let (status, body) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.rest
+                .signed_request("GET", ApiFamily::Futures, "/fapi/v2/positionRisk", &params),
+        )
+        .await
+        .map_err(|_| "USD-M position risk request timed out".to_string())?
+        .map_err(|_| "USD-M position risk request failed".to_string())?;
+        let received_at = Utc::now();
+        if !status.is_success() || started.elapsed() > std::time::Duration::from_secs(5) {
+            return Err("USD-M position risk response unavailable".into());
+        }
+        usdm_position_risk::parse_observation(&body, instrument, requested_at, received_at)
+            .ok_or_else(|| "invalid or stale authenticated USD-M position risk observation".into())
     }
 
     async fn usdm_wallet_snapshot(&self) -> Result<apexes_core::UsdmWalletSnapshot, String> {

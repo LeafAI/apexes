@@ -262,3 +262,114 @@ async fn default_mock_routes_do_not_claim_transport_even_with_values() {
     .unwrap();
     assert!(!gateway.supports_fee_schedule(&instrument));
 }
+
+fn position_risk_instrument() -> Instrument {
+    use apexes_core::{MarketType, Venue};
+    Instrument::new(
+        "BTCUSDT",
+        MarketType::Crypto,
+        Venue::Binance,
+        AssetClass::Perpetual,
+        Some("BTC".into()),
+        Some("USDT".into()),
+        Decimal::new(1, 1),
+        Decimal::new(1, 3),
+        Decimal::ONE,
+    )
+    .unwrap()
+}
+
+fn position_risk_fixture(
+    instrument: &Instrument,
+    at: chrono::DateTime<chrono::Utc>,
+) -> apexes_core::UsdmPositionRiskObservation {
+    use apexes_core::{MarginMode, UsdmPositionRiskObservation, UsdmPositionRiskRow};
+    UsdmPositionRiskObservation::new(
+        instrument,
+        at,
+        at,
+        UsdmPositionRiskRow {
+            symbol: instrument.symbol.clone(),
+            signed_quantity: Decimal::ZERO,
+            entry_price: Decimal::ZERO,
+            break_even_price: Decimal::ZERO,
+            mark_price: Decimal::ZERO,
+            signed_notional: Decimal::ZERO,
+            unrealized_pnl: Decimal::ZERO,
+            liquidation_price: Decimal::ZERO,
+            leverage: Decimal::ONE,
+            margin_mode: MarginMode::Cross,
+            isolated_margin: Decimal::ZERO,
+            isolated_wallet: Decimal::ZERO,
+            updated_at: None,
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn position_risk_does_not_poll_until_managed_running_and_refuses_halted_completion() {
+    let gate = KillSwitch::managed();
+    let i = position_risk_instrument();
+    let calls = AtomicUsize::new(0);
+    let read = || async {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(position_risk_fixture(&i, chrono::Utc::now()))
+    };
+    assert!(
+        qualify_position_risk_request(&gate, &i, read())
+            .await
+            .is_err()
+    );
+    gate.begin_reconciliation();
+    assert!(
+        qualify_position_risk_request(&gate, &i, read())
+            .await
+            .is_err()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    gate.startup_ready();
+    assert!(
+        qualify_position_risk_request(&gate, &i, read())
+            .await
+            .is_ok()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        qualify_position_risk_request(&gate, &i, async {
+            gate.fault("fixture");
+            Ok(position_risk_fixture(&i, chrono::Utc::now()))
+        })
+        .await
+        .is_err()
+    );
+    assert!(gate.blocks_submissions());
+}
+
+#[tokio::test]
+async fn position_risk_response_must_requalify_scope_age_and_sanitize_errors() {
+    let gate = KillSwitch::managed();
+    gate.begin_reconciliation();
+    gate.startup_ready();
+    let i = position_risk_instrument();
+    let mut other = i.clone();
+    other.tick_size = Decimal::new(1, 2);
+    let now = chrono::Utc::now();
+    for observation in [
+        position_risk_fixture(&other, now),
+        position_risk_fixture(&i, now - chrono::TimeDelta::seconds(31)),
+        position_risk_fixture(&i, now + chrono::TimeDelta::seconds(31)),
+    ] {
+        assert!(
+            qualify_position_risk_request(&gate, &i, async { Ok(observation) })
+                .await
+                .is_err()
+        );
+    }
+    let err =
+        qualify_position_risk_request(&gate, &i, async { Err("private response fixture".into()) })
+            .await
+            .unwrap_err();
+    assert!(!err.contains("private response fixture"));
+    assert!(!gate.blocks_submissions());
+}
