@@ -309,5 +309,114 @@ class DurableDeadlineTests(unittest.TestCase):
         self.assertEqual(self.recipient.calls, [])
 
 
+class MutualTlsDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.f = fixture.DeliveryTests()
+        self.f.setUp()
+        self.addCleanup(self.f.doCleanups)
+        self.tls_dir = (self.f.root / "mtls").resolve(strict=True) if (self.f.root / "mtls").exists() else (self.f.root / "mtls")
+        self.tls_dir.mkdir(mode=0o700, exist_ok=True)
+        # Private server CA + server cert, and private client CA + client cert
+        self.server_ca_key = self.tls_dir / "server-ca.key"
+        self.server_ca_cert = self.tls_dir / "server-ca.pem"
+        self.server_key = self.tls_dir / "server.key"
+        self.server_csr = self.tls_dir / "server.csr"
+        self.server_cert = self.tls_dir / "server.pem"
+        self.client_ca_key = self.tls_dir / "client-ca.key"
+        self.client_ca_cert = self.tls_dir / "client-ca.pem"
+        self.client_key = self.tls_dir / "client.key"
+        self.client_csr = self.tls_dir / "client.csr"
+        self.client_cert = self.tls_dir / "client.pem"
+        self.ext = self.tls_dir / "server.ext"
+        self.ext.write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
+        for args in [
+            ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+             "-subj", "/CN=Apexes Server CA", "-keyout", str(self.server_ca_key),
+             "-out", str(self.server_ca_cert)],
+            ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+             "-keyout", str(self.server_key), "-out", str(self.server_csr)],
+            ["x509", "-req", "-in", str(self.server_csr), "-CA", str(self.server_ca_cert),
+             "-CAkey", str(self.server_ca_key), "-CAcreateserial", "-days", "1",
+             "-extfile", str(self.ext), "-out", str(self.server_cert)],
+            ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+             "-subj", "/CN=Apexes Client CA", "-keyout", str(self.client_ca_key),
+             "-out", str(self.client_ca_cert)],
+            ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=apexes-observer",
+             "-keyout", str(self.client_key), "-out", str(self.client_csr)],
+            ["x509", "-req", "-in", str(self.client_csr), "-CA", str(self.client_ca_cert),
+             "-CAkey", str(self.client_ca_key), "-CAcreateserial", "-days", "1",
+             "-out", str(self.client_cert)],
+        ]:
+            subprocess.run(["openssl", *args], check=True, capture_output=True, timeout=10)
+        for cert_path in (self.server_ca_cert, self.server_cert, self.client_ca_cert, self.client_cert):
+            os.chmod(cert_path, 0o644)
+        os.chmod(self.client_key, 0o400)
+        self.calls = []
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                owner.calls.append((self.path, self.headers["Authorization"],
+                                    self.headers["Idempotency-Key"], raw))
+                self.send_response(204)
+                self.end_headers()
+
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(self.server_cert, self.server_key)
+        context.load_verify_locations(cafile=str(self.client_ca_cert))
+        context.verify_mode = ssl.CERT_REQUIRED
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       kwargs={"poll_interval": 0.01}, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._close)
+        self.url = f"https://127.0.0.1:{self.server.server_port}/fleet"
+        self.tls_selection = {
+            "server_ca": {"path": str(self.server_ca_cert),
+                          "sha256": history.sha(self.server_ca_cert.read_bytes())},
+            "client_cert": {"path": str(self.client_cert),
+                            "sha256": history.sha(self.client_cert.read_bytes())},
+            "client_key": str(self.client_key),
+        }
+        self.f.halt()
+        self.f.record()
+
+    def _close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+    def test_mtls_schema_v2_delivers_with_client_cert_and_v1_without_cert_refuses(self):
+        # Schema v1 lacks client cert and private CA, so mTLS receiver refuses without advancing pending.
+        self.f.value["webhook"] = self.url
+        self.f.select()
+        refused = delivery.deliver(self.f.args, environ={delivery.TOKEN_ENV: TOKEN})
+        self.assertFalse(refused["delivery_ok"])
+        self.assertEqual(refused["pending"], 1)
+        self.assertEqual(refused["accepted"], 0)
+        self.assertEqual(self.calls, [])
+
+        # Schema v2 admits pinned server CA and client cert/key via fleet_mtls.
+        self.f.args.state_dir = self.f.root / "delivery-state-mtls"
+        self.f.value = {
+            **self.f.value,
+            "schema_version": 2,
+            "tls": self.tls_selection,
+        }
+        self.f.select()
+        ok = delivery.deliver(self.f.args, environ={delivery.TOKEN_ENV: TOKEN})
+        self.assertTrue(ok["delivery_ok"])
+        self.assertEqual(ok["accepted_this_run"], 1)
+        self.assertEqual(ok["pending"], 0)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][1], f"Bearer {TOKEN}")
+
+
 if __name__ == "__main__":
     unittest.main()

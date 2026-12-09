@@ -17,6 +17,7 @@ import sys
 import canary_audit as audit
 import collect_fleet_observations as fleet
 import fleet_delivery_worker as workers
+import fleet_mtls
 import record_fleet_incidents as history
 import relay_session_alerts as relay
 
@@ -45,9 +46,13 @@ CREATE TABLE deliveries (
 def config(args):
     with audit.pinned_regular(args.delivery_config, MAX_CONFIG, args.delivery_config_sha256) as (raw, _):
         selected = audit.parse(raw, MAX_CONFIG)
-    fleet.fields(selected, ("schema_version", "fleet_config_sha256", "baseline_head_sha256", "webhook"))
-    require(type(selected["schema_version"]) is int and selected["schema_version"] == 1,
-            "unsupported delivery selection")
+    require(type(selected) is dict, "invalid delivery selection")
+    version = selected.get("schema_version")
+    require(type(version) is int and version in (1, 2), "unsupported delivery selection")
+    keys = ("schema_version", "fleet_config_sha256", "baseline_head_sha256", "webhook")
+    fleet.fields(selected, keys if version == 1 else (*keys, "tls"))
+    if version == 2:
+        fleet_mtls.bundle_selection(selected["tls"])
     require(audit.sha(selected["fleet_config_sha256"]) == audit.sha(args.config_sha256),
             "fleet configuration differs")
     audit.sha(selected["baseline_head_sha256"])
@@ -197,7 +202,7 @@ def deliver(args, environ=None, transport=None):
     require(args.confirm == CONFIRM and args.state_dir is not None, "explicit delivery confirmation required")
     selected, heads, baseline, events = selection(args)
     if transport is None:
-        transport = workers.DeadlineTransport(relay.token(os.environ if environ is None else environ, TOKEN_ENV))
+        transport = workers.DeadlineTransport(relay.token(os.environ if environ is None else environ, TOKEN_ENV), tls=selected.get("tls"))
     accepted = 0
     delivery_ok = True
     with lock_state(args.state_dir) as path:

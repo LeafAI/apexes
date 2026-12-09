@@ -15,6 +15,7 @@ import os
 import re
 from pathlib import Path
 import sqlite3
+import ssl
 import stat
 import sys
 import urllib.error
@@ -207,13 +208,16 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class WebhookTransport:
     """Dedicated HTTPS delivery transport; no source credential or source calls."""
-    def __init__(self, destination_token):
+    def __init__(self, destination_token, *, tls_context=None):
         self.destination_token = destination_token
         # Default HTTPS verifies certificate and hostname. No ambient
         # proxy configuration or redirect is admitted.
-        self.opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), NoRedirect()
-        )
+        handlers = [urllib.request.ProxyHandler({}), NoRedirect()]
+        if tls_context is not None:
+            if not isinstance(tls_context, ssl.SSLContext):
+                raise Refused("invalid TLS context")
+            handlers.append(urllib.request.HTTPSHandler(context=tls_context))
+        self.opener = urllib.request.build_opener(*handlers)
 
     def send(self, url, key, payload):
         request = urllib.request.Request(url, data=payload.encode(), headers={
