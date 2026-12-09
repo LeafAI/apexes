@@ -24,6 +24,9 @@ use crate::{
 #[path = "execution_window.rs"]
 mod window;
 use window::build_window_report;
+#[path = "execution_exact_amount.rs"]
+mod exact_amount;
+use exact_amount::{ExactReportAmount, finish_amounts};
 pub use window::{
     ExecutionWindow, PostTradeExecutionWindowReport, WindowExecutionAmounts,
     WindowExecutionQuantity, WindowInstrumentSide,
@@ -273,13 +276,6 @@ fn check_report_bounds(orders: i64, fills: i64, text_bytes: i64) -> Result<(), O
     Ok(())
 }
 
-fn checked_add(target: &mut Decimal, value: Decimal) -> Result<(), OmsError> {
-    *target = target
-        .checked_add(value)
-        .ok_or_else(|| invalid("post-trade execution report amount overflow"))?;
-    Ok(())
-}
-
 fn add_count(map: &mut BTreeMap<String, u64>, key: &str) {
     *map.entry(key.to_owned()).or_default() += 1;
 }
@@ -522,7 +518,9 @@ fn build_report(
         }
     }
 
-    let mut fill_quantity_by_order = BTreeMap::<Uuid, Decimal>::new();
+    let mut fill_quantity_by_order = BTreeMap::<Uuid, ExactReportAmount>::new();
+    let mut quantities = BTreeMap::<ExecutionQuantityKey, ExactReportAmount>::new();
+    let mut fees = BTreeMap::<String, ExactReportAmount>::new();
     let mut fill_ids_by_order = BTreeMap::<Uuid, Vec<Uuid>>::new();
     let mut exchange_trade_ids = BTreeMap::<(String, String, String), Uuid>::new();
     for fill in fills {
@@ -587,8 +585,7 @@ fn build_report(
                 .filter(|asset| !asset.is_empty())
             {
                 Some(asset) => {
-                    let total = report.fees_by_asset.entry(asset.to_owned()).or_default();
-                    checked_add(total, fill.fee)?;
+                    fees.entry(asset.to_owned()).or_default().add(fill.fee)?;
                 }
                 None => {
                     report.unpriced_fee_count += 1;
@@ -605,13 +602,11 @@ fn build_report(
             symbol: fill.symbol.clone(),
             side: fill.side.clone(),
         };
-        let total = report
-            .filled_quantity_by_symbol_side
-            .entry(key)
-            .or_default();
-        checked_add(total, fill.quantity)?;
-        let order_total = fill_quantity_by_order.entry(order.id).or_default();
-        checked_add(order_total, fill.quantity)?;
+        quantities.entry(key).or_default().add(fill.quantity)?;
+        fill_quantity_by_order
+            .entry(order.id)
+            .or_default()
+            .add(fill.quantity)?;
         fill_ids_by_order.entry(order.id).or_default().push(fill.id);
         let trade_key = (
             fill.venue.clone(),
@@ -659,8 +654,9 @@ fn build_report(
             });
         }
         let filled = fill_quantity_by_order
-            .get(&order.id)
-            .copied()
+            .remove(&order.id)
+            .map(ExactReportAmount::finish)
+            .transpose()?
             .unwrap_or(Decimal::ZERO);
         if filled != order.filled_quantity {
             exception(
@@ -687,6 +683,8 @@ fn build_report(
         }
     }
 
+    report.filled_quantity_by_symbol_side = finish_amounts(quantities)?;
+    report.fees_by_asset = finish_amounts(fees)?;
     report.exceptions.sort_by(|left, right| {
         left.order_id
             .cmp(&right.order_id)
@@ -1235,8 +1233,8 @@ impl WindowTradeEvidenceExport {
         }
         let mut trade_ids = std::collections::BTreeSet::new();
         let mut order_ids = std::collections::BTreeSet::new();
-        let mut totals = BTreeMap::<WindowInstrumentSide, (u64, Decimal)>::new();
-        let mut fees = BTreeMap::<String, Decimal>::new();
+        let mut totals = BTreeMap::<WindowInstrumentSide, (u64, ExactReportAmount)>::new();
+        let mut fees = BTreeMap::<String, ExactReportAmount>::new();
         for row in &self.trades {
             let instrument = &row.instrument;
             if row.filled_at < report.window.start_inclusive
@@ -1261,26 +1259,18 @@ impl WindowTradeEvidenceExport {
             order_ids.insert(row.order_id);
             let (count, quantity) = totals.entry(instrument.clone()).or_default();
             *count += 1;
-            checked_add(quantity, row.quantity)?;
+            quantity.add(row.quantity)?;
             if row.fee > Decimal::ZERO {
                 let asset = row
                     .fee_currency
                     .as_ref()
                     .filter(|asset| !asset.trim().is_empty())
                     .ok_or_else(|| invalid("retained trade fee asset missing"))?;
-                checked_add(fees.entry(asset.clone()).or_default(), row.fee)?;
+                fees.entry(asset.clone()).or_default().add(row.fee)?;
             }
         }
-        let quantities: Vec<_> = totals
-            .into_iter()
-            .map(
-                |(instrument, (fill_count, quantity))| WindowExecutionQuantity {
-                    instrument,
-                    fill_count,
-                    quantity,
-                },
-            )
-            .collect();
+        let quantities = exact_amount::finish_quantities(totals)?;
+        let fees = finish_amounts(fees)?;
         if quantities != amounts.quantities
             || fees != amounts.fees_by_asset
             || !order_ids
@@ -1501,11 +1491,11 @@ mod tests {
         DateTime::from_timestamp(1_800_000_000, 0).unwrap()
     }
 
-    fn selected_window() -> ExecutionWindow {
+    pub(super) fn selected_window() -> ExecutionWindow {
         ExecutionWindow::new(window_at(), window_at() + chrono::Duration::seconds(10)).unwrap()
     }
 
-    fn window_order(at: DateTime<Utc>, qty: i64) -> OrderJournalRow {
+    pub(super) fn window_order(at: DateTime<Utc>, qty: i64) -> OrderJournalRow {
         let mut row = order(Uuid::new_v4());
         row.created_at = at;
         row.updated_at = window_at() + chrono::Duration::seconds(30);
@@ -1514,7 +1504,11 @@ mod tests {
         row
     }
 
-    fn window_fill(order: &OrderJournalRow, trade: &str, at: DateTime<Utc>) -> FillJournalRow {
+    pub(super) fn window_fill(
+        order: &OrderJournalRow,
+        trade: &str,
+        at: DateTime<Utc>,
+    ) -> FillJournalRow {
         let mut row = fill(order.id, Uuid::new_v4(), trade, Decimal::ONE);
         row.symbol = order.symbol.clone();
         row.venue = order.venue.clone();
@@ -1523,7 +1517,7 @@ mod tests {
         row
     }
 
-    fn trade_evidence_fixture() -> (
+    pub(super) fn trade_evidence_fixture() -> (
         ExecutionSnapshot,
         ConnectedDatabaseIdentity,
         ExecutionWindow,
@@ -2249,3 +2243,7 @@ mod tests {
         assert!(report.reconciled);
     }
 }
+
+#[cfg(test)]
+#[path = "execution_report/exact_report_tests.rs"]
+mod exact_report_tests;

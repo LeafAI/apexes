@@ -691,6 +691,7 @@ dependencies = [
  "apexes-telemetry",
  "async-trait",
  "chrono",
+ "num-bigint",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
