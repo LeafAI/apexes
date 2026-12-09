@@ -1,0 +1,617 @@
+use super::*;
+use apexes_core::{
+    ApexesError, DepthSource, DepthSourceRange, DepthUpdate, FundingRateObservation,
+    FuturesFeeSchedule, MarkPriceUpdate, MarketType, Order, OrderId, OrderStatus, PriceLevel,
+    SpotFeeSchedule, SpotWalletBalance, SpotWalletSnapshot, Tick, UsdmPositionRiskObservation,
+    UsdmWalletBalance, UsdmWalletSnapshot, Venue, registry::Registry,
+};
+use apexes_oms::{ExecutionGateway, GatewayOutcome, OrderStore};
+use futures::stream::BoxStream;
+use rust_decimal_macros::dec;
+use sha2::{Digest, Sha256};
+
+fn selection(product: AssetClass) -> ContextSelection {
+    ContextSelection {
+        instrument: Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            product,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.1),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap(),
+        order_quantity: dec!(1),
+        funding_boundary_quantity: (product == AssetClass::Perpetual).then_some(dec!(2)),
+    }
+}
+
+#[test]
+fn selection_requires_explicit_product_pair_increment_and_boundary() {
+    assert!(selection(AssetClass::Spot).valid());
+    assert!(selection(AssetClass::Perpetual).valid());
+    let mut s = selection(AssetClass::Spot);
+    s.funding_boundary_quantity = Some(dec!(1));
+    assert!(!s.valid());
+    let mut s = selection(AssetClass::Perpetual);
+    s.funding_boundary_quantity = None;
+    assert!(!s.valid());
+    for bad in [dec!(0), dec!(-1)] {
+        let mut s = selection(AssetClass::Perpetual);
+        s.funding_boundary_quantity = Some(bad);
+        assert!(!s.valid());
+    }
+    for bad in [dec!(0), dec!(-1), dec!(0.0001), dec!(1.0001)] {
+        let mut s = selection(AssetClass::Spot);
+        s.order_quantity = bad;
+        assert!(!s.valid());
+    }
+    let mut s = selection(AssetClass::Perpetual);
+    s.instrument.multiplier = dec!(0.1);
+    assert!(!s.valid());
+    let mut s = selection(AssetClass::Spot);
+    s.instrument.base_currency = None;
+    assert!(!s.valid());
+    let mut s = selection(AssetClass::Perpetual);
+    s.instrument.lot_size = Decimal::ZERO;
+    assert!(!s.valid());
+}
+
+#[test]
+fn health_evidence_cannot_substitute_for_usable_callback_sources() {
+    let mut e = CallbackEvidence {
+        wallet_transport: Some("succeeded"),
+        commission_transport: Some("succeeded"),
+        isolated_managed_gate_running: true,
+        wallet_context_available: true,
+        fee_observed_at: Some(Utc::now()),
+        depth_integrity: Some("contiguous"),
+        buy_cost_available: true,
+        sell_cost_available: true,
+        ..Default::default()
+    };
+    assert!(e.complete(AssetClass::Spot));
+    assert!(!e.complete(AssetClass::Perpetual));
+    e.depth_integrity = Some("snapshot_only");
+    assert!(!e.complete(AssetClass::Spot));
+    e.depth_integrity = Some("verified_ranges");
+    e.wallet_context_available = false;
+    assert!(!e.complete(AssetClass::Spot));
+    e.wallet_context_available = true;
+    e.commission_transport = Some("failed");
+    assert!(!e.complete(AssetClass::Spot));
+    e.commission_transport = Some("succeeded");
+    e.position_risk_context_available = Some(true);
+    e.funding_payload_sha256 = Some("a".repeat(64));
+    e.long_funding_scenario_available = Some(true);
+    e.short_funding_scenario_available = Some(true);
+    assert!(e.complete(AssetClass::Perpetual));
+    e.short_funding_scenario_available = Some(false);
+    assert!(!e.complete(AssetClass::Perpetual));
+}
+
+#[test]
+fn health_routes_distinguish_unmanaged_absent_future_and_wrong_product() {
+    use apexes_strategy::health_context::OpenOrderQueryObservation;
+    let now = Utc::now();
+    let row = OpenOrderQueryObservation {
+        outcome: OpenOrderQueryOutcome::Succeeded,
+        started_at: now,
+        completed_at: Some(now),
+        sampled_at: now,
+        age_ms: 0,
+        elapsed_ms: 0,
+    };
+    assert_eq!(route(None, AssetClass::Spot, now), None);
+    assert_eq!(
+        route(Some(OpenOrderQueryHealth::default()), AssetClass::Spot, now),
+        None
+    );
+    assert_eq!(
+        route(
+            Some(OpenOrderQueryHealth {
+                spot: Some(row),
+                perpetual: None
+            }),
+            AssetClass::Spot,
+            now
+        ),
+        Some("succeeded")
+    );
+    assert_eq!(
+        route(
+            Some(OpenOrderQueryHealth {
+                spot: Some(row),
+                perpetual: Some(row)
+            }),
+            AssetClass::Spot,
+            now
+        ),
+        None
+    );
+    assert_eq!(
+        route(
+            Some(OpenOrderQueryHealth {
+                spot: None,
+                perpetual: Some(row)
+            }),
+            AssetClass::Spot,
+            now
+        ),
+        None
+    );
+    let future = OpenOrderQueryObservation {
+        completed_at: Some(now + chrono::TimeDelta::seconds(1)),
+        ..row
+    };
+    assert_eq!(
+        route(
+            Some(OpenOrderQueryHealth {
+                spot: Some(future),
+                perpetual: None
+            }),
+            AssetClass::Spot,
+            now
+        ),
+        None
+    );
+    for (outcome, label) in [
+        (OpenOrderQueryOutcome::Failed, "failed"),
+        (OpenOrderQueryOutcome::Pending, "pending"),
+        (OpenOrderQueryOutcome::Cancelled, "cancelled"),
+    ] {
+        let row = OpenOrderQueryObservation { outcome, ..row };
+        assert_eq!(
+            route(
+                Some(OpenOrderQueryHealth {
+                    spot: None,
+                    perpetual: Some(row)
+                }),
+                AssetClass::Perpetual,
+                now
+            ),
+            Some(label)
+        );
+    }
+}
+
+struct Gateway {
+    product: AssetClass,
+    fail_wallet: bool,
+    fail_fee: bool,
+    fail_risk: bool,
+}
+
+#[async_trait::async_trait]
+impl ExecutionGateway for Gateway {
+    // The qualifier must not invoke ANY execution or recovery operation.
+    async fn submit_order(&self, _: &Order) -> GatewayOutcome {
+        panic!("submission forbidden")
+    }
+    async fn cancel_order(&self, _: &Order) -> GatewayOutcome {
+        panic!("cancellation forbidden")
+    }
+    async fn query_order_status(&self, _: &Order) -> Result<Option<OrderStatus>, String> {
+        panic!("recovery forbidden")
+    }
+    async fn query_all_open_orders(
+        &self,
+        _: AssetClass,
+    ) -> Result<Vec<(OrderId, Option<String>, OrderStatus)>, String> {
+        panic!("recovery forbidden")
+    }
+    async fn query_fills_for_order(
+        &self,
+        _: &Order,
+    ) -> Result<Vec<apexes_oms::ExchangeFill>, String> {
+        panic!("recovery forbidden")
+    }
+    fn supports_wallet_snapshot(&self, product: AssetClass) -> bool {
+        product == self.product
+    }
+    fn supports_fee_schedule(&self, i: &Instrument) -> bool {
+        i.asset_class == self.product
+    }
+    fn supports_usdm_position_risk(&self, i: &Instrument) -> bool {
+        self.product == AssetClass::Perpetual && i.asset_class == self.product
+    }
+    async fn spot_wallet_snapshot(&self) -> Result<SpotWalletSnapshot, String> {
+        assert_eq!(self.product, AssetClass::Spot);
+        if self.fail_wallet {
+            return Err("private marker wallet".into());
+        }
+        let now = Utc::now();
+        SpotWalletSnapshot::new(
+            now,
+            now,
+            [
+                (
+                    "BTC".into(),
+                    SpotWalletBalance {
+                        free: dec!(11),
+                        locked: dec!(2),
+                    },
+                ),
+                (
+                    "USDT".into(),
+                    SpotWalletBalance {
+                        free: dec!(123456),
+                        locked: dec!(3),
+                    },
+                ),
+            ],
+        )
+        .ok_or_else(|| "fixture wallet".into())
+    }
+    async fn usdm_wallet_snapshot(&self) -> Result<UsdmWalletSnapshot, String> {
+        assert_eq!(self.product, AssetClass::Perpetual);
+        if self.fail_wallet {
+            return Err("private marker wallet".into());
+        }
+        let now = Utc::now();
+        UsdmWalletSnapshot::new(
+            now,
+            now,
+            [(
+                "USDT".into(),
+                UsdmWalletBalance {
+                    wallet: dec!(123456),
+                    cross_wallet: dec!(90),
+                    cross_unrealized_pnl: dec!(-5),
+                    available: dec!(75),
+                    max_withdraw: dec!(60),
+                    margin_available: true,
+                    updated_at: None,
+                },
+            )],
+        )
+        .ok_or_else(|| "fixture wallet".into())
+    }
+    async fn spot_fee_schedule(&self, i: &Instrument) -> Result<SpotFeeSchedule, String> {
+        assert_eq!(self.product, AssetClass::Spot);
+        if self.fail_fee {
+            return Err("private marker fee".into());
+        }
+        Ok(SpotFeeSchedule {
+            symbol: i.symbol.clone(),
+            maker_rate: dec!(0.001),
+            taker_rate: dec!(0.001),
+            discounted_maker_rate: dec!(0.001),
+            discounted_taker_rate: dec!(0.001),
+            discount_asset: None,
+            observed_at: Utc::now(),
+        })
+    }
+    async fn futures_fee_schedule(&self, i: &Instrument) -> Result<FuturesFeeSchedule, String> {
+        assert_eq!(self.product, AssetClass::Perpetual);
+        if self.fail_fee {
+            return Err("private marker fee".into());
+        }
+        Ok(FuturesFeeSchedule {
+            symbol: i.symbol.clone(),
+            maker_rate: dec!(0.001),
+            taker_rate: dec!(0.001),
+            observed_at: Utc::now(),
+        })
+    }
+    async fn usdm_position_risk(
+        &self,
+        i: &Instrument,
+    ) -> Result<UsdmPositionRiskObservation, String> {
+        assert_eq!(self.product, AssetClass::Perpetual);
+        if self.fail_risk {
+            return Err("private marker position".into());
+        }
+        let now = Utc::now();
+        Ok(crate::live_usdm_position_risk::tests::fixture(i, now, now))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StreamCase {
+    Complete,
+    SnapshotOnly,
+    NoFunding,
+    WrongProduct,
+    InsufficientDepth,
+    CorruptFunding,
+}
+
+struct Provider {
+    product: AssetClass,
+    case: StreamCase,
+}
+
+fn depth(
+    i: &Instrument,
+    now: DateTime<Utc>,
+    seq: u64,
+    snapshot: bool,
+    size: Decimal,
+) -> MarketEvent {
+    let native = i.asset_class == AssetClass::Spot;
+    MarketEvent::Depth(DepthUpdate {
+        source: Some(if native {
+            DepthSource::BinanceNativeSpotRange
+        } else {
+            DepthSource::BinanceBarterFullBook
+        }),
+        asset_class: Some(i.asset_class),
+        symbol: i.symbol.clone(),
+        venue: i.venue,
+        bids: vec![PriceLevel {
+            price: dec!(99),
+            quantity: size,
+        }],
+        asks: vec![PriceLevel {
+            price: dec!(101),
+            quantity: size,
+        }],
+        sequence: Some(seq),
+        source_range: (native && !snapshot).then_some(DepthSourceRange {
+            first: seq,
+            last: seq,
+            previous_final: None,
+        }),
+        is_snapshot: snapshot,
+        timestamp: now,
+    })
+}
+
+fn mark(i: &Instrument, now: DateTime<Utc>, corrupt: bool) -> MarketEvent {
+    let now = DateTime::from_timestamp_millis(now.timestamp_millis()).unwrap();
+    let boundary = DateTime::from_timestamp(now.timestamp() + 3600, 0).unwrap();
+    let raw=serde_json::json!({"stream":"btcusdt@markPrice@1s","data":{
+        "e":"markPriceUpdate","E":now.timestamp_millis(),"s":"BTCUSDT","p":"1000","r":"0.001","T":boundary.timestamp_millis()
+    }}).to_string();
+    let digest = if corrupt {
+        "0".repeat(64)
+    } else {
+        format!("{:x}", Sha256::digest(raw.as_bytes()))
+    };
+    MarketEvent::MarkPrice(MarkPriceUpdate {
+        symbol: i.symbol.clone(),
+        venue: i.venue,
+        mark_price: dec!(1000),
+        timestamp: now,
+        funding: Some(FundingRateObservation {
+            rate: dec!(0.001),
+            next_funding_time: boundary,
+            source_id: apexes_core::funding_wire::BINANCE_USDM_MARK_SOURCE.into(),
+            source_payload_sha256: digest,
+            source_payload: raw,
+            received_at: now,
+        }),
+    })
+}
+
+#[async_trait::async_trait]
+impl MarketDataProvider for Provider {
+    async fn subscribe(
+        &self,
+        instruments: &[Instrument],
+    ) -> Result<BoxStream<'static, MarketEvent>, ApexesError> {
+        assert_eq!(instruments.len(), 1);
+        let i = &instruments[0];
+        assert_eq!(i.asset_class, self.product);
+        let now = Utc::now();
+        let size = if matches!(self.case, StreamCase::InsufficientDepth) {
+            dec!(0.5)
+        } else {
+            dec!(2)
+        };
+        let mut events = vec![
+            depth(i, now, 10, true, size),
+            MarketEvent::Tick(Tick {
+                symbol: i.symbol.clone(),
+                venue: i.venue,
+                bid_price: dec!(99),
+                bid_size: size,
+                ask_price: dec!(101),
+                ask_size: size,
+                timestamp: now,
+            }),
+        ];
+        if self.product == AssetClass::Perpetual && !matches!(self.case, StreamCase::NoFunding) {
+            events.push(mark(
+                i,
+                now,
+                matches!(self.case, StreamCase::CorruptFunding),
+            ));
+        }
+        if !matches!(self.case, StreamCase::SnapshotOnly) {
+            let mut update = depth(i, now, 11, false, size);
+            if matches!(self.case, StreamCase::WrongProduct)
+                && let MarketEvent::Depth(d) = &mut update
+            {
+                d.asset_class = Some(AssetClass::Spot);
+                if self.product == AssetClass::Spot {
+                    d.asset_class = Some(AssetClass::Perpetual);
+                }
+            }
+            events.push(update);
+        }
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+}
+
+async fn manager(url: &str, selected: &ContextSelection, gateway: Gateway) -> OrderManager {
+    let mut store = OrderStore::new(url).await.unwrap();
+    assert!(store.get_open_orders().await.unwrap().is_empty());
+    if selected.instrument.asset_class == AssetClass::Spot {
+        store
+            .bind_spot_inventory("f0403-read-only-qualification-fixture")
+            .await
+            .unwrap();
+    }
+    let registry = Registry::new();
+    registry
+        .register::<Arc<dyn ExecutionGateway>, ()>((), Arc::new(gateway))
+        .unwrap();
+    let manager = OrderManager::new(store, &registry).await.unwrap();
+    if selected.instrument.asset_class == AssetClass::Spot {
+        manager.with_spot_scope(std::slice::from_ref(&selected.instrument))
+    } else {
+        manager
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn context_qualification_integrates_managed_gateway_and_market_callbacks() {
+    let url = std::env::var("APEXES_CONTEXT_QUALIFICATION_POSTGRES_URL")
+        .expect("private qualification database URL");
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let private:bool=sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'")
+        .fetch_one(&pool).await.unwrap();
+    assert!(
+        private,
+        "requires private socket-only qualification cluster"
+    );
+    for (product, case, fail_wallet, fail_fee, fail_risk, expected) in [
+        (
+            AssetClass::Spot,
+            StreamCase::Complete,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            AssetClass::Spot,
+            StreamCase::SnapshotOnly,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            AssetClass::Spot,
+            StreamCase::Complete,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            AssetClass::Spot,
+            StreamCase::Complete,
+            false,
+            true,
+            false,
+            false,
+        ),
+        (
+            AssetClass::Spot,
+            StreamCase::WrongProduct,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            AssetClass::Spot,
+            StreamCase::InsufficientDepth,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            AssetClass::Perpetual,
+            StreamCase::Complete,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            AssetClass::Perpetual,
+            StreamCase::NoFunding,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            AssetClass::Perpetual,
+            StreamCase::CorruptFunding,
+            false,
+            false,
+            false,
+            false,
+        ),
+        (
+            AssetClass::Perpetual,
+            StreamCase::Complete,
+            false,
+            false,
+            true,
+            false,
+        ),
+    ] {
+        // Each case has its own isolated schema and no shared live state.
+        let schema = format!("context_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let selected = selection(product);
+        // URL already includes a socket host; add independently selected search_path.
+        let scoped = format!("{url}&options[search_path]={schema}");
+        let manager = manager(
+            &scoped,
+            &selected,
+            Gateway {
+                product,
+                fail_wallet,
+                fail_fee,
+                fail_risk,
+            },
+        )
+        .await;
+        let report = qualify_read_only_context(manager, &Provider { product, case }, &selected)
+            .await
+            .unwrap();
+        assert_eq!(
+            report.complete_selected_source_observation,
+            expected,
+            "{}",
+            serde_json::to_string(&report).unwrap()
+        );
+        assert!(!report.actual_production_session_qualified);
+        assert!(!report.local_ledger_reconciled_to_venue);
+        assert!(!report.historical_archive_authenticated);
+        assert!(!report.trading_authorization);
+        assert_eq!(report.wallet_refresh, !fail_wallet);
+        assert_eq!(report.fee_refresh, !fail_fee);
+        assert_eq!(
+            report.position_risk_refresh,
+            (product == AssetClass::Perpetual).then_some(!fail_risk)
+        );
+        let raw = serde_json::to_string(&report).unwrap();
+        assert!(!raw.contains("123456"));
+        assert!(!raw.contains("private marker"));
+        if expected {
+            let sample = report.best_joint_callback.unwrap();
+            assert_eq!(sample.wallet_transport, Some("succeeded"));
+            assert_eq!(sample.commission_transport, Some("succeeded"));
+            assert_eq!(sample.depth_sequence, Some(11));
+            assert!(report.valid_top_of_book_seen);
+            assert!(sample.buy_cost_available && sample.sell_cost_available);
+            if product == AssetClass::Perpetual {
+                assert_eq!(sample.long_funding_scenario_available, Some(true));
+                assert_eq!(sample.short_funding_scenario_available, Some(true));
+            } else {
+                assert_eq!(sample.depth_integrity, Some("verified_ranges"));
+            }
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}

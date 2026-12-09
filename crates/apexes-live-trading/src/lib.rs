@@ -14,6 +14,7 @@
 //! (account & fund management), which will supersede it.
 
 pub mod coherent_recovery;
+pub mod context_qualification;
 pub mod final_stop_staging;
 pub mod flatten;
 pub mod halt;
