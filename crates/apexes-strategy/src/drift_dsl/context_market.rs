@@ -834,8 +834,18 @@ fn spot_capital_value(capital: crate::SpotCapitalObservation) -> DriftValue {
     ])
 }
 
-fn capital_value(capital: &HashMap<String, crate::CapitalObservation>) -> DriftValue {
-    let snapshot = Arc::new(capital.clone());
+fn capital_value(context: &StrategyContext<'_>) -> DriftValue {
+    let Some(capital) = context.capital.as_ref() else {
+        return DriftValue::Null;
+    };
+    // Freeze only valid ledger-bound entries. The closure must not retain
+    // the live context, and an empty managed map is distinct from null.
+    let snapshot = Arc::new(
+        capital
+            .keys()
+            .filter_map(|asset| context.local_capital(asset).map(|row| (asset.clone(), row)))
+            .collect::<HashMap<_, _>>(),
+    );
     let lookup: drift_script::NativeFn = Arc::new(move |args| {
         let snapshot = Arc::clone(&snapshot);
         Box::pin(async move {
@@ -1242,18 +1252,101 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
             crate::NextFundingContext::for_event(event, context)
                 .map_or(DriftValue::Null, next_funding_value),
         );
-        fields.insert(
-            "capital".into(),
-            context
-                .capital
-                .as_ref()
-                .map_or(DriftValue::Null, capital_value),
-        );
+        fields.insert("capital".into(), capital_value(context));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_capital_lookup_and_frozen_drift_view_refuse_inconsistent_rows() {
+        use crate::CapitalObservation;
+        use rust_decimal_macros::dec;
+        let valid = CapitalObservation::from_balances(dec!(10), dec!(3)).unwrap();
+        let stale = CapitalObservation::from_balances(dec!(5), dec!(1)).unwrap();
+        let inconsistent = CapitalObservation {
+            ledger_balance: dec!(7),
+            reserved: dec!(2),
+            unreserved: dec!(6),
+        };
+        let zero = CapitalObservation::from_balances(Decimal::ZERO, Decimal::ZERO).unwrap();
+        let balances = HashMap::from([
+            ("USDT".into(), dec!(10)),
+            ("BTC".into(), dec!(6)),
+            ("ETH".into(), dec!(7)),
+            ("ZERO".into(), Decimal::ZERO),
+            ("LEDGER_ONLY".into(), dec!(1)),
+            ("".into(), dec!(10)),
+        ]);
+        let rows = HashMap::from([
+            ("USDT".into(), valid),
+            ("BTC".into(), stale),
+            ("ETH".into(), inconsistent),
+            ("ZERO".into(), zero),
+            ("MISSING_LEDGER".into(), valid),
+            ("".into(), valid),
+        ]);
+        let mut context = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &balances,
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now: Utc::now(),
+            market: None,
+            book: None,
+            depth_book: None,
+            costs: None,
+            capital: Some(rows),
+            health: None,
+        };
+        assert_eq!(context.local_capital("USDT"), Some(valid));
+        assert_eq!(context.local_capital("ZERO"), Some(zero));
+        let DriftValue::Object(fields) = capital_value(&context) else {
+            panic!("managed")
+        };
+        let Some(DriftValue::NativeFunction(get)) = fields.get("get") else {
+            panic!("get")
+        };
+        for asset in ["BTC", "ETH", "MISSING_LEDGER", "LEDGER_ONLY", "UNKNOWN", ""] {
+            assert!(context.local_capital(asset).is_none());
+            assert_eq!(
+                futures::executor::block_on(get(vec![string(asset)])),
+                DriftValue::Null
+            );
+        }
+        context.capital = None;
+        assert_eq!(capital_value(&context), DriftValue::Null);
+        assert!(context.local_capital("USDT").is_none());
+        // Previously built closure contains only the qualified frozen view.
+        let DriftValue::Object(row) = futures::executor::block_on(get(vec![string("USDT")])) else {
+            panic!("valid")
+        };
+        assert_eq!(row.get("unreserved"), Some(&DriftValue::Number(7.0)));
+        let DriftValue::Object(row) = futures::executor::block_on(get(vec![string("ZERO")])) else {
+            panic!("known zero")
+        };
+        assert_eq!(
+            row.get("reservation_shortfall"),
+            Some(&DriftValue::Number(0.0))
+        );
+        context.capital = Some(HashMap::new());
+        let DriftValue::Object(fields) = capital_value(&context) else {
+            panic!("managed empty")
+        };
+        let Some(DriftValue::NativeFunction(get)) = fields.get("get") else {
+            panic!("get")
+        };
+        assert_eq!(
+            futures::executor::block_on(get(vec![string("USDT")])),
+            DriftValue::Null
+        );
+        assert_eq!(
+            futures::executor::block_on(get(vec![])),
+            DriftValue::Undefined
+        );
+    }
+
     use super::*;
     use crate::{
         BookSource, DepthBookIntegrity, DepthBookObservation, DepthBookSource, InstrumentContext,

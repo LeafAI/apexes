@@ -22,6 +22,20 @@ impl CapitalObservation {
             unreserved,
         })
     }
+    /// Read-only exact total of independently recorded nonnegative holds.
+    /// Normalize only after summing; a rounded intermediate Decimal must
+    /// not manufacture spendable capital. Empty input is known zero.
+    pub fn from_reservations(
+        ledger_balance: Decimal,
+        reservations: impl IntoIterator<Item = Decimal>,
+    ) -> Option<Self> {
+        let mut total = crate::depth_arithmetic::NonnegativeSum::default();
+        for amount in reservations {
+            total.push(amount)?;
+        }
+        Self::from_balances(ledger_balance, total.finish()?)
+    }
+
     /// Outstanding reservation deficit in the same asset. A valid, fully
     /// covered wallet has an explicit zero; inconsistent snapshots are unknown.
     pub fn reservation_shortfall(&self) -> Option<Decimal> {
@@ -44,6 +58,18 @@ pub struct SpotCapitalObservation {
 }
 
 impl StrategyContext<'_> {
+    /// Read a qualified local reservation row. A missing asset, stale
+    /// ledger value, negative or arithmetically inconsistent row is unknown.
+    pub fn local_capital(&self, asset: &str) -> Option<CapitalObservation> {
+        if asset.is_empty() {
+            return None;
+        }
+        let row = *self.capital.as_ref()?.get(asset)?;
+        (self.ledger_balance(asset) == Some(row.ledger_balance)
+            && row.reservation_shortfall().is_some())
+        .then_some(row)
+    }
+
     /// Scope authenticated wallet evidence to the actual callback and exact
     /// instrument. Neither a local ledger nor a missing wallet supplies it.
     pub fn event_spot_wallet(&self, event: &MarketEvent) -> Option<SpotWalletObservation> {
@@ -70,14 +96,8 @@ impl StrategyContext<'_> {
             .quote_currency
             .as_deref()
             .filter(|s| !s.is_empty() && *s != base)?;
-        let local = |asset: &str| {
-            let row = *self.capital.as_ref()?.get(asset)?;
-            (self.ledger_balance(asset) == Some(row.ledger_balance)
-                && row.reservation_shortfall().is_some())
-            .then_some(row)
-        };
-        let local_base = local(base);
-        let local_quote = local(quote);
+        let local_base = self.local_capital(base);
+        let local_quote = self.local_capital(quote);
         let venue_wallet = market.spot_wallet(self.now);
         if local_base.is_none() && local_quote.is_none() && venue_wallet.is_none() {
             return None;
@@ -172,3 +192,6 @@ mod tests {
 
 #[cfg(test)]
 mod spot_capital_tests;
+
+#[cfg(test)]
+mod exact_reservation_tests;
