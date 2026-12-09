@@ -89,12 +89,16 @@ impl Accumulator {
         let closed = self.qty.abs().min(fill.quantity);
         let opening_fee = if closed == self.qty.abs() {
             self.entry_fees
+        } else if let Some(product) = self.entry_fees.checked_mul(closed) {
+            product.checked_div(self.qty.abs())?
         } else {
             self.entry_fees
                 .checked_mul(closed.checked_div(self.qty.abs())?)?
         };
         let exit_fee = if closed == fill.quantity {
             fill.fee
+        } else if let Some(product) = fill.fee.checked_mul(closed) {
+            product.checked_div(fill.quantity)?
         } else {
             fill.fee.checked_mul(closed.checked_div(fill.quantity)?)?
         };
@@ -525,5 +529,45 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("exit_attribution");
         let legacy: ClosingPerformance = serde_json::from_value(legacy).unwrap();
         assert!(legacy.exit_attribution.is_none());
+    }
+
+    #[test]
+    fn partial_close_and_flip_allocate_nonterminating_fraction_fees_without_premature_rounding() {
+        let mut fills = [
+            fill(Side::Buy, dec!(3), dec!(100), dec!(3)),
+            // 1/3 partial close: (3 * 1) / 3 == 1 exactly.
+            fill(Side::Sell, dec!(1), dec!(110), dec!(1)),
+            // Flips remaining 2 long into 1 short (2/3 of 3 == 2 exact exit fee).
+            fill(Side::Sell, dec!(3), dec!(110), dec!(3)),
+            // Closes the 1 short (carried 1 entry fee).
+            fill(Side::Buy, dec!(1), dec!(100), dec!(1)),
+        ];
+        for f in &mut fills {
+            f.leverage = Some(dec!(10));
+        }
+        let result = evaluate(
+            &[instrument(AssetClass::Perpetual)],
+            &fills,
+            Some(&[
+                ExitReason::Strategy.into(),
+                ExitReason::Strategy.into(),
+                ExitReason::Ems.into(),
+                ExitReason::Strategy.into(),
+            ]),
+        );
+        let SymbolExecutionPerformance::Available(metrics) = &result.per_symbol["BTCUSDT"] else {
+            panic!("missing metrics");
+        };
+        assert_eq!(metrics.gross_realized, dec!(40));
+        assert_eq!(metrics.net_realized, dec!(32));
+        let attribution = metrics.exit_attribution.as_ref().unwrap();
+        assert_eq!(attribution.closes.len(), 3);
+        assert_eq!(attribution.closes[0].allocated_entry_fee, dec!(1));
+        assert_eq!(attribution.closes[0].net_realized, dec!(8));
+        assert_eq!(attribution.closes[1].allocated_entry_fee, dec!(2));
+        assert_eq!(attribution.closes[1].allocated_exit_fee, dec!(2));
+        assert_eq!(attribution.closes[1].net_realized, dec!(16));
+        assert_eq!(attribution.closes[2].allocated_entry_fee, dec!(1));
+        assert_eq!(attribution.closes[2].net_realized, dec!(8));
     }
 }
