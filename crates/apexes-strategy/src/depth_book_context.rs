@@ -5,7 +5,7 @@
 //! keeps a bounded local book, and drops the book on every ambiguity. It does
 //! not authorize orders or claim that the exchange will execute at these levels.
 
-use crate::depth_arithmetic as exact;
+use crate::depth_walk::{Walk, walk};
 use apexes_core::{AssetClass, DepthSource, DepthUpdate, MarketEvent, PriceLevel, Side, Venue};
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
@@ -49,15 +49,6 @@ pub struct DepthBookObservation {
     pub bids: Vec<PriceLevel>,
     /// Best-to-worst, lowest price first.
     pub asks: Vec<PriceLevel>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Walk {
-    pub(crate) quote_notional: Decimal,
-    pub(crate) vwap: Decimal,
-    pub(crate) midpoint: Decimal,
-    pub(crate) midpoint_crossing_cost: Decimal,
-    pub(crate) slippage_bps: Decimal,
 }
 
 fn source_matches_product(source: DepthBookSource, asset: Option<AssetClass>) -> bool {
@@ -150,70 +141,10 @@ impl DepthBookObservation {
     }
 
     pub(crate) fn walk_inputs(&self, side: Side, quantity: Decimal) -> Option<Walk> {
-        if quantity <= Decimal::ZERO || !self.is_fresh_and_valid() {
+        if !self.is_fresh_and_valid() {
             return None;
         }
-        let levels = match side {
-            Side::Buy => &self.asks,
-            Side::Sell => &self.bids,
-        };
-        let mut remaining = quantity;
-        let mut notional = Decimal::ZERO;
-        for level in levels {
-            let taken = remaining.min(level.quantity);
-            let amount = exact::mul(level.price, taken)?;
-            let next_notional = exact::add(notional, amount)?;
-            let next_remaining = exact::sub(remaining, taken)?;
-            if amount <= Decimal::ZERO
-                || next_notional <= notional
-                || next_notional < amount
-                || (notional > Decimal::ZERO && next_notional == amount)
-                || next_remaining >= remaining
-            {
-                return None;
-            }
-            notional = next_notional;
-            remaining = next_remaining;
-            if remaining.is_zero() {
-                break;
-            }
-        }
-        if !remaining.is_zero() {
-            return None;
-        }
-        let vwap = notional.checked_div(quantity)?;
-        let bid = self.bids.first()?.price;
-        let ask = self.asks.first()?.price;
-        let midpoint = exact::midpoint(bid, ask)?;
-        if midpoint <= bid || midpoint >= ask || vwap <= Decimal::ZERO {
-            return None;
-        }
-        let midpoint_notional = exact::mul(midpoint, quantity)?;
-        if midpoint_notional <= Decimal::ZERO {
-            return None;
-        }
-        let midpoint_crossing_cost = match side {
-            Side::Buy => exact::sub(notional, midpoint_notional)?,
-            Side::Sell => exact::sub(midpoint_notional, notional)?,
-        };
-        if midpoint_crossing_cost <= Decimal::ZERO {
-            return None;
-        }
-        // Use one notional-based ratio in both public estimates. VWAP
-        // rounding is presentation only, never a second slippage basis.
-        let slippage_bps = midpoint_crossing_cost
-            .checked_div(midpoint_notional)?
-            .checked_mul(Decimal::from(10_000))?;
-        if slippage_bps <= Decimal::ZERO {
-            return None;
-        }
-        Some(Walk {
-            quote_notional: notional,
-            vwap,
-            midpoint,
-            midpoint_crossing_cost,
-            slippage_bps,
-        })
+        walk(&self.bids, &self.asks, side, quantity)
     }
 }
 

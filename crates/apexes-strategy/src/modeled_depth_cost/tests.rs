@@ -379,3 +379,119 @@ fn callback_requires_independently_exposed_book_and_fee_and_unique_selection() {
         at() + TimeDelta::nanoseconds(1)
     ));
 }
+
+fn custom_book(
+    bids: Vec<PriceLevel>,
+    asks: Vec<PriceLevel>,
+    rate: Decimal,
+) -> ModeledDepthCostContext {
+    let mut top = book();
+    top.best_bid = bids.first().copied();
+    top.best_ask = asks.first().copied();
+    ModeledDepthCostContext::new(&instrument(), top, costs(rate), bids, asks, &event()).unwrap()
+}
+
+#[test]
+fn modeled_and_live_arithmetic_have_identical_amounts_without_sharing_provenance() {
+    let selected = fixture(dec!(17));
+    let live = crate::DepthBookObservation {
+        symbol: "BTCUSDT".into(),
+        asset_class: Some(AssetClass::Spot),
+        venue: Venue::Binance,
+        observed_at: at() - TimeDelta::milliseconds(50),
+        decision_at: at(),
+        max_age_ms: crate::depth_book_context::LIVE_DEPTH_MAX_AGE_MS,
+        sequence: 42,
+        integrity: crate::DepthBookIntegrity::VerifiedRanges,
+        source: crate::DepthBookSource::BinanceNativeRangeL2,
+        bids: bids(),
+        asks: asks(),
+    };
+    for side in [Side::Buy, Side::Sell] {
+        for quantity in [dec!(0.125), dec!(2), dec!(2.25), dec!(3), dec!(5)] {
+            let modeled = selected.estimate(side, quantity).unwrap();
+            let walked = live.walk_inputs(side, quantity).unwrap();
+            assert_eq!(modeled.quote_notional, walked.quote_notional);
+            assert_eq!(modeled.midpoint, walked.midpoint);
+            assert_eq!(modeled.vwap, walked.vwap);
+            assert_eq!(
+                modeled.slippage_bps,
+                live.estimate_walk_slippage_bps(side, quantity).unwrap()
+            );
+            assert_eq!(
+                modeled.midpoint_crossing_cost,
+                walked.midpoint_crossing_cost
+            );
+            assert_eq!(
+                (modeled.taker_fee, modeled.combined_cost),
+                walked.with_taker_fee(dec!(17)).unwrap()
+            );
+            assert_eq!(modeled.levels_used, walked.levels_used);
+        }
+    }
+    assert_eq!(selected.book().source, BookSource::SimulatedRemainingDepth);
+    assert_eq!(live.source, crate::DepthBookSource::BinanceNativeRangeL2);
+}
+
+#[test]
+fn modeled_nonzero_rounded_fee_is_not_a_qualified_quote_cost() {
+    let tiny = Decimal::new(1, 28);
+    let selected = custom_book(
+        vec![level(dec!(1), dec!(1))],
+        vec![level(dec!(3), dec!(1))],
+        dec!(5000),
+    );
+    assert!(selected.estimate(Side::Buy, tiny).is_none());
+    assert!(selected.estimate(Side::Sell, tiny).is_none());
+    let buy = selected.estimate(Side::Buy, tiny * dec!(2)).unwrap();
+    assert_eq!(buy.quote_notional, tiny * dec!(6));
+    assert_eq!(buy.taker_fee, tiny * dec!(3));
+    assert_eq!(buy.combined_cost, tiny * dec!(5));
+    let sell = selected.estimate(Side::Sell, tiny * dec!(2)).unwrap();
+    assert_eq!(sell.quote_notional, tiny * dec!(2));
+    assert_eq!(sell.taker_fee, tiny);
+    assert_eq!(sell.combined_cost, tiny * dec!(3));
+}
+
+#[test]
+fn modeled_midpoint_and_level_amounts_refuse_nonzero_rounded_values() {
+    let tiny = Decimal::new(1, 28);
+    let selected = custom_book(
+        vec![level(dec!(1), dec!(1))],
+        vec![level(dec!(2), dec!(1))],
+        Decimal::ZERO,
+    );
+    for side in [Side::Buy, Side::Sell] {
+        assert!(selected.estimate(side, tiny).is_none());
+        let estimate = selected.estimate(side, tiny * dec!(2)).unwrap();
+        assert_eq!(estimate.midpoint_crossing_cost, tiny);
+        assert_eq!(estimate.combined_cost, tiny);
+    }
+    let selected = custom_book(
+        vec![level(dec!(0.5), dec!(1))],
+        vec![level(dec!(1.5), dec!(1))],
+        Decimal::ZERO,
+    );
+    assert!(selected.estimate(Side::Buy, tiny).is_none());
+    assert!(selected.estimate(Side::Sell, tiny).is_none());
+}
+
+#[test]
+fn modeled_deep_book_keeps_count_and_exact_capacity() {
+    let bids: Vec<_> = (1..=1000)
+        .rev()
+        .map(|p| level(Decimal::from(p), Decimal::ONE))
+        .collect();
+    let asks: Vec<_> = (1002..=2001)
+        .map(|p| level(Decimal::from(p), Decimal::ONE))
+        .collect();
+    let selected = custom_book(bids, asks, dec!(10));
+    for side in [Side::Buy, Side::Sell] {
+        let estimate = selected.estimate(side, dec!(1000)).unwrap();
+        assert_eq!(estimate.levels_used, 1000);
+        assert_eq!(estimate.midpoint_crossing_cost, dec!(500500));
+        assert_eq!(estimate.taker_fee, estimate.quote_notional / dec!(1000));
+        assert_eq!(selected.estimate(side, dec!(1000)).unwrap(), estimate);
+        assert!(selected.estimate(side, dec!(1000.001)).is_none());
+    }
+}

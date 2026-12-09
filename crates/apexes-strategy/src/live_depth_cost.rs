@@ -1,6 +1,5 @@
 //! Read-only hypothetical Spot and linear USD-M execution costs from a validated live depth book
 //! and independently fresh authenticated commission evidence. No trading authority.
-use crate::depth_arithmetic as exact;
 use crate::{CostObservation, CostSource, DepthBookObservation, StrategyContext};
 use apexes_core::{AssetClass, MarketEvent, Side, Venue};
 use chrono::{DateTime, Utc};
@@ -86,10 +85,8 @@ impl LiveDepthCostContext {
     /// fee-asset conversion, other orders, network latency and market impact.
     pub fn estimate(&self, side: Side, quantity: Decimal) -> Option<LiveDepthCostEstimate> {
         let walk = self.book.walk_inputs(side, quantity)?;
-        let taker_fee_quote_equivalent =
-            exact::mul_scaled(walk.quote_notional, self.costs.taker_fee_bps(), 4)?;
-        let combined_quote_equivalent =
-            exact::add(walk.midpoint_crossing_cost, taker_fee_quote_equivalent)?;
+        let (taker_fee_quote_equivalent, combined_quote_equivalent) =
+            walk.with_taker_fee(self.costs.taker_fee_bps())?;
         Some(LiveDepthCostEstimate {
             quantity,
             vwap: walk.vwap,

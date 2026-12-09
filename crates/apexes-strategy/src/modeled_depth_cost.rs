@@ -1,6 +1,6 @@
 //! A bounded hypothetical multi-level walk of the strict simulator's
 //! remaining depth. Never a live quote, submission decision, or fill.
-use crate::{BookObservation, BookSource, CostObservation, CostSource, FeeRole, StrategyContext};
+use crate::{BookObservation, BookSource, CostObservation, CostSource, StrategyContext};
 use apexes_core::{AssetClass, Instrument, MarketEvent, PriceLevel, Side};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -118,79 +118,16 @@ impl ModeledDepthCostContext {
     /// Fully covered quantities only. Estimates against detached
     /// remaining liquidity, without mutating the execution book.
     pub fn estimate(&self, side: Side, quantity: Decimal) -> Option<ModeledDepthCostEstimate> {
-        if quantity <= Decimal::ZERO {
-            return None;
-        }
-        let (bid, ask) = (self.book.best_bid?.price, self.book.best_ask?.price);
-        let midpoint = bid.checked_add(ask.checked_sub(bid)?.checked_div(Decimal::TWO)?)?;
-        if midpoint <= bid || midpoint >= ask {
-            return None;
-        }
-        let levels = match side {
-            Side::Buy => &self.asks,
-            Side::Sell => &self.bids,
-        };
-        let mut remaining = quantity;
-        let mut quote_notional = Decimal::ZERO;
-        let mut levels_used = 0;
-        for level in levels {
-            let taken = remaining.min(level.quantity);
-            let amount = level.price.checked_mul(taken)?;
-            let next = quote_notional.checked_add(amount)?;
-            let unfilled = remaining.checked_sub(taken)?;
-            // Refuse nonzero components erased by Decimal rounding.
-            if amount <= Decimal::ZERO
-                || next <= quote_notional
-                || (quote_notional > Decimal::ZERO && next <= amount)
-                || unfilled >= remaining
-                || unfilled.is_sign_negative()
-            {
-                return None;
-            }
-            quote_notional = next;
-            remaining = unfilled;
-            levels_used += 1;
-            if remaining.is_zero() {
-                break;
-            }
-        }
-        if !remaining.is_zero() || quote_notional <= Decimal::ZERO {
-            return None;
-        }
-        let vwap = quote_notional.checked_div(quantity)?;
-        let midpoint_notional = midpoint.checked_mul(quantity)?;
-        if vwap <= Decimal::ZERO || midpoint_notional <= Decimal::ZERO {
-            return None;
-        }
-        let midpoint_crossing_cost = match side {
-            Side::Buy => quote_notional.checked_sub(midpoint_notional)?,
-            Side::Sell => midpoint_notional.checked_sub(quote_notional)?,
-        };
-        if midpoint_crossing_cost <= Decimal::ZERO {
-            return None;
-        }
-        let slippage_bps = midpoint_crossing_cost
-            .checked_div(midpoint_notional)?
-            .checked_mul(Decimal::from(10_000))?;
-        if slippage_bps <= Decimal::ZERO {
-            return None;
-        }
-        let taker_fee = self.costs.estimate_fee(quote_notional, FeeRole::Taker)?;
-        let combined_cost = midpoint_crossing_cost.checked_add(taker_fee)?;
-        if combined_cost <= taker_fee
-            || combined_cost < midpoint_crossing_cost
-            || (taker_fee > Decimal::ZERO && combined_cost == midpoint_crossing_cost)
-        {
-            return None;
-        }
+        let walk = crate::depth_walk::walk(&self.bids, &self.asks, side, quantity)?;
+        let (taker_fee, combined_cost) = walk.with_taker_fee(self.costs.taker_fee_bps())?;
         Some(ModeledDepthCostEstimate {
             quantity,
-            levels_used,
-            vwap,
-            midpoint,
-            quote_notional,
-            midpoint_crossing_cost,
-            slippage_bps,
+            levels_used: walk.levels_used,
+            vwap: walk.vwap,
+            midpoint: walk.midpoint,
+            quote_notional: walk.quote_notional,
+            midpoint_crossing_cost: walk.midpoint_crossing_cost,
+            slippage_bps: walk.slippage_bps,
             taker_fee,
             combined_cost,
         })
