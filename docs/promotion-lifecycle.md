@@ -687,3 +687,33 @@ shutdown readback API are unchanged.
 These are local locked predicates and separate exchange observations,
 not an atomic transaction with the venue. They do not establish actual
 mainnet rollback, source authenticity or continued exchange exclusivity.
+
+### Exact owned-quantity recovery
+
+The promoted inventory reconstruction requires explicit wallet rows for
+every selected base and quote, even for a flat predecessor. Durable
+fill IDs must be unique, their supplied execution timestamps must be
+nondecreasing and cannot postdate the first selected wallet receipt.
+Equal timestamps retain the durable source ordering (including the OMS
+exchange-trade-ID tie breaker); the recovery function does not reorder
+or infer causality. Nonzero commission requires an explicit canonical
+asset identifier, and a fee in a different owned base remains
+unsupported. This is not a fee valuation or account cash-flow audit.
+
+Both ordinary and promoted recovery use checked exact decimal arithmetic
+for the owned base quantity and the raw fill gross cost. An
+unrepresentable net receipt, base commission, sale debit, accumulated
+quantity, or gross cost refuses startup rather than silently rounding
+or panicking. The weighted average of prior rounded entry cost remains
+the existing local ledger convention (checked multiplication, addition
+and division); overflow, zero/erased positive cost components, and an
+unrepresentable average refuse recovery. A flat position clears its
+basis, and a subsequent purchase establishes a new one. This does not
+claim exact realized P&L, quote or third-asset fee valuation, or the
+exchange's cost basis.
+
+Legacy unpromoted sparse wallet handling remains unchanged; the promoted
+path never treats missing rows as zero. Refusal latches the existing
+handoff gate before the second wallet request or any trading admission.
+These checks are local arithmetic and selected-source predicates, not
+production rollback qualification or exchange-side fencing.

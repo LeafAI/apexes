@@ -487,3 +487,65 @@ async fn durable_quiescence_loss_at_second_readback_never_consumes_startup_proof
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn invalid_durable_inventory_refuses_handoff_before_second_wallet_and_latches_gate() {
+    for case in [
+        "duplicate",
+        "future",
+        "unordered",
+        "unknown_fee",
+        "overflow",
+        "rounded_quantity",
+    ] {
+        let gate = gate();
+        let mut orders = clean();
+        let mut original = fill();
+        match case {
+            "duplicate" => orders.fills = vec![original.clone(), original],
+            "future" => {
+                original.filled_at = Utc::now() + chrono::TimeDelta::minutes(1);
+                orders.fills = vec![original];
+            }
+            "unordered" => {
+                let mut earlier = fill();
+                earlier.filled_at = original.filled_at - chrono::TimeDelta::seconds(1);
+                orders.fills = vec![original, earlier];
+            }
+            "unknown_fee" => {
+                original.fee_currency = None;
+                orders.fills = vec![original];
+            }
+            "overflow" => {
+                original.quantity = Decimal::MAX;
+                original.fee = Decimal::ZERO;
+                orders.fills = vec![original];
+            }
+            "rounded_quantity" => {
+                original.quantity = Decimal::MAX;
+                original.price = Decimal::ONE;
+                original.fee = dec!(0.0000000000000000000000000001);
+                orders.fills = vec![original];
+            }
+            _ => unreachable!(),
+        }
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let result = recover_promoted_spot(&mut orders, &instruments(), &gate, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(Ok(snapshot(wallet())))
+        })
+        .await;
+        assert!(
+            matches!(result, Err(PromotionHandoffError::Inventory(_))),
+            "{case}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{case}");
+        assert_eq!(
+            orders.steps,
+            ["reconcile", "orders", "initialize"],
+            "{case}"
+        );
+        assert!(gate.blocks_submissions(), "{case}");
+        assert!(gate.is_engaged(), "{case}");
+    }
+}

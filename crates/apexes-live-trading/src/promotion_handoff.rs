@@ -1,6 +1,6 @@
 //! Strict pre-dispatch handoff for a promoted Spot session. Never cancels
 //! foreign orders, manufactures inventory, or authorizes trading.
-use crate::{SpotRecoveryError, SpotWalletBalance, recover_spot_positions};
+use crate::{SpotRecoveryError, SpotWalletBalance, spot_recovery::recover_promoted_positions};
 use apexes_core::{Fill, Instrument, SpotWalletSnapshot, spot_wallet::wallet_pair};
 use apexes_oms::{KillSwitch, OmsError, OrderManager};
 use apexes_strategy::Position;
@@ -196,7 +196,8 @@ where
     let first = observe_wallet(instruments, &mut wallet).await?;
     authority(gate)?;
     let fills = orders.initialize_inventory_baseline().await?;
-    let positions = recover_spot_positions(instruments, &fills, &first.balances, false)?;
+    let positions =
+        recover_promoted_positions(instruments, &fills, &first.balances, first.received_at)?;
     authority(gate)?;
     let second = observe_wallet(instruments, &mut wallet).await?;
     if !first.agrees_with(&second) {
