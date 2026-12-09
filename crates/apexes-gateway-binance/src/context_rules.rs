@@ -32,7 +32,7 @@ pub enum ContextRuleError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CurrentContextRules {
-    pub source: &'static str,
+    pub source: String,
     pub symbol: String,
     pub asset_class: AssetClass,
     pub base_currency: String,
@@ -114,13 +114,16 @@ fn positive(raw: &str) -> Result<Decimal, ContextRuleError> {
     Ok(value)
 }
 
-fn source(i: &Instrument) -> Result<&'static str, ContextRuleError> {
+fn source(i: &Instrument) -> Result<String, ContextRuleError> {
     match i.asset_class {
-        AssetClass::Spot if apexes_core::spot_wallet::wallet_pair(i).is_some() => {
-            Ok("https://api.binance.com/api/v3/exchangeInfo")
-        }
+        AssetClass::Spot if apexes_core::spot_wallet::wallet_pair(i).is_some() => Ok(format!(
+            "{}/api/v3/exchangeInfo",
+            apexes_core::binance_network::BinanceNetwork::Mainnet
+                .endpoints()
+                .spot_rest
+        )),
         AssetClass::Perpetual if FuturesFeeSchedule::supports(i) => {
-            Ok("https://fapi.binance.com/fapi/v1/exchangeInfo")
+            Ok("https://fapi.binance.com/fapi/v1/exchangeInfo".into())
         }
         _ => Err(ContextRuleError::Scope),
     }
