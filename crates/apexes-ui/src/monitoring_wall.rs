@@ -154,169 +154,167 @@ fn session_card(
         .and_then(|s| now.checked_duration_since(s.scraped_at));
     let palette = theme::palette_of(ui.ctx());
     ui.group(|ui| {
-        ui.set_min_width(320.0);
-        ui.set_max_width(420.0);
-        ui.horizontal(|ui| {
-            ui.strong(&session.id);
-            let row_height = ui.spacing().interact_size.y;
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), row_height),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
+        ui.vertical(|ui| {
+            ui.set_width(340.0);
+            ui.horizontal(|ui| {
+                ui.strong(&session.id);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     status_label(
                         ui,
                         freshness_label(freshness),
                         freshness_color(ui, &palette, freshness),
                     );
-                },
-            );
+                });
+            });
+            ui.label(format!(
+                "{} · {}",
+                session.overview.heartbeat_label(),
+                session.overview.freshness_label()
+            ));
+            if let Some(reason) = excluded {
+                ui.weak(match reason {
+                    Exclusion::MissingIdentity => {
+                        "Excluded from scope metrics: unknown identity/scope"
+                    }
+                    Exclusion::DuplicateIdentity => {
+                        "Excluded from scope metrics: duplicate engine identity"
+                    }
+                    Exclusion::UnavailableObservation => {
+                        "Excluded from scope metrics: observation unavailable"
+                    }
+                });
+            }
+            if future {
+                ui.weak("Scrape timestamp is in the future.");
+            }
+            if sample.is_none() && session.metrics.last_success.is_some() {
+                ui.weak("Retained scrape is historical; current metric values unavailable.");
+            }
+            ui.separator();
+            egui::Grid::new(format!("metrics-{}", session.id))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    metric_row(
+                        ui,
+                        "Interval submit p95",
+                        sample
+                            .and_then(|s| s.p95_submit_latency_ms)
+                            .map(|v| format_number(v, " ms")),
+                    );
+                    metric_row(
+                        ui,
+                        "Orders / sec",
+                        sample
+                            .and_then(|s| s.orders_per_second)
+                            .map(|v| format_number(v, " /s")),
+                    );
+                    metric_row(
+                        ui,
+                        "Fills / sec",
+                        sample
+                            .and_then(|s| s.fills_per_second)
+                            .map(|v| format_number(v, " /s")),
+                    );
+                    metric_row(
+                        ui,
+                        "Interval order error rate",
+                        sample
+                            .and_then(|s| s.order_error_rate_percent)
+                            .map(|v| format_number(v, "%")),
+                    );
+                    metric_row(
+                        ui,
+                        "Interval REST error rate",
+                        sample
+                            .and_then(|s| s.rest_error_rate_percent)
+                            .map(|v| format_number(v, "%")),
+                    );
+                    metric_row(
+                        ui,
+                        "Market-data idle",
+                        sample
+                            .and_then(|s| s.market_data_idle_seconds)
+                            .map(|v| format_number(v, " s")),
+                    );
+                    metric_row(
+                        ui,
+                        "User stream",
+                        sample.and_then(|s| s.user_stream_status).map(stream_label),
+                    );
+                    metric_row(
+                        ui,
+                        "Stream reconnects",
+                        sample
+                            .and_then(|s| s.user_stream_reconnects)
+                            .map(|v| format_number(v, "")),
+                    );
+                    metric_row(
+                        ui,
+                        "REST rate limits",
+                        sample
+                            .and_then(|s| s.rest_rate_limited)
+                            .map(|v| format_number(v, "")),
+                    );
+                    metric_row(
+                        ui,
+                        "Open orders",
+                        sample
+                            .and_then(|s| s.open_orders)
+                            .map(|v| format_number(v, "")),
+                    );
+                    metric_row(
+                        ui,
+                        "Open positions",
+                        sample
+                            .and_then(|s| s.open_positions)
+                            .map(|v| format_number(v, "")),
+                    );
+                    metric_row(
+                        ui,
+                        "Kill switch",
+                        sample
+                            .and_then(|s| s.kill_switch_engaged)
+                            .map(|v| if v { "ENGAGED".into() } else { "Clear".into() }),
+                    );
+                });
+            if let Some(age) = age {
+                ui.weak(format!("Last scrape {:.1}s ago", age.as_secs_f64()));
+            }
+            if freshness != MetricsFreshness::Fresh {
+                let message = session
+                    .metrics
+                    .last_error
+                    .as_ref()
+                    .map(|error| error.message())
+                    .unwrap_or_else(|| freshness_label(freshness).to_string());
+                ui.colored_label(palette.warn, message);
+            }
+            if session.overview.freshness == crate::operator_monitoring::SnapshotFreshness::Fresh
+                && sample
+                    .and_then(|s| s.market_data_idle_seconds)
+                    .is_some_and(|idle| idle > 5.0)
+            {
+                ui.colored_label(palette.warn, "Market-data feed idle > 5 seconds");
+            }
+            if sample.and_then(|s| s.kill_switch_engaged) == Some(true) {
+                ui.colored_label(palette.danger, "Kill switch engaged");
+            }
+            if sample.and_then(|s| s.user_stream_status) == Some(UserStreamStatus::Partial) {
+                ui.colored_label(palette.warn, "Only some user-data streams are connected");
+            }
+            if sample.and_then(|s| s.user_stream_status) == Some(UserStreamStatus::Disconnected) {
+                ui.colored_label(palette.danger, "User-data streams disconnected");
+            }
+            if session.overview.active_alerts > 0 {
+                ui.colored_label(
+                    palette.danger,
+                    format!(
+                        "{} active operator alert(s), {} unacknowledged",
+                        session.overview.active_alerts, session.overview.unacknowledged_alerts
+                    ),
+                );
+            }
         });
-        ui.label(format!(
-            "{} · {}",
-            session.overview.heartbeat_label(),
-            session.overview.freshness_label()
-        ));
-        if let Some(reason) = excluded {
-            ui.weak(match reason {
-                Exclusion::MissingIdentity => "Excluded from scope metrics: unknown identity/scope",
-                Exclusion::DuplicateIdentity => {
-                    "Excluded from scope metrics: duplicate engine identity"
-                }
-                Exclusion::UnavailableObservation => {
-                    "Excluded from scope metrics: observation unavailable"
-                }
-            });
-        }
-        if future {
-            ui.weak("Scrape timestamp is in the future.");
-        }
-        if sample.is_none() && session.metrics.last_success.is_some() {
-            ui.weak("Retained scrape is historical; current metric values unavailable.");
-        }
-        ui.separator();
-        egui::Grid::new(format!("metrics-{}", session.id))
-            .num_columns(2)
-            .show(ui, |ui| {
-                metric_row(
-                    ui,
-                    "Interval submit p95",
-                    sample
-                        .and_then(|s| s.p95_submit_latency_ms)
-                        .map(|v| format_number(v, " ms")),
-                );
-                metric_row(
-                    ui,
-                    "Orders / sec",
-                    sample
-                        .and_then(|s| s.orders_per_second)
-                        .map(|v| format_number(v, " /s")),
-                );
-                metric_row(
-                    ui,
-                    "Fills / sec",
-                    sample
-                        .and_then(|s| s.fills_per_second)
-                        .map(|v| format_number(v, " /s")),
-                );
-                metric_row(
-                    ui,
-                    "Interval order error rate",
-                    sample
-                        .and_then(|s| s.order_error_rate_percent)
-                        .map(|v| format_number(v, "%")),
-                );
-                metric_row(
-                    ui,
-                    "Interval REST error rate",
-                    sample
-                        .and_then(|s| s.rest_error_rate_percent)
-                        .map(|v| format_number(v, "%")),
-                );
-                metric_row(
-                    ui,
-                    "Market-data idle",
-                    sample
-                        .and_then(|s| s.market_data_idle_seconds)
-                        .map(|v| format_number(v, " s")),
-                );
-                metric_row(
-                    ui,
-                    "User stream",
-                    sample.and_then(|s| s.user_stream_status).map(stream_label),
-                );
-                metric_row(
-                    ui,
-                    "Stream reconnects",
-                    sample
-                        .and_then(|s| s.user_stream_reconnects)
-                        .map(|v| format_number(v, "")),
-                );
-                metric_row(
-                    ui,
-                    "REST rate limits",
-                    sample
-                        .and_then(|s| s.rest_rate_limited)
-                        .map(|v| format_number(v, "")),
-                );
-                metric_row(
-                    ui,
-                    "Open orders",
-                    sample
-                        .and_then(|s| s.open_orders)
-                        .map(|v| format_number(v, "")),
-                );
-                metric_row(
-                    ui,
-                    "Open positions",
-                    sample
-                        .and_then(|s| s.open_positions)
-                        .map(|v| format_number(v, "")),
-                );
-                metric_row(
-                    ui,
-                    "Kill switch",
-                    sample
-                        .and_then(|s| s.kill_switch_engaged)
-                        .map(|v| if v { "ENGAGED".into() } else { "Clear".into() }),
-                );
-            });
-        if let Some(age) = age {
-            ui.weak(format!("Last scrape {:.1}s ago", age.as_secs_f64()));
-        }
-        if freshness != MetricsFreshness::Fresh {
-            let message = session
-                .metrics
-                .last_error
-                .as_ref()
-                .map(|error| error.message())
-                .unwrap_or_else(|| freshness_label(freshness).to_string());
-            ui.colored_label(palette.warn, message);
-        }
-        if session.overview.freshness == crate::operator_monitoring::SnapshotFreshness::Fresh
-            && sample
-                .and_then(|s| s.market_data_idle_seconds)
-                .is_some_and(|idle| idle > 5.0)
-        {
-            ui.colored_label(palette.warn, "Market-data feed idle > 5 seconds");
-        }
-        if sample.and_then(|s| s.kill_switch_engaged) == Some(true) {
-            ui.colored_label(palette.danger, "Kill switch engaged");
-        }
-        if sample.and_then(|s| s.user_stream_status) == Some(UserStreamStatus::Partial) {
-            ui.colored_label(palette.warn, "Only some user-data streams are connected");
-        }
-        if sample.and_then(|s| s.user_stream_status) == Some(UserStreamStatus::Disconnected) {
-            ui.colored_label(palette.danger, "User-data streams disconnected");
-        }
-        if session.overview.active_alerts > 0 {
-            ui.colored_label(
-                palette.danger,
-                format!(
-                    "{} active operator alert(s), {} unacknowledged",
-                    session.overview.active_alerts, session.overview.unacknowledged_alerts
-                ),
-            );
-        }
     });
 }
 
@@ -669,6 +667,29 @@ mod tests {
                     .query_all_by_label_contains("2 active operator alert(s), 1 unacknowledged")
                     .next()
                     .is_some()
+            );
+            let header = harness.get_by_label("flagged").rect();
+            let status = harness.get_by_label("Metrics fresh").rect();
+            let heartbeat = harness
+                .get_by_label("Heartbeat fresh · snapshot fresh")
+                .rect();
+            let first_metric = harness.get_by_label("Interval submit p95").rect();
+            let last_scrape = harness.get_by_label("Last scrape 0.0s ago").rect();
+            assert!(
+                status.left() > header.right() && status.right() <= 400.0,
+                "card header should stay bounded: header={header:?}, status={status:?}"
+            );
+            assert!(
+                heartbeat.top() >= header.bottom() - 1.0,
+                "heartbeat should be below header: header={header:?}, heartbeat={heartbeat:?}"
+            );
+            assert!(
+                first_metric.top() >= heartbeat.bottom() - 1.0,
+                "metrics should not overlap heartbeat: heartbeat={heartbeat:?}, first_metric={first_metric:?}"
+            );
+            assert!(
+                last_scrape.top() > first_metric.bottom(),
+                "last scrape should appear below metrics: first_metric={first_metric:?}, last_scrape={last_scrape:?}"
             );
         }
     }
