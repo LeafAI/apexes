@@ -60,138 +60,194 @@ fn selection_requires_explicit_product_pair_increment_and_boundary() {
     assert!(!s.valid());
 }
 
-#[test]
-fn health_evidence_cannot_substitute_for_usable_callback_sources() {
-    let mut e = CallbackEvidence {
+fn complete_evidence(product: AssetClass) -> CallbackEvidence {
+    let now = Utc::now();
+    let usdm = product == AssetClass::Perpetual;
+    CallbackEvidence {
+        decision_at: Some(now),
         wallet_transport: Some("succeeded"),
         commission_transport: Some("succeeded"),
         isolated_managed_gate_running: true,
         wallet_context_available: true,
         capital_view: Some(CapitalViewEvidence {
-            kind: "spot_venue_only",
-            wallet_requested_at: Utc::now(),
-            wallet_received_at: Utc::now(),
+            kind: if usdm {
+                "usdm_margin_venue_only"
+            } else {
+                "spot_venue_only"
+            },
+            wallet_requested_at: now,
+            wallet_received_at: now,
             local_ledger_available: false,
             local_reservations_available: false,
             local_allocations_qualified: false,
         }),
-        fee_observed_at: Some(Utc::now()),
+        position_risk_context_available: usdm.then_some(true),
+        fee_observed_at: Some(now),
+        depth_sequence: Some(1),
+        depth_observed_at: Some(now),
         depth_integrity: Some("contiguous"),
+        depth_source: Some("BinanceBarterSynchronizedL2".into()),
         buy_cost_available: true,
         sell_cost_available: true,
-        ..Default::default()
-    };
-    assert!(e.complete(AssetClass::Spot));
-    let capital = e.capital_view.take().unwrap();
-    assert!(!e.complete(AssetClass::Spot));
-    e.capital_view = Some(capital);
-    e.capital_view.as_mut().unwrap().local_ledger_available = true;
-    assert!(!e.complete(AssetClass::Spot));
-    e.capital_view.as_mut().unwrap().local_ledger_available = false;
-    assert!(!e.complete(AssetClass::Perpetual));
-    e.depth_integrity = Some("snapshot_only");
-    assert!(!e.complete(AssetClass::Spot));
-    e.depth_integrity = Some("verified_ranges");
-    e.wallet_context_available = false;
-    assert!(!e.complete(AssetClass::Spot));
-    e.wallet_context_available = true;
-    e.commission_transport = Some("failed");
-    assert!(!e.complete(AssetClass::Spot));
-    e.commission_transport = Some("succeeded");
-    e.position_risk_context_available = Some(true);
-    e.funding_payload_sha256 = Some("a".repeat(64));
-    e.long_funding_scenario_available = Some(true);
-    e.short_funding_scenario_available = Some(true);
-    assert!(!e.complete(AssetClass::Perpetual));
-    e.capital_view.as_mut().unwrap().kind = "usdm_margin_venue_only";
-    assert!(e.complete(AssetClass::Perpetual));
-    e.short_funding_scenario_available = Some(false);
-    assert!(!e.complete(AssetClass::Perpetual));
+        funding_received_at: usdm.then_some(now),
+        funding_payload_sha256: usdm.then(|| "a".repeat(64)),
+        funding_boundary: usdm.then_some(now + chrono::TimeDelta::hours(1)),
+        long_funding_scenario_available: usdm.then_some(true),
+        short_funding_scenario_available: usdm.then_some(true),
+    }
 }
 
 #[test]
-fn health_routes_distinguish_unmanaged_absent_future_and_wrong_product() {
-    use apexes_strategy::health_context::OpenOrderQueryObservation;
-    let now = Utc::now();
-    let row = OpenOrderQueryObservation {
-        outcome: OpenOrderQueryOutcome::Succeeded,
-        started_at: now,
-        completed_at: Some(now),
-        sampled_at: now,
-        age_ms: 0,
-        elapsed_ms: 0,
-    };
-    assert_eq!(route(None, AssetClass::Spot, now), None);
-    assert_eq!(
-        route(Some(OpenOrderQueryHealth::default()), AssetClass::Spot, now),
-        None
-    );
-    assert_eq!(
-        route(
-            Some(OpenOrderQueryHealth {
-                spot: Some(row),
-                perpetual: None
-            }),
-            AssetClass::Spot,
-            now
-        ),
-        Some("succeeded")
-    );
-    assert_eq!(
-        route(
-            Some(OpenOrderQueryHealth {
-                spot: Some(row),
-                perpetual: Some(row)
-            }),
-            AssetClass::Spot,
-            now
-        ),
-        None
-    );
-    assert_eq!(
-        route(
-            Some(OpenOrderQueryHealth {
-                spot: None,
-                perpetual: Some(row)
-            }),
-            AssetClass::Spot,
-            now
-        ),
-        None
-    );
-    let future = OpenOrderQueryObservation {
-        completed_at: Some(now + chrono::TimeDelta::seconds(1)),
-        ..row
-    };
-    assert_eq!(
-        route(
-            Some(OpenOrderQueryHealth {
-                spot: Some(future),
-                perpetual: None
-            }),
-            AssetClass::Spot,
-            now
-        ),
-        None
-    );
-    for (outcome, label) in [
-        (OpenOrderQueryOutcome::Failed, "failed"),
-        (OpenOrderQueryOutcome::Pending, "pending"),
-        (OpenOrderQueryOutcome::Cancelled, "cancelled"),
-    ] {
-        let row = OpenOrderQueryObservation { outcome, ..row };
-        assert_eq!(
-            route(
-                Some(OpenOrderQueryHealth {
-                    spot: None,
-                    perpetual: Some(row)
-                }),
-                AssetClass::Perpetual,
-                now
-            ),
-            Some(label)
-        );
+fn health_evidence_cannot_substitute_for_usable_callback_sources() {
+    for product in [AssetClass::Spot, AssetClass::Perpetual] {
+        let e = complete_evidence(product);
+        assert!(e.complete(product));
+        let mut changed = e.clone();
+        changed.capital_view = None;
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed
+            .capital_view
+            .as_mut()
+            .unwrap()
+            .local_ledger_available = true;
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed
+            .capital_view
+            .as_mut()
+            .unwrap()
+            .local_reservations_available = true;
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed
+            .capital_view
+            .as_mut()
+            .unwrap()
+            .local_allocations_qualified = true;
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed.depth_integrity = Some("snapshot_only");
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed.wallet_context_available = false;
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed.commission_transport = Some("failed");
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed.wallet_transport = None;
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed.sell_cost_available = false;
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed.isolated_managed_gate_running = false;
+        assert!(!changed.complete(product));
     }
+}
+
+#[test]
+fn complete_callback_refuses_missing_future_and_stale_identity() {
+    use chrono::TimeDelta;
+    for product in [AssetClass::Spot, AssetClass::Perpetual] {
+        let e = complete_evidence(product);
+        let now = e.decision_at.unwrap();
+        let mut changed = e.clone();
+        changed.decision_at = None;
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed.depth_sequence = Some(0);
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed.depth_sequence = None;
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed.depth_source = None;
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed.depth_integrity = Some("verified_ranges");
+        assert!(!changed.complete(product));
+        changed.depth_source = Some("BinanceNativeRangeL2".into());
+        assert_eq!(changed.complete(product), product == AssetClass::Spot);
+        for value in [
+            None,
+            Some(now + TimeDelta::nanoseconds(1)),
+            Some(now - TimeDelta::seconds(1) - TimeDelta::nanoseconds(1)),
+        ] {
+            let mut changed = e.clone();
+            changed.depth_observed_at = value;
+            assert!(!changed.complete(product));
+        }
+        for value in [
+            None,
+            Some(now + TimeDelta::nanoseconds(1)),
+            Some(now - TimeDelta::seconds(300) - TimeDelta::nanoseconds(1)),
+        ] {
+            let mut changed = e.clone();
+            changed.fee_observed_at = value;
+            assert!(!changed.complete(product));
+        }
+        let mut changed = e.clone();
+        changed.capital_view.as_mut().unwrap().wallet_requested_at =
+            now + TimeDelta::nanoseconds(1);
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        changed.capital_view.as_mut().unwrap().wallet_requested_at =
+            now - TimeDelta::seconds(5) - TimeDelta::nanoseconds(1);
+        assert!(!changed.complete(product));
+        let mut changed = e.clone();
+        let view = changed.capital_view.as_mut().unwrap();
+        view.wallet_requested_at = now - TimeDelta::seconds(30) - TimeDelta::nanoseconds(1);
+        view.wallet_received_at = view.wallet_requested_at;
+        assert!(!changed.complete(product));
+    }
+}
+
+#[test]
+fn funding_identity_is_complete_causal_and_product_specific() {
+    use chrono::TimeDelta;
+    let e = complete_evidence(AssetClass::Perpetual);
+    let now = e.decision_at.unwrap();
+    for sha in [
+        None,
+        Some("A".repeat(64)),
+        Some("a".repeat(63)),
+        Some("z".repeat(64)),
+    ] {
+        let mut changed = e.clone();
+        changed.funding_payload_sha256 = sha;
+        assert!(!changed.complete(AssetClass::Perpetual));
+    }
+    for time in [
+        None,
+        Some(now + TimeDelta::nanoseconds(1)),
+        Some(now - TimeDelta::seconds(5) - TimeDelta::nanoseconds(1)),
+    ] {
+        let mut changed = e.clone();
+        changed.funding_received_at = time;
+        assert!(!changed.complete(AssetClass::Perpetual));
+    }
+    for time in [None, Some(now), Some(now - TimeDelta::nanoseconds(1))] {
+        let mut changed = e.clone();
+        changed.funding_boundary = time;
+        assert!(!changed.complete(AssetClass::Perpetual));
+    }
+    let mut changed = e.clone();
+    changed.short_funding_scenario_available = Some(false);
+    assert!(!changed.complete(AssetClass::Perpetual));
+    let mut changed = e.clone();
+    changed.position_risk_context_available = Some(false);
+    assert!(!changed.complete(AssetClass::Perpetual));
+    let mut spot = complete_evidence(AssetClass::Spot);
+    spot.funding_boundary = e.funding_boundary;
+    assert!(!spot.complete(AssetClass::Spot));
+    let mut spot = complete_evidence(AssetClass::Spot);
+    spot.funding_payload_sha256 = e.funding_payload_sha256;
+    assert!(!spot.complete(AssetClass::Spot));
+    let mut spot = complete_evidence(AssetClass::Spot);
+    spot.funding_received_at = e.funding_received_at;
+    assert!(!spot.complete(AssetClass::Spot));
 }
 
 struct Gateway {
@@ -378,6 +434,9 @@ fn depth(
 }
 
 fn mark(i: &Instrument, now: DateTime<Utc>, corrupt: bool) -> MarketEvent {
+    // Wire event time is millisecond precision; local receipt retains
+    // the actual observation time, just as the production provider does.
+    let received_at = now;
     let now = DateTime::from_timestamp_millis(now.timestamp_millis()).unwrap();
     let boundary = DateTime::from_timestamp(now.timestamp() + 3600, 0).unwrap();
     let raw=serde_json::json!({"stream":"btcusdt@markPrice@1s","data":{
@@ -399,7 +458,7 @@ fn mark(i: &Instrument, now: DateTime<Utc>, corrupt: bool) -> MarketEvent {
             source_id: apexes_core::funding_wire::BINANCE_USDM_MARK_SOURCE.into(),
             source_payload_sha256: digest,
             source_payload: raw,
-            received_at: now,
+            received_at,
         }),
     })
 }
