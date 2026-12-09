@@ -66,6 +66,81 @@ pub struct HistoricalRuleSourceReview {
     pub trading_authorization: bool,
 }
 
+/// A process-local proof produced only by comparing the independently pinned
+/// archive inputs against a V2 rule selection. A deserialized review is not
+/// such a proof. Keep the exact selected rule policy to prevent reuse across
+/// a different replay, even with a matching native symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedHistoricalRuleArchive {
+    selection: HistoricalRuleSelection,
+    review: HistoricalRuleSourceReview,
+}
+
+impl VerifiedHistoricalRuleArchive {
+    /// The declaration and the response are independently selected alongside
+    /// the existing domain-separated V2 rule commitment. The archive must
+    /// also bind the same response digest internally.
+    pub fn verify(
+        selection: &HistoricalRuleSelection,
+        expected_rule_sha256: &str,
+        declaration_raw: &[u8],
+        expected_declaration_sha256: &str,
+        response_raw: &[u8],
+        expected_response_sha256: &str,
+    ) -> Result<Self, String> {
+        if response_raw.len() > MAX_EXCHANGE_INFO_BYTES
+            || sha(response_raw) != expected_response_sha256
+        {
+            return Err("selected archive response digest or size mismatch".into());
+        }
+        let review = verify_archived_spot_rules(
+            selection,
+            expected_rule_sha256,
+            declaration_raw,
+            expected_declaration_sha256,
+            response_raw,
+        )?;
+        Ok(Self {
+            selection: selection.clone(),
+            review,
+        })
+    }
+
+    pub fn matches_selection(&self, selection: &HistoricalRuleSelection) -> bool {
+        &self.selection == selection
+    }
+
+    pub fn review(&self) -> &HistoricalRuleSourceReview {
+        &self.review
+    }
+
+    /// Requalify the selected report against the original archive comparison
+    /// and the independent report commitment, in addition to the existing
+    /// sealed dataset and actual modeled rule policy. No fill/performance or
+    /// publication/venue authentication is implied.
+    pub fn verify_selected_report(
+        &self,
+        report: &crate::BacktestReport,
+        expected_report_sha256: &str,
+        manifest: &crate::historical_dataset::DatasetManifest,
+        instruments: &[Instrument],
+        range: &std::ops::Range<chrono::NaiveDate>,
+        events: &[apexes_core::MarketEvent],
+    ) -> Result<(), String> {
+        if report.historical_rule_archive.as_ref() != Some(&self.review) {
+            return Err("report historical archive comparison mismatch".into());
+        }
+        self.selection.verify_selected_report(
+            report,
+            expected_report_sha256,
+            manifest,
+            instruments,
+            range,
+            events,
+        )
+    }
+}
+
 fn sha(raw: &[u8]) -> String {
     format!("{:x}", Sha256::digest(raw))
 }

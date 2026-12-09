@@ -105,6 +105,7 @@ fn evidence(scope: &[Instrument], bound: bool) -> HistoricalRuleContext {
     let mut sorted = scope.to_vec();
     sorted.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     HistoricalRuleContext {
+        archive: None,
         instrument_scope: bound.then_some(sorted),
         selected_rules: scope.iter().map(|i| (i.symbol.clone(), rules())).collect(),
         max_reference_age_ms: 1000,

@@ -27,6 +27,34 @@ pub struct HistoricalRuleContext {
     pub published_at: DateTime<Utc>,
     pub effective_from: DateTime<Utc>,
     pub effective_until_exclusive: DateTime<Utc>,
+    /// Optional original archive comparison actually required by the replay.
+    /// This is not an attestation of publication or venue authenticity.
+    pub archive: Option<HistoricalRuleArchiveContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoricalRuleArchiveContext {
+    pub historical_rule_sha256: String,
+    pub declaration_sha256: String,
+    pub response_sha256: String,
+    pub declared_capture_at: DateTime<Utc>,
+}
+
+impl HistoricalRuleArchiveContext {
+    fn matches(&self, evidence: &HistoricalRuleContext) -> bool {
+        let valid_pin = |pin: &str| {
+            pin.len() == 64
+                && pin
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        evidence.instrument_scope.is_some()
+            && self.historical_rule_sha256 == evidence.expected_sha256
+            && valid_pin(&self.declaration_sha256)
+            && valid_pin(&self.response_sha256)
+            && evidence.published_at <= self.declared_capture_at
+            && self.declared_capture_at <= evidence.effective_from
+    }
 }
 
 impl HistoricalRuleContext {
@@ -126,6 +154,10 @@ impl HistoricalRuleContext {
                 .expected_sha256
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && self
+                .archive
+                .as_ref()
+                .is_none_or(|archive| archive.matches(self))
             && self.published_at <= self.effective_from
             && self.effective_from <= now
             && now < self.effective_until_exclusive
@@ -453,6 +485,7 @@ mod tests {
     fn historical_provenance_requires_bounded_source_and_canonical_digest() {
         let start = DateTime::from_timestamp(100, 0).unwrap();
         let valid = HistoricalRuleContext {
+            archive: None,
             instrument_scope: None,
             selected_rules: BTreeMap::new(),
             max_reference_age_ms: 1000,
@@ -495,12 +528,67 @@ mod tests {
     }
 
     #[test]
+    fn archive_binding_refuses_legacy_mismatched_and_out_of_interval_evidence() {
+        use apexes_core::{AssetClass, MarketType, Venue};
+        use rust_decimal::Decimal;
+        let start = DateTime::from_timestamp(100, 0).unwrap();
+        let i = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            Decimal::ONE,
+            Decimal::ONE,
+            Decimal::ONE,
+        )
+        .unwrap();
+        let valid = HistoricalRuleContext {
+            archive: Some(HistoricalRuleArchiveContext {
+                historical_rule_sha256: "a".repeat(64),
+                declaration_sha256: "b".repeat(64),
+                response_sha256: "c".repeat(64),
+                declared_capture_at: start,
+            }),
+            instrument_scope: Some(vec![i]),
+            selected_rules: BTreeMap::new(),
+            max_reference_age_ms: 1000,
+            source_id: "fixture".into(),
+            expected_sha256: "a".repeat(64),
+            published_at: start - TimeDelta::seconds(1),
+            effective_from: start,
+            effective_until_exclusive: start + TimeDelta::seconds(1),
+        };
+        assert!(valid.covers(start));
+        assert!(!valid.covers(valid.effective_until_exclusive));
+        let mut legacy = valid.clone();
+        legacy.instrument_scope = None;
+        assert!(!legacy.covers(start));
+        legacy.archive = None;
+        assert!(legacy.covers(start));
+        for mutation in 0..5 {
+            let mut invalid = valid.clone();
+            let archive = invalid.archive.as_mut().unwrap();
+            match mutation {
+                0 => archive.historical_rule_sha256 = "d".repeat(64),
+                1 => archive.declaration_sha256 = "B".repeat(64),
+                2 => archive.response_sha256 = "c".repeat(63),
+                3 => archive.declared_capture_at = start + TimeDelta::nanoseconds(1),
+                _ => archive.declared_capture_at = start - TimeDelta::seconds(2),
+            }
+            assert!(!invalid.covers(start));
+        }
+    }
+
+    #[test]
     fn reselection_refuses_expired_provenance_without_overwriting_session_rules() {
         use apexes_core::{AssetClass, MarketType, Venue};
         use rust_decimal::Decimal;
         let start = DateTime::from_timestamp(100, 0).unwrap();
         let end = start + TimeDelta::seconds(1);
         let mut evidence = HistoricalRuleContext {
+            archive: None,
             instrument_scope: None,
             selected_rules: BTreeMap::new(),
             max_reference_age_ms: 1000,
@@ -590,6 +678,7 @@ mod tests {
         eth.symbol = "ETHUSDT".into();
         eth.base_currency = Some("ETH".into());
         let evidence = HistoricalRuleContext {
+            archive: None,
             instrument_scope: Some(vec![instrument.clone(), eth.clone()]),
             selected_rules: BTreeMap::new(),
             max_reference_age_ms: 1000,
@@ -636,6 +725,7 @@ mod tests {
             })
             .collect();
         let evidence = HistoricalRuleContext {
+            archive: None,
             instrument_scope: Some(scope.clone()),
             selected_rules: BTreeMap::new(),
             max_reference_age_ms: 1000,
@@ -664,6 +754,7 @@ mod tests {
         let start = DateTime::from_timestamp(100, 0).unwrap();
         let end = start + TimeDelta::seconds(1);
         let mut evidence = HistoricalRuleContext {
+            archive: None,
             instrument_scope: None,
             selected_rules: BTreeMap::new(),
             max_reference_age_ms: 1000,
