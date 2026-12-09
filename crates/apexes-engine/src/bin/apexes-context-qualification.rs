@@ -2,7 +2,7 @@
 use apexes_core::{AssetClass, registry::Registry};
 use apexes_engine::evidence_input::read_bounded_regular;
 use apexes_gateway_binance::context_rules::fetch_current_context_rules;
-use apexes_gateway_binance::{BinanceExecutionGateway, BinanceGatewayConfig, BinanceNetwork};
+use apexes_gateway_binance::{BinanceNetwork, ContextReadOnlyGateway};
 use apexes_live_trading::context_qualification::{ContextSelection, qualify_read_only_context};
 use apexes_market_data::BinanceMarketDataProvider;
 use apexes_oms::{ExecutionGateway, OrderManager, OrderStore};
@@ -155,18 +155,10 @@ async fn run(args: Args) -> Result<bool, &'static str> {
         }
         // Mainnet only. No arbitrary endpoint override, no credential reuse
         // from a production launch configuration, and no user-data listener.
-        let gateway = BinanceExecutionGateway::new(BinanceGatewayConfig {
-            api_key,
-            api_secret,
-            spot_base_url: BinanceNetwork::Mainnet.endpoints().spot_rest.to_owned(),
-            futures_base_url: "https://fapi.binance.com".to_owned(),
-            recv_window_ms: 5000,
-        });
-        let gateway: Arc<dyn ExecutionGateway> = if spot {
-            Arc::new(gateway.spot_only())
-        } else {
-            Arc::new(gateway)
-        };
+        let gateway: Arc<dyn ExecutionGateway> = Arc::new(
+            ContextReadOnlyGateway::new(selected.instrument.clone(), api_key, api_secret)
+                .map_err(|_| "qualification gateway initialization failed")?,
+        );
         let registry = Registry::new();
         registry
             .register::<Arc<dyn ExecutionGateway>, ()>((), gateway)
