@@ -1,7 +1,9 @@
 //! F02.01: rebuild strategy-owned Spot inventory from durable executions.
 //! Never infer a position or cost basis from the account's wallet alone.
+use crate::recovery_ledger::{exact_add, exact_mul};
 use apexes_core::{AssetClass, Fill, Instrument, Side};
 use apexes_strategy::Position;
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
 
@@ -30,6 +32,12 @@ pub enum SpotRecoveryError {
     LockedBalance(String),
     #[error("invalid spot wallet amount for {0}")]
     InvalidBalance(String),
+    #[error("missing explicit spot wallet row for {0}")]
+    MissingBalance(String),
+    #[error("unrepresentable spot inventory arithmetic for {0}")]
+    Arithmetic(String),
+    #[error("duplicate or unordered persisted spot fill for {0}")]
+    FillSequence(String),
 }
 
 /// Return only positions attributable to this strategy's durable fills.
@@ -40,6 +48,32 @@ pub fn recover_spot_positions(
     fills: &[Fill],
     wallet: &HashMap<String, SpotWalletBalance>,
     has_working_orders: bool,
+) -> Result<HashMap<String, Position>, SpotRecoveryError> {
+    recover(instruments, fills, wallet, has_working_orders, false)
+}
+
+/// Strict promoted reconstruction. Every selected wallet row is explicit,
+/// every positive fee has a named asset, and the supplied execution prefix
+/// is unique and causally ordered. Equal timestamps retain durable source
+/// ordering (exchange trade ID ordering is checked by the OMS source).
+pub(crate) fn recover_promoted_positions(
+    instruments: &[Instrument],
+    fills: &[Fill],
+    wallet: &HashMap<String, SpotWalletBalance>,
+    observed_at: DateTime<Utc>,
+) -> Result<HashMap<String, Position>, SpotRecoveryError> {
+    if fills.iter().any(|f| f.filled_at > observed_at) {
+        return Err(SpotRecoveryError::FillSequence("future execution".into()));
+    }
+    recover(instruments, fills, wallet, false, true)
+}
+
+fn recover(
+    instruments: &[Instrument],
+    fills: &[Fill],
+    wallet: &HashMap<String, SpotWalletBalance>,
+    has_working_orders: bool,
+    strict: bool,
 ) -> Result<HashMap<String, Position>, SpotRecoveryError> {
     if has_working_orders {
         return Err(SpotRecoveryError::WorkingOrders);
@@ -55,6 +89,8 @@ pub fn recover_spot_positions(
         // base/quote attribution needs the asset ledger in F02.03/F02.05.
         if i.asset_class != AssetClass::Spot
             || base == quote
+            || i.multiplier != Decimal::ONE
+            || (strict && apexes_core::spot_wallet::wallet_pair(i).is_none())
             || !bases.insert(base.as_str())
             || by_symbol.insert(i.symbol.as_str(), i).is_some()
         {
@@ -67,7 +103,12 @@ pub fn recover_spot_positions(
     }
 
     for asset in bases.union(&quotes) {
-        let balance = wallet.get(*asset).copied().unwrap_or_default();
+        let balance = match wallet.get(*asset).copied() {
+            Some(row) => row,
+            None if strict => return Err(SpotRecoveryError::MissingBalance((*asset).to_string())),
+            // Legacy nonpromoted callers historically accept sparse wallets.
+            None => SpotWalletBalance::default(),
+        };
         if balance.free < Decimal::ZERO || balance.locked < Decimal::ZERO {
             return Err(SpotRecoveryError::InvalidBalance((*asset).to_string()));
         }
@@ -79,7 +120,13 @@ pub fn recover_spot_positions(
     }
 
     let mut positions: HashMap<String, Position> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut last = None;
     for fill in fills {
+        if !seen.insert(fill.id) || (strict && last.is_some_and(|at| fill.filled_at < at)) {
+            return Err(SpotRecoveryError::FillSequence(fill.symbol.clone()));
+        }
+        last = Some(fill.filled_at);
         let i = by_symbol
             .get(fill.symbol.as_str())
             .ok_or_else(|| SpotRecoveryError::InvalidFill(fill.symbol.clone()))?;
@@ -93,6 +140,9 @@ pub fn recover_spot_positions(
             || fill.quantity <= Decimal::ZERO
             || fill.price <= Decimal::ZERO
             || fill.fee < Decimal::ZERO
+            || (strict
+                && !fill.fee.is_zero()
+                && !fill.fee_currency.as_deref().is_some_and(valid_asset))
         {
             return Err(SpotRecoveryError::InvalidFill(fill.symbol.clone()));
         }
@@ -119,27 +169,7 @@ pub fn recover_spot_positions(
             margin_mode: None,
             allocated_margin: Decimal::ZERO,
         });
-        match fill.side {
-            Side::Buy => {
-                let received = fill.quantity - base_fee;
-                if received <= Decimal::ZERO {
-                    return Err(SpotRecoveryError::InvalidFill(fill.symbol.clone()));
-                }
-                // Match PortfolioLedger's current base-fee weighted cost
-                // basis. Quote and third-asset fees remain F02.03 scope.
-                let cost =
-                    position.quantity * position.average_entry_price + fill.quantity * fill.price;
-                position.quantity += received;
-                position.average_entry_price = cost / position.quantity;
-            }
-            Side::Sell => {
-                let spent = fill.quantity + base_fee;
-                if spent > position.quantity {
-                    return Err(SpotRecoveryError::UnownedSale(fill.symbol.clone()));
-                }
-                position.quantity -= spent;
-            }
-        }
+        apply_inventory_fill(position, fill, base_fee)?;
     }
 
     positions.retain(|_, p| !p.quantity.is_zero());
@@ -153,6 +183,69 @@ pub fn recover_spot_positions(
         }
     }
     Ok(positions)
+}
+
+fn valid_asset(asset: &str) -> bool {
+    !asset.is_empty()
+        && asset.len() <= 32
+        && asset
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Preserve exact quantities independently of the ledger's intentionally
+/// rounded weighted-average entry price. The old Decimal operators could
+/// panic on overflow or silently discard a base commission/quantity.
+/// Cost-basis multiplication of an already rounded average and division
+/// remain rounded like PortfolioLedger; reject overflow and zero/erased
+/// positive cost components instead of silently creating a position.
+fn apply_inventory_fill(
+    position: &mut Position,
+    fill: &Fill,
+    base_fee: Decimal,
+) -> Result<(), SpotRecoveryError> {
+    let arithmetic = || SpotRecoveryError::Arithmetic(fill.symbol.clone());
+    let add = |a, b| exact_add(a, b).map_err(|_| arithmetic());
+    match fill.side {
+        Side::Buy => {
+            if base_fee >= fill.quantity {
+                return Err(SpotRecoveryError::InvalidFill(fill.symbol.clone()));
+            }
+            let received = add(fill.quantity, -base_fee)?;
+            let quantity = add(position.quantity, received)?;
+            let new_cost = exact_mul(fill.quantity, fill.price).map_err(|_| arithmetic())?;
+            let old_cost = position
+                .quantity
+                .checked_mul(position.average_entry_price)
+                .ok_or_else(arithmetic)?;
+            if new_cost <= Decimal::ZERO
+                || (!position.quantity.is_zero() && old_cost <= Decimal::ZERO)
+            {
+                return Err(arithmetic());
+            }
+            let cost = old_cost.checked_add(new_cost).ok_or_else(arithmetic)?;
+            if cost < new_cost || (!old_cost.is_zero() && (cost <= old_cost || cost <= new_cost)) {
+                return Err(arithmetic());
+            }
+            let average = cost
+                .checked_div(quantity)
+                .filter(|p| *p > Decimal::ZERO)
+                .ok_or_else(arithmetic)?;
+            position.quantity = quantity;
+            position.average_entry_price = average;
+        }
+        Side::Sell => {
+            let spent = add(fill.quantity, base_fee)?;
+            if spent > position.quantity {
+                return Err(SpotRecoveryError::UnownedSale(fill.symbol.clone()));
+            }
+            position.quantity = add(position.quantity, -spent)?;
+            if position.quantity.is_zero() {
+                position.average_entry_price = Decimal::ZERO;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -298,3 +391,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "spot_recovery/strict_tests.rs"]
+mod strict_tests;
