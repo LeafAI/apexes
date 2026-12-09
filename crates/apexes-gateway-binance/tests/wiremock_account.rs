@@ -443,3 +443,92 @@ async fn withdrawal_history_maps_response_to_fund_movements() {
     assert_eq!(history[0].status, FundMovementStatus::Completed);
     assert_eq!(history[0].exchange_tx_id, "wd-1");
 }
+
+#[tokio::test]
+async fn scoped_usdm_position_risk_uses_signed_read_only_route_and_refuses_bad_scope() {
+    use apexes_core::{AssetClass, Instrument, MarginMode, MarketType, Venue};
+    use apexes_oms::ExecutionGateway;
+    use wiremock::matchers::{header, query_param};
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    let instrument = Instrument::new(
+        "BTCUSDT",
+        MarketType::Crypto,
+        Venue::Binance,
+        AssetClass::Perpetual,
+        Some("BTC".into()),
+        Some("USDT".into()),
+        dec!(0.1),
+        dec!(0.001),
+        dec!(1),
+    )
+    .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/fapi/v2/positionRisk"))
+        .and(query_param("symbol", "BTCUSDT"))
+        .and(header("X-MBX-APIKEY", "test-api-key"))
+        .respond_with(|request: &wiremock::Request| {
+            assert!(
+                request
+                    .url
+                    .query()
+                    .unwrap_or_default()
+                    .contains("signature=")
+            );
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"-0.2",
+                "entryPrice":"50000","breakEvenPrice":"49990","markPrice":"50500",
+                "notional":"-10100","unRealizedProfit":"-100","liquidationPrice":"60000",
+                "leverage":"5","marginType":"isolated","isolatedMargin":"2000",
+                "isolatedWallet":"2100","updateTime":0
+            }]))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    assert!(gateway.supports_usdm_position_risk(&instrument));
+    let observation = gateway.usdm_position_risk(&instrument).await.unwrap();
+    assert!(observation.matches_at(&instrument, chrono::Utc::now()));
+    assert_eq!(observation.row().signed_quantity, dec!(-0.2));
+    assert_eq!(observation.row().margin_mode, MarginMode::Isolated);
+    assert_eq!(observation.row().updated_at, None);
+    let mut spot = instrument.clone();
+    spot.asset_class = AssetClass::Spot;
+    assert!(!gateway.supports_usdm_position_risk(&spot));
+    assert!(gateway.usdm_position_risk(&spot).await.is_err());
+    let spot_gateway = gateway_against(&server).await.spot_only();
+    assert!(!spot_gateway.supports_usdm_position_risk(&instrument));
+    assert!(spot_gateway.usdm_position_risk(&instrument).await.is_err());
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn scoped_usdm_position_risk_http_error_does_not_leak_private_response() {
+    use apexes_core::{AssetClass, Instrument, MarketType, Venue};
+    use apexes_oms::ExecutionGateway;
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/fapi/v2/positionRisk"))
+        .respond_with(ResponseTemplate::new(403).set_body_string("private-response-marker"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let instrument = Instrument::new(
+        "ETHUSDC",
+        MarketType::Crypto,
+        Venue::Binance,
+        AssetClass::Perpetual,
+        Some("ETH".into()),
+        Some("USDC".into()),
+        dec!(0.1),
+        dec!(0.001),
+        dec!(1),
+    )
+    .unwrap();
+    let gateway = gateway_against(&server).await;
+    let err = gateway.usdm_position_risk(&instrument).await.unwrap_err();
+    assert!(!err.contains("private-response-marker"));
+    server.verify().await;
+}

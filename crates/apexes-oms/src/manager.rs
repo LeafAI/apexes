@@ -158,11 +158,41 @@ pub struct OrderManager {
     unsent_order_grace: std::time::Duration,
 }
 
+pub type UsdmPositionRiskRequest = Pin<
+    Box<
+        dyn Future<Output = Result<apexes_core::UsdmPositionRiskObservation, String>>
+            + Send
+            + 'static,
+    >,
+>;
+
 pub type UsdmWalletRequest =
     Pin<Box<dyn Future<Output = Result<apexes_core::UsdmWalletSnapshot, String>> + Send + 'static>>;
 
 pub type SpotWalletRequest =
     Pin<Box<dyn Future<Output = Result<apexes_core::SpotWalletSnapshot, String>> + Send + 'static>>;
+
+// The future is not polled on an unavailable managed gate. Keep the
+// response read-only and independently requalify its exact instrument/age.
+async fn qualify_position_risk_request(
+    gate: &KillSwitch,
+    instrument: &Instrument,
+    request: impl Future<Output = Result<apexes_core::UsdmPositionRiskObservation, String>>,
+) -> Result<apexes_core::UsdmPositionRiskObservation, String> {
+    if gate.phase() != Some(crate::SessionPhase::Running) || gate.is_engaged() {
+        return Err("USD-M position risk request scope unavailable".into());
+    }
+    let result = request
+        .await
+        .map_err(|_| "USD-M position risk request failed".to_string())?;
+    if gate.phase() != Some(crate::SessionPhase::Running)
+        || gate.is_engaged()
+        || !result.matches_at(instrument, chrono::Utc::now())
+    {
+        return Err("USD-M position risk result unavailable".into());
+    }
+    Ok(result)
+}
 
 /// Observe the actual polled method, not construction of an owned request.
 async fn observe_account_request<T>(
@@ -230,6 +260,34 @@ impl OrderManager {
             )
             .await
         })
+    }
+
+    /// Owned, scoped position-risk read for a managed non-Spot session.
+    /// No network await under the OMS lock; no mutation of the ledger or
+    /// admission state. Gate state is checked before and after transport.
+    pub fn usdm_position_risk_request(
+        &self,
+        instrument: Instrument,
+    ) -> Option<UsdmPositionRiskRequest> {
+        let gate = self.kill_switch.as_ref()?;
+        if gate.phase() != Some(crate::SessionPhase::Running)
+            || gate.is_engaged()
+            || self.store.inventory_bound()
+            || !apexes_core::UsdmPositionRiskObservation::supports(&instrument)
+            || !self.gateway.supports_usdm_position_risk(&instrument)
+        {
+            return None;
+        }
+        let gateway = Arc::clone(&self.gateway);
+        let gate = Arc::clone(gate);
+        Some(Box::pin(async move {
+            qualify_position_risk_request(
+                &gate,
+                &instrument,
+                gateway.usdm_position_risk(&instrument),
+            )
+            .await
+        }))
     }
 
     /// An owned read-only USD-M request for the managed live executor.

@@ -221,6 +221,19 @@ pub trait ExecutionGateway: Send + Sync {
         Err("authenticated USD-M wallet unavailable".into())
     }
 
+    /// A separate exact-instrument read-only USD-M position-risk route.
+    /// Defaults and unsupported products cannot claim venue evidence.
+    fn supports_usdm_position_risk(&self, _instrument: &Instrument) -> bool {
+        false
+    }
+
+    async fn usdm_position_risk(
+        &self,
+        _instrument: &Instrument,
+    ) -> Result<apexes_core::UsdmPositionRiskObservation, String> {
+        Err("authenticated USD-M position risk unavailable".into())
+    }
+
     /// Read the authenticated account-level Spot fee schedule without
     /// submitting an order. Unsupported gateways must report unavailable;
     /// they must never manufacture a zero-fee schedule.

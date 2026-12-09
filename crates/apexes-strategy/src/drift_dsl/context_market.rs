@@ -946,6 +946,60 @@ fn usdm_wallet_value(wallet: &apexes_core::UsdmWalletObservation) -> DriftValue 
     ])
 }
 
+fn usdm_position_risk_value(observation: &apexes_core::UsdmPositionRiskObservation) -> DriftValue {
+    let row = observation.row();
+    object([
+        ("source", string("scoped_usdm_position_risk")),
+        ("symbol", string(&row.symbol)),
+        (
+            "quote_currency",
+            string(
+                observation
+                    .instrument()
+                    .quote_currency
+                    .as_deref()
+                    .unwrap_or_default(),
+            ),
+        ),
+        (
+            "requested_at",
+            string(&observation.requested_at().to_rfc3339()),
+        ),
+        (
+            "received_at",
+            string(&observation.received_at().to_rfc3339()),
+        ),
+        (
+            "updated_at",
+            row.updated_at
+                .map_or(DriftValue::Null, |at| string(&at.to_rfc3339())),
+        ),
+        ("signed_quantity", number(row.signed_quantity)),
+        ("entry_price", number(row.entry_price)),
+        ("break_even_price", number(row.break_even_price)),
+        ("mark_price", number(row.mark_price)),
+        ("signed_notional", number(row.signed_notional)),
+        ("unrealized_pnl", number(row.unrealized_pnl)),
+        ("liquidation_price", number(row.liquidation_price)),
+        ("leverage", number(row.leverage)),
+        (
+            "margin_mode",
+            string(match row.margin_mode {
+                apexes_core::MarginMode::Cross => "cross",
+                apexes_core::MarginMode::Isolated => "isolated",
+            }),
+        ),
+        ("isolated_margin", number(row.isolated_margin)),
+        ("isolated_wallet", number(row.isolated_wallet)),
+        (
+            "account_position_coverage_verified",
+            DriftValue::Bool(false),
+        ),
+        ("local_ledger_reconciled", DriftValue::Bool(false)),
+        ("trading_authorization", DriftValue::Bool(false)),
+    ])
+}
+
 fn demo_account_value(account: &crate::DemoAccountObservation) -> DriftValue {
     let amounts = account.amounts();
     let source = match account.source() {
@@ -1386,6 +1440,12 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
                 .map_or(DriftValue::Null, usdm_wallet_value),
         );
         fields.insert(
+            "usdm_position_risk".into(),
+            market
+                .and_then(|m| m.usdm_position_risk(context.now))
+                .map_or(DriftValue::Null, usdm_position_risk_value),
+        );
+        fields.insert(
             "demo_account".into(),
             market
                 .and_then(|m| m.demo_account(context.now))
@@ -1559,6 +1619,94 @@ mod tests {
     use apexes_core::{PriceLevel, Venue};
     use chrono::{TimeDelta, Utc};
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn usdm_position_risk_callback_is_distinct_from_local_position_and_rechecks_age() {
+        use crate::usdm_working_exposure::tests::Fixture;
+        use apexes_core::{MarginMode, UsdmPositionRiskObservation, UsdmPositionRiskRow};
+        let mut fixture = Fixture::new(Some(dec!(2)));
+        let row = UsdmPositionRiskRow {
+            symbol: fixture.instrument.symbol.clone(),
+            signed_quantity: dec!(-3),
+            entry_price: dec!(100),
+            break_even_price: dec!(99),
+            mark_price: dec!(110),
+            signed_notional: dec!(-330),
+            unrealized_pnl: dec!(-30),
+            liquidation_price: dec!(150),
+            leverage: dec!(5),
+            margin_mode: MarginMode::Cross,
+            isolated_margin: Decimal::ZERO,
+            isolated_wallet: Decimal::ZERO,
+            updated_at: None,
+        };
+        let observation =
+            UsdmPositionRiskObservation::new(&fixture.instrument, fixture.now, fixture.now, row)
+                .unwrap();
+        let project = |fixture: &Fixture, attach_observation: bool| {
+            fixture.with_context(|ctx| {
+                let market = ctx.market.map(|market| {
+                    market.with_usdm_position_risk(
+                        attach_observation.then_some(&observation),
+                        fixture.now,
+                    )
+                });
+                let context = StrategyContext {
+                    market,
+                    book: None,
+                    depth_book: None,
+                    costs: None,
+                    capital: None,
+                    ..*ctx
+                };
+                let mut value = DriftValue::Object(HashMap::new());
+                attach(&mut value, &fixture.event, &context);
+                let DriftValue::Object(fields) = value else {
+                    panic!("context")
+                };
+                fields
+            })
+        };
+        assert_eq!(
+            project(&fixture, false).get("usdm_position_risk"),
+            Some(&DriftValue::Null)
+        );
+        let fields = project(&fixture, true);
+        let Some(DriftValue::Object(view)) = fields.get("usdm_position_risk") else {
+            panic!("position risk")
+        };
+        assert_eq!(view.get("signed_quantity"), Some(&DriftValue::Number(-3.0)));
+        assert_eq!(
+            view.get("signed_notional"),
+            Some(&DriftValue::Number(-330.0))
+        );
+        assert_eq!(view.get("unrealized_pnl"), Some(&DriftValue::Number(-30.0)));
+        assert_eq!(view.get("updated_at"), Some(&DriftValue::Null));
+        assert_eq!(
+            view.get("local_ledger_reconciled"),
+            Some(&DriftValue::Bool(false))
+        );
+        assert_eq!(
+            view.get("account_position_coverage_verified"),
+            Some(&DriftValue::Bool(false))
+        );
+        assert_eq!(
+            view.get("trading_authorization"),
+            Some(&DriftValue::Bool(false))
+        );
+        let Some(DriftValue::Object(local)) = fields.get("usdm_working_exposure") else {
+            panic!("local exposure")
+        };
+        assert_eq!(
+            local.get("local_signed_quantity"),
+            Some(&DriftValue::Number(2.0))
+        );
+        fixture.now += TimeDelta::seconds(31);
+        assert_eq!(
+            project(&fixture, true).get("usdm_position_risk"),
+            Some(&DriftValue::Null)
+        );
+    }
 
     #[test]
     fn usdm_wallet_callback_preserves_signed_amounts_and_never_infers_capital() {
