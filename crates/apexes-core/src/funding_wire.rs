@@ -27,7 +27,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 
 /// No exponent, separator, sign prefix other than minus, or rounding.
 /// Preserve ordinary decimal strings with trailing zeros from the venue.
-fn amount(value: &str) -> Option<Decimal> {
+pub fn parse_exact_funding_decimal(value: &str) -> Option<Decimal> {
     let unsigned = value.strip_prefix('-').unwrap_or(value);
     let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
     if value.len() > 64
@@ -100,8 +100,8 @@ impl RetainedFundingMark {
         }
         let event_time = DateTime::from_timestamp_millis(raw.event_ms)?;
         let next_funding_time = DateTime::from_timestamp_millis(raw.boundary_ms)?;
-        let mark_price = amount(&raw.price)?;
-        let rate = amount(&raw.rate)?;
+        let mark_price = parse_exact_funding_decimal(&raw.price)?;
+        let rate = parse_exact_funding_decimal(&raw.rate)?;
         if event_time >= next_funding_time
             || next_funding_time.timestamp_subsec_nanos() != 0
             || mark_price <= Decimal::ZERO
@@ -116,6 +116,103 @@ impl RetainedFundingMark {
             mark_price,
             rate,
         })
+    }
+}
+
+/// Exact final historical funding row. The raw reported timestamp is
+/// separate from the modeled settlement boundary. This is retained source
+/// identity, not proof of when the venue actually published the final rate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedFundingHistoryRow {
+    pub symbol: String,
+    pub reported_ms: i64,
+    pub boundary: DateTime<Utc>,
+    pub rate_bps: Decimal,
+    pub settlement_price: Decimal,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HistoryWire {
+    symbol: String,
+    funding_time: i64,
+    funding_rate: String,
+    mark_price: String,
+    rate_type: String,
+}
+
+pub const MAX_FUNDING_HISTORY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HISTORY_ROWS: usize = 4096;
+const FUNDING_PERIOD_MS: i64 = 28_800_000;
+
+impl RetainedFundingHistoryRow {
+    /// Decode only named, duplicate-free rows; keep the existing eight-hour
+    /// Regular schedule and one-second timestamp tolerance. Refuse duplicate
+    /// canonical identities even when their raw timestamps differ.
+    pub fn decode_page(bytes: &[u8]) -> Result<Vec<Self>, &'static str> {
+        if bytes.is_empty() || bytes.len() > MAX_FUNDING_HISTORY_BYTES {
+            return Err("raw funding response is empty or exceeds the byte limit");
+        }
+        let records: Vec<Object<HistoryWire>> =
+            serde_json::from_slice(bytes).map_err(|_| "invalid Binance funding response JSON")?;
+        if records.is_empty() || records.len() > MAX_HISTORY_ROWS {
+            return Err("funding response record count is outside the supported bound");
+        }
+        let mut rows = Vec::with_capacity(records.len());
+        let mut seen = std::collections::BTreeSet::new();
+        let mut previous: Option<(i64, String)> = None;
+        for Object(record) in records {
+            if record.rate_type != "Regular"
+                || record.symbol.is_empty()
+                || record.symbol.len() > 128
+                || !record
+                    .symbol
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                || previous
+                    .as_ref()
+                    .is_some_and(|prior| (record.funding_time, record.symbol.clone()) <= *prior)
+            {
+                return Err("unsupported, malformed, duplicate or reordered funding response row");
+            }
+            // Checked arithmetic and a nonnegative epoch fence avoid
+            // overflow at adversarial signed timestamps.
+            let reported_ms = record.funding_time;
+            if reported_ms < 0 || DateTime::<Utc>::from_timestamp_millis(reported_ms).is_none() {
+                return Err("funding timestamp is outside UTC range");
+            }
+            let boundary_ms = reported_ms - reported_ms.rem_euclid(FUNDING_PERIOD_MS);
+            if reported_ms - boundary_ms > 1_000 {
+                return Err("funding timestamp is outside the one-second settlement tolerance");
+            }
+            let boundary = DateTime::from_timestamp_millis(boundary_ms)
+                .ok_or("funding timestamp is outside UTC range")?;
+            if !seen.insert((boundary, record.symbol.clone())) {
+                return Err("duplicate canonical funding boundary");
+            }
+            let rate = parse_exact_funding_decimal(&record.funding_rate)
+                .ok_or("invalid funding rate decimal")?;
+            let settlement_price = parse_exact_funding_decimal(&record.mark_price)
+                .ok_or("invalid funding mark-price decimal")?;
+            if rate.abs() > Decimal::ONE || settlement_price <= Decimal::ZERO {
+                return Err("funding response price or rate is outside supported bounds");
+            }
+            // For |rate| <= 1 this power-of-ten scaling cannot discard
+            // nonzero fractional digits. Keep the legacy Decimal scale
+            // convention so valid historical policy digests stay stable.
+            let rate_bps = rate
+                .checked_mul(Decimal::from(10_000))
+                .ok_or("funding rate conversion overflow")?;
+            previous = Some((reported_ms, record.symbol.clone()));
+            rows.push(Self {
+                symbol: record.symbol,
+                reported_ms,
+                boundary,
+                rate_bps,
+                settlement_price,
+            });
+        }
+        Ok(rows)
     }
 }
 
@@ -136,7 +233,7 @@ mod tests {
             ("79228162514264337593543950335", Decimal::MAX),
             ("-79228162514264337593543950335", Decimal::MIN),
         ] {
-            assert_eq!(amount(raw), Some(expected), "{raw}");
+            assert_eq!(parse_exact_funding_decimal(raw), Some(expected), "{raw}");
         }
     }
 
@@ -167,7 +264,7 @@ mod tests {
             "79228162514264337593543950335.1",
             "0.00000000000000000000000000000000000000000000000000000000000000000",
         ] {
-            assert_eq!(amount(raw), None, "{raw}");
+            assert_eq!(parse_exact_funding_decimal(raw), None, "{raw}");
         }
     }
 
@@ -204,3 +301,6 @@ mod tests {
 
 #[cfg(test)]
 mod mark_tests;
+
+#[cfg(test)]
+mod history_tests;
