@@ -761,6 +761,17 @@ impl OrderStore {
     /// Restore evidence only for orders that may still consume capital.
     /// Legacy working orders have no evidence and remain blocked by OMS.
     /// Terminal rows retain their original reservation for audit.
+    /// A narrow direct-order-only observation can be qualified only
+    /// when no durable parent allocation is present, including retained
+    /// released parents. Do not infer absence from the strategy's view.
+    pub(crate) async fn no_spot_parent_allocations(&self) -> Result<bool, OmsError> {
+        Ok(
+            sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM spot_parent_allocations)")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
     pub(crate) async fn load_spot_reservations(
         &self,
     ) -> Result<HashMap<OrderId, SpotReservation>, OmsError> {

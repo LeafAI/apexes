@@ -154,6 +154,9 @@ pub struct OrderManager {
     // Recovery remains quiescent; unknown recovered reservations refuse orders.
     spot_reservations: HashMap<OrderId, SpotReservation>,
     reservation_breached: bool,
+    // Conservative one-process direct-order-only coverage. Once a
+    // parent mutation is attempted, local projection remains unknown.
+    direct_capital_parent_free: bool,
     /// Age threshold for an unresolved-submission warning, not an expiry.
     unsent_order_grace: std::time::Duration,
 }
@@ -392,6 +395,7 @@ impl OrderManager {
             spot_scope: None,
             spot_reservations,
             reservation_breached,
+            direct_capital_parent_free: false,
             unsent_order_grace: DEFAULT_UNSENT_ORDER_GRACE,
         })
     }
@@ -457,6 +461,12 @@ impl OrderManager {
         // persisted fills are represented by the recovered ledger.
         let checkpoint = self.store.latest_fill_sequence().await?;
         let terminal_checkpoint = self.store.latest_terminal_sequence().await?;
+        self.direct_capital_parent_free = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            self.store.no_spot_parent_allocations(),
+        )
+        .await
+        .is_ok_and(|result| matches!(result, Ok(true)));
         self.fill_delivery = Some(FillDelivery {
             recovered_checkpoint: checkpoint,
             checkpoint,
@@ -1438,6 +1448,7 @@ impl OrderManager {
         id: Uuid,
         mut intent: OrderIntent,
     ) -> Result<(), OmsError> {
+        self.direct_capital_parent_free = false;
         if !self.store.inventory_bound() {
             return Ok(());
         }
@@ -1569,6 +1580,7 @@ impl OrderManager {
     /// A terminal scheduler may request release, but working child orders
     /// retain the lock; the fill-delivery gate protects final proceeds.
     pub async fn release_ems_parent(&mut self, id: Uuid) -> Result<(), OmsError> {
+        self.direct_capital_parent_free = false;
         if !self.store.inventory_bound() {
             return Ok(());
         }
@@ -1581,6 +1593,7 @@ impl OrderManager {
         parent: Uuid,
         intent: OrderIntent,
     ) -> Result<OrderId, OmsError> {
+        self.direct_capital_parent_free = false;
         let parent = self.store.inventory_bound().then_some(parent);
         self.submit_order_inner(
             intent,
@@ -1600,6 +1613,7 @@ impl OrderManager {
         link: crate::ChildLink,
         intent: OrderIntent,
     ) -> Result<OrderId, OmsError> {
+        self.direct_capital_parent_free = false;
         let link = link.validate()?;
         if let Some(existing) = self.store.client_order_for_dispatch(link).await? {
             return Ok(existing);
@@ -3076,6 +3090,45 @@ impl OrderManager {
 
     pub fn gateway(&self) -> &Arc<dyn ExecutionGateway> {
         &self.gateway
+    }
+
+    /// A modeled local view, not venue free funds or a reconciliation
+    /// certificate. Caller holds the manager lock; no network or DB
+    /// requests on the callback hot path. See the direct-only coverage
+    /// boundary in local_capital.
+    pub fn callback_local_capital(
+        &self,
+        instruments: &[apexes_core::Instrument],
+        balances: &HashMap<String, Decimal>,
+        has_open_parents: bool,
+    ) -> Option<HashMap<String, apexes_strategy::CapitalObservation>> {
+        if has_open_parents
+            || !self.direct_capital_parent_free
+            || !self.store.inventory_bound()
+            || self.reservation_breached
+            || !self.matches_restored_spot_scope(instruments)
+            || !self.kill_switch.as_ref().is_some_and(|g| {
+                g.phase() == Some(crate::SessionPhase::Running) && !g.blocks_submissions()
+            })
+            || !self.fill_delivery.as_ref().is_some_and(|d| {
+                !d.dirty
+                    && !d.failed
+                    && !d.notification_failed
+                    && !d.terminal_failed
+                    && d.pending.is_none()
+                    && d.notification_pending.is_none()
+                    && d.terminal_pending.is_none()
+                    && d.checkpoint == d.notification_checkpoint
+            })
+        {
+            return None;
+        }
+        local_capital::project(
+            instruments,
+            balances,
+            &self.open_orders,
+            &self.spot_reservations,
+        )
     }
 
     pub fn open_orders(&self) -> &HashMap<OrderId, Order> {
@@ -5040,3 +5093,5 @@ mod tests {
 
 #[cfg(test)]
 mod account_read_health_tests;
+
+mod local_capital;
