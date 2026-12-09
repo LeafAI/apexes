@@ -1176,7 +1176,7 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
                 .as_ref()
                 .map_or(DriftValue::Null, health_value),
         );
-        let market = context.market.filter(|m| m.matches(event));
+        let market = context.market_for_event(event);
         fields.insert(
             "spot_wallet".into(),
             context
@@ -2814,5 +2814,156 @@ mod open_order_query_tests {
                 Some(&DriftValue::Bool(true))
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod callback_readback_tests {
+    use super::*;
+    use apexes_core::{Instrument, MarkPriceUpdate, MarketType, Tick, Venue};
+    use chrono::{DateTime, TimeDelta};
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn drift_readback_downgrades_copied_rule_provenance_and_refuses_wrong_product() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let scope = [instrument.clone()];
+        let rule = SymbolRules {
+            quantity_step: dec!(0.001),
+            min_quantity: dec!(0.001),
+            max_quantity: dec!(100),
+            price_tick: dec!(0.01),
+            min_notional: dec!(5),
+        };
+        let evidence = crate::HistoricalRuleContext {
+            instrument_scope: Some(scope.to_vec()),
+            selected_rules: std::collections::BTreeMap::from([(
+                instrument.symbol.clone(),
+                rule.clone(),
+            )]),
+            max_reference_age_ms: 1000,
+            source_id: "fixture selected".into(),
+            expected_sha256: "a".repeat(64),
+            published_at: now,
+            effective_from: now,
+            effective_until_exclusive: now + TimeDelta::seconds(1),
+        };
+        let tick = |timestamp| {
+            MarketEvent::Tick(Tick {
+                symbol: instrument.symbol.clone(),
+                venue: instrument.venue,
+                bid_price: dec!(99),
+                bid_size: Decimal::ONE,
+                ask_price: dec!(100),
+                ask_size: Decimal::ONE,
+                timestamp,
+            })
+        };
+        let event = tick(now);
+        let empty = HashMap::new();
+        let market = InstrumentContext::for_event(&event, &scope, &empty)
+            .unwrap()
+            .with_simulated_ioc_rules(&rule)
+            .with_historical_ioc_evidence(&evidence, now);
+        let mut context = StrategyContext {
+            positions: &HashMap::new(),
+            balances: &HashMap::new(),
+            open_orders: &HashMap::new(),
+            open_parent_orders: &HashMap::new(),
+            margin_status: &HashMap::new(),
+            now,
+            market: Some(market),
+            book: crate::BookObservation::from_live_tick(&event, now),
+            depth_book: None,
+            costs: crate::CostObservation::from_frozen_rates(&instrument, dec!(10), dec!(10)),
+            capital: None,
+            health: None,
+        };
+        let project = |event: &MarketEvent, context: &StrategyContext<'_>| {
+            let mut output = DriftValue::Object(HashMap::new());
+            attach(&mut output, event, context);
+            let DriftValue::Object(fields) = output else {
+                panic!("context object")
+            };
+            fields
+        };
+        let fields = project(&event, &context);
+        let Some(DriftValue::Object(market_fields)) = fields.get("market") else {
+            panic!("market")
+        };
+        assert!(
+            matches!(market_fields.get("rules_source"), Some(DriftValue::String(s)) if s.as_str() == "selected_historical_simulated_ioc")
+        );
+        assert!(matches!(
+            market_fields.get("historical_rules"),
+            Some(DriftValue::Object(_))
+        ));
+        assert!(matches!(fields.get("costs"), Some(DriftValue::Object(_))));
+        for (changed, decision) in [
+            (event.clone(), evidence.effective_until_exclusive),
+            (
+                tick(now + TimeDelta::nanoseconds(1)),
+                now + TimeDelta::nanoseconds(1),
+            ),
+            (event.clone(), now - TimeDelta::nanoseconds(1)),
+        ] {
+            context.now = decision;
+            let fields = project(&changed, &context);
+            let Some(DriftValue::Object(market_fields)) = fields.get("market") else {
+                panic!("market")
+            };
+            assert!(
+                matches!(market_fields.get("rules_source"), Some(DriftValue::String(s)) if s.as_str() == "simulated_bounded_spot_ioc")
+            );
+            assert!(matches!(
+                market_fields.get("historical_rules"),
+                Some(DriftValue::Null)
+            ));
+            assert!(matches!(
+                market_fields.get("rules"),
+                Some(DriftValue::Object(_))
+            ));
+        }
+        context.now = now;
+        let mark = MarketEvent::MarkPrice(MarkPriceUpdate {
+            symbol: instrument.symbol.clone(),
+            venue: instrument.venue,
+            timestamp: now,
+            mark_price: dec!(100),
+            funding: None,
+        });
+        let fields = project(&mark, &context);
+        for name in [
+            "market",
+            "book",
+            "depth_book",
+            "costs",
+            "spot_capital",
+            "spot_wallet",
+            "margin",
+            "margin_capital",
+            "next_funding",
+            "modeled_crossing",
+            "modeled_depth_cost",
+            "live_depth_cost",
+        ] {
+            assert!(matches!(fields.get(name), Some(DriftValue::Null)), "{name}");
+        }
+        assert!(matches!(
+            configured_market_value(&mark, &scope),
+            DriftValue::Null
+        ));
     }
 }

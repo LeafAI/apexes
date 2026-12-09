@@ -368,3 +368,54 @@ fn both_versions_refuse_explicit_wrong_product_and_invalid_bar_interval() {
         assert!(verify(MarketEvent::Bar(bar)).is_err());
     }
 }
+
+#[test]
+fn both_versions_require_consistent_tagged_depth_source_contract() {
+    use apexes_core::{DepthSource, DepthSourceRange};
+    let (instrument, legacy) = fixture();
+    let scope = [instrument];
+    let bound = legacy.clone().bind_instrument_scope(&scope).unwrap();
+    for evidence in [legacy, bound] {
+        let mut depth = DepthUpdate {
+            source: Some(DepthSource::BinanceNativeSpotRange),
+            source_range: Some(DepthSourceRange {
+                first: 9,
+                last: 10,
+                previous_final: Some(8),
+            }),
+            asset_class: Some(AssetClass::Spot),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            timestamp: evidence.effective_from,
+            bids: vec![],
+            asks: vec![],
+            sequence: Some(10),
+            is_snapshot: false,
+        };
+        let check = |depth: &DepthUpdate| {
+            evidence.verify_events(
+                &scope,
+                &evidence.execution,
+                &[MarketEvent::Depth(depth.clone())],
+            )
+        };
+        assert!(check(&depth).is_ok());
+        depth.asset_class = None;
+        assert!(check(&depth).is_err());
+        depth.asset_class = Some(AssetClass::Spot);
+        depth.source_range = None;
+        assert!(check(&depth).is_err());
+        depth.source = Some(DepthSource::BinanceBarterFullBook);
+        assert!(check(&depth).is_ok());
+        depth.source_range = Some(DepthSourceRange {
+            first: 9,
+            last: 10,
+            previous_final: Some(8),
+        });
+        assert!(check(&depth).is_err());
+        depth.source = None;
+        assert!(check(&depth).is_ok());
+        depth.sequence = Some(11);
+        assert!(check(&depth).is_err());
+    }
+}

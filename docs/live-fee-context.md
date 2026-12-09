@@ -227,3 +227,31 @@ and a subsequent clock change cannot resurrect an expired sample.
 These are read-only evidence bounds, not a venue health or order
 admission signal. Synthetic parser and cache qualification does not
 establish actual authenticated venue availability.
+
+## Callback event identity and retained market readback
+
+A configured symbol is not sufficient product evidence. The read-only
+instrument resolver and frozen/live fee projection now share the core
+event/instrument scope check. Derivative mark-price events are valid only
+for explicitly configured perpetual or dated-futures instruments; they
+cannot carry a Spot or equity context even when venue and symbol match.
+Explicit depth product and source contracts must agree with the configured
+instrument, including the native update range if retained. Untagged
+legacy Tick, Trade, Bar and depth remain subject to the existing unique
+symbol/venue selection; this is not independent product authentication.
+Duplicate configured symbols are still refused rather than disambiguated
+using a single event.
+
+Native strategies can use `ctx.market_for_event(event)` to requalify the
+retained context at the actual callback decision time. Drift uses this
+same readback. Selected historical rule provenance is downgraded to the
+ordinary modeled rule source when the observation timestamp changes or
+the actual decision lies outside the selected half-open interval.
+Bar observations use their close time; reversed intervals cannot qualify.
+Session-supplied rules retain precedence. Final observed funding remains
+visible only at its exact settlement boundary. The readback also
+revalidates the attached account observations, modeled depth estimate
+and explicit live next-funding evidence without inferring replacements.
+This is a read-only qualification: it does not modify matching, admission,
+funding settlement, ledger accounting or event serialization. The original
+historical selection and dataset commitments remain unchanged.

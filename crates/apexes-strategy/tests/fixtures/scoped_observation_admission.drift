@@ -22,7 +22,7 @@ function on_market_event(event, ctx) {
     let quantity = mutate(event, ctx);
     if (quantity == 0) { return []; }
     return [{
-        symbol: event.symbol, venue: event.venue, asset_class: "spot",
+        symbol: event.symbol, venue: event.venue, asset_class: "perpetual",
         side: "buy", order_type: "market", quantity: quantity,
     }];
 }

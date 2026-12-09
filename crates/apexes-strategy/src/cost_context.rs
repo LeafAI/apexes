@@ -173,10 +173,7 @@ impl CostObservation {
     }
 
     pub fn matches(&self, event: &MarketEvent, instrument: &Instrument) -> bool {
-        self.symbol == event.symbol()
-            && self.venue == event.venue()
-            && self.matches_instrument(instrument)
-            && !matches!(event, MarketEvent::Depth(update) if update.asset_class.is_some_and(|class| class != instrument.asset_class))
+        event.matches_instrument(instrument) && self.matches_instrument(instrument)
     }
 
     pub fn matches_instrument(&self, instrument: &Instrument) -> bool {

@@ -17,6 +17,29 @@ pub enum MarketEvent {
 }
 
 impl MarketEvent {
+    /// Read-only event/instrument scope check. Tick, Trade and Bar do
+    /// not carry product identity; matching their symbol and venue does
+    /// not authenticate their source. A derivative mark or explicitly
+    /// scoped depth event must never be reinterpreted as another product.
+    pub fn matches_instrument(&self, instrument: &Instrument) -> bool {
+        if self.symbol() != instrument.symbol || self.venue() != instrument.venue {
+            return false;
+        }
+        match self {
+            Self::MarkPrice(_) => matches!(
+                instrument.asset_class,
+                AssetClass::Perpetual | AssetClass::Future
+            ),
+            Self::Depth(depth) => {
+                depth
+                    .asset_class
+                    .is_none_or(|asset| asset == instrument.asset_class)
+                    && depth.validate_live_source().is_ok()
+            }
+            _ => true,
+        }
+    }
+
     /// The symbol this event is about, whichever kind it is.
     pub fn symbol(&self) -> &str {
         match self {
