@@ -201,3 +201,105 @@ suite:
 python3 -B -W error::ResourceWarning -m unittest discover -s scripts \
   -p 'test_review_context*.py' -v
 ```
+
+## Combined selected F04.03 evidence package
+
+For a completion review, retain the current two-product bundle alongside
+the separately selected historical Spot rule evidence. Use
+`scripts/review_context_evidence.py` to independently recheck the original
+inputs rather than combining two candidate-produced success reports. The
+selection is a separate, independently pinned JSON record (schema 1).
+For example, its field inventory is:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "selected_f0403_context_evidence",
+  "revision": "<selected 40-character Git revision>",
+  "current": {
+    "capture_sha256": "<original manifest pin>",
+    "binary_sha256": "<selected native executable pin>",
+    "spot_selection_sha256": "<independent Spot selection pin>",
+    "usdm_selection_sha256": "<independent USD-M selection pin>"
+  },
+  "historical": {
+    "from": "2026-01-01T00:00:00Z",
+    "until_exclusive": "2026-01-02T00:00:00Z",
+    "verifier_sha256": "<independently selected historical verifier pin>",
+    "slices": [
+      {
+        "selection_sha256": "<original V2 selection file pin>",
+        "declaration_sha256": "<original archive declaration pin>",
+        "response_sha256": "<original historical response pin>",
+        "rule_sha256": "<domain-separated V2 rule commitment>",
+        "collector_key_sha256": "<trusted collector SPKI pin>",
+        "reviewer_key_sha256": "<trusted reviewer SPKI pin>",
+        "custody_reference": "archive/inventory-identifier"
+      }
+    ]
+  }
+}
+```
+
+Replace the illustrative timestamps with the independently selected
+historical review interval; it must cover the intended historical use,
+not merely a convenient subset. Every digest is lowercase hexadecimal
+SHA-256. Up to 32 independently selected archive slices are supported.
+The ordered declarations must partition the exact half-open selected
+interval with no gaps, overlaps, duplicates or unselected extensions.
+Each slice must include the exact current Spot symbol and base/quote
+pair, but its historical rules need not equal today's values. The
+declared historical interval must end before the current observation
+starts. Exact current response bytes cannot be reused as historical
+evidence. These checks establish a consistent **declared** interval
+partition, not authenticated effective continuity or event coverage.
+
+The archive directory contains exactly one numbered subdirectory per
+selected slice (`000`, `001`, etc.). Each contains the original
+`selection.json`, `declaration.json`, `response.json`,
+`collector.pub`, `collector.sig`, `reviewer.pub`, and `reviewer.sig`.
+Use the two-role signing workflow in
+[historical-rule-archive-custody.md](historical-rule-archive-custody.md).
+Never retain private signing keys or extra files in this inventory.
+Supply the separately selected trusted native historical verifier.
+
+```sh
+python3 -B scripts/review_context_evidence.py \
+  --selection /trusted/selected-evidence.json \
+  --selection-sha256 "$EVIDENCE_SELECTION_PIN" \
+  --capture /trusted/current-pair \
+  --archives /trusted/historical-slices \
+  --verifier /trusted/build/verify-historical-rule-source \
+  --output /trusted/evidence-review.json
+```
+
+The reviewer requires complete current source and capital-view claims,
+rechecks the exact retained capture, replays each native historical
+comparison and both role signatures, and checks the current bundle again
+before publishing an exclusive redacted report. Keep all selected input
+directories immutable during review; bounded regular-file checks are
+not a hostile-filesystem sandbox. Output must be outside the evidence
+directories. No exchange calls are made. Exit 1 refuses an incomplete,
+partial, inconsistent or unverifiable package without a successful
+stdout report; exit 0 records the consistency of the selected package.
+
+The report commits to the current review, every historical receipt,
+custody review and independent selection. It explicitly leaves actual
+production readiness, source origin, publication time, effective
+continuity, historical event coverage, local capital reconciliation,
+independent operator identity, verifier build provenance, CI results,
+feature closure and trading authority unverified. Reviewers still need
+actual authorized source observations, independently authenticated
+archive provenance and green applicable CI before claiming F04.03
+completion. A synthetic fixture or a consistent set of signed claims
+cannot establish these facts.
+
+The combined test suite uses synthetic current observations and a
+synthetic native historical verifier with actual Ed25519 signatures.
+The existing separate native Rust verifier tests continue to cover
+the modeled-rule comparison. Run the combined regression suite:
+
+```sh
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts \
+  -p 'test_review_context*.py' -v
+```
