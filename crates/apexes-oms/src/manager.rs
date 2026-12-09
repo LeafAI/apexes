@@ -3102,19 +3102,36 @@ mod tests {
         Arc<HealthQueryGateway>,
         Arc<KillSwitch>,
         Order,
+        sqlx::PgPool,
+        String,
     ) {
-        let url = std::env::var("APEXES_QUERY_HEALTH_TEST_POSTGRES_URL")
-            .expect("private socket-only qualification cluster required");
-        let pool = sqlx::PgPool::connect(&url).await.unwrap();
-        let private: bool = sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'")
-            .fetch_one(&pool).await.unwrap();
-        assert!(private);
+        let override_url = std::env::var("APEXES_QUERY_HEALTH_TEST_POSTGRES_URL").ok();
+        let url = override_url.as_deref().unwrap_or(POSTGRES_URL);
+        let pool = sqlx::PgPool::connect(url).await.unwrap();
+        if override_url.is_some() {
+            let private: bool = sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'")
+                .fetch_one(&pool).await.unwrap();
+            assert!(
+                private,
+                "explicit override requires private socket-only qualification cluster"
+            );
+        }
+        // CI supplies its ordinary PostgreSQL service, not the local
+        // qualification override. Always bind a new schema, never the
+        // shared public inventory or another test's schema.
+        let schema = format!("oms_execution_health_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let scoped = format!("{url}{separator}options=-csearch_path%3D{schema}");
         let gateway = Arc::new(HealthQueryGateway {
             exchange: MockExecutionGateway::new(),
             mode: std::sync::atomic::AtomicU8::new(0),
             entered: tokio::sync::Notify::new(),
         });
-        let mut store = OrderStore::new(&url).await.unwrap();
+        let mut store = OrderStore::new(&scoped).await.unwrap();
         store.bind_spot_inventory("health-fixture").await.unwrap();
         let now = Utc::now();
         let order = Order {
@@ -3150,7 +3167,20 @@ mod tests {
             .with_kill_switch(gate.clone());
         gate.begin_reconciliation();
         gate.startup_ready();
-        (manager, gateway, gate, order)
+        (manager, gateway, gate, order, pool, schema)
+    }
+
+    async fn clean_execution_health_fixture(
+        manager: OrderManager,
+        admin: sqlx::PgPool,
+        schema: String,
+    ) {
+        drop(manager);
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
     }
 
     #[tokio::test]
@@ -3158,7 +3188,7 @@ mod tests {
     async fn managed_execution_query_health_tracks_actual_update_and_independent_cancellation() {
         use apexes_strategy::OpenOrderQueryOutcome::*;
         use std::sync::atomic::Ordering;
-        let (mut manager, gateway, gate, order) = execution_health_fixture().await;
+        let (mut manager, gateway, gate, order, admin, schema) = execution_health_fixture().await;
         let initial = gate.health_observation();
         assert!(
             initial
@@ -3304,6 +3334,7 @@ mod tests {
                 .status,
             OrderStatus::Cancelled
         );
+        clean_execution_health_fixture(manager, admin, schema).await;
     }
 
     #[tokio::test]
@@ -3311,7 +3342,7 @@ mod tests {
     async fn managed_execution_query_health_failures_do_not_claim_committed_execution() {
         use apexes_strategy::OpenOrderQueryOutcome::*;
         use std::sync::atomic::Ordering;
-        let (mut manager, gateway, gate, order) = execution_health_fixture().await;
+        let (mut manager, gateway, gate, order, admin, schema) = execution_health_fixture().await;
         gateway.mode.store(8, Ordering::SeqCst);
         assert!(
             manager
@@ -3415,6 +3446,7 @@ mod tests {
             OrderStatus::New
         );
         assert!(manager.open_orders().contains_key(&order.id));
+        clean_execution_health_fixture(manager, admin, schema).await;
     }
 
     /// Wraps a `PreTradeCheck` that always rejects, for testing

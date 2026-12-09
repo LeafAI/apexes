@@ -24,7 +24,9 @@ remain independent of these observations.
 No additional network calls, retries, admission or persistence changes.
 Foreign-order count is intentionally not claimed as a real transport
 observation because the gateway trait's default returns a synthetic zero.
-The managed real-update fixture seeds a private PostgreSQL schema and
+The managed real-update fixture creates a unique PostgreSQL schema in the
+CI service (or an explicitly selected private socket-only cluster),
+cleans it up after the test, and
 uses a controllable mock gateway. It exercises protective, authoritative
 execution and fill-history paths, including cancellation and failed
 queries that leave the durable order uncommitted. Actual venue service
