@@ -1,6 +1,9 @@
 //! Prospective funding from the current retained Binance USD-M mark event.
 //! Bounded live continuity is separately admitted; never final settlement or authority.
-use crate::StrategyContext;
+use crate::{
+    StrategyContext, funding_arithmetic,
+    funding_wire::{Object, amount},
+};
 use apexes_core::{FuturesFeeSchedule, Instrument, MarkPriceUpdate, MarketEvent, Venue};
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
@@ -14,7 +17,7 @@ const MAX_AGE: TimeDelta = TimeDelta::seconds(5);
 #[derive(Deserialize)]
 struct Envelope {
     stream: String,
-    data: WireMark,
+    data: Object<WireMark>,
 }
 
 #[derive(Deserialize)]
@@ -137,15 +140,16 @@ impl NextFundingContext {
         }
         // Typed decoding rejects duplicate relevant fields, and requires the
         // retained decimal strings and timestamps to exactly match the event.
-        let envelope: Envelope = serde_json::from_str(&funding.source_payload).ok()?;
-        let raw = envelope.data;
+        let Object(envelope): Object<Envelope> =
+            serde_json::from_str(&funding.source_payload).ok()?;
+        let Object(raw) = envelope.data;
         if envelope.stream != format!("{}@markPrice@1s", update.symbol.to_ascii_lowercase())
             || raw.event != "markPriceUpdate"
             || raw.symbol != update.symbol
             || DateTime::from_timestamp_millis(raw.event_ms) != Some(update.timestamp)
             || DateTime::from_timestamp_millis(raw.boundary_ms) != Some(funding.next_funding_time)
-            || raw.price.parse::<Decimal>().ok()? != update.mark_price
-            || raw.rate.parse::<Decimal>().ok()? != funding.rate
+            || amount(&raw.price)? != update.mark_price
+            || amount(&raw.rate)? != funding.rate
         {
             return None;
         }
@@ -202,22 +206,14 @@ impl NextFundingContext {
         self.rate
     }
     pub fn rate_bps(&self) -> Option<Decimal> {
-        self.rate.checked_mul(Decimal::from(10_000))
+        funding_arithmetic::signed_mul_scaled(self.rate, Decimal::from(10_000), 0)
     }
 
     /// Hypothetical payment if this mark and indicative rate were unchanged
     /// at the next boundary. Positive = paid, negative = received.
     /// Signed base quantity, not margin, leverage or realized settlement.
     pub fn estimate_payment(&self, signed_quantity: Decimal) -> Option<Decimal> {
-        if signed_quantity.is_zero() {
-            return None;
-        }
-        let notional = signed_quantity.checked_mul(self.mark_price)?;
-        if notional.is_zero() {
-            return None;
-        }
-        let payment = notional.checked_mul(self.rate)?;
-        (!payment.is_zero() || self.rate.is_zero()).then_some(payment)
+        funding_arithmetic::payment(signed_quantity, self.mark_price, self.rate, 0)
     }
 }
 
@@ -437,3 +433,6 @@ pub(crate) mod tests {
         assert!(ctx.estimate_payment(Decimal::ONE).is_none());
     }
 }
+
+#[cfg(test)]
+mod exact_evidence_tests;
