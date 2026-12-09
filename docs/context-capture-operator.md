@@ -89,15 +89,80 @@ do not reuse it or infer success from individual filenames. The original
 diagnostics are intentionally not retained. Use a new directory for any
 authorized subsequent attempt.
 
-Have an independent reviewer record the manifest and original file
-pins in the authorized evidence channel. From the same reviewed
-checkout, run the paired offline reviewer with
-`--require-current-rules`, the two selections, two receipts, two public
-responses, their independently retained pins and the two actual native
-exit codes as described in [context-qualification.md](context-qualification.md).
-Reviewing a partial pair must not turn it into a complete one. This
-driver checks callback receipt consistency and the current-rule byte
-binding, but does not replace the independent modeled-rule comparison.
+Before retaining a receipt, the capture driver now recomputes the
+modeled current rules from the original public response bytes using
+the same exact-decimal comparison as the offline reviewer. A valid
+digest alone is insufficient: mismatched symbol, status, product,
+duplicate row or filter, tick size, step size or selected quantity
+is refused before either receipt or response is retained. This is an
+operator-side consistency check, not an independent source review.
+
+Have a separate reviewer retain the original manifest pin, original
+selection pins, selected executable pin and Git revision through the
+authorized evidence channel. Copy the seven original files to an
+isolated review directory without modifying their contents.
+
+### Review the complete retained bundle
+
+Use the offline bundle reviewer to check the capture manifest and all
+six associated files together:
+
+```sh
+python3 -B scripts/review_context_capture_bundle.py \
+  --capture /trusted/retained-pair \
+  --capture-sha256 "$SELECTED_CAPTURE_SHA256" \
+  --revision "$SELECTED_REVISION" \
+  --binary-sha256 "$SELECTED_BINARY_SHA256" \
+  --spot-selection-sha256 "$SELECTED_SPOT_SHA256" \
+  --usdm-selection-sha256 "$SELECTED_USDM_SHA256" \
+  --require-capital-views \
+  --output /trusted/review.json
+```
+
+The reviewer requires exactly these seven files:
+
+- `capture.json` (the independently pinned canonical manifest);
+- `spot-selection.json`, `spot-receipt.json`,
+  `spot-current-exchange-info.json`;
+- `usdm-selection.json`, `usdm-receipt.json`,
+  `usdm-current-exchange-info.json`.
+
+Files must be bounded singly linked regular leaves, with no symlink
+substitution. The reviewer retains the checked descriptors while
+reviewing the entire bundle and checks for changes before returning.
+Keep the review input protected from concurrent hostile modification;
+this is not a filesystem sandbox. Output is exclusive and must be
+outside the capture directory. Do not generate trusted pins by
+re-hashing a candidate bundle after it has been received.
+
+The reviewer compares the recorded executable and revision to the
+independently retained values, verifies exact selection and receipt
+and rule-response bytes, replays the modeled rule comparison, checks
+product identity, native reported exit and termination consistency,
+receipt schemas, capital claims and nonoverlapping attempt intervals.
+It recomputes the paired summary and refuses unknown fields, false
+qualification claims, incomplete file inventory and substituted
+evidence. The report is redacted, and the original capture is not
+changed.
+
+Exit 0 means both native source claims are complete and the whole
+retained bundle is internally consistent with its selected evidence.
+Exit 2 means a consistent retained pair with partial source claims.
+Exit 1 means refusal and no successful review output. With
+`--require-capital-views`, a missing capital claim on either product
+is refused even if its older receipt is otherwise complete. Omit this
+flag only when reviewing older or deliberately partial evidence; it
+does not upgrade their claims. Always require complete source claims
+and both capital-view claims for new closure evidence.
+
+The reviewer does not independently observe the native process exit,
+authenticate the executable build, host, exchange account, source
+origin or historical publication, or reconcile local positions.
+For separately retained receipts without a complete capture manifest,
+use the lower-level paired reviewer in
+[context-qualification.md](context-qualification.md), with independently
+pinned public responses and both strict flags. Do not treat that review
+as verification of the operator capture bundle.
 
 Neither current exchange metadata nor a successful paired observation
 establishes contemporaneous historical rule publication or effective
@@ -122,3 +187,17 @@ PostgreSQL fixture, each invocation verifies an empty database and
 creates a probe table that must not exist in the other product's database.
 All credentials and responses in this fixture are invented. No fixture
 result can be used as genuine exchange evidence.
+
+The bundle reviewer tests also execute the selected synthetic capture
+binary end to end and then review its actual retained output, with
+manifest and file mutation, independent pin substitution, wrong product,
+interval and completeness claims, correctly rehashed but inconsistent
+rule data, extra/missing files, symlink and hardlink substitution,
+legacy schema and partial receipt cases. The CLI is tested for exclusive
+output and no stdout on refusal. Run them with the existing reviewer
+suite:
+
+```sh
+python3 -B -W error::ResourceWarning -m unittest discover -s scripts \
+  -p 'test_review_context*.py' -v
+```

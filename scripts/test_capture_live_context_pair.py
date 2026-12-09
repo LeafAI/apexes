@@ -85,7 +85,17 @@ if product=='Spot':
     row['isSpotTradingAllowed']=True
 else:
     row.update(pair='BTCUSDT',contractType='PERPETUAL',marginAsset='USDT')
-raw = json.dumps({'symbols':[row]},sort_keys=True).encode()
+if prefix=='usdm':
+    if mode=='wrong_rule_tick':
+        row['filters'][0]['tickSize']='0.02'
+    if mode=='wrong_rule_status':
+        row['status']='BREAK'
+    if mode=='wrong_rule_product':
+        row['contractType']='CURRENT_QUARTER'
+    if mode=='duplicate_rule_filter':
+        row['filters'].append(dict(row['filters'][0]))
+rows = [row,row] if mode=='duplicate_rule_row' and prefix=='usdm' else [row]
+raw = json.dumps({'symbols':rows},sort_keys=True).encode()
 pathlib.Path(args['--current-rule-response']).write_bytes(raw)
 env['current_rules'] = {
     'source':sources[product],'symbol':'BTCUSDT','asset_class':product,
@@ -260,7 +270,9 @@ class CaptureTests(unittest.TestCase):
         self.check_no_secret()
 
     def test_invalid_receipts_and_overcapacity_refused(self):
-        for mode in ("tampered", "private_field", "legacy", "huge"):
+        for mode in ("tampered", "private_field", "legacy", "huge",
+                     "wrong_rule_tick", "wrong_rule_status", "wrong_rule_product",
+                     "duplicate_rule_filter", "duplicate_rule_row"):
             with self.subTest(mode=mode):
                 self.args.output = self.root / mode
                 self.set_binary(mode)
