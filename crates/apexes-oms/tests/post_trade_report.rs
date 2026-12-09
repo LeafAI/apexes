@@ -1162,6 +1162,7 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     );
     let receipt: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(receipt["native_usdm_trade_review_verified"], true);
+    assert_eq!(receipt["native_usdm_pnl_replay_verified"], true);
 }
 
 /// Disposable native producer contract exercised only inside the private
