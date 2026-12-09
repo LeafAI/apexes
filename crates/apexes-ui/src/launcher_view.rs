@@ -139,15 +139,6 @@ fn form_fields(ui: &mut egui::Ui, state: &mut LauncherState, actions: &mut Vec<L
                 ui.label("Research store directory");
                 ui.text_edit_singleline(&mut form.promotion_research_store_path);
                 ui.end_row();
-                ui.label("Independent dataset selection JSON");
-                ui.text_edit_singleline(&mut form.promotion_dataset_selection_path);
-                ui.end_row();
-                ui.label("Independent dataset selection SHA-256");
-                ui.text_edit_singleline(&mut form.promotion_dataset_selection_sha256);
-                ui.end_row();
-                ui.label("Selected dataset manifests directory");
-                ui.text_edit_singleline(&mut form.promotion_dataset_manifest_directory);
-                ui.end_row();
                 ui.label("Independent receipt-chain JSON");
                 ui.text_edit_singleline(&mut form.catalog_selection_file);
                 ui.end_row();
@@ -182,6 +173,26 @@ fn form_fields(ui: &mut egui::Ui, state: &mut LauncherState, actions: &mut Vec<L
             if state.catalog_selection_busy {
                 ui.spinner();
             }
+        });
+        // Keep the existing account-verification actions in their original
+        // location. Dataset evidence is mandatory for launch, but its
+        // additional fields must not push those actions out of view.
+        ui.collapsing("Historical dataset evidence", |ui| {
+            egui::Grid::new("launcher_dataset_evidence")
+                .num_columns(2)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    let form = &mut state.form;
+                    ui.label("Independent dataset selection JSON");
+                    ui.text_edit_singleline(&mut form.promotion_dataset_selection_path);
+                    ui.end_row();
+                    ui.label("Independent dataset selection SHA-256");
+                    ui.text_edit_singleline(&mut form.promotion_dataset_selection_sha256);
+                    ui.end_row();
+                    ui.label("Selected dataset manifests directory");
+                    ui.text_edit_singleline(&mut form.promotion_dataset_manifest_directory);
+                    ui.end_row();
+                });
         });
         if let Some(selection) = &state.form.catalog_runtime_selection {
             let matches_current_form = state.form.to_request().is_ok();

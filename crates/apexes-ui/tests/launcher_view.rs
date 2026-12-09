@@ -198,6 +198,25 @@ fn mainnet_exposes_receipt_verification_and_saved_evidence_import_actions() {
     assert!(has(&h, "Independent receipt-chain JSON"));
     assert!(has(&h, "Selected catalog revision"));
     assert!(has(&h, "Portable launch-evidence JSON"));
+    assert!(has(&h, "Historical dataset evidence"));
+    h.get_by_label("Verify receipts against Postgres and export")
+        .click();
+    h.run();
+    assert_eq!(h.state().2, vec![LauncherAction::VerifyCatalogSelection]);
+}
+
+#[test]
+fn historical_dataset_fields_are_accessible_without_moving_account_actions() {
+    let mut state = LauncherState::default();
+    state.form.set_network(BinanceNetwork::Mainnet);
+    let mut h = harness(state, None);
+    h.run();
+    assert!(!has(&h, "Independent dataset selection SHA-256"));
+    h.get_by_label("Historical dataset evidence").click();
+    h.run();
+    assert!(has(&h, "Independent dataset selection JSON"));
+    assert!(has(&h, "Independent dataset selection SHA-256"));
+    assert!(has(&h, "Selected dataset manifests directory"));
     h.get_by_label("Verify receipts against Postgres and export")
         .click();
     h.run();
