@@ -785,6 +785,55 @@ fn demo_account_value(account: &crate::DemoAccountObservation) -> DriftValue {
     ])
 }
 
+fn capital_entry_value(entry: &crate::CapitalObservation) -> DriftValue {
+    object([
+        ("ledger_balance", number(entry.ledger_balance)),
+        ("reserved", number(entry.reserved)),
+        ("unreserved", number(entry.unreserved)),
+        (
+            "reservation_shortfall",
+            entry
+                .reservation_shortfall()
+                .map_or(DriftValue::Null, number),
+        ),
+    ])
+}
+
+fn spot_capital_value(capital: crate::SpotCapitalObservation) -> DriftValue {
+    object([
+        ("base_currency", string(&capital.base_currency)),
+        ("quote_currency", string(&capital.quote_currency)),
+        (
+            "local_source",
+            if capital.local_base.is_some() || capital.local_quote.is_some() {
+                string("simulated_spot_reservations")
+            } else {
+                DriftValue::Null
+            },
+        ),
+        (
+            "local_base",
+            capital
+                .local_base
+                .as_ref()
+                .map_or(DriftValue::Null, capital_entry_value),
+        ),
+        (
+            "local_quote",
+            capital
+                .local_quote
+                .as_ref()
+                .map_or(DriftValue::Null, capital_entry_value),
+        ),
+        (
+            "venue_wallet",
+            capital
+                .venue_wallet
+                .map_or(DriftValue::Null, spot_wallet_value),
+        ),
+    ])
+}
+
 fn capital_value(capital: &HashMap<String, crate::CapitalObservation>) -> DriftValue {
     let snapshot = Arc::new(capital.clone());
     let lookup: drift_script::NativeFn = Arc::new(move |args| {
@@ -795,19 +844,7 @@ fn capital_value(capital: &HashMap<String, crate::CapitalObservation>) -> DriftV
             };
             snapshot
                 .get(asset.as_str())
-                .map_or(DriftValue::Null, |entry| {
-                    object([
-                        ("ledger_balance", number(entry.ledger_balance)),
-                        ("reserved", number(entry.reserved)),
-                        ("unreserved", number(entry.unreserved)),
-                        (
-                            "reservation_shortfall",
-                            entry
-                                .reservation_shortfall()
-                                .map_or(DriftValue::Null, number),
-                        ),
-                    ])
-                })
+                .map_or(DriftValue::Null, capital_entry_value)
         })
     });
     object([
@@ -1128,9 +1165,15 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
         let market = context.market.filter(|m| m.matches(event));
         fields.insert(
             "spot_wallet".into(),
-            market
-                .and_then(|m| m.spot_wallet())
+            context
+                .event_spot_wallet(event)
                 .map_or(DriftValue::Null, spot_wallet_value),
+        );
+        fields.insert(
+            "spot_capital".into(),
+            context
+                .spot_capital(event)
+                .map_or(DriftValue::Null, spot_capital_value),
         );
         fields.insert(
             "usdm_wallet".into(),
@@ -1408,15 +1451,23 @@ mod tests {
         assert!(
             market
                 .with_spot_wallet(Some(wallet), now - TimeDelta::nanoseconds(1))
-                .spot_wallet()
+                .spot_wallet(now)
                 .is_none()
         );
         assert!(
             market
                 .with_spot_wallet(Some(wallet), now + TimeDelta::seconds(31))
-                .spot_wallet()
+                .spot_wallet(now)
                 .is_none()
         );
+        let attached = market.with_spot_wallet(Some(wallet), now);
+        assert!(attached.spot_wallet(now).is_some());
+        assert!(
+            attached
+                .spot_wallet(now - TimeDelta::nanoseconds(1))
+                .is_none()
+        );
+        assert!(attached.spot_wallet(now + TimeDelta::seconds(31)).is_none());
         let mut context = StrategyContext {
             positions: &HashMap::new(),
             balances: &HashMap::new(),
@@ -1466,9 +1517,31 @@ mod tests {
         assert!(
             other_market
                 .with_spot_wallet(snapshot.observation(&instrument, now), now)
-                .spot_wallet()
+                .spot_wallet(now)
                 .is_none()
         );
+        context.market = Some(attached);
+        context.now = now;
+        let mut projected = DriftValue::Object(HashMap::new());
+        attach(&mut projected, &event, &context);
+        let DriftValue::Object(fields) = projected else {
+            panic!("context")
+        };
+        let Some(DriftValue::Object(capital)) = fields.get("spot_capital") else {
+            panic!("venue only")
+        };
+        assert_eq!(capital.get("local_source"), Some(&DriftValue::Null));
+        assert_eq!(capital.get("local_base"), Some(&DriftValue::Null));
+        assert_eq!(capital.get("local_quote"), Some(&DriftValue::Null));
+        assert_eq!(capital.get("venue_wallet"), fields.get("spot_wallet"));
+        context.now = now + TimeDelta::seconds(31);
+        let mut projected = DriftValue::Object(HashMap::new());
+        attach(&mut projected, &event, &context);
+        let DriftValue::Object(fields) = projected else {
+            panic!("context")
+        };
+        assert_eq!(fields.get("spot_wallet"), Some(&DriftValue::Null));
+        assert_eq!(fields.get("spot_capital"), Some(&DriftValue::Null));
     }
 
     #[test]

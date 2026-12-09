@@ -73,7 +73,7 @@ pub mod demo_account_context;
 pub use demo_account_context::{DemoAccountAmounts, DemoAccountObservation, DemoAccountSource};
 
 pub mod capital_context;
-pub use capital_context::CapitalObservation;
+pub use capital_context::{CapitalObservation, SpotCapitalObservation};
 
 pub mod health_context;
 pub use health_context::{

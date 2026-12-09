@@ -1,6 +1,13 @@
 function on_market_event(event, ctx) {
     if (ctx.capital == null || ctx.capital.source != "simulated_spot_reservations") { return []; }
     let cash = ctx.capital.get("USDT");
+    let pair = ctx.spot_capital;
+    if (pair == null || pair.local_source != "simulated_spot_reservations" ||
+        pair.quote_currency != "USDT" || pair.venue_wallet != null || pair.local_quote == null ||
+        pair.local_quote.ledger_balance != cash.ledger_balance ||
+        pair.local_quote.reserved != cash.reserved || pair.local_quote.unreserved != cash.unreserved) {
+        return [];
+    }
     if (cash == null || ctx.capital.get("UNKNOWN") != null) { return []; }
     if (event.type == "depth" && event.symbol == "BTCUSDT" &&
         cash.ledger_balance == 1000 && cash.reserved == 0 && cash.unreserved == 1000 && cash.reservation_shortfall === 0) {

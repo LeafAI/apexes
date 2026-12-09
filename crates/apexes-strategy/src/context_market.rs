@@ -345,8 +345,11 @@ impl<'a> InstrumentContext<'a> {
         self
     }
 
-    pub fn spot_wallet(self) -> Option<apexes_core::SpotWalletObservation> {
+    /// Revalidate against the actual callback time, not only the time
+    /// supplied at attachment. A copied context must not extend freshness.
+    pub fn spot_wallet(self, now: DateTime<Utc>) -> Option<apexes_core::SpotWalletObservation> {
         self.spot_wallet
+            .filter(|w| w.matches_at(self.instrument, now))
     }
 
     pub fn with_usdm_wallet(

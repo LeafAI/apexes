@@ -22,9 +22,22 @@ impl Strategy for Probe {
     fn on_market_event(&mut self, event: &MarketEvent, ctx: &StrategyContext) -> Vec<OrderIntent> {
         if !self.event_time {
             assert!(ctx.capital.is_none());
+            assert!(ctx.spot_capital(event).is_none());
         } else {
             let capital = ctx.capital.as_ref().unwrap();
             let cash = capital.get("USDT").unwrap();
+            let scoped = ctx.spot_capital(event).unwrap();
+            assert_eq!(scoped.quote_currency, "USDT");
+            assert_eq!(scoped.local_quote, Some(*cash));
+            assert!(scoped.venue_wallet.is_none());
+            let base = if event.symbol() == "BTCUSDT" {
+                "BTC"
+            } else {
+                "ETH"
+            };
+            assert_eq!(scoped.base_currency, base);
+            assert_eq!(scoped.local_base, capital.get(base).copied());
+            assert!(ctx.event_spot_wallet(event).is_none());
             let ms = (ctx.now - self.start).num_milliseconds();
             let (balance, reserved, unreserved) = match ms {
                 0 => (dec!(1000), dec!(0), dec!(1000)),
