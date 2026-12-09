@@ -183,7 +183,7 @@ def inspect_capture(product, selection_raw, receipt_raw, rule_raw, exit_code):
     # portion only. Never present this as full current-rule re-verification.
     callback_envelope = {k: v for k, v in envelope.items() if k != "current_rules"}
     checked = review.review_one(product, selection_raw, audit.canonical(callback_envelope), exit_code)
-    return checked["selected_source_claim_complete"]
+    return checked
 
 
 def read_private(path, maximum):
@@ -205,6 +205,8 @@ def attempt(binary, bindir, product, prefix, selection_raw, destination, credent
         "receipt_sha256": None,
         "rule_response_sha256": None,
         "selected_source_claim_complete": False,
+        "strategy_capital_view_claim_complete": False,
+        "receipt_schema_version": None,
     }
     # /tmp short paths keep Unix sockets within OS limits. The selected
     # executable is copied once and is not inside the PostgreSQL data tree.
@@ -226,7 +228,8 @@ def attempt(binary, bindir, product, prefix, selection_raw, destination, credent
                 status["outcome"] = "invalid_receipt"
                 receipt = read_private(stdout_path, review.MAX_RECEIPT)
                 rules = read_private(raw_path, MAX_RULE_BYTES)
-                complete = inspect_capture(product, selection_raw, receipt, rules, code)
+                checked = inspect_capture(product, selection_raw, receipt, rules, code)
+                complete = checked["selected_source_claim_complete"]
                 envelope = audit.parse(receipt, review.MAX_RECEIPT)
                 require(review.time_ns(started) <= review.time_ns(envelope["current_rules"]["requested_at"])
                         <= review.time_ns(envelope["receipt"]["finished_at"]) <= review.time_ns(now()),
@@ -239,7 +242,9 @@ def attempt(binary, bindir, product, prefix, selection_raw, destination, credent
                 status.update(outcome="complete_claim" if complete else "partial_claim",
                               receipt_sha256=review.digest(receipt),
                               rule_response_sha256=review.digest(rules),
-                              selected_source_claim_complete=complete)
+                              selected_source_claim_complete=complete,
+                              strategy_capital_view_claim_complete=checked["strategy_capital_view_claim_complete"],
+                              receipt_schema_version=checked["receipt_schema_version"])
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, OverflowError,
             RecursionError, subprocess.SubprocessError):
         # Never disclose process stderr, payload or credential-bearing errors.
@@ -286,6 +291,9 @@ def capture(args, credential_provider=credentials, *, allow_test_root=False):
             "spot": attempts[0], "usdm": attempts[1],
             "both_receipts_retained": both_retained,
             "both_selected_source_claims_complete": both_complete,
+            "both_strategy_capital_view_claims_complete": all(
+                a["strategy_capital_view_claim_complete"] for a in attempts),
+            "local_capital_reconciliation_verified": False,
             "independent_current_rule_review_completed": False,
             **LIMITS,
         }

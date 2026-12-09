@@ -92,6 +92,18 @@ env['current_rules'] = {
     'base_currency':'BTC','quote_currency':'USDT','requested_at':instant,
     'received_at':instant,'payload_sha256':hashlib.sha256(raw).hexdigest(),
     'price_tick':'0.01','quantity_step':'0.001','min_quantity':'0.001','max_quantity':'20'}
+if mode in ('capital', 'capital_partial', 'capital_private'):
+    r['schema_version']=2
+    c['capital_view']={
+        'kind':'spot_venue_only' if product=='Spot' else 'usdm_margin_venue_only',
+        'wallet_requested_at':instant,'wallet_received_at':instant,
+        'local_ledger_available':False,'local_reservations_available':False,
+        'local_allocations_qualified':False}
+    if mode=='capital_partial' and prefix=='usdm':
+        c['capital_view']=None
+        r.update(complete_selected_source_observation=False,termination='market_timeout')
+    if mode=='capital_private' and prefix=='usdm':
+        c['capital_view']['private_amount']='usdm-fixture-secret'
 if mode=='tampered' and prefix=='usdm':
     env['current_rules']['payload_sha256']='0'*64
 if mode=='private_field' and prefix=='usdm':
@@ -101,7 +113,7 @@ if mode=='legacy' and prefix=='usdm':
 if mode=='partial' and prefix=='usdm':
     r.update(complete_selected_source_observation=False,termination='market_timeout',valid_top_of_book_seen=False)
 print(json.dumps(env,sort_keys=True))
-sys.exit(2 if mode=='partial' and prefix=='usdm' else 0)
+sys.exit(2 if mode in ('partial','capital_partial') and prefix=='usdm' else 0)
 """)
 
 
@@ -178,6 +190,38 @@ class CaptureTests(unittest.TestCase):
             ):
                 self.assertEqual(record[prefix][field],
                                  review.digest((self.args.output / filename).read_bytes()))
+        self.check_no_secret()
+
+    def test_schema_two_capture_retains_capital_claim_and_marks_legacy_unqualified(self):
+        self.set_binary("capital")
+        code, raw = self.run_capture()
+        self.assertEqual(code, 0, raw)
+        record = json.loads(raw)
+        self.assertTrue(record["both_strategy_capital_view_claims_complete"])
+        self.assertFalse(record["local_capital_reconciliation_verified"])
+        for prefix, _ in capture.PRODUCTS:
+            self.assertEqual(record[prefix]["receipt_schema_version"], 2)
+            self.assertTrue(record[prefix]["strategy_capital_view_claim_complete"])
+        self.check_no_secret()
+        self.args.output = self.root / "legacy-evidence"
+        self.set_binary("complete")
+        code, raw = self.run_capture()
+        self.assertEqual(code, 0, raw)
+        self.assertFalse(json.loads(raw)["both_strategy_capital_view_claims_complete"])
+
+    def test_schema_two_partial_and_private_projection_are_not_complete(self):
+        self.set_binary("capital_partial")
+        code, raw = self.run_capture()
+        self.assertEqual(code, 2, raw)
+        record = json.loads(raw)
+        self.assertFalse(record["both_strategy_capital_view_claims_complete"])
+        self.assertEqual(record["usdm"]["outcome"], "partial_claim")
+        self.check_no_secret()
+        self.args.output = self.root / "private-evidence"
+        self.set_binary("capital_private")
+        code, raw = self.run_capture()
+        self.assertEqual(code, 1, raw)
+        self.assertFalse((self.args.output / "usdm-receipt.json").exists())
         self.check_no_secret()
 
     def test_partial_claim_retained_and_distinguished_from_success(self):

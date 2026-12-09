@@ -51,6 +51,18 @@ impl ContextSelection {
     }
 }
 
+/// Redacted proof of the strategy-facing venue capital projection. This
+/// deliberately retains no amounts, balances, position counts or account ID.
+#[derive(Debug, Clone, Serialize)]
+pub struct CapitalViewEvidence {
+    pub kind: &'static str,
+    pub wallet_requested_at: DateTime<Utc>,
+    pub wallet_received_at: DateTime<Utc>,
+    pub local_ledger_available: bool,
+    pub local_reservations_available: bool,
+    pub local_allocations_qualified: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CallbackEvidence {
     pub decision_at: Option<DateTime<Utc>>,
@@ -58,6 +70,7 @@ pub struct CallbackEvidence {
     pub commission_transport: Option<&'static str>,
     pub isolated_managed_gate_running: bool,
     pub wallet_context_available: bool,
+    pub capital_view: Option<CapitalViewEvidence>,
     pub position_risk_context_available: Option<bool>,
     pub fee_observed_at: Option<DateTime<Utc>>,
     pub depth_sequence: Option<u64>,
@@ -79,6 +92,17 @@ impl CallbackEvidence {
             && self.wallet_transport == Some("succeeded")
             && self.commission_transport == Some("succeeded")
             && self.wallet_context_available
+            && self.capital_view.as_ref().is_some_and(|view| {
+                view.kind
+                    == match product {
+                        AssetClass::Spot => "spot_venue_only",
+                        AssetClass::Perpetual => "usdm_margin_venue_only",
+                        _ => return false,
+                    }
+                    && !view.local_ledger_available
+                    && !view.local_reservations_available
+                    && !view.local_allocations_qualified
+            })
             && self.fee_observed_at.is_some()
             && matches!(self.depth_integrity, Some("contiguous" | "verified_ranges"))
             && self.buy_cost_available
@@ -105,6 +129,7 @@ impl CallbackEvidence {
             self.wallet_transport == Some("succeeded"),
             self.commission_transport == Some("succeeded"),
             self.wallet_context_available,
+            self.capital_view.is_some(),
             self.position_risk_context_available == Some(true),
             self.fee_observed_at.is_some(),
             matches!(self.depth_integrity, Some("contiguous" | "verified_ranges")),
@@ -171,6 +196,81 @@ fn route(
     })
 }
 
+/// Exercise the same capital APIs available to an actual strategy. A
+/// wallet-only isolated callback must not imply a reconciled local ledger.
+/// Match the complete original wallet value, not just its timestamp.
+fn capital_view(
+    selected: &ContextSelection,
+    event: &MarketEvent,
+    ctx: &StrategyContext<'_>,
+) -> Option<CapitalViewEvidence> {
+    let instrument = &selected.instrument;
+    let market = ctx.market_for_event(event)?;
+    if market.instrument() != instrument {
+        return None;
+    }
+    // This is an intentionally isolated observation session. Never
+    // advertise a local position or reservation as externally qualified.
+    if !ctx.positions.is_empty()
+        || !ctx.balances.is_empty()
+        || !ctx.open_orders.is_empty()
+        || !ctx.open_parent_orders.is_empty()
+        || !ctx.margin_status.is_empty()
+        || ctx.capital.is_some()
+    {
+        return None;
+    }
+    let (kind, requested, received) = match instrument.asset_class {
+        AssetClass::Spot => {
+            let wallet = market.spot_wallet(ctx.now)?;
+            let view = ctx.spot_capital(event)?;
+            if view.venue_wallet != Some(wallet)
+                || Some(view.base_currency.as_str()) != instrument.base_currency.as_deref()
+                || Some(view.quote_currency.as_str()) != instrument.quote_currency.as_deref()
+                || view.local_base.is_some()
+                || view.local_quote.is_some()
+                || ctx.margin_capital(event).is_some()
+            {
+                return None;
+            }
+            (
+                "spot_venue_only",
+                wallet.requested_at(),
+                wallet.received_at(),
+            )
+        }
+        AssetClass::Perpetual => {
+            let wallet = market.usdm_wallet(ctx.now)?;
+            let view = ctx.margin_capital(event)?;
+            if view.venue_wallet.as_ref() != Some(wallet)
+                || Some(view.quote_currency.as_str()) != instrument.quote_currency.as_deref()
+                || view.ledger_balance.is_some()
+                || view.unallocated_quote.is_some()
+                || view.allocation_shortfall.is_some()
+                || view.event_margin_mode.is_some()
+                || ctx.spot_capital(event).is_some()
+                || ctx.event_margin(event).is_some()
+            {
+                return None;
+            }
+            (
+                "usdm_margin_venue_only",
+                wallet.requested_at(),
+                wallet.received_at(),
+            )
+        }
+        _ => return None,
+    };
+    Some(CapitalViewEvidence {
+        kind,
+        wallet_requested_at: requested,
+        wallet_received_at: received,
+        local_ledger_available: false,
+        local_reservations_available: false,
+        local_allocations_qualified: false,
+    })
+}
+
 fn evaluate(
     selected: &ContextSelection,
     event: &MarketEvent,
@@ -222,6 +322,7 @@ fn evaluate(
             h.phase == Some(HealthPhase::Running) && !h.kill_switch_engaged && !h.blocks_submissions
         }),
         wallet_context_available: wallet,
+        capital_view: capital_view(selected, event, ctx),
         position_risk_context_available: usdm.then_some(position),
         fee_observed_at: ctx
             .costs
@@ -333,7 +434,7 @@ pub async fn qualify_read_only_context(
     .with_usdm_wallet_scope(scope)
     .with_usdm_position_risk_scope(scope);
     let mut report = ContextQualification {
-        schema_version: 1,
+        schema_version: 2,
         symbol: i.symbol.clone(),
         asset_class: i.asset_class,
         started_at: Utc::now(),

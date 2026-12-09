@@ -67,6 +67,14 @@ fn health_evidence_cannot_substitute_for_usable_callback_sources() {
         commission_transport: Some("succeeded"),
         isolated_managed_gate_running: true,
         wallet_context_available: true,
+        capital_view: Some(CapitalViewEvidence {
+            kind: "spot_venue_only",
+            wallet_requested_at: Utc::now(),
+            wallet_received_at: Utc::now(),
+            local_ledger_available: false,
+            local_reservations_available: false,
+            local_allocations_qualified: false,
+        }),
         fee_observed_at: Some(Utc::now()),
         depth_integrity: Some("contiguous"),
         buy_cost_available: true,
@@ -74,6 +82,12 @@ fn health_evidence_cannot_substitute_for_usable_callback_sources() {
         ..Default::default()
     };
     assert!(e.complete(AssetClass::Spot));
+    let capital = e.capital_view.take().unwrap();
+    assert!(!e.complete(AssetClass::Spot));
+    e.capital_view = Some(capital);
+    e.capital_view.as_mut().unwrap().local_ledger_available = true;
+    assert!(!e.complete(AssetClass::Spot));
+    e.capital_view.as_mut().unwrap().local_ledger_available = false;
     assert!(!e.complete(AssetClass::Perpetual));
     e.depth_integrity = Some("snapshot_only");
     assert!(!e.complete(AssetClass::Spot));
@@ -88,6 +102,8 @@ fn health_evidence_cannot_substitute_for_usable_callback_sources() {
     e.funding_payload_sha256 = Some("a".repeat(64));
     e.long_funding_scenario_available = Some(true);
     e.short_funding_scenario_available = Some(true);
+    assert!(!e.complete(AssetClass::Perpetual));
+    e.capital_view.as_mut().unwrap().kind = "usdm_margin_venue_only";
     assert!(e.complete(AssetClass::Perpetual));
     e.short_funding_scenario_available = Some(false);
     assert!(!e.complete(AssetClass::Perpetual));
@@ -582,6 +598,32 @@ async fn context_qualification_integrates_managed_gateway_and_market_callbacks()
             "{}",
             serde_json::to_string(&report).unwrap()
         );
+        assert_eq!(report.schema_version, 2);
+        if expected {
+            let callback = report.best_joint_callback.as_ref().unwrap();
+            let capital = callback.capital_view.as_ref().unwrap();
+            assert_eq!(
+                capital.kind,
+                if product == AssetClass::Spot {
+                    "spot_venue_only"
+                } else {
+                    "usdm_margin_venue_only"
+                }
+            );
+            assert!(capital.wallet_requested_at <= capital.wallet_received_at);
+            assert!(capital.wallet_received_at <= callback.decision_at.unwrap());
+            assert!(!capital.local_ledger_available);
+            assert!(!capital.local_reservations_available);
+            assert!(!capital.local_allocations_qualified);
+        }
+        if fail_wallet {
+            assert!(
+                report
+                    .best_joint_callback
+                    .as_ref()
+                    .is_none_or(|c| c.capital_view.is_none())
+            );
+        }
         assert!(!report.actual_production_session_qualified);
         assert!(!report.local_ledger_reconciled_to_venue);
         assert!(!report.historical_archive_authenticated);
@@ -631,5 +673,99 @@ async fn context_qualification_integrates_managed_gateway_and_market_callbacks()
             .execute(&pool)
             .await
             .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn strategy_capital_view_uses_exact_fresh_wallet_and_never_claims_local_ledger() {
+    for product in [AssetClass::Spot, AssetClass::Perpetual] {
+        let selected = selection(product);
+        let i = &selected.instrument;
+        let gateway = Gateway {
+            product,
+            fail_wallet: false,
+            fail_fee: false,
+            fail_risk: false,
+        };
+        let spot = if product == AssetClass::Spot {
+            Some(gateway.spot_wallet_snapshot().await.unwrap())
+        } else {
+            None
+        };
+        let usdm = if product == AssetClass::Perpetual {
+            Some(gateway.usdm_wallet_snapshot().await.unwrap())
+        } else {
+            None
+        };
+        let now = Utc::now();
+        let spot = spot.as_ref().and_then(|s| s.observation(i, now));
+        let usdm = usdm.as_ref().and_then(|s| s.observation(i, now));
+        let event = depth(i, now, 1, true, dec!(100));
+        let rules = HashMap::new();
+        let market = InstrumentContext::for_event(&event, std::slice::from_ref(i), &rules)
+            .unwrap()
+            .with_spot_wallet(spot, now)
+            .with_usdm_wallet(usdm.as_ref(), now);
+        let positions = HashMap::new();
+        let balances = HashMap::new();
+        let orders = HashMap::new();
+        let parents = HashMap::new();
+        let margin = HashMap::new();
+        let mut ctx = StrategyContext {
+            positions: &positions,
+            balances: &balances,
+            open_orders: &orders,
+            open_parent_orders: &parents,
+            margin_status: &margin,
+            now,
+            market: Some(market),
+            book: None,
+            depth_book: None,
+            costs: None,
+            capital: None,
+            health: None,
+        };
+        let evidence = capital_view(&selected, &event, &ctx).unwrap();
+        let json = serde_json::to_string(&evidence).unwrap();
+        assert!(!json.contains("123456"));
+        assert!(!json.contains("position_count"));
+        assert!(!json.contains("account_id"));
+        assert!(!evidence.local_ledger_available);
+        assert!(!evidence.local_reservations_available);
+        assert!(!evidence.local_allocations_qualified);
+        let (requested, received) = if let Some(wallet) = spot {
+            (wallet.requested_at(), wallet.received_at())
+        } else {
+            let wallet = usdm.as_ref().unwrap();
+            (wallet.requested_at(), wallet.received_at())
+        };
+        assert_eq!(evidence.wallet_requested_at, requested);
+        assert_eq!(evidence.wallet_received_at, received);
+        let mut changed = selected.clone();
+        changed.instrument.tick_size = dec!(0.2);
+        assert!(capital_view(&changed, &event, &ctx).is_none());
+        let wrong = selection(if product == AssetClass::Spot {
+            AssetClass::Perpetual
+        } else {
+            AssetClass::Spot
+        });
+        assert!(capital_view(&wrong, &event, &ctx).is_none());
+        let wrong_event = depth(&wrong.instrument, now, 1, true, dec!(100));
+        assert!(capital_view(&selected, &wrong_event, &ctx).is_none());
+
+        // A zero local balance is still a local ledger claim. Never
+        // turn an isolated observation into local qualification.
+        let supplied = HashMap::from([("USDT".to_owned(), Decimal::ZERO)]);
+        ctx.balances = &supplied;
+        assert!(capital_view(&selected, &event, &ctx).is_none());
+        ctx.balances = &balances;
+        ctx.now = received - chrono::TimeDelta::nanoseconds(1);
+        assert!(capital_view(&selected, &event, &ctx).is_none());
+        ctx.now = requested + chrono::TimeDelta::seconds(30) + chrono::TimeDelta::nanoseconds(1);
+        assert!(capital_view(&selected, &event, &ctx).is_none());
+        ctx.now = now;
+        ctx.market =
+            Some(InstrumentContext::for_event(&event, std::slice::from_ref(i), &rules).unwrap());
+        assert!(capital_view(&selected, &event, &ctx).is_none());
     }
 }
