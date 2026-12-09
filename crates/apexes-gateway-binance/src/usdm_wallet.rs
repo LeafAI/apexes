@@ -1,8 +1,8 @@
 //! Strict admission of the existing signed USD-M balance endpoint.
 //! The account alias and other incidental fields are not retained.
+use super::wallet_wire::{Object, amount};
 use apexes_core::{UsdmWalletBalance, UsdmWalletSnapshot};
 use chrono::{DateTime, Utc};
-use rust_decimal::Decimal;
 use serde::Deserialize;
 
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
@@ -18,22 +18,6 @@ struct WireBalance {
     max_withdraw_amount: String,
     margin_available: bool,
     update_time: i64,
-}
-
-fn amount(value: &str) -> Option<Decimal> {
-    // Admit exact plain decimal strings; no scientific notation, grouping,
-    // leading plus or approximation of out-of-range fractional precision.
-    let unsigned = value.strip_prefix('-').unwrap_or(value);
-    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    if value.len() > 64
-        || whole.is_empty()
-        || !whole.bytes().all(|b| b.is_ascii_digit())
-        || !fraction.bytes().all(|b| b.is_ascii_digit())
-        || (unsigned.contains('.') && fraction.is_empty())
-    {
-        return None;
-    }
-    Decimal::from_str_exact(value).ok()
 }
 
 impl WireBalance {
@@ -66,10 +50,10 @@ pub(super) fn parse_snapshot(
     if raw.len() > MAX_RESPONSE_BYTES {
         return None;
     }
-    let rows: Vec<WireBalance> = serde_json::from_str(raw).ok()?;
+    let rows: Vec<Object<WireBalance>> = serde_json::from_str(raw).ok()?;
     let balances = rows
         .into_iter()
-        .map(WireBalance::into_balance)
+        .map(|row| row.0.into_balance())
         .collect::<Option<Vec<_>>>()?;
     UsdmWalletSnapshot::new(requested_at, received_at, balances)
 }
@@ -170,6 +154,16 @@ mod tests {
         assert!(parse(&duplicate).is_none());
         assert!(parse(r#"{"code":-2015,"msg":"denied"}"#).is_none());
         assert!(parse("[]").is_none());
+    }
+
+    #[test]
+    fn positional_wallet_rows_are_not_named_exchange_records() {
+        assert!(parse(r#"[["USDT","100","95","-1","80","70",true,0]]"#).is_none());
+        let raw = json!([row()]).to_string();
+        assert!(parse(&raw).is_some());
+        let duplicate = raw.replace("\"balance\":", "\"balance\":\"0\",\"balance\":");
+        assert_ne!(raw, duplicate);
+        assert!(parse(&duplicate).is_none());
     }
 
     #[test]

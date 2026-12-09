@@ -26,6 +26,7 @@ pub mod periodic_candidate_receipt;
 pub mod periodic_extension;
 mod recovery_conversion_scope;
 pub mod recovery_evidence_window;
+mod wallet_clock;
 pub use recovery_conversion_scope::{
     ConversionScopeEvidence, EvidenceInstrumentRole, EvidenceInstrumentScope,
 };
