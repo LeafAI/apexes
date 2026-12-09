@@ -734,14 +734,18 @@ fn cost_value(costs: &crate::CostObservation) -> DriftValue {
 
 fn spot_wallet_value(wallet: apexes_core::SpotWalletObservation) -> DriftValue {
     let balance = |b: apexes_core::SpotWalletBalance| {
-        object([("free", number(b.free)), ("locked", number(b.locked))])
+        object([
+            ("free", number(b.free)),
+            ("locked", number(b.locked)),
+            ("total", b.total().map_or(DriftValue::Null, number)),
+        ])
     };
     object([
         ("source", string("authenticated_spot_wallet")),
-        ("requested_at", string(&wallet.requested_at.to_rfc3339())),
-        ("received_at", string(&wallet.received_at.to_rfc3339())),
-        ("base", balance(wallet.base)),
-        ("quote", balance(wallet.quote)),
+        ("requested_at", string(&wallet.requested_at().to_rfc3339())),
+        ("received_at", string(&wallet.received_at().to_rfc3339())),
+        ("base", balance(wallet.base())),
+        ("quote", balance(wallet.quote())),
     ])
 }
 
@@ -1598,10 +1602,12 @@ mod tests {
         };
         assert!(matches!(base.get("free"),Some(DriftValue::Number(n)) if *n==0.0));
         assert!(matches!(base.get("locked"),Some(DriftValue::Number(n)) if *n==2.0));
+        assert!(matches!(base.get("total"),Some(DriftValue::Number(n)) if *n==2.0));
         let Some(DriftValue::Object(quote)) = wallet.get("quote") else {
             panic!("quote balance")
         };
         assert!(matches!(quote.get("free"),Some(DriftValue::Number(n)) if *n==100.0));
+        assert!(matches!(quote.get("total"),Some(DriftValue::Number(n)) if *n==103.0));
         assert!(matches!(fields.get("capital"), Some(DriftValue::Null)));
         let mut other = instrument.clone();
         other.asset_class = AssetClass::Perpetual;

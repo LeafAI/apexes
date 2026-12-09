@@ -1882,9 +1882,9 @@ async fn authenticated_wallet_request_requires_exact_managed_spot_scope() {
     drop(manager);
     let wallet = request.await.unwrap();
     let view = wallet.observation(&pair, Utc::now()).unwrap();
-    assert_eq!(view.base.free, Decimal::ZERO);
-    assert_eq!(view.base.locked, dec!(2));
-    assert_eq!(view.quote.free, dec!(100));
+    assert_eq!(view.base().free, Decimal::ZERO);
+    assert_eq!(view.base().locked, dec!(2));
+    assert_eq!(view.quote().free, dec!(100));
     fixture.cleanup().await;
 }
 

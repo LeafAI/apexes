@@ -185,9 +185,9 @@ fn local_and_venue_amounts_are_independent_in_both_directions() {
     assert_eq!(standalone, Some(w));
     assert_eq!(combined.venue_wallet.take(), Some(w));
     assert_eq!(combined, local);
-    assert_eq!(w.base.free, Decimal::ZERO);
-    assert_eq!(w.base.locked, dec!(2));
-    assert_eq!(w.quote.free, dec!(400));
+    assert_eq!(w.base().free, Decimal::ZERO);
+    assert_eq!(w.base().locked, dec!(2));
+    assert_eq!(w.quote().free, dec!(400));
     let venue = Fixture::default()
         .observe(&btc, &e, at(), Some(w))
         .0

@@ -256,11 +256,11 @@ async fn spot_wallet_snapshot_uses_only_signed_spot_account_and_keeps_locked_dis
     let snapshot = gateway.spot_wallet_snapshot().await.unwrap();
     let after = Utc::now();
     let view = snapshot.observation(&spot_instrument(), after).unwrap();
-    assert!(before <= view.requested_at && view.received_at <= after);
-    assert_eq!(view.base.free, dec!(0));
-    assert_eq!(view.base.locked, dec!(2.25));
-    assert_eq!(view.quote.free, dec!(100.01));
-    assert_eq!(view.quote.locked, dec!(3.5));
+    assert!(before <= view.requested_at() && view.received_at() <= after);
+    assert_eq!(view.base().free, dec!(0));
+    assert_eq!(view.base().locked, dec!(2.25));
+    assert_eq!(view.quote().free, dec!(100.01));
+    assert_eq!(view.quote().locked, dec!(3.5));
     let requests = server.received_requests().await.unwrap();
     assert!(
         requests
@@ -2253,3 +2253,63 @@ mod bulk_query_capability;
 
 #[path = "wiremock_rest/individual_query_capability.rs"]
 mod individual_query_capability;
+#[tokio::test]
+async fn spot_wallet_exact_total_qualifies_signed_account_response_only() {
+    for (free, locked, expected) in [
+        ("10", "0.0000000000000000000000000001", None),
+        (
+            "79228162514264337593543950335",
+            "0.0000000000000000000000000001",
+            None,
+        ),
+        (
+            "7922816251426433759354395033.5",
+            "0.5",
+            Some(dec!(7922816251426433759354395034)),
+        ),
+        (
+            "1",
+            "0.0000000000000000000000000001",
+            Some(dec!(1.0000000000000000000000000001)),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        mount_clock(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v3/account"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "balances": [
+                    {"asset":"BTC","free":"0","locked":"0"},
+                    {"asset":"USDT","free":free,"locked":locked}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gateway = gateway_against(&server).await;
+        let result = gateway.spot_wallet_snapshot().await;
+        if let Some(total) = expected {
+            let snapshot = result.unwrap();
+            let view = snapshot
+                .observation(&spot_instrument(), Utc::now())
+                .unwrap();
+            assert_eq!(view.quote().total(), Some(total));
+            assert_eq!(view.base().total(), Some(dec!(0)));
+        } else {
+            assert!(result.is_err());
+        }
+        let requests = server.received_requests().await.unwrap();
+        let account = requests
+            .iter()
+            .find(|r| r.url.path() == "/api/v3/account")
+            .unwrap();
+        assert!(account.headers.contains_key("x-mbx-apikey"));
+        assert!(
+            account
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "signature" && !v.is_empty())
+        );
+        assert!(!requests.iter().any(|r| r.url.path().starts_with("/fapi")));
+    }
+}
