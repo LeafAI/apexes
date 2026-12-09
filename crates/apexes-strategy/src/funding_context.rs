@@ -55,14 +55,7 @@ impl ObservedFundingContext {
         if !self.valid() || signed_quantity.is_zero() {
             return None;
         }
-        let notional = signed_quantity.checked_mul(self.settlement_price)?;
-        if notional.is_zero() {
-            return None;
-        }
-        notional
-            .checked_mul(self.rate_bps)?
-            .checked_div(Decimal::from(10000))
-            .filter(|payment| !payment.is_zero() || self.rate_bps.is_zero())
+        crate::funding_arithmetic::payment(signed_quantity, self.settlement_price, self.rate_bps, 4)
     }
 }
 
@@ -138,5 +131,36 @@ mod tests {
         assert_eq!(context.estimate_payment(Decimal::ONE), Some(Decimal::ZERO));
         context.published_at = boundary + TimeDelta::nanoseconds(1);
         assert_eq!(context.estimate_payment(Decimal::ONE), None);
+    }
+    #[test]
+    fn final_funding_amount_requires_exact_notional_and_scaled_payment() {
+        let boundary = DateTime::from_timestamp(28800, 0).unwrap();
+        let mut context = ObservedFundingContext {
+            source_id: "fixture".into(),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            quote_currency: "USDT".into(),
+            boundary,
+            published_at: boundary,
+            rate_bps: dec!(5000),
+            settlement_price: dec!(3),
+        };
+        let tiny = Decimal::new(1, 28);
+        assert_eq!(context.estimate_payment(tiny), None);
+        assert_eq!(context.estimate_payment(-tiny), None);
+        assert_eq!(
+            context.estimate_payment(tiny * dec!(2)),
+            Some(tiny * dec!(3))
+        );
+        context.settlement_price = Decimal::ONE;
+        context.rate_bps = dec!(10000);
+        assert_eq!(context.estimate_payment(Decimal::MAX), Some(Decimal::MAX));
+        assert_eq!(context.estimate_payment(Decimal::MIN), Some(Decimal::MIN));
+        context.rate_bps = dec!(-10000);
+        assert_eq!(context.estimate_payment(Decimal::MAX), Some(Decimal::MIN));
+        context.settlement_price = dec!(1.5);
+        context.rate_bps = Decimal::ZERO;
+        assert_eq!(context.estimate_payment(tiny), None);
+        assert_eq!(context.estimate_payment(dec!(2)), Some(Decimal::ZERO));
     }
 }

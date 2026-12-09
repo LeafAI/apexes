@@ -270,10 +270,7 @@ impl CostObservation {
             return None;
         }
         let rate = self.funding_rate_bps?;
-        signed_quote_notional
-            .checked_mul(rate)?
-            .checked_div(Decimal::from(10000))
-            .filter(|payment| !payment.is_zero() || rate.is_zero())
+        crate::funding_arithmetic::signed_mul_scaled(signed_quote_notional, rate, 4)
     }
 
     /// One hypothetical fill's fee, in quote currency, at a supplied
@@ -337,7 +334,20 @@ mod tests {
             positive.estimate_funding_payment(dec!(-1000)),
             Some(dec!(-1))
         );
-        assert_eq!(positive.estimate_funding_payment(Decimal::MAX), None);
+        // The scaled final amount is exact even though multiplying by
+        // the bps before division would overflow.
+        assert_eq!(
+            positive.estimate_funding_payment(Decimal::MAX),
+            Some(dec!(79228162514264337593543950.335))
+        );
+        assert_eq!(
+            positive.estimate_funding_payment(Decimal::MIN),
+            Some(dec!(-79228162514264337593543950.335))
+        );
+        assert_eq!(
+            positive.estimate_funding_payment(dec!(0.0000000000000000000000000015)),
+            None
+        );
         assert_eq!(positive.estimate_funding_payment(Decimal::ZERO), None);
         let negative = perpetual.clone().with_frozen_funding_rate(Some(dec!(-10)));
         assert_eq!(
