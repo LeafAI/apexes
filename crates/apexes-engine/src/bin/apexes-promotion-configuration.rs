@@ -32,15 +32,14 @@ fn prepare(args: &Args) -> Result<Vec<u8>, &'static str> {
     let bytes = launch
         .promotion_configuration_bytes()
         .map_err(|_| "promotion configuration unavailable")?;
-    if let Some(expected) = &args.expected_sha256 {
-        if expected.len() != 64
+    if let Some(expected) = &args.expected_sha256
+        && (expected.len() != 64
             || !expected
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || format!("{:x}", Sha256::digest(&bytes)) != *expected
-        {
-            return Err("selected configuration digest mismatch");
-        }
+            || format!("{:x}", Sha256::digest(&bytes)) != *expected)
+    {
+        return Err("selected configuration digest mismatch");
     }
     Ok(bytes)
 }
