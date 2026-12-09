@@ -967,6 +967,45 @@ fn query_health_value(queries: Option<crate::OpenOrderQueryHealth>, source: &str
     })
 }
 
+fn user_stream_health_value(health: Option<crate::UserStreamHealth>) -> DriftValue {
+    use crate::UserStreamState;
+    let Some(health) = health else {
+        return DriftValue::Null;
+    };
+    let row = |observation: Option<crate::UserStreamObservation>| {
+        let Some(observation) = observation else {
+            return DriftValue::Null;
+        };
+        let timestamp = |at: Option<chrono::DateTime<chrono::Utc>>| {
+            at.map_or(DriftValue::Null, |at| string(&at.to_rfc3339()))
+        };
+        object([
+            (
+                "state",
+                string(match observation.state {
+                    UserStreamState::Connecting => "connecting",
+                    UserStreamState::Connected => "connected",
+                    UserStreamState::Disconnected => "disconnected",
+                }),
+            ),
+            ("observed_at", timestamp(Some(observation.observed_at))),
+            ("sampled_at", timestamp(Some(observation.sampled_at))),
+            ("connected_at", timestamp(observation.connected_at)),
+            ("last_frame_at", timestamp(observation.last_frame_at)),
+            ("age_ms", DriftValue::Number(f64::from(observation.age_ms))),
+            (
+                "max_age_ms",
+                DriftValue::Number(f64::from(crate::USER_STREAM_MAX_AGE_MS)),
+            ),
+        ])
+    };
+    object([
+        ("source", string("oms_gateway_user_data_transport")),
+        ("spot", row(health.spot)),
+        ("perpetual", row(health.perpetual)),
+    ])
+}
+
 fn health_value(health: &crate::HealthObservation) -> DriftValue {
     use crate::HealthPhase;
     let phase = health.phase.map_or(DriftValue::Null, |phase| {
@@ -1030,6 +1069,10 @@ fn health_value(health: &crate::HealthObservation) -> DriftValue {
                 health.fill_history_queries,
                 "oms_gateway_fill_history_query",
             ),
+        ),
+        (
+            "user_streams",
+            user_stream_health_value(health.user_streams),
         ),
     ])
 }
@@ -2179,6 +2222,45 @@ mod open_order_query_tests {
     };
 
     #[test]
+    fn user_stream_projection_preserves_product_scope_and_detached_evidence() {
+        use crate::{UserStreamHealth, UserStreamObservation, UserStreamState};
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        assert_eq!(user_stream_health_value(None), DriftValue::Null);
+        let mut health = UserStreamHealth {
+            spot: Some(UserStreamObservation {
+                state: UserStreamState::Connected,
+                observed_at: at,
+                sampled_at: at,
+                connected_at: Some(at),
+                last_frame_at: None,
+                age_ms: 0,
+            }),
+            perpetual: None,
+        };
+        let saved = user_stream_health_value(Some(health));
+        health.spot = None;
+        let DriftValue::Object(fields) = saved else {
+            panic!("stream health object")
+        };
+        assert_eq!(
+            fields.get("source"),
+            Some(&string("oms_gateway_user_data_transport"))
+        );
+        assert_eq!(fields.get("perpetual"), Some(&DriftValue::Null));
+        let Some(DriftValue::Object(spot)) = fields.get("spot") else {
+            panic!("spot observation")
+        };
+        assert_eq!(spot.get("state"), Some(&string("connected")));
+        assert_eq!(spot.get("connected_at"), Some(&string(&at.to_rfc3339())));
+        assert_eq!(spot.get("last_frame_at"), Some(&DriftValue::Null));
+        assert_eq!(spot.get("max_age_ms"), Some(&DriftValue::Number(600000.0)));
+        let DriftValue::Object(empty) = user_stream_health_value(Some(health)) else {
+            panic!("empty group")
+        };
+        assert_eq!(empty.get("spot"), Some(&DriftValue::Null));
+    }
+
+    #[test]
     fn execution_query_groups_preserve_source_product_and_unavailable_distinctions() {
         let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let row = |outcome| OpenOrderQueryObservation {
@@ -2208,6 +2290,7 @@ mod open_order_query_tests {
                 spot: Some(row(OpenOrderQueryOutcome::Failed)),
                 perpetual: Some(row(OpenOrderQueryOutcome::Cancelled)),
             }),
+            user_streams: None,
         };
         let saved = health_value(&health);
         health.protective_identity_queries = None;
@@ -2297,6 +2380,7 @@ mod open_order_query_tests {
             protective_identity_queries: None,
             execution_snapshot_queries: None,
             fill_history_queries: None,
+            user_streams: None,
         };
         let saved = health_value(&health);
         health.client_id_queries = None;
@@ -2352,6 +2436,7 @@ mod open_order_query_tests {
             protective_identity_queries: None,
             execution_snapshot_queries: None,
             fill_history_queries: None,
+            user_streams: None,
         };
         let DriftValue::Object(fields) = health_value(&health) else {
             panic!("health object")

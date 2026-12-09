@@ -39,6 +39,7 @@ struct Health {
     phase: SessionPhase,
     reason: String,
     open_order_queries: Tracker,
+    user_streams: crate::user_stream_health::Tracker,
 }
 
 #[derive(Debug, Default)]
@@ -62,6 +63,7 @@ impl KillSwitch {
                 phase: SessionPhase::Initializing,
                 reason: "initializing live dependencies".into(),
                 open_order_queries: Tracker::default(),
+                user_streams: Default::default(),
             })),
             ..Self::default()
         }
@@ -125,7 +127,27 @@ impl KillSwitch {
                 h.open_order_queries
                     .snapshot_kind(QueryKind::FillHistory, now)
             }),
+            user_streams: health.as_mut().map(|h| h.user_streams.snapshot(now)),
         }
+    }
+
+    /// A gateway task owns one generation. Dropping it revokes connected
+    /// evidence without changing the submission gate.
+    pub fn begin_user_stream(
+        self: &Arc<Self>,
+        asset: apexes_core::AssetClass,
+    ) -> Option<UserStreamGuard> {
+        let product = Product::from_asset_class(asset)?;
+        let generation = self
+            .health_lock()
+            .as_mut()?
+            .user_streams
+            .begin(product, Stamp::now())?;
+        Some(UserStreamGuard {
+            gate: Arc::clone(self),
+            product,
+            generation,
+        })
     }
 
     /// Track only an actual gateway call for an explicit supported product.
@@ -292,6 +314,45 @@ impl KillSwitch {
     }
 }
 
+/// Scoped transport evidence writer for the lifetime of one gateway task.
+pub struct UserStreamGuard {
+    gate: Arc<KillSwitch>,
+    product: Product,
+    generation: u64,
+}
+
+impl UserStreamGuard {
+    fn record(&self, event: crate::user_stream_health::Event) {
+        if let Some(health) = self.gate.health_lock().as_mut() {
+            health
+                .user_streams
+                .record(self.product, self.generation, event, Stamp::now());
+        }
+    }
+
+    pub fn connecting(&self) {
+        self.record(crate::user_stream_health::Event::Connecting);
+    }
+
+    pub fn connected(&self) {
+        self.record(crate::user_stream_health::Event::Connected);
+    }
+
+    pub fn frame_received(&self) {
+        self.record(crate::user_stream_health::Event::Frame);
+    }
+
+    pub fn disconnected(&self) {
+        self.record(crate::user_stream_health::Event::Disconnected);
+    }
+}
+
+impl Drop for UserStreamGuard {
+    fn drop(&mut self) {
+        self.disconnected();
+    }
+}
+
 pub(crate) struct OpenOrderQueryGuard {
     gate: Arc<KillSwitch>,
     kind: QueryKind,
@@ -345,6 +406,42 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn user_stream_guard_revokes_connected_evidence_without_mutating_gate() {
+        use apexes_core::AssetClass;
+        use apexes_strategy::UserStreamState;
+        let gate = Arc::new(KillSwitch::managed());
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        let old = gate.begin_user_stream(AssetClass::Spot).unwrap();
+        old.connected();
+        let current = gate.begin_user_stream(AssetClass::Spot).unwrap();
+        current.connected();
+        current.frame_received();
+        drop(old);
+        let snapshot = gate.health_observation();
+        assert_eq!(snapshot.managed_gate_ready(), Some(true));
+        let streams = snapshot.user_streams.unwrap();
+        assert_eq!(streams.spot.unwrap().state, UserStreamState::Connected);
+        assert!(streams.spot.unwrap().last_frame_at.is_some());
+        assert!(streams.perpetual.is_none());
+        drop(current);
+        assert_eq!(
+            gate.health_observation()
+                .user_streams
+                .unwrap()
+                .spot
+                .unwrap()
+                .state,
+            UserStreamState::Disconnected
+        );
+        assert_eq!(gate.health_observation().managed_gate_ready(), Some(true));
+        let unmanaged = Arc::new(KillSwitch::new());
+        assert!(unmanaged.begin_user_stream(AssetClass::Spot).is_none());
+        assert!(unmanaged.health_observation().user_streams.is_none());
+        assert!(gate.begin_user_stream(AssetClass::Future).is_none());
+    }
 
     #[test]
     fn engage_keeps_first_reason_and_release_clears() {
@@ -523,6 +620,7 @@ mod tests {
                         apexes_strategy::OpenOrderQueryHealth::default()
                     ),
                     fill_history_queries: Some(apexes_strategy::OpenOrderQueryHealth::default()),
+                    user_streams: Some(apexes_strategy::UserStreamHealth::default()),
                 }
             );
             assert_eq!(gate.blocks_submissions(), blocked);
@@ -559,6 +657,7 @@ mod tests {
                 protective_identity_queries: None,
                 execution_snapshot_queries: None,
                 fill_history_queries: None,
+                user_streams: None,
             }
         );
         assert_eq!(legacy.health_observation().managed_gate_ready(), None);
@@ -576,6 +675,7 @@ mod tests {
                 protective_identity_queries: None,
                 execution_snapshot_queries: None,
                 fill_history_queries: None,
+                user_streams: None,
             }
         );
         legacy.release();

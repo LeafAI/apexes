@@ -252,14 +252,23 @@ pub(crate) async fn run_ws_stream(
     rest: Option<BinanceRestClient>,
     health: Option<Arc<apexes_oms::KillSwitch>>,
 ) {
+    let stream = health
+        .as_ref()
+        .and_then(|gate| gate.begin_user_stream(apexes_core::AssetClass::Spot));
     let mut first = first;
     let mut failures = 0u32;
     loop {
+        if let Some(stream) = &stream {
+            stream.connecting();
+        }
         let mut socket = match first.take() {
             Some(socket) => socket,
             None => match connect_and_subscribe_with_clock(&config, rest.as_ref()).await {
                 Ok(socket) => socket,
                 Err(reason) => {
+                    if let Some(stream) = &stream {
+                        stream.disconnected();
+                    }
                     if let Some(ks) = &health {
                         ks.fault("exchange user-data connection unavailable");
                     }
@@ -274,6 +283,9 @@ pub(crate) async fn run_ws_stream(
             },
         };
         failures = 0;
+        if let Some(stream) = &stream {
+            stream.connected();
+        }
         tracing::info!("Spot user-data stream subscribed (WebSocket API)");
         let telemetry = apexes_telemetry::metrics();
         telemetry
@@ -302,27 +314,39 @@ pub(crate) async fn run_ws_stream(
                     tracing::warn!(?error, "user-data stream socket error; reconnecting");
                     break;
                 }
-                Ok(Some(Ok(Message::Text(text)))) => match parse_frame(&text) {
-                    Frame::Update(update) => {
-                        if tx.send(update).is_err() {
-                            return; // receiver dropped: the session is over
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    if let Some(stream) = &stream {
+                        stream.frame_received();
+                    }
+                    match parse_frame(&text) {
+                        Frame::Update(update) => {
+                            if tx.send(update).is_err() {
+                                return; // receiver dropped: the session is over
+                            }
                         }
+                        Frame::Reconnect(reason) => {
+                            tracing::warn!(
+                                reason,
+                                "user-data stream ended by the exchange; reconnecting"
+                            );
+                            break;
+                        }
+                        Frame::Ignore => {}
                     }
-                    Frame::Reconnect(reason) => {
-                        tracing::warn!(
-                            reason,
-                            "user-data stream ended by the exchange; reconnecting"
-                        );
-                        break;
-                    }
-                    Frame::Ignore => {}
-                },
+                }
                 Ok(Some(Ok(Message::Close(_)))) => {
                     tracing::warn!("user-data stream received Close; reconnecting");
                     break;
                 }
-                Ok(Some(Ok(_))) => {}
+                Ok(Some(Ok(_))) => {
+                    if let Some(stream) = &stream {
+                        stream.frame_received();
+                    }
+                }
             }
+        }
+        if let Some(stream) = &stream {
+            stream.disconnected();
         }
         if let Some(ks) = &health {
             ks.fault("exchange user-data stream disconnected");
@@ -820,6 +844,7 @@ mod tests {
         let first = connect_and_subscribe(&cfg).await.unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let resync = Arc::new(Notify::new());
+        let gate = Arc::new(apexes_oms::KillSwitch::managed());
         let task = tokio::spawn(run_ws_stream(
             cfg,
             Some(first),
@@ -827,7 +852,7 @@ mod tests {
             Arc::clone(&resync),
             fast(),
             None,
-            None,
+            Some(gate.clone()),
         ));
 
         tokio::time::timeout(Duration::from_secs(5), resync.notified())
@@ -839,7 +864,24 @@ mod tests {
             OrderStatus::Filled,
             "non-order events are skipped"
         );
+        let health = gate.health_observation().user_streams.unwrap();
+        assert_eq!(
+            health.spot.unwrap().state,
+            apexes_strategy::UserStreamState::Connected
+        );
+        assert!(health.spot.unwrap().last_frame_at.is_some());
+        assert!(health.perpetual.is_none());
         task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            gate.health_observation()
+                .user_streams
+                .unwrap()
+                .spot
+                .unwrap()
+                .state,
+            apexes_strategy::UserStreamState::Disconnected
+        );
     }
 
     #[tokio::test]

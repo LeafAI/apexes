@@ -19,6 +19,7 @@ pub mod fee_journal;
 pub mod futures_demo_ownership;
 pub mod gateway;
 mod open_order_query_health;
+mod user_stream_health;
 pub use fee_journal::{FeeConversion, FeeJournal};
 pub mod kill_switch;
 mod managed_refusal;
