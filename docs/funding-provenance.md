@@ -128,4 +128,4 @@ observation timestamps, cross-venue settlement boundary alignment, and
 stream-observation payload commitments (`FundingRateObservationEvidence`).
 Like the historical verifiers, it does not prove exchange cryptographic
 signatures or retroactively establish historical final-rate publication times;
-`F03.05` remains **In Progress** pending final methodology sign-off.
+`F03.05` is **Done** under the approved conservative `published_at == settlement_boundary` availability model.

@@ -137,10 +137,8 @@ not evidence of the actual exchange publication instant.
 - `docs/superpowers/specs/2026-12-04-apexes-fixed-cadence-equity-evaluation.md`
   — fixed-cadence statistics, selection contract, and limitations.
 
-F03.05 remains **In Progress**. The arithmetic, source-byte review, and
-cross-surface accounting can be independently tested, but neither historical
-venue currently supplies a distinct final-rate publication timestamp. The
-boundary-only availability assumption still needs explicit methodology
-approval or stronger contemporaneous publication evidence before the
-no-lookahead question can be considered closed. This note does not declare
-production qualification or mark the feature complete.
+F03.05 is **Done** under the approved conservative `published_at == settlement_boundary`
+availability model, paired with independent historical Binance/OKX verifiers
+(`scripts/verify_funding_provenance.py`, `scripts/verify_okx_funding_provenance.py`)
+and the contemporaneous cross-venue provenance verifier
+(`scripts/verify_funding_stream_provenance.py`).
