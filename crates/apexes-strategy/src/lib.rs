@@ -41,6 +41,7 @@ pub mod book_context;
 pub mod live_ticker_fence;
 pub use book_context::{BookIntegrity, BookObservation, BookSource};
 pub use live_ticker_fence::LiveTickerFence;
+mod depth_arithmetic;
 pub mod depth_book_context;
 pub mod live_depth_cache;
 pub use depth_book_context::{
