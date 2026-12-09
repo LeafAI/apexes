@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 
+import bounded_native_review
 import canary_audit as audit
 import recovery_review_signature as signature
 
@@ -153,19 +154,11 @@ def native_review(args, capture, inputs):
         for path, raw in zip(paths, inputs):
             path.write_bytes(raw)
             path.chmod(0o400)
-        # The trusted native verifier reads only these private copies, never
-        # mutable candidate paths. Its stdout is bounded before decoding.
-        output = root / "review.json"
-        with output.open("xb") as stream:
-            result = subprocess.run(
-                [str(verifier), str(paths[0]), capture["historical_rule_sha256"],
-                 str(paths[1]), capture["archive_declaration_sha256"], str(paths[2])],
-                cwd=root, env={"PATH": os.defpath, "LC_ALL": "C"},
-                stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.DEVNULL,
-                timeout=60, check=False)
-        require(result.returncode == 0, "native historical rule comparison refused")
-        with output.open("rb") as stream:
-            raw = stream.read(MAX_RECEIPT + 1)
+        # Bound stdout as it is produced, not just at JSON decoding.
+        raw = bounded_native_review.run(
+            [str(verifier), str(paths[0]), capture["historical_rule_sha256"],
+             str(paths[1]), capture["archive_declaration_sha256"], str(paths[2])],
+            root, MAX_RECEIPT, 60)
         receipt = audit.parse(raw, MAX_RECEIPT)
         return validate_receipt(capture, receipt)
 

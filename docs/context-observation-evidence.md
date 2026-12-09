@@ -84,3 +84,31 @@ private permissions outside retained evidence directories. Retain the
 selected revision, actual verifier build provenance and both raw and
 domain-separated commitments separately. Do not close F04.03 on this
 receipt alone.
+
+## Native composition regression campaign
+
+Linux CI additionally executes the Cargo integration target
+`context_observation_campaign` with both actual historical verifiers:
+
+```sh
+cargo test --locked -p apexes-backtest --test context_observation_campaign \
+  actual_native_signed_context_observation_campaign -- --ignored --exact
+```
+
+The Rust fixture seals a three-day observation export, including an empty
+day, nanosecond boundary observations, and two different Spot rule
+increments. The Python harness creates separate Ed25519 collector and
+reviewer keys, obtains real native rule comparisons, signs each selected
+archive, and invokes the combined CLI against the actual coverage binary.
+It verifies the private deterministic output and checks refusal of
+substituted inputs, repinned changed/reordered observations, empty
+intervals, invalid signatures, changed executable pins and interval
+mismatches. No exchange or credential is contacted; the paired live
+capture is explicitly a synthetic test fixture, not production evidence.
+
+Both historical review paths also bound native stdout during execution
+using a pipe and an absolute monotonic deadline. An oversized, incomplete,
+nonzero or stalled response refuses the review without an output receipt.
+On refusal the verifier process group is stopped and the direct child is
+reaped. Executable selection remains independent; this is not a sandbox
+for untrusted native code.
