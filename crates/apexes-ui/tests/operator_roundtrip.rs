@@ -380,3 +380,281 @@ async fn commands_clicked_while_the_engine_is_unreachable_are_never_replayed() {
     );
     assert!(!engine.kill_switch.flatten_requested());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_set_param_updates_drift_script_order_quantity_through_engine_ws() {
+    use apexes_backtest::clock::BacktestClock;
+    use apexes_backtest::cost_model::{CostModel, FlatFeeSchedule};
+    use apexes_backtest::ems_adapter::MatchingEngineChildOrderSink;
+    use apexes_backtest::order_executor_adapter::{
+        BacktestLiquidationPolicy, MatchingEngineOrderExecutor, NeverFillSupplementalFillSource,
+    };
+    use apexes_backtest::unified_loop::{UnifiedLoopConfig, run_unified_event_loop};
+    use apexes_backtest::{ControlHandle, MatchingEngine, ReplaySpeed};
+    use apexes_core::{
+        AssetClass, DepthUpdate, Instrument, MarketEvent, MarketType, PriceLevel, TradeEvent, Venue,
+    };
+    use apexes_strategy::drift_dsl::DriftScriptStrategy;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../apexes-backtest/tests/fixtures/live_tuned_order.drift");
+
+    let mut initial_snapshot = snapshot();
+    initial_snapshot.open_orders.clear();
+    initial_snapshot.params = HashMap::from([("quantity".to_string(), dec!(0.01))]);
+    initial_snapshot.timestamp = Utc::now() - chrono::Duration::seconds(4);
+
+    let (control_handle, command_tx, snapshot_rx) =
+        ControlHandle::new(Duration::ZERO, initial_snapshot);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let kill_switch = Arc::new(KillSwitch::new());
+    let security = ServerSecurity {
+        tokens: Some(Arc::new(
+            TokenSet::from_spec(&format!("alice:operator:{ALICE},bob:viewer:{BOB}")).unwrap(),
+        )),
+        audit: None,
+    };
+    let app = build_app_secured(
+        command_tx,
+        snapshot_rx,
+        stop_tx,
+        Some(Arc::clone(&kill_switch)),
+        security,
+    );
+    let port = serve(app).await;
+
+    let instrument = Instrument {
+        symbol: "BTCUSDT".to_string(),
+        market_type: MarketType::Crypto,
+        venue: Venue::Binance,
+        asset_class: AssetClass::Perpetual,
+        base_currency: Some("BTC".to_string()),
+        quote_currency: Some("USDT".to_string()),
+        tick_size: dec!(0.01),
+        lot_size: dec!(0.001),
+        multiplier: dec!(1),
+    };
+    let cost_model = CostModel {
+        fee_schedule: Box::new(FlatFeeSchedule {
+            maker_bps: rust_decimal::Decimal::ZERO,
+            taker_bps: rust_decimal::Decimal::ZERO,
+        }),
+        funding_rate_bps: None,
+    };
+    let matching_engine = Arc::new(Mutex::new(MatchingEngine::new(cost_model, dec!(0.5))));
+    let executor = Arc::new(MatchingEngineOrderExecutor::new(Arc::clone(
+        &matching_engine,
+    )));
+    let child_order_sink: Arc<dyn apexes_ems::ChildOrderSink> = Arc::new(
+        MatchingEngineChildOrderSink::new(Arc::clone(&matching_engine)),
+    );
+    let ems: Arc<dyn apexes_ems::Ems> = Arc::new(apexes_ems::InMemoryEms::new(
+        child_order_sink,
+        Arc::new(apexes_strategy::PriceAndFeeScorer),
+        HashMap::new(),
+        None,
+    ));
+
+    let config = UnifiedLoopConfig {
+        instruments: vec![instrument],
+        initial_balances: HashMap::from([("USDT".to_string(), dec!(10_000))]),
+        initial_positions: HashMap::new(),
+        initial_ledger: None,
+        initial_market_condition_monitor: None,
+        funding_rate_bps: None,
+        risk_free_return: rust_decimal::Decimal::ZERO,
+        risk_checker: None,
+        margin_tiers: HashMap::new(),
+        market_condition_config: None,
+        control: Some(control_handle),
+        initial_prices: HashMap::new(),
+        symbol_rules: HashMap::new(),
+    };
+
+    let (market_tx, market_rx) = futures::channel::mpsc::unbounded::<MarketEvent>();
+    let (report_tx, report_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("loop runtime");
+        let _guard = rt.enter();
+        let strategy = DriftScriptStrategy::from_file(&fixture)
+            .expect("the live-tuned order fixture must parse and initialize");
+        let report = futures::executor::block_on(run_unified_event_loop(
+            config,
+            market_rx,
+            BacktestClock::new(ReplaySpeed::AsFastAsPossible),
+            executor,
+            Arc::new(BacktestLiquidationPolicy),
+            NeverFillSupplementalFillSource,
+            ems,
+            strategy,
+            Some(stop_rx),
+            None,
+        ));
+        let _ = report_tx.send(report);
+    });
+
+    let mut operator = start_console(port, Some(ALICE));
+    let mut viewer = start_console(port, Some(BOB));
+
+    operator
+        .pump_until("operator identity + initial snapshot", |s| {
+            s.can_command()
+                && s.snapshot
+                    .as_ref()
+                    .is_some_and(|snap| snap.params.get("quantity") == Some(&dec!(0.01)))
+        })
+        .await;
+    viewer
+        .pump_until("viewer initial snapshot", |s| {
+            s.status.as_ref().is_some_and(|st| st.role == "viewer")
+                && s.snapshot
+                    .as_ref()
+                    .is_some_and(|snap| snap.params.get("quantity") == Some(&dec!(0.01)))
+        })
+        .await;
+
+    let now = Utc::now();
+    // Seed the matching engine order book and trigger the initial 0.01 fill.
+    market_tx
+        .unbounded_send(MarketEvent::Depth(DepthUpdate {
+            source: None,
+            asset_class: None,
+            symbol: "BTCUSDT".to_string(),
+            venue: Venue::Binance,
+            bids: vec![PriceLevel {
+                price: dec!(99),
+                quantity: dec!(10),
+            }],
+            asks: vec![PriceLevel {
+                price: dec!(100),
+                quantity: dec!(10),
+            }],
+            sequence: None,
+            source_range: None,
+            is_snapshot: true,
+            timestamp: now - chrono::Duration::seconds(3),
+        }))
+        .unwrap();
+    market_tx
+        .unbounded_send(MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".to_string(),
+            venue: Venue::Binance,
+            price: dec!(100),
+            quantity: dec!(1),
+            side: None,
+            trade_id: None,
+            timestamp: now - chrono::Duration::seconds(2),
+        }))
+        .unwrap();
+
+    // Wait for the post-trade snapshot so the operator has a fresh observation.
+    operator
+        .pump_until("first trade snapshot", |s| {
+            s.snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.timestamp >= now - chrono::Duration::seconds(2))
+        })
+        .await;
+
+    // A viewer cannot tune strategy parameters even if a modified client sends SetParam.
+    viewer.send(SessionCommand::SetParam {
+        name: "quantity".to_string(),
+        value: dec!(0.99),
+    });
+    viewer
+        .pump_until("viewer SetParam denial", |s| {
+            s.notice.as_deref().is_some_and(|n| n.contains("viewer"))
+        })
+        .await;
+
+    // Operator submits SetParam("quantity", 0.02) through the parameter observation fence.
+    operator
+        .state
+        .param_edits
+        .insert("quantity".to_string(), "0.02".to_string());
+    let Requested::Send(set_param_cmd) = operator.state.request_set_param("quantity") else {
+        panic!("fresh operator session must accept valid SetParam edit");
+    };
+    assert!(
+        operator.state.pending_params.contains_key("quantity"),
+        "SetParam must enter pending observation state until a newer snapshot confirms 0.02"
+    );
+    operator.send(set_param_cmd);
+
+    // Allow the WebSocket frame to reach the engine's command channel before the next tick.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Second trade runs with the previous 0.01 quantity, then drain_commands applies 0.02
+    // and publishes the updated snapshot.
+    market_tx
+        .unbounded_send(MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".to_string(),
+            venue: Venue::Binance,
+            price: dec!(100),
+            quantity: dec!(1),
+            side: None,
+            trade_id: None,
+            timestamp: now - chrono::Duration::seconds(1),
+        }))
+        .unwrap();
+
+    operator
+        .pump_until("operator observes updated quantity 0.02", |s| {
+            !s.pending_params.contains_key("quantity")
+                && s.snapshot
+                    .as_ref()
+                    .is_some_and(|snap| snap.params.get("quantity") == Some(&dec!(0.02)))
+        })
+        .await;
+    viewer
+        .pump_until("viewer observes updated quantity 0.02", |s| {
+            s.snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.params.get("quantity") == Some(&dec!(0.02)))
+        })
+        .await;
+
+    // Third trade must use the live-tuned 0.02 quantity.
+    market_tx
+        .unbounded_send(MarketEvent::Trade(TradeEvent {
+            symbol: "BTCUSDT".to_string(),
+            venue: Venue::Binance,
+            price: dec!(100),
+            quantity: dec!(1),
+            side: None,
+            trade_id: None,
+            timestamp: now,
+        }))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Stop the engine cleanly through the operator console.
+    assert_eq!(
+        operator.state.request(OperatorAction::Stop),
+        Requested::NeedsConfirmation
+    );
+    let stop_cmd = operator.state.confirm().expect("stop confirmed");
+    operator.send(stop_cmd);
+    drop(market_tx);
+
+    let report = tokio::time::timeout(Duration::from_secs(10), report_rx)
+        .await
+        .expect("unified loop must exit promptly on Stop")
+        .expect("unified loop thread must not panic")
+        .expect("unified loop must return Ok(BacktestReport)");
+
+    assert_eq!(
+        report.trades.len(),
+        3,
+        "expected three fills (initial, tick draining SetParam, and tuned tick): {:?}",
+        report.trades
+    );
+    assert_eq!(report.trades[0].quantity, dec!(0.01));
+    assert_eq!(report.trades[1].quantity, dec!(0.01));
+    assert_eq!(report.trades[2].quantity, dec!(0.02));
+}

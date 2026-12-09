@@ -921,6 +921,7 @@ dependencies = [
  "apexes-backtest",
  "apexes-chart",
  "apexes-core",
+ "apexes-ems",
  "apexes-engine",
  "apexes-market-data",
  "apexes-message-bus",
