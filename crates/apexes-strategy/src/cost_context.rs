@@ -1,5 +1,6 @@
 //! F04.03 — Read-only simulated costs and authenticated live Spot fee evidence.
 //! These are not total execution cost or market-impact estimates.
+use crate::depth_arithmetic as exact;
 use apexes_core::{AssetClass, Instrument, MarketEvent, Venue};
 use apexes_core::{FuturesFeeSchedule, SpotFeeSchedule};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -109,7 +110,7 @@ impl CostObservation {
         {
             return None;
         }
-        let to_bps = |rate: Decimal| rate.checked_mul(Decimal::from(10000));
+        let to_bps = |rate: Decimal| exact::mul(rate, Decimal::from(10000));
         let maker_fee_bps = to_bps(schedule.maker_rate)?;
         let taker_fee_bps = to_bps(schedule.taker_rate)?;
         let (discounted_maker_fee_bps, discounted_taker_fee_bps) =
@@ -159,8 +160,8 @@ impl CostObservation {
             asset_class: instrument.asset_class,
             base_currency: instrument.base_currency.clone()?,
             quote_currency: instrument.quote_currency.clone()?,
-            maker_fee_bps: schedule.maker_rate.checked_mul(Decimal::from(10_000))?,
-            taker_fee_bps: schedule.taker_rate.checked_mul(Decimal::from(10_000))?,
+            maker_fee_bps: exact::mul(schedule.maker_rate, Decimal::from(10_000))?,
+            taker_fee_bps: exact::mul(schedule.taker_rate, Decimal::from(10_000))?,
             funding_rate_bps: None,
             live_instrument: Some(instrument.clone()),
             source: CostSource::LiveBinanceUsdmCommission,
@@ -274,8 +275,9 @@ impl CostObservation {
     }
 
     /// One hypothetical fill's fee, in quote currency, at a supplied
-    /// positive quote notional. Match the simulator's multiplication order;
-    /// return unavailable on arithmetic overflow or nonzero underflow instead of fabricating zero.
+    /// positive quote notional. Require an exact scaled quote amount,
+    /// independent of an overflowing intermediate product. This is a
+    /// hypothetical estimate, not the simulator's actual fee settlement.
     pub fn estimate_fee(&self, quote_notional: Decimal, role: FeeRole) -> Option<Decimal> {
         if quote_notional <= Decimal::ZERO {
             return None;
@@ -284,10 +286,7 @@ impl CostObservation {
             FeeRole::Maker => self.maker_fee_bps,
             FeeRole::Taker => self.taker_fee_bps,
         };
-        quote_notional
-            .checked_mul(rate)?
-            .checked_div(Decimal::from(10000))
-            .filter(|fee| !fee.is_zero() || rate.is_zero())
+        exact::mul_scaled(quote_notional, rate, 4)
     }
 }
 
@@ -388,7 +387,10 @@ mod tests {
         assert_eq!(c.estimate_fee(dec!(100), FeeRole::Taker), Some(dec!(0.1)));
         assert_eq!(c.estimate_fee(Decimal::ZERO, FeeRole::Maker), None);
         assert_eq!(c.estimate_fee(dec!(-1), FeeRole::Maker), None);
-        assert_eq!(c.estimate_fee(Decimal::MAX, FeeRole::Taker), None);
+        assert_eq!(
+            c.estimate_fee(Decimal::MAX, FeeRole::Taker),
+            Some(dec!(79228162514264337593543950.335))
+        );
         let zero = CostObservation::from_frozen_rates(&i, Decimal::ZERO, Decimal::ZERO).unwrap();
         assert_eq!(
             zero.estimate_fee(Decimal::MAX, FeeRole::Maker),
@@ -526,7 +528,10 @@ mod tests {
         );
         assert_eq!(cost.estimate_funding_payment(dec!(1000)), None);
         assert_eq!(cost.estimate_fee(Decimal::ZERO, FeeRole::Maker), None);
-        assert_eq!(cost.estimate_fee(Decimal::MAX, FeeRole::Taker), None);
+        assert_eq!(
+            cost.estimate_fee(Decimal::MAX, FeeRole::Taker),
+            Some(dec!(31691265005705735037417580.134))
+        );
     }
 
     #[test]
@@ -710,4 +715,5 @@ mod tests {
         assert_eq!(cost.source(), CostSource::FrozenSimulated);
         assert!(cost.is_fresh_at(Utc::now()));
     }
+    mod exact_estimate_tests;
 }

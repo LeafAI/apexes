@@ -1,6 +1,6 @@
 //! A detached hypothetical one-fill Spot cost from two existing modeled inputs.
 //! It is neither a live quote nor an order admission or total execution cost.
-use crate::{BookObservation, BookSource, CostObservation, FeeRole, StrategyContext};
+use crate::{BookObservation, BookSource, CostObservation, StrategyContext};
 use apexes_core::{AssetClass, MarketEvent, Side, Venue};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -68,37 +68,20 @@ impl ModeledCrossingContext {
         self.costs.taker_fee_bps()
     }
 
-    /// Uses the same capacity and checked half-spread calculation as the
-    /// native book estimator. Calculate the fee at the hypothetical fill
-    /// price rather than the reference midpoint. Refuse overflow and
-    /// nonzero underflow, never fabricate a zero-cost result.
+    /// Uses the exact single-level walk and scaled quote fee calculation.
+    /// Refuse any discarded quote digits, including nonzero rounding.
     pub fn estimate(&self, side: Side, quantity: Decimal) -> Option<ModeledCrossingEstimate> {
-        let midpoint_crossing_cost = self
-            .book
-            .estimate_top_of_book_crossing_cost(side, quantity)?;
+        let walk = self.book.walk_top(side, quantity)?;
         let fill_price = match side {
             Side::Buy => self.book.best_ask?.price,
             Side::Sell => self.book.best_bid?.price,
         };
-        let quote_notional = fill_price
-            .checked_mul(quantity)
-            .filter(|v| *v > Decimal::ZERO)?;
-        let taker_fee = self.costs.estimate_fee(quote_notional, FeeRole::Taker)?;
-        let combined_cost = midpoint_crossing_cost.checked_add(taker_fee)?;
-        // A very small positive component may disappear when adding
-        // vastly different scales; refuse an omitted positive component.
-        if combined_cost < midpoint_crossing_cost
-            || combined_cost < taker_fee
-            || (taker_fee > Decimal::ZERO && combined_cost == midpoint_crossing_cost)
-            || combined_cost == taker_fee
-        {
-            return None;
-        }
+        let (taker_fee, combined_cost) = walk.with_taker_fee(self.costs.taker_fee_bps())?;
         Some(ModeledCrossingEstimate {
             quantity,
             fill_price,
-            quote_notional,
-            midpoint_crossing_cost,
+            quote_notional: walk.quote_notional,
+            midpoint_crossing_cost: walk.midpoint_crossing_cost,
             taker_fee,
             combined_cost,
         })
@@ -409,4 +392,5 @@ mod tests {
             tiny
         );
     }
+    mod exact_estimate_tests;
 }
