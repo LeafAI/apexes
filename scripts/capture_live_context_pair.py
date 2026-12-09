@@ -29,13 +29,7 @@ import review_context_qualification as review
 MAX_RULE_BYTES = 8 * 1024 * 1024
 MAX_RUNTIME = 90
 PRODUCTS = (("spot", "Spot"), ("usdm", "Perpetual"))
-RULE_FIELDS = {"source", "symbol", "asset_class", "base_currency", "quote_currency",
-               "requested_at", "received_at", "payload_sha256", "price_tick",
-               "quantity_step", "min_quantity", "max_quantity"}
-RULE_SOURCES = {
-    "Spot": "https://api.binance.com/api/v3/exchangeInfo",
-    "Perpetual": "https://fapi.binance.com/fapi/v1/exchangeInfo",
-}
+RULE_SOURCES = review.RULE_SOURCES
 LIMITS = {
     "actual_production_session_qualified": False,
     "historical_archive_authenticated": False,
@@ -152,38 +146,12 @@ def execute(binary, selection, pin, raw_path, stdout_path, socket, credential, c
 
 
 def inspect_capture(product, selection_raw, receipt_raw, rule_raw, exit_code):
-    """Check retained redacted shape, source identity and exact byte binding.
+    """Recompute exact modeled rules and callback consistency before retention.
 
-    The separate paired reviewer is still required to recompute modeled
-    exchange rules and establish the claim's internal consistency.
+    This is an operator-side check of the selected bytes, not independent
+    authentication of exchange origin or a separately selected capture review.
     """
-    envelope = audit.parse(receipt_raw, review.MAX_RECEIPT)
-    review.fields(envelope, {"kind", "network", "selection_sha256", "receipt", "current_rules"})
-    evidence = review.fields(envelope["current_rules"], RULE_FIELDS)
-    selected = audit.parse(selection_raw, review.MAX_SELECTION)["instrument"]
-    require(evidence["source"] == RULE_SOURCES[product]
-            and evidence["symbol"] == selected["symbol"]
-            and evidence["asset_class"] == product
-            and evidence["base_currency"] == selected["base_currency"]
-            and evidence["quote_currency"] == selected["quote_currency"]
-            and evidence["payload_sha256"] == review.digest(rule_raw),
-            "public rule response does not bind the selected receipt")
-    require(0 < len(rule_raw) <= MAX_RULE_BYTES, "invalid public response size")
-    for field in ("price_tick", "quantity_step", "min_quantity", "max_quantity"):
-        review.decimal(evidence[field])
-    report = envelope["receipt"]
-    require(type(report) is dict, "invalid report")
-    requested, received = (review.time_ns(evidence[k]) for k in ("requested_at", "received_at"))
-    started, finished = (review.time_ns(report[k]) for k in ("started_at", "finished_at"))
-    require(requested <= received <= started <= finished
-            and received - requested <= 10 * review.SECOND
-            and finished - requested <= 60 * review.SECOND,
-            "current rule receipt outside capture interval")
-    # Preserve compatibility with the prior offline reviewer for the callback
-    # portion only. Never present this as full current-rule re-verification.
-    callback_envelope = {k: v for k, v in envelope.items() if k != "current_rules"}
-    checked = review.review_one(product, selection_raw, audit.canonical(callback_envelope), exit_code)
-    return checked
+    return review.review_one(product, selection_raw, receipt_raw, exit_code, rule_raw)
 
 
 def read_private(path, maximum):
