@@ -961,6 +961,7 @@ async fn run_live_trading_inner<S: Strategy>(
     let live_executor = Arc::new(
         OrderManagerExecutor::with_submission_gate(Arc::clone(&order_manager), submission_gate)
             .with_usdm_wallet_scope(&config.instruments)
+            .with_usdm_position_risk_scope(&config.instruments)
             .with_stop_checkpoint(stop_checkpoint.clone())
             .with_recovered_lifecycle(
                 recovered_parent_callbacks,
@@ -1015,6 +1016,17 @@ async fn run_live_trading_inner<S: Strategy>(
             loop {
                 interval.tick().await;
                 wallet_executor.refresh_usdm_wallet().await;
+            }
+        }));
+    }
+    if crate::live_usdm_wallet::supported_scope(&config.instruments) {
+        let risk_executor = Arc::clone(&live_executor);
+        halt_tasks.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(10));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                risk_executor.refresh_usdm_position_risk().await;
             }
         }));
     }

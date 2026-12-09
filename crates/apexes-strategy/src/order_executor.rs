@@ -242,6 +242,16 @@ pub trait OrderExecutor: Send + Sync {
         None
     }
 
+    /// Separate scoped venue position-risk evidence, never inferred from
+    /// local positions, paper/backtest simulation, or wallet balances.
+    fn usdm_position_risk_observation(
+        &self,
+        _instrument: &apexes_core::Instrument,
+        _now: DateTime<Utc>,
+    ) -> Option<apexes_core::UsdmPositionRiskObservation> {
+        None
+    }
+
     /// Read-only simulated or authenticated live fee observations. Unknown
     /// routes and unavailable live fee sources do not imply a zero rate.
     fn cost_observation(

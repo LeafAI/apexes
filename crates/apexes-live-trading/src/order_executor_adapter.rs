@@ -11,6 +11,7 @@
 //! has zero behavioral impact on any existing code path today.
 
 use crate::live_fee_cache::LiveFeeCache;
+use crate::live_usdm_position_risk::{LiveUsdmPositionRisk, MAX_CONCURRENT_READS, REFRESH_TIMEOUT};
 use crate::live_usdm_wallet::{LiveUsdmWallet, Stamp};
 use crate::live_wallet_cache::LiveWalletCache;
 use std::collections::HashMap;
@@ -45,6 +46,34 @@ async fn resolve_fee_schedule(
     (instrument.symbol, result)
 }
 
+// Give the request future an explicit owned, static type. Avoid a
+// borrowed async stream closure escaping into the spawned refresh task.
+async fn resolve_position_risk(
+    request: apexes_oms::manager::UsdmPositionRiskRequest,
+) -> Result<apexes_core::UsdmPositionRiskObservation, String> {
+    tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .map_err(|_| "USD-M position risk request timed out".to_owned())?
+}
+
+async fn resolve_position_risk_batch(
+    requests: Vec<apexes_oms::manager::UsdmPositionRiskRequest>,
+) -> Result<Vec<apexes_core::UsdmPositionRiskObservation>, String> {
+    let mut pending = requests.into_iter();
+    let mut tasks = tokio::task::JoinSet::new();
+    for request in pending.by_ref().take(MAX_CONCURRENT_READS) {
+        tasks.spawn(resolve_position_risk(request));
+    }
+    let mut observations = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        observations.push(result.map_err(|_| "USD-M position risk task failed".to_owned())??);
+        if let Some(request) = pending.next() {
+            tasks.spawn(resolve_position_risk(request));
+        }
+    }
+    Ok(observations)
+}
+
 /// Internal, single-run opt-in and acknowledged stop receipt.
 pub(crate) struct StopCheckpoint {
     pub(crate) previous: apexes_strategy::checkpoint::CheckpointReceipt,
@@ -71,6 +100,7 @@ pub struct OrderManagerExecutor {
     last_open_orders: std::sync::Mutex<HashMap<OrderId, Order>>,
     spot_wallet: LiveWalletCache,
     usdm_wallet: LiveUsdmWallet,
+    usdm_position_risk: LiveUsdmPositionRisk,
     live_costs: LiveFeeCache,
     live_depth_books: std::sync::Mutex<LiveDepthCache>,
     live_ticker_fence: std::sync::Mutex<LiveTickerFence>,
@@ -188,6 +218,7 @@ impl OrderManagerExecutor {
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             spot_wallet: LiveWalletCache::default(),
             usdm_wallet: LiveUsdmWallet::default(),
+            usdm_position_risk: LiveUsdmPositionRisk::default(),
             live_costs: LiveFeeCache::default(),
             live_depth_books: std::sync::Mutex::new(LiveDepthCache::default()),
             live_ticker_fence: std::sync::Mutex::new(LiveTickerFence::default()),
@@ -201,6 +232,45 @@ impl OrderManagerExecutor {
     pub(crate) fn with_usdm_wallet_scope(mut self, instruments: &[Instrument]) -> Self {
         self.usdm_wallet = LiveUsdmWallet::for_scope(instruments);
         self
+    }
+
+    pub(crate) fn with_usdm_position_risk_scope(mut self, instruments: &[Instrument]) -> Self {
+        self.usdm_position_risk = LiveUsdmPositionRisk::for_scope(instruments);
+        self
+    }
+
+    pub(crate) async fn refresh_usdm_position_risk(&self) -> bool {
+        let Some(refresh) = self.usdm_position_risk.begin(Stamp::now) else {
+            return false;
+        };
+        let scope = refresh.scope().to_vec();
+        let manager = Arc::clone(&self.order_manager);
+        let requests = tokio::time::timeout(Duration::from_secs(2), async move {
+            let manager = manager.lock().await;
+            scope
+                .into_iter()
+                .map(|instrument| manager.usdm_position_risk_request(instrument))
+                .collect::<Option<Vec<apexes_oms::manager::UsdmPositionRiskRequest>>>()
+        })
+        .await
+        .ok()
+        .flatten();
+        let result = match requests {
+            Some(requests) => tokio::time::timeout(
+                REFRESH_TIMEOUT - Duration::from_secs(2),
+                resolve_position_risk_batch(requests),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok),
+            None => None,
+        };
+        let result = result.filter(|_| {
+            self.submission_gate
+                .as_ref()
+                .is_some_and(|gate| !gate.blocks_submissions())
+        });
+        refresh.finish(result, Stamp::now)
     }
 
     pub(crate) async fn refresh_usdm_wallet(&self) -> bool {
@@ -365,6 +435,7 @@ impl OrderManagerExecutor {
             last_open_orders: std::sync::Mutex::new(HashMap::new()),
             spot_wallet: LiveWalletCache::default(),
             usdm_wallet: LiveUsdmWallet::default(),
+            usdm_position_risk: LiveUsdmPositionRisk::default(),
             live_costs: LiveFeeCache::default(),
             live_depth_books: std::sync::Mutex::new(LiveDepthCache::default()),
             live_ticker_fence: std::sync::Mutex::new(LiveTickerFence::default()),
@@ -616,6 +687,21 @@ impl OrderExecutor for OrderManagerExecutor {
             return None;
         }
         self.usdm_wallet.observation(instrument, now, Stamp::now)
+    }
+
+    fn usdm_position_risk_observation(
+        &self,
+        instrument: &Instrument,
+        now: DateTime<Utc>,
+    ) -> Option<apexes_core::UsdmPositionRiskObservation> {
+        let gate = self.submission_gate.as_ref()?;
+        if gate.blocks_submissions() {
+            return None;
+        }
+        let observation = self
+            .usdm_position_risk
+            .observation(instrument, now, Stamp::now)?;
+        (!gate.blocks_submissions()).then_some(observation)
     }
 
     fn cost_observation(&self, instrument: &Instrument) -> Option<CostObservation> {
@@ -1488,6 +1574,22 @@ mod tests {
         ) -> Result<Vec<apexes_oms::ExchangeFill>, String> {
             self.gateway.query_fills_for_order(order).await
         }
+        fn supports_usdm_position_risk(&self, instrument: &Instrument) -> bool {
+            apexes_core::UsdmPositionRiskObservation::supports(instrument)
+        }
+        async fn usdm_position_risk(
+            &self,
+            instrument: &Instrument,
+        ) -> Result<apexes_core::UsdmPositionRiskObservation, String> {
+            let requested = Utc::now();
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(crate::live_usdm_position_risk::tests::fixture(
+                instrument,
+                requested,
+                Utc::now(),
+            ))
+        }
         async fn usdm_wallet_snapshot(&self) -> Result<apexes_core::UsdmWalletSnapshot, String> {
             let requested = Utc::now();
             self.entered.notify_one();
@@ -1510,6 +1612,187 @@ mod tests {
             )
             .ok_or_else(|| "fixture wallet invalid".into())
         }
+    }
+
+    #[tokio::test]
+    async fn position_risk_batch_limits_concurrency_and_returns_every_owned_result() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Perpetual,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.1),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let started = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut requests: Vec<apexes_oms::manager::UsdmPositionRiskRequest> = Vec::new();
+        for _ in 0..MAX_CONCURRENT_READS + 1 {
+            let started = started.clone();
+            let release = release.clone();
+            let instrument = instrument.clone();
+            requests.push(Box::pin(async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                let permit = release.acquire().await.unwrap();
+                permit.forget();
+                let now = Utc::now();
+                Ok(crate::live_usdm_position_risk::tests::fixture(
+                    &instrument,
+                    now,
+                    now,
+                ))
+            }));
+        }
+        let task = tokio::spawn(resolve_position_risk_batch(requests));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while started.load(Ordering::SeqCst) < MAX_CONCURRENT_READS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(started.load(Ordering::SeqCst), MAX_CONCURRENT_READS);
+        release.add_permits(MAX_CONCURRENT_READS + 1);
+        let observations = task.await.unwrap().unwrap();
+        assert_eq!(observations.len(), MAX_CONCURRENT_READS + 1);
+        assert_eq!(started.load(Ordering::SeqCst), MAX_CONCURRENT_READS + 1);
+    }
+
+    #[tokio::test]
+    async fn position_risk_batch_failure_aborts_sibling_requests() {
+        // Owned request futures contain a drop witness, so aborting a
+        // pending sibling must release its future rather than detach it.
+        let (dropped, witness) = tokio::sync::oneshot::channel::<()>();
+        let (ready, entered) = tokio::sync::oneshot::channel::<()>();
+        let requests: Vec<apexes_oms::manager::UsdmPositionRiskRequest> = vec![
+            Box::pin(async move {
+                let _witness = dropped;
+                ready.send(()).unwrap();
+                std::future::pending::<Result<apexes_core::UsdmPositionRiskObservation, String>>()
+                    .await
+            }),
+            Box::pin(async move {
+                entered.await.unwrap();
+                Err("fixture read failure".into())
+            }),
+        ];
+        assert!(resolve_position_risk_batch(requests).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), witness)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn managed_position_risk_refresh_releases_manager_lock_revokes_and_halts() {
+        let gateway = Arc::new(UsdmWalletFixture {
+            gateway: MockExecutionGateway::new(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let manager = if let Ok(url) = std::env::var("APEXES_USDM_WALLET_TEST_POSTGRES_URL") {
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            let private: bool = sqlx::query_scalar("SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'")
+                .fetch_one(&pool).await.unwrap();
+            assert!(
+                private,
+                "requires private socket-only qualification cluster"
+            );
+            OrderManager::new(
+                OrderStore::new(&url).await.unwrap(),
+                &registry_with_gateway(gateway.clone()),
+            )
+            .await
+            .unwrap()
+        } else {
+            fresh_order_manager(gateway.clone()).await
+        };
+        let gate = Arc::new(apexes_oms::KillSwitch::managed());
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Perpetual,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.1),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let shared = Arc::new(tokio::sync::Mutex::new(
+            manager.with_kill_switch(gate.clone()),
+        ));
+        let executor =
+            OrderManagerExecutor::with_submission_gate(shared.clone(), Some(gate.clone()))
+                .with_usdm_position_risk_scope(std::slice::from_ref(&instrument));
+        assert!(!executor.refresh_usdm_position_risk().await);
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        {
+            let refresh = executor.refresh_usdm_position_risk();
+            tokio::pin!(refresh);
+            tokio::select! {
+                _ = &mut refresh => panic!("fixture request completed before release"),
+                _ = gateway.entered.notified() => {}
+            }
+            let locked = shared.try_lock().unwrap();
+            assert!(
+                executor
+                    .usdm_position_risk_observation(&instrument, Utc::now())
+                    .is_none()
+            );
+            gateway.release.notify_one();
+            assert!(refresh.await);
+            let view = executor
+                .usdm_position_risk_observation(&instrument, Utc::now())
+                .unwrap();
+            assert_eq!(view.row().signed_quantity, dec!(-2));
+            drop(locked);
+        }
+        {
+            let refresh = executor.refresh_usdm_position_risk();
+            tokio::pin!(refresh);
+            tokio::select! {
+                _ = &mut refresh => panic!("fixture request completed before release"),
+                _ = gateway.entered.notified() => {}
+            }
+            assert!(
+                executor
+                    .usdm_position_risk_observation(&instrument, Utc::now())
+                    .is_none()
+            );
+        }
+        assert!(
+            executor
+                .usdm_position_risk_observation(&instrument, Utc::now())
+                .is_none()
+        );
+        {
+            let refresh = executor.refresh_usdm_position_risk();
+            tokio::pin!(refresh);
+            tokio::select! {
+                _ = &mut refresh => panic!("fixture request completed before release"),
+                _ = gateway.entered.notified() => {}
+            }
+            gate.fault("fixture");
+            gateway.release.notify_one();
+            assert!(!refresh.await);
+        }
+        assert!(
+            executor
+                .usdm_position_risk_observation(&instrument, Utc::now())
+                .is_none()
+        );
+        assert!(!executor.refresh_usdm_position_risk().await);
     }
 
     #[tokio::test]

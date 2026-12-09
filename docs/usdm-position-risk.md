@@ -30,7 +30,7 @@ private response fields or error bodies.
 a running managed non-Spot session. It rejects unsupported scope and
 rechecks the gate at poll and completion, requalifies exact instrument
 and timestamp, and never holds the manager lock across transport.
-There is no new automatic polling or live cache in this change.
+The owned refresh/cache below consumes this request.
 
 An executor can attach the acquired observation using
 `InstrumentContext::with_usdm_position_risk`. Native readback and
@@ -41,6 +41,36 @@ quantities retain Decimal precision; Drift uses existing floating-point
 projection. All venue fields remain separate from local position,
 working exposure, wallet, and simulated margin. Neither position
 coverage, actual account reconciliation nor trading authority is
-asserted. Wiring an owned refresh/cache and actual authorized service
-qualification remain separate work. No order dispatch, leverage setting,
+asserted. Actual authorized service qualification remains separate work. No order dispatch, leverage setting,
 margin mutation, settlement, or admission behavior changes.
+
+## Session-owned live refresh
+
+A supported all-USD-M configured instrument inventory now enables an
+independent read-only refresh every ten seconds (missed ticks are
+skipped). The inventory is immutable, unique by symbol and bounded
+to 32 instruments; mixed and unsupported sessions stay unavailable.
+The live executor obtains the owned requests under a two-second
+manager acquisition bound and releases the lock before network I/O.
+At most eight reads run concurrently, five seconds per read and a
+25-second total local refresh budget. No strategy callback waits
+for transport.
+
+The previous projection is withdrawn when a refresh begins. Every
+selected exact instrument must return a valid row; partial, duplicate,
+unselected, failed, cancelled, timed-out, stale or halted refreshes
+never publish partial results. Each instrument's request/receipt high
+watermark is retained. A shared conservative wall/monotonic clock
+revokes on regression and ages the entire projection from the
+earliest local refresh start (30 seconds maximum). A fresh request
+must cross any retained regression boundary. Callbacks recheck the
+gate, exact instrument and actual decision/readback time; a busy
+cache is unavailable. This is an observational batch of independent
+requests, not an atomic venue account snapshot.
+
+The unified loop attaches the selected cache observation through
+the optional executor method. Simulated or unsupported executors
+default to no observation; local positions, wallet and working-order
+exposure remain separate. Polling does not change order admission,
+recovery, accounting or settlement. Authenticated real-service
+qualification remains external.
