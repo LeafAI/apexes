@@ -309,6 +309,20 @@ class ReleaseGateTests(unittest.TestCase):
             json.loads('{"status":"blocked","status":"passed"}',
                        object_pairs_hook=unique_pairs)
 
+    def test_manifest_cannot_serve_as_gate_evidence(self):
+        path = self.root / "dossier.json"
+        self.manifest["gates"]["workspace_ci"]["evidence"] = "dossier.json"
+        # First pin a placeholder digest to compute the manifest digest; then
+        # verify the manifest path itself is refused even before digest match.
+        raw = json.dumps(self.manifest).encode()
+        path.write_bytes(raw)
+        result = verify_manifest(path, COMMIT, RELEASE, hashlib.sha256(raw).hexdigest())
+        self.assertFalse(result["dossier_complete"])
+        self.assertEqual(
+            result["failures"],
+            [{"gate": "workspace_ci", "reason": "manifest cannot serve as gate evidence"}],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

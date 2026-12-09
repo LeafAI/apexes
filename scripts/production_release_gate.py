@@ -132,7 +132,7 @@ def recheck_evidence(root_fd, relative, observed):
             os.close(fd)
 
 
-def check_open(manifest, root_fd, commit, release_sha256):
+def check_open(manifest, root_fd, commit, release_sha256, manifest_name=None, manifest_sha256=None):
     require(isinstance(commit, str) and COMMIT.fullmatch(commit), "invalid expected commit")
     require(isinstance(release_sha256, str) and HEX.fullmatch(release_sha256),
             "invalid expected release digest")
@@ -161,6 +161,8 @@ def check_open(manifest, root_fd, commit, release_sha256):
                     and reviewer.isprintable(), "missing reviewer")
             expected = gate["sha256"]
             require(isinstance(expected, str) and HEX.fullmatch(expected), "invalid evidence digest")
+            require(gate["evidence"] != manifest_name, "manifest cannot serve as gate evidence")
+            require(expected != manifest_sha256, "manifest bytes cannot serve as gate evidence")
             observed = []
             require(digest_file(root_fd, gate["evidence"], observed) == expected, "evidence digest mismatch")
             require(expected not in used, "same evidence bytes reused across gates")
@@ -213,7 +215,7 @@ def verify_manifest(path, commit, release_sha256, expected_manifest):
             require(actual == expected_manifest, "manifest digest mismatch")
             dossier = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs,
                                  parse_float=refuse_noninteger, parse_constant=refuse_noninteger)
-            result = check_open(dossier, root, commit, release_sha256)
+            result = check_open(dossier, root, commit, release_sha256, path.name, actual)
             require(before == identity(os.fstat(leaf)) == identity(os.stat(path.name, dir_fd=root, follow_symlinks=False)),
                     "manifest identity changed")
             require(root_before == identity(os.fstat(root)) == identity(path.parent.lstat()),
