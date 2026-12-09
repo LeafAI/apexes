@@ -1260,6 +1260,8 @@ impl ExecutionGateway for BinanceExecutionGateway {
         {
             return Err("invalid Spot fee schedule symbol".into());
         }
+        let started_at = Utc::now();
+        let started = std::time::Instant::now();
         let (status, body) = self
             .rest
             .signed_request(
@@ -1273,13 +1275,13 @@ impl ExecutionGateway for BinanceExecutionGateway {
         if !status.is_success() {
             return Err("Spot account commission unavailable".into());
         }
-        let value: serde_json::Value =
-            serde_json::from_str(&body).map_err(|_| "invalid Spot commission response")?;
-        let schedule = spot_preflight::commission_schedule_evidence(&value, symbol)?;
-        if !schedule.valid() {
-            return Err("invalid authenticated Spot fee schedule".into());
-        }
-        Ok(schedule)
+        spot_preflight::commission_schedule_evidence(
+            &body,
+            symbol,
+            started_at,
+            Utc::now(),
+            started.elapsed(),
+        )
     }
 
     async fn futures_fee_schedule(
@@ -1292,6 +1294,7 @@ impl ExecutionGateway for BinanceExecutionGateway {
         }
         let symbol = &instrument.symbol;
         let started_at = Utc::now();
+        let started = std::time::Instant::now();
         let (status, body) = self
             .rest
             .signed_request(
@@ -1331,6 +1334,7 @@ impl ExecutionGateway for BinanceExecutionGateway {
             || !schedule.valid()
             || received_at < started_at
             || received_at - started_at > chrono::TimeDelta::seconds(5)
+            || started.elapsed() > std::time::Duration::from_secs(5)
         {
             return Err("invalid authenticated USD-M fee schedule".into());
         }

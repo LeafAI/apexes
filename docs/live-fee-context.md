@@ -199,3 +199,31 @@ symbol. Missing, crossed, stale, unanchored, or malformed books remain
 unavailable. A reconnect clears the Barter provider's ready set until
 a fresh snapshot is received. The bounded observation remains read-only;
 actual exchange feed qualification is still outstanding.
+
+## Bounded commission response and elapsed-time clock
+
+The read-only Spot commission route validates the raw response before
+normalizing the buy and sell rates: duplicate known JSON members (even
+identical values), missing components, non-string rates, decimal values
+that cannot be represented exactly, malformed discount fields and
+responses exceeding 4096 bytes are unavailable. Disabled discount fields
+may be omitted; enabled discounts require an explicit asset and rate.
+Unknown fields are ignored for forward compatibility. The recorded
+observation time is local response receipt, not exchange publication.
+Both commission routes reject a backwards wall clock or more than five
+seconds of wall or monotonic request elapsed time. This does not change
+the separate Spot order preflight, reservation or fee accounting logic.
+
+The cache uses a session-wide conservative UTC projection: each sample is
+at least the actual wall clock and at least the last projected UTC plus
+monotonic elapsed time. New receipt admission checks both the actual
+wall clock (no future evidence) and this projection (no expired
+evidence). Identical or newer observations cannot reset elapsed time,
+including for a different symbol or after clearing an oversized or
+ambiguous scope. A regression invalidates both products and fences
+in-flight publication; a new generation needs evidence strictly after
+the last effective clock boundary. Expiry at five minutes is inclusive,
+and a subsequent clock change cannot resurrect an expired sample.
+These are read-only evidence bounds, not a venue health or order
+admission signal. Synthetic parser and cache qualification does not
+establish actual authenticated venue availability.

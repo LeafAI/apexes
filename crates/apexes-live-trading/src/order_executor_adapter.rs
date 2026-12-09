@@ -1665,6 +1665,30 @@ mod tests {
         );
     }
 
+    // These read-only fee tests need no truncation when using a fresh,
+    // private qualification database. Never migrate a shared live database.
+    async fn fresh_fee_order_manager(gateway: Arc<dyn ExecutionGateway>) -> OrderManager {
+        if let Ok(url) = std::env::var("APEXES_FEE_TEST_POSTGRES_URL") {
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            let private: bool = sqlx::query_scalar(
+                "SELECT pg_catalog.inet_server_addr() IS NULL AND pg_catalog.current_setting('listen_addresses') = '' AND current_user = 'qualification' AND pg_catalog.current_database() = 'postgres'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(
+                private,
+                "requires private socket-only qualification cluster"
+            );
+            let store = OrderStore::new(&url).await.unwrap();
+            OrderManager::new(store, &registry_with_gateway(gateway))
+                .await
+                .unwrap()
+        } else {
+            fresh_order_manager(gateway).await
+        }
+    }
+
     #[tokio::test]
     async fn live_fee_context_refresh_uses_authenticated_gateway_schedule_only() {
         let gateway = Arc::new(MockExecutionGateway::new());
@@ -1678,7 +1702,7 @@ mod tests {
             observed_at,
             discount_asset: Some("BNB".into()),
         });
-        let manager = fresh_order_manager(gateway).await;
+        let manager = fresh_fee_order_manager(gateway).await;
         let executor = OrderManagerExecutor::new(Arc::new(tokio::sync::Mutex::new(manager)));
         let instrument = Instrument::new(
             "BTCUSDT",
@@ -1724,7 +1748,7 @@ mod tests {
             taker_rate: dec!(0.0004),
             observed_at: Utc::now(),
         });
-        let manager = fresh_order_manager(gateway).await;
+        let manager = fresh_fee_order_manager(gateway).await;
         let executor = OrderManagerExecutor::new(Arc::new(tokio::sync::Mutex::new(manager)));
         let perpetual = Instrument::new(
             "BTCUSDT",
@@ -1783,7 +1807,7 @@ mod tests {
     #[tokio::test]
     async fn unavailable_live_fee_schedule_remains_unavailable_not_zero() {
         let gateway = Arc::new(MockExecutionGateway::new());
-        let manager = fresh_order_manager(gateway).await;
+        let manager = fresh_fee_order_manager(gateway).await;
         let executor = OrderManagerExecutor::new(Arc::new(tokio::sync::Mutex::new(manager)));
         let instrument = Instrument::new(
             "BTCUSDT",

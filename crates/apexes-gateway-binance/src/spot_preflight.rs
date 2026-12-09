@@ -347,25 +347,124 @@ fn commission_evidence(body: &Value, symbol: &str, side: Side) -> Result<SpotCom
     })
 }
 
+// The strategy observation path accepts raw authenticated response bytes so
+// serde can reject duplicate required fields before conversion to a JSON Value.
+// The existing order-preflight parser is intentionally not changed.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireCommissionRates {
+    maker: String,
+    taker: String,
+    buyer: String,
+    seller: String,
+}
+
+impl WireCommissionRates {
+    fn validate(&self) -> Result<(), String> {
+        for value in [&self.maker, &self.taker, &self.buyer, &self.seller] {
+            strict_commission_decimal(value)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireCommissionDiscount {
+    enabled_for_account: bool,
+    enabled_for_symbol: bool,
+    discount_asset: Option<String>,
+    discount: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireSpotCommission {
+    symbol: String,
+    standard_commission: WireCommissionRates,
+    special_commission: WireCommissionRates,
+    tax_commission: WireCommissionRates,
+    discount: WireCommissionDiscount,
+}
+
+fn strict_commission_decimal(value: &str) -> Result<Decimal, String> {
+    // A string must be exactly representable, not silently rounded to zero
+    // or a nearby fee rate by Decimal's general-purpose parser.
+    Decimal::from_str_exact(value).map_err(|_| "invalid Spot commission decimal".into())
+}
+
 pub(super) fn commission_schedule_evidence(
-    body: &Value,
+    body: &str,
     symbol: &str,
+    started_at: chrono::DateTime<chrono::Utc>,
+    received_at: chrono::DateTime<chrono::Utc>,
+    elapsed: std::time::Duration,
 ) -> Result<SpotFeeSchedule, String> {
-    let buy = commission_side_rates(body, symbol, Side::Buy)?;
-    let sell = commission_side_rates(body, symbol, Side::Sell)?;
+    if body.len() > 4096
+        || received_at < started_at
+        || received_at - started_at > chrono::TimeDelta::seconds(5)
+        || elapsed > std::time::Duration::from_secs(5)
+    {
+        return Err("Spot commission response outside evidence bounds".into());
+    }
+    let wire: WireSpotCommission =
+        serde_json::from_str(body).map_err(|_| "invalid Spot commission response")?;
+    if wire.symbol != symbol {
+        return Err("commission symbol mismatch".into());
+    }
+    wire.standard_commission.validate()?;
+    wire.special_commission.validate()?;
+    wire.tax_commission.validate()?;
+    if wire.discount.enabled_for_account && wire.discount.enabled_for_symbol {
+        if wire.discount.discount_asset.is_none() {
+            return Err("missing discount asset".into());
+        }
+        strict_commission_decimal(
+            wire.discount
+                .discount
+                .as_deref()
+                .ok_or("missing discount rate")?,
+        )?;
+    }
+    // A derived struct can also deserialize positional JSON arrays. Require
+    // the named-object wire shape; the typed pass above rejects duplicates.
+    let value: Value =
+        serde_json::from_str(body).map_err(|_| "invalid Spot commission response")?;
+    if !value.is_object()
+        || [
+            "standardCommission",
+            "specialCommission",
+            "taxCommission",
+            "discount",
+        ]
+        .iter()
+        .any(|key| !value[*key].is_object())
+    {
+        return Err("invalid Spot commission object shape".into());
+    }
+    let buy = commission_side_rates(&value, symbol, Side::Buy)?;
+    let sell = commission_side_rates(&value, symbol, Side::Sell)?;
     if buy.discount_asset != sell.discount_asset {
         return Err("inconsistent Spot fee discount asset across sides".into());
     }
-    Ok(SpotFeeSchedule {
+    let schedule = SpotFeeSchedule {
         symbol: symbol.to_owned(),
         maker_rate: buy.maker.max(sell.maker),
         taker_rate: buy.taker.max(sell.taker),
         discounted_maker_rate: buy.discounted_maker.max(sell.discounted_maker),
         discounted_taker_rate: buy.discounted_taker.max(sell.discounted_taker),
-        observed_at: chrono::Utc::now(),
+        observed_at: received_at,
         discount_asset: buy.discount_asset,
-    })
+    };
+    if !schedule.valid() {
+        return Err("invalid authenticated Spot fee schedule".into());
+    }
+    Ok(schedule)
 }
+
+#[cfg(test)]
+#[path = "spot_fee_evidence_tests.rs"]
+mod spot_fee_evidence_tests;
 
 impl BinanceExecutionGateway {
     async fn average_price(&self, symbol: &str, mins: u64) -> Result<Decimal, String> {
