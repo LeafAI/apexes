@@ -122,7 +122,7 @@ def local_rows(evidence_raw, report_raw, selected, statement):
     return retained
 
 
-def venue_rows(selected, capture_loader):
+def venue_rows(selected, capture_loader, *, include_quote=False):
     retained = {}
     captures = []
     budget = aggregate.CaptureBudget()
@@ -146,6 +146,9 @@ def venue_rows(selected, capture_loader):
                 "fee": fee, "fee_asset": fee_asset(row["commissionAsset"], fee),
                 "time_ms": row["time"],
             }
+            if include_quote:
+                # Retain the wire amount independently of the modeled product.
+                retained[key]["quote_quantity"] = aggregate.quantity(row["quoteQty"], positive=True)
         captures.append(aggregate.coverage_row(selected, capture, count))
     return retained, captures
 

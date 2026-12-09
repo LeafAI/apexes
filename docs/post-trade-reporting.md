@@ -1245,3 +1245,76 @@ build provenance, authenticated exchange reconciliation and regulatory
 certification remain outside this qualification. The private native
 PostgreSQL fixture now exercises the actual portable producer and
 offline verifier for both clean and warning-bearing reports.
+
+### Selected Spot gross quote turnover
+
+The offline `scripts/review_spot_trade_quote.py` reviewer supplements the
+exact retained Spot trade comparison with gross quote turnover. It
+requires the same independently selected OMS window, original report,
+local trade evidence, capture manifest and exact capture pages. It
+additionally requires a separately pinned canonical quote mapping:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "binance_spot_selected_quote_assets",
+  "account_scope_sha256": "<selected account scope digest>",
+  "database_identity_sha256": "<selected database identity digest>",
+  "journal_sha256": "<selected full journal digest>",
+  "window": {
+    "start_inclusive": "2026-12-07T00:00:00Z",
+    "end_exclusive": "2026-12-07T00:00:01Z"
+  },
+  "pairs": [
+    {"symbol": "BTCUSDT", "base_asset": "BTC", "quote_asset": "USDT"},
+    {"symbol": "ETHUSDC", "base_asset": "ETH", "quote_asset": "USDC"}
+  ]
+}
+```
+
+Encode the mapping as canonical JSON (sorted object keys, compact
+separators and a trailing newline). List exactly the selected capture
+symbols, in symbol order; every symbol needs an explicit distinct base
+and quote asset whose concatenation equals the selected Binance symbol.
+The tool never derives assets by splitting symbols. The caller is
+responsible for the historical instrument metadata and independent
+mapping selection; the digest does not authenticate that metadata.
+
+```sh
+python3 scripts/review_spot_trade_quote.py \
+  --selection selection.json --selection-sha256 "$SELECTION_PIN" \
+  --report window.json --report-sha256 "$REPORT_PIN" \
+  --trade-evidence trades.json --trade-evidence-sha256 "$TRADES_PIN" \
+  --manifest capture-manifest.json --manifest-sha256 "$MANIFEST_PIN" \
+  --capture-dir captures \
+  --quote-mapping quote-pairs.json --quote-mapping-sha256 "$PAIR_PIN" \
+  --output gross-quote-review.json
+```
+
+The local modeled amount is fill price times base quantity. The venue
+modeled amount is computed independently from retained venue price and
+quantity; venue reported gross quote is the original `quoteQty` value.
+Arithmetic uses unrounded integer products at scale 56 and preserves
+even sub-28-decimal residues; it is not an exchange rounding rule. The
+review compares the amounts and the existing exact trade identities,
+and reports missing or changed trades and per-trade quote differences.
+Offsetting discrepancies cannot be hidden by equal aggregate turnover.
+
+Totals are grouped by exact selected symbol/base/quote/side and by
+native quote asset/side. Buy and Sell are separate, and currencies
+are never combined or converted. Native fees stay separate even when
+the fee asset is the quote asset. Neither a modeled total nor a match
+is evidence of actual OMS quote debits, historical marks, account
+ownership, independent venue authenticity, completeness or regulatory
+certification. A quote discrepancy can reflect rounding, but no
+rounding tolerance or inferred explanation is applied. Empty retained
+activity is not proof of venue coverage.
+
+Exit zero means no selected trade or quote differences and a reconciled
+local snapshot; exit two retains valid differences or warning-bearing
+snapshots; exit one refuses invalid or unavailable evidence without
+publishing new output. Structural exceptions suppress native amounts
+and cannot produce a quote review. The existing exact trade identity
+receipt schema is unchanged. The reviewer uses only pinned local
+files, enforces capture and output bounds, and publishes a private
+exclusive receipt. No account credentials or network calls are needed.
