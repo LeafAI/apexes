@@ -437,6 +437,74 @@ fn modeled_depth_cost_value(context: &crate::ModeledDepthCostContext) -> DriftVa
     ])
 }
 
+fn usdm_working_exposure_value(context: crate::UsdmWorkingExposure) -> DriftValue {
+    object([
+        (
+            "source",
+            string("local_tracked_usdm_working_quantity_envelope"),
+        ),
+        ("symbol", string(&context.symbol)),
+        ("quote_currency", string(&context.quote_currency)),
+        ("decision_at", string(&context.decision_at.to_rfc3339())),
+        (
+            "local_position_present",
+            DriftValue::Bool(context.local_position_present),
+        ),
+        (
+            "local_signed_quantity",
+            number(context.local_signed_quantity),
+        ),
+        (
+            "working_orders",
+            DriftValue::Number(context.working_orders as f64),
+        ),
+        ("remaining_buy", number(context.remaining_buy)),
+        ("remaining_sell", number(context.remaining_sell)),
+        ("reduce_only_buy", number(context.reduce_only_buy)),
+        ("reduce_only_sell", number(context.reduce_only_sell)),
+        (
+            "minimum_signed_quantity",
+            number(context.minimum_signed_quantity),
+        ),
+        (
+            "maximum_signed_quantity",
+            number(context.maximum_signed_quantity),
+        ),
+        (
+            "conditional_reduce_only_minimum",
+            number(context.conditional_reduce_only_minimum),
+        ),
+        (
+            "conditional_reduce_only_maximum",
+            number(context.conditional_reduce_only_maximum),
+        ),
+        ("venue_order_coverage_verified", DriftValue::Bool(false)),
+        ("reduce_only_enforcement_verified", DriftValue::Bool(false)),
+        ("trading_authorization", DriftValue::Bool(false)),
+        (
+            "mark",
+            context.mark.map_or(DriftValue::Null, |mark| {
+                object([
+                    ("source", string("retained_live_indicative_funding_mark")),
+                    ("price", number(mark.price)),
+                    ("event_at", string(&mark.event_at.to_rfc3339())),
+                    ("received_at", string(&mark.received_at.to_rfc3339())),
+                    ("payload_sha256", string(&mark.payload_sha256)),
+                    ("next_boundary", string(&mark.next_boundary.to_rfc3339())),
+                    (
+                        "maximum_absolute_quote_notional",
+                        number(mark.maximum_absolute_quote_notional),
+                    ),
+                    (
+                        "conditional_maximum_absolute_quote_notional",
+                        number(mark.conditional_maximum_absolute_quote_notional),
+                    ),
+                ])
+            }),
+        ),
+    ])
+}
+
 fn usdm_cost_scenario_value(context: crate::UsdmCostScenario) -> DriftValue {
     let snapshot = context.clone();
     let estimate: drift_script::NativeFn = Arc::new(move |args| {
@@ -1374,6 +1442,11 @@ pub(super) fn attach(ctx: &mut DriftValue, event: &MarketEvent, context: &Strate
                 .map_or(DriftValue::Null, live_depth_cost_value),
         );
         fields.insert(
+            "usdm_working_exposure".into(),
+            crate::UsdmWorkingExposure::for_event(event, context)
+                .map_or(DriftValue::Null, usdm_working_exposure_value),
+        );
+        fields.insert(
             "usdm_cost_scenario".into(),
             crate::UsdmCostScenario::for_event(event, context)
                 .map_or(DriftValue::Null, usdm_cost_scenario_value),
@@ -1954,6 +2027,79 @@ mod tests {
             panic!("context")
         };
         assert!(matches!(fields.get("next_funding"), Some(DriftValue::Null)));
+    }
+
+    #[test]
+    fn usdm_working_exposure_projection_distinguishes_local_bounds_and_mark() {
+        use crate::usdm_working_exposure::tests::Fixture;
+        use apexes_core::Side;
+        use rust_decimal_macros::dec;
+        let mut fixture = Fixture::new(Some(dec!(2)));
+        fixture.add(1, Side::Sell, dec!(4), dec!(1), true);
+        fixture.add(2, Side::Buy, dec!(3), dec!(1), false);
+        let mut value = DriftValue::Object(HashMap::new());
+        fixture.with_context(|ctx| attach(&mut value, &fixture.event, ctx));
+        let DriftValue::Object(fields) = value else {
+            panic!("context")
+        };
+        let Some(DriftValue::Object(exposure)) = fields.get("usdm_working_exposure") else {
+            panic!("exposure")
+        };
+        assert_eq!(
+            exposure.get("local_position_present"),
+            Some(&DriftValue::Bool(true))
+        );
+        assert_eq!(
+            exposure.get("minimum_signed_quantity"),
+            Some(&DriftValue::Number(-1.0))
+        );
+        assert_eq!(
+            exposure.get("maximum_signed_quantity"),
+            Some(&DriftValue::Number(4.0))
+        );
+        assert_eq!(
+            exposure.get("conditional_reduce_only_minimum"),
+            Some(&DriftValue::Number(0.0))
+        );
+        assert_eq!(
+            exposure.get("venue_order_coverage_verified"),
+            Some(&DriftValue::Bool(false))
+        );
+        assert_eq!(
+            exposure.get("reduce_only_enforcement_verified"),
+            Some(&DriftValue::Bool(false))
+        );
+        assert_eq!(
+            exposure.get("trading_authorization"),
+            Some(&DriftValue::Bool(false))
+        );
+        let Some(DriftValue::Object(mark)) = exposure.get("mark") else {
+            panic!("mark")
+        };
+        assert_eq!(
+            mark.get("maximum_absolute_quote_notional"),
+            Some(&DriftValue::Number(4000.0))
+        );
+        fixture.funding = None;
+        let mut value = DriftValue::Object(HashMap::new());
+        fixture.with_context(|ctx| attach(&mut value, &fixture.event, ctx));
+        let DriftValue::Object(fields) = value else {
+            panic!("context")
+        };
+        let Some(DriftValue::Object(exposure)) = fields.get("usdm_working_exposure") else {
+            panic!("exposure")
+        };
+        assert_eq!(exposure.get("mark"), Some(&DriftValue::Null));
+        fixture.parents.insert(
+            crate::ParentOrderId(uuid::Uuid::from_u128(1)),
+            crate::ParentOrderStatus::Scheduling,
+        );
+        let mut value = DriftValue::Object(HashMap::new());
+        fixture.with_context(|ctx| attach(&mut value, &fixture.event, ctx));
+        let DriftValue::Object(fields) = value else {
+            panic!("context")
+        };
+        assert_eq!(fields.get("usdm_working_exposure"), Some(&DriftValue::Null));
     }
 
     #[test]
@@ -3285,6 +3431,7 @@ mod callback_readback_tests {
             "modeled_depth_cost",
             "live_depth_cost",
             "usdm_cost_scenario",
+            "usdm_working_exposure",
         ] {
             assert!(matches!(fields.get(name), Some(DriftValue::Null)), "{name}");
         }

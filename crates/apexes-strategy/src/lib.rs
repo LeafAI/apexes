@@ -65,6 +65,8 @@ pub mod live_depth_cost;
 pub use live_depth_cost::{LiveDepthCostContext, LiveDepthCostEstimate};
 pub mod usdm_cost_scenario;
 pub use usdm_cost_scenario::{UsdmCostScenario, UsdmCostScenarioEstimate};
+pub mod usdm_working_exposure;
+pub use usdm_working_exposure::{UsdmWorkingExposure, UsdmWorkingExposureMark};
 
 pub mod crossing_context;
 pub mod modeled_depth_cost;
