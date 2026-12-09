@@ -650,6 +650,7 @@ mod tests {
     #[derive(Default)]
     struct Mock {
         calls: Mutex<Vec<String>>,
+        actions: Mutex<Vec<PromotionAction>>,
     }
     #[async_trait::async_trait]
     impl Backend for Mock {
@@ -672,6 +673,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("approve:{actor}:{}", request.operation));
+            self.actions.lock().unwrap().push(request.action);
             if request.release_sha256 != digest(&binding()).unwrap() {
                 return Err(IngressError::SelectionChanged);
             }
@@ -689,6 +691,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("activate:{actor}:{}", request.operation));
+            self.actions.lock().unwrap().push(request.action);
             if request.release_sha256 != digest(&binding()).unwrap() {
                 return Err(IngressError::SelectionChanged);
             }
@@ -975,6 +978,86 @@ mod tests {
             .parameters
             .insert("threshold".into(), rust_decimal::Decimal::ONE);
         assert_ne!(digest(&changed).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn rollback_action_requires_separate_approver_and_activator_and_forwards_action() {
+        let mock = Arc::new(Mock::default());
+        let router = app(access(), mock.clone());
+
+        let mut approve_body = approval();
+        approve_body["operation"] = serde_json::json!("approve-rollback-1");
+        approve_body["action"] = serde_json::json!("rollback");
+        assert_eq!(
+            call(
+                &router,
+                Method::POST,
+                "/promotion/approve",
+                Some(BOB),
+                Some(approve_body.to_string()),
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/promotion/approve",
+            Some(ALICE),
+            Some(approve_body.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["journal_decision"], "applied");
+
+        let mut activate_body = activation();
+        activate_body["operation"] = serde_json::json!("activate-rollback-1");
+        activate_body["action"] = serde_json::json!("rollback");
+        assert_eq!(
+            call(
+                &router,
+                Method::POST,
+                "/promotion/activate",
+                Some(ALICE),
+                Some(activate_body.to_string()),
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/promotion/activate",
+            Some(BOB),
+            Some(activate_body.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["journal_decision"], "applied");
+
+        let mut invalid_action = activation();
+        invalid_action["action"] = serde_json::json!("force");
+        assert_eq!(
+            call(
+                &router,
+                Method::POST,
+                "/promotion/activate",
+                Some(BOB),
+                Some(invalid_action.to_string()),
+            )
+            .await
+            .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        assert_eq!(
+            mock.actions.lock().unwrap().as_slice(),
+            &[PromotionAction::Rollback, PromotionAction::Rollback]
+        );
     }
 
     #[test]
