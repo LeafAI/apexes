@@ -9,6 +9,9 @@
 
 use apexes_core::binance_network::BinanceNetwork;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use crate::error::SupervisorError;
 use crate::paths::{GatewayFiles, GatewayKey};
@@ -28,6 +31,9 @@ const DEAD_GATEWAY_GRACE: std::time::Duration = std::time::Duration::from_secs(6
 pub struct GatewayMeta {
     pub instruments: Vec<String>,
     pub port: u16,
+    /// Exact gateway executable bytes selected when this process was started.
+    /// Older metadata without this field is deliberately non-reusable.
+    pub binary_sha256: String,
 }
 
 /// A running gateway a session can use.
@@ -51,6 +57,12 @@ pub(crate) struct RunningGateway {
     pub pid: pidfile::PidFile,
     /// `None` for one this supervisor has no record of.
     pub instruments: Option<Vec<String>>,
+    /// `None` for a legacy, malformed or otherwise unverified metadata file.
+    pub binary_sha256: Option<String>,
+    /// Whether the live process command line matches this gateway's identity.
+    /// Kept separate from liveness so an unverifiable process is still visible
+    /// to stop/diagnostic paths and is never silently discarded.
+    pub process_identity_matches: bool,
 }
 
 /// True when a child's log says it could not bind its port because something
@@ -69,6 +81,71 @@ fn sorted(symbols: &[String]) -> Vec<String> {
     symbols.sort();
     symbols.dedup();
     symbols
+}
+
+fn canonical_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn parse_meta(text: &str) -> Option<GatewayMeta> {
+    let meta: GatewayMeta = serde_json::from_str(text).ok()?;
+    canonical_sha256(&meta.binary_sha256).then_some(meta)
+}
+
+fn process_identity_matches(
+    command: Option<&str>,
+    binary_name: &str,
+    pid_file: &Path,
+    has_slot: bool,
+) -> bool {
+    let Some(command) = command else {
+        return false;
+    };
+    if !command.contains(binary_name) {
+        return false;
+    }
+    // Slot gateways carry an explicit PID-file argument, which distinguishes
+    // two generations of the same binary running under separate supervisors.
+    // The legacy flat-file process predates that argument.
+    !has_slot || command.contains(pid_file.to_string_lossy().as_ref())
+}
+
+fn executable_sha256(path: &Path) -> Result<String, SupervisorError> {
+    let mut file = std::fs::File::open(path).map_err(|source| SupervisorError::Io {
+        action: "read the selected market-data gateway binary",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let bytes = file
+            .read(&mut buffer)
+            .map_err(|source| SupervisorError::Io {
+                action: "hash the selected market-data gateway binary",
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if bytes == 0 {
+            break;
+        }
+        digest.update(&buffer[..bytes]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn verify_executable_sha256(path: &Path, expected: &str) -> Result<(), SupervisorError> {
+    if executable_sha256(path)? == expected {
+        return Ok(());
+    }
+    Err(SupervisorError::Io {
+        action: "start the market-data gateway from a changed binary",
+        path: path.to_path_buf(),
+        source: std::io::Error::other("gateway executable changed during launch preparation"),
+    })
 }
 
 /// The running gateway to reuse for `requested`: among those that carry every
@@ -91,12 +168,14 @@ fn new_slot() -> String {
 
 impl Supervisor {
     fn read_meta(&self, files: &GatewayFiles) -> Option<GatewayMeta> {
-        std::fs::read_to_string(&files.meta)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+        let text = std::fs::read_to_string(&files.meta).ok()?;
+        parse_meta(&text)
     }
 
-    /// Every gateway of `network` that is up right now.
+    /// Every gateway with a live PID/port record for `network`. Process
+    /// identity is recorded separately: an unavailable or mismatched command
+    /// line must prevent reuse and signaling, but must not make a live process
+    /// disappear from diagnostics or dead-file pruning.
     pub(crate) fn running_gateways(&self, network: BinanceNetwork) -> Vec<RunningGateway> {
         self.paths
             .gateway_keys(network)
@@ -104,12 +183,21 @@ impl Supervisor {
             .filter_map(|key| {
                 let files = self.paths.gateway_files(&key);
                 let pid = pidfile::read(&files.pid).filter(|file| pidfile::is_serving(*file))?;
-                let instruments = self.read_meta(&files).map(|meta| meta.instruments);
+                let command = command_line(pid.pid);
+                let identity_matches = process_identity_matches(
+                    command.as_deref(),
+                    &self.gateway_name,
+                    &files.pid,
+                    key.slot.is_some(),
+                );
+                let meta = self.read_meta(&files).filter(|meta| meta.port == pid.port);
                 Some(RunningGateway {
                     key,
                     files,
                     pid,
-                    instruments,
+                    instruments: meta.as_ref().map(|meta| meta.instruments.clone()),
+                    binary_sha256: meta.map(|meta| meta.binary_sha256),
+                    process_identity_matches: identity_matches,
                 })
             })
             .collect()
@@ -125,15 +213,29 @@ impl Supervisor {
         symbols: &[String],
     ) -> Result<GatewayHandle, SupervisorError> {
         let requested = sorted(symbols);
+        // PID/port liveness is not enough to reuse a gateway: the supervisor
+        // scans a shared per-user directory, so another checkout can leave a
+        // healthy process behind. Reuse only when its retained launch identity
+        // matches the exact executable bytes selected by this supervisor.
+        let binary = self.resolve_binary(&self.gateway_binary, GATEWAY_BINARY)?;
+        let binary_sha256 = executable_sha256(&binary)?;
         let running = self.running_gateways(network);
         let known: Vec<Vec<String>> = running
             .iter()
-            .filter_map(|g| g.instruments.clone())
+            .filter(|gateway| {
+                gateway.process_identity_matches
+                    && gateway.binary_sha256.as_deref() == Some(&binary_sha256)
+            })
+            .filter_map(|gateway| gateway.instruments.clone())
             .collect();
         if let Some(chosen) = pick_reusable(&known, &requested) {
             let gateway = running
                 .iter()
-                .find(|g| g.instruments.as_ref() == Some(chosen))
+                .find(|gateway| {
+                    gateway.process_identity_matches
+                        && gateway.binary_sha256.as_deref() == Some(&binary_sha256)
+                        && gateway.instruments.as_ref() == Some(chosen)
+                })
                 .ok_or_else(|| SupervisorError::Io {
                     action: "find",
                     path: self.paths.gateways_dir(),
@@ -148,7 +250,7 @@ impl Supervisor {
             });
         }
         self.prune_dead_gateways(network);
-        self.start_gateway(network, requested)
+        self.start_gateway(network, requested, binary, binary_sha256)
     }
 
     /// Removes the files of gateways that are no longer running and have been
@@ -188,6 +290,8 @@ impl Supervisor {
         &self,
         network: BinanceNetwork,
         instruments: Vec<String>,
+        binary: PathBuf,
+        binary_sha256: String,
     ) -> Result<GatewayHandle, SupervisorError> {
         const ATTEMPTS: usize = 4;
         let key = GatewayKey {
@@ -196,7 +300,7 @@ impl Supervisor {
         };
         let mut last = None;
         for attempt in 1..=ATTEMPTS {
-            match self.start_gateway_once(&key, instruments.clone()) {
+            match self.start_gateway_once(&key, instruments.clone(), &binary, &binary_sha256) {
                 Err(SupervisorError::ExitedDuringStartup { log_tail, .. })
                     if lost_port_race(&log_tail) && attempt < ATTEMPTS =>
                 {
@@ -218,20 +322,26 @@ impl Supervisor {
         &self,
         key: &GatewayKey,
         instruments: Vec<String>,
+        binary: &Path,
+        binary_sha256: &str,
     ) -> Result<GatewayHandle, SupervisorError> {
         let network = key.network;
         let files = self.paths.gateway_files(key);
-        let binary = self.resolve_binary(&self.gateway_binary, GATEWAY_BINARY)?;
         let port = free_loopback_port().map_err(|source| SupervisorError::Io {
             action: "find a free port for",
-            path: binary.clone(),
+            path: binary.to_path_buf(),
             source,
         })?;
+        // Recheck before writing any token/PID/metadata artifacts. A concurrent
+        // build or replacement must not leave reusable identity for bytes that
+        // were never actually launched.
+        verify_executable_sha256(binary, binary_sha256)?;
         let token = generate_token();
         write_private(&files.token, &token)?;
         let meta = GatewayMeta {
             instruments: instruments.clone(),
             port,
+            binary_sha256: binary_sha256.to_owned(),
         };
         let meta_json =
             serde_json::to_string_pretty(&meta).map_err(|error| SupervisorError::Io {
@@ -262,7 +372,15 @@ impl Supervisor {
             "the {network} market-data gateway for {}",
             instruments.join(",")
         );
-        let mut child = spawn_detached(&binary, &args, &env, &files.log)?;
+        // Close the remaining replacement window as tightly as possible by
+        // verifying again immediately before exec. If the binary changed after
+        // the pre-artifact check, remove the prepared secret and metadata.
+        if let Err(error) = verify_executable_sha256(binary, binary_sha256) {
+            let _ = std::fs::remove_file(&files.token);
+            let _ = std::fs::remove_file(&files.meta);
+            return Err(error);
+        }
+        let mut child = spawn_detached(binary, &args, &env, &files.log)?;
         match self.wait_until_serving(&mut child, &files.pid, &files.log, &what) {
             Ok(file) => {
                 reap(child);
@@ -429,6 +547,111 @@ mod tests {
         let b = new_slot();
         assert_ne!(a, b);
         assert!(crate::paths::valid_slot(&a), "{a}");
+    }
+
+    #[test]
+    fn gateway_process_identity_requires_the_binary_and_slot_pid_file() {
+        let pid_file = Path::new("/tmp/apexes/gateway-testnet-1234.pid");
+        let matching = format!(
+            "/opt/apexes/apexes-market-data-gateway --network testnet --pid-file {}",
+            pid_file.display()
+        );
+
+        assert!(!process_identity_matches(
+            None,
+            "apexes-market-data-gateway",
+            pid_file,
+            true
+        ));
+        assert!(!process_identity_matches(
+            Some("/opt/other/worker --pid-file /tmp/other.pid"),
+            "apexes-market-data-gateway",
+            pid_file,
+            true,
+        ));
+        assert!(!process_identity_matches(
+            Some("/opt/apexes/apexes-market-data-gateway --network testnet"),
+            "apexes-market-data-gateway",
+            pid_file,
+            true,
+        ));
+        assert!(process_identity_matches(
+            Some(&matching),
+            "apexes-market-data-gateway",
+            pid_file,
+            true,
+        ));
+        assert!(process_identity_matches(
+            Some("/opt/apexes/apexes-market-data-gateway --network testnet"),
+            "apexes-market-data-gateway",
+            pid_file,
+            false,
+        ));
+    }
+
+    #[test]
+    fn gateway_binary_digest_must_be_canonical_lowercase_sha256() {
+        assert!(canonical_sha256(&"a".repeat(64)));
+        assert!(canonical_sha256(&"0".repeat(64)));
+        let invalid = [
+            String::new(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+        ];
+        for value in invalid {
+            assert!(!canonical_sha256(&value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_or_malformed_gateway_metadata_is_not_reusable() {
+        let legacy = serde_json::json!({
+            "instruments": ["BTCUSDT"],
+            "port": 60300,
+        });
+        assert!(parse_meta(&legacy.to_string()).is_none());
+
+        for digest in ["A".repeat(64), "g".repeat(64), "a".repeat(63)] {
+            let value = serde_json::json!({
+                "instruments": ["BTCUSDT"],
+                "port": 60300,
+                "binary_sha256": digest,
+            });
+            assert!(parse_meta(&value.to_string()).is_none());
+        }
+
+        let valid = serde_json::json!({
+            "instruments": ["BTCUSDT"],
+            "port": 60300,
+            "binary_sha256": "a".repeat(64),
+        });
+        assert!(parse_meta(&valid.to_string()).is_some());
+    }
+
+    #[test]
+    fn executable_digest_is_content_bound_and_independent_of_path() {
+        use std::io::Write;
+        let directory = std::env::temp_dir().join(format!(
+            "apexes-gateway-digest-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let first = directory.join("first");
+        let second = directory.join("second");
+        let changed = directory.join("changed");
+        for path in [&first, &second, &changed] {
+            let mut file = std::fs::File::create(path).unwrap();
+            file.write_all(b"gateway executable bytes").unwrap();
+        }
+        std::fs::write(&changed, b"different gateway bytes").unwrap();
+        let first_digest = executable_sha256(&first).unwrap();
+        assert_eq!(first_digest, executable_sha256(&second).unwrap());
+        assert!(verify_executable_sha256(&second, &first_digest).is_ok());
+        assert_ne!(first_digest, executable_sha256(&changed).unwrap());
+        assert!(verify_executable_sha256(&changed, &first_digest).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
