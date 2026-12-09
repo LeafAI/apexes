@@ -274,11 +274,24 @@ async fn run_stream_task(
     timings: StreamTimings,
     health: Option<Arc<apexes_oms::KillSwitch>>,
 ) {
+    let asset = match family {
+        ApiFamily::Spot => apexes_core::AssetClass::Spot,
+        ApiFamily::Futures => apexes_core::AssetClass::Perpetual,
+    };
+    let stream = health
+        .as_ref()
+        .and_then(|gate| gate.begin_user_stream(asset));
     let mut failures = 0u32;
     loop {
+        if let Some(stream) = &stream {
+            stream.connecting();
+        }
         let listen_key = match obtain_listen_key(&rest, family).await {
             Ok(key) => key,
             Err(reason) => {
+                if let Some(stream) = &stream {
+                    stream.disconnected();
+                }
                 if let Some(ks) = &health {
                     ks.fault("exchange user-data connection unavailable");
                 }
@@ -292,6 +305,9 @@ async fn run_stream_task(
         let (ws_stream, _) = match tokio_tungstenite::connect_async(&url).await {
             Ok(connected) => connected,
             Err(error) => {
+                if let Some(stream) = &stream {
+                    stream.disconnected();
+                }
                 tracing::warn!(
                     ?error,
                     ?family,
@@ -303,6 +319,9 @@ async fn run_stream_task(
             }
         };
         failures = 0;
+        if let Some(stream) = &stream {
+            stream.connected();
+        }
         tracing::info!(?family, "User Data Stream connected");
         let family_label = match family {
             ApiFamily::Spot => "spot",
@@ -342,6 +361,7 @@ async fn run_stream_task(
                         break;
                     }
                     Ok(Some(Ok(Message::Text(text)))) => {
+                        if let Some(stream) = &stream { stream.frame_received(); }
                         if let Some(update) = parse_event(&text)
                             && tx.send(update).is_err()
                         {
@@ -352,7 +372,7 @@ async fn run_stream_task(
                         tracing::warn!(?family, "User Data Stream received Close; reconnecting");
                         break;
                     }
-                    Ok(Some(Ok(_))) => {}
+                    Ok(Some(Ok(_))) => { if let Some(stream) = &stream { stream.frame_received(); } }
                 },
                 _ = renew.tick() => {
                     if let Err(reason) = renew_listen_key(&rest, family, &listen_key).await {
@@ -361,6 +381,9 @@ async fn run_stream_task(
                     }
                 }
             }
+        }
+        if let Some(stream) = &stream {
+            stream.disconnected();
         }
         telemetry
             .stream_connected
@@ -706,6 +729,51 @@ mod tests {
             "a listenKey must be (re)obtained per connect"
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn futures_user_stream_health_records_received_frame_and_task_drop() {
+        let server = MockServer::start().await;
+        mount_clock(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/fapi/v1/listenKey"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"listenKey": "fixture-key"})),
+            )
+            .mount(&server)
+            .await;
+        let (port, _) = fake_ws_server(vec![(vec![exec_report(7)], false)]).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let resync = Arc::new(Notify::new());
+        let gate = Arc::new(apexes_oms::KillSwitch::managed());
+        let task = tokio::spawn(run_stream_task(
+            rest_against(&server),
+            ApiFamily::Futures,
+            format!("ws://127.0.0.1:{port}/ws"),
+            tx,
+            resync.clone(),
+            fast_timings(),
+            Some(gate.clone()),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), resync.notified())
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut rx).await.exchange_order_id.as_deref(), Some("7"));
+        let health = gate.health_observation().user_streams.unwrap();
+        assert!(health.spot.is_none());
+        let perpetual = health.perpetual.unwrap();
+        assert_eq!(perpetual.state, apexes_strategy::UserStreamState::Connected);
+        assert!(perpetual.last_frame_at.is_some());
+        assert!(perpetual.connected_at <= perpetual.last_frame_at);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let health = gate.health_observation().user_streams.unwrap();
+        assert_eq!(
+            health.perpetual.unwrap().state,
+            apexes_strategy::UserStreamState::Disconnected
+        );
+        assert!(health.spot.is_none());
     }
 
     #[tokio::test]

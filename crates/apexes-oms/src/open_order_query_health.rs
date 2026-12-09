@@ -13,8 +13,8 @@ const MAX_AGE: Duration = Duration::from_millis(OPEN_ORDER_QUERY_MAX_AGE_MS as u
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Stamp {
-    wall: DateTime<Utc>,
-    monotonic: Instant,
+    pub(crate) wall: DateTime<Utc>,
+    pub(crate) monotonic: Instant,
 }
 
 impl Stamp {
@@ -25,7 +25,7 @@ impl Stamp {
         }
     }
 
-    fn elapsed_since(self, earlier: Self) -> Option<Duration> {
+    pub(crate) fn elapsed_since(self, earlier: Self) -> Option<Duration> {
         let wall = (self.wall - earlier.wall).to_std().ok()?;
         let mono = self.monotonic.checked_duration_since(earlier.monotonic)?;
         Some(wall.max(mono))
@@ -47,7 +47,7 @@ impl Product {
         }
     }
 
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Self::Spot => 0,
             Self::Perpetual => 1,

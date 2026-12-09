@@ -37,6 +37,32 @@ pub struct OpenOrderQueryHealth {
     pub perpetual: Option<OpenOrderQueryObservation>,
 }
 
+/// Recent transport evidence, not account reconciliation or order readiness.
+pub const USER_STREAM_MAX_AGE_MS: u32 = 600_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserStreamState {
+    Connecting,
+    Connected,
+    Disconnected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserStreamObservation {
+    pub state: UserStreamState,
+    pub observed_at: DateTime<Utc>,
+    pub sampled_at: DateTime<Utc>,
+    pub connected_at: Option<DateTime<Utc>>,
+    pub last_frame_at: Option<DateTime<Utc>>,
+    pub age_ms: u32,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UserStreamHealth {
+    pub spot: Option<UserStreamObservation>,
+    pub perpetual: Option<UserStreamObservation>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthPhase {
     Initializing,
@@ -66,6 +92,8 @@ pub struct HealthObservation {
     pub execution_snapshot_queries: Option<OpenOrderQueryHealth>,
     /// Actual trade-history method outcome, not proof of committed fills.
     pub fill_history_queries: Option<OpenOrderQueryHealth>,
+    /// Recent actual gateway user-data transport lifecycle, not reconciliation.
+    pub user_streams: Option<UserStreamHealth>,
 }
 
 impl HealthObservation {
@@ -105,6 +133,7 @@ mod tests {
                         protective_identity_queries: None,
                         execution_snapshot_queries: None,
                         fill_history_queries: None,
+                        user_streams: None,
                     };
                     let expected = phase.map(|p| {
                         p == HealthPhase::Running && !kill_switch_engaged && !blocks_submissions

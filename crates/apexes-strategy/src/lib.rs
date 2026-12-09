@@ -78,7 +78,8 @@ pub use capital_context::CapitalObservation;
 pub mod health_context;
 pub use health_context::{
     HealthObservation, HealthPhase, OPEN_ORDER_QUERY_MAX_AGE_MS, OpenOrderQueryHealth,
-    OpenOrderQueryObservation, OpenOrderQueryOutcome,
+    OpenOrderQueryObservation, OpenOrderQueryOutcome, USER_STREAM_MAX_AGE_MS, UserStreamHealth,
+    UserStreamObservation, UserStreamState,
 };
 
 pub mod order_outcome;
