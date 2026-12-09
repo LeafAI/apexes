@@ -1399,3 +1399,38 @@ exchange identifiers, and sequence numbers are not execution timestamps.
 The inventory does not authenticate external execution identities or
 reconcile the venue, certify regulatory compliance, or authorize
 trading. Keep all selected evidence and outputs private.
+
+### Real Spot Testnet database and venue qualification
+
+An end-to-end Spot post-trade export, read-only venue capture, reconciliation,
+and detached Ed25519 attestation drill was qualified on macOS against an actual
+Spot Testnet PostgreSQL 17.11 database (`apexes_testnet_ui`, populated by live
+`testnet-5f1fa1ca` orders/fills and operator-halt refusals) and real Binance
+Spot Testnet `GET /api/v3/myTrades`:
+
+- **Restricted database export (`export-execution-report`)**: Connected as a
+  non-superuser, read-only login role (`SELECT` only on `orders`, `fills`, and
+  `oms_pre_trade_risk_refusals`; no write, owner, or schema `CREATE` grants)
+  with pinned `database_identity_sha256`. Complete export reconciled 9 orders
+  (6 `Filled`, 3 `Cancelled`), 6 fills, and 149 `managed_spot_health_blocked`
+  pre-trade risk refusals (`reconciled=true`, exit 0). Windowed export and
+  `--trade-evidence` / `--submission-refusals` projections for UTC window
+  `[2026-12-09T09:59:00Z, 2026-12-09T10:02:00Z)` all exited 0 against the
+  pinned `journal_sha256`.
+- **Read-only Spot Testnet capture (`capture_spot_trade_history.py`)**: Queried
+  `https://testnet.binance.vision/api/v3/myTrades` for `BTCUSDT` over the same
+  UTC window using scoped read-only HMAC credentials (exit 0, 6 rows).
+- **Aggregate, per-trade identity, and gross quote reviews**:
+  `review_spot_trade_aggregates.py`, `review_spot_trade_identities.py`, and
+  `review_spot_trade_quote.py` all exited 0 with `aggregate_match=true`,
+  `selected_trade_identity_match=true` (`matched_count=6`, 0 missing/changed),
+  and `selected_trade_quote_match=true` (`Buy` `57.803396 USDT`, `Sell`
+  `57.831348 USDT`, 0 delta).
+- **Detached Ed25519 attestation (`attest_spot_trade_review.py`)**: `prepare`,
+  `openssl pkeyutl -sign`, and `verify` succeeded (`signature_verified=true`).
+  Sealed `memfd_create` / `/proc/self/fd` native replay
+  (`replay_spot_trade_review.py`) remains Linux-only (skipped on macOS).
+
+This qualifies interoperability against real Spot Testnet data and a restricted
+PostgreSQL principal; it is not mainnet production custody, external S3
+COMPLIANCE retention, real USD-M qualification, or regulatory certification.
