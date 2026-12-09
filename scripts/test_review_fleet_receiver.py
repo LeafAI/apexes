@@ -347,6 +347,7 @@ class ReceiverReviewTests(unittest.TestCase):
         # not copied from the sender preview. A 503 after receiver retention
         # leaves the sender pending; a retry must use identical key/body.
         import retain_fleet_receiver as ledger
+        import review_fleet_receiver_checkpoint as checkpoint
         receiver_args = copy.copy(self.args)
         receiver_args.ledger = self.f.root / "actual-receiver.sqlite"
         receiver_args.body = self.f.root / "actual-wire-body.json"
@@ -396,6 +397,8 @@ class ReceiverReviewTests(unittest.TestCase):
                 receiver_args.delivery_config_sha256 = self.f.args.delivery_config_sha256
                 initial = ledger.initialize(receiver_args)
                 receiver_args.receiver_head_sha256 = initial["receiver_ledger_head_sha256"]
+                receiver_args.prior_receiver_head_sha256 = initial["receiver_ledger_head_sha256"]
+                receiver_args.prior_claim_count = 0
                 self.f.halt()
                 self.f.fixture.b.status = 503
                 self.f.record()
@@ -418,6 +421,26 @@ class ReceiverReviewTests(unittest.TestCase):
                     self.assertEqual(report["receiver_inventory_sha256"], hashlib.sha256(raw).hexdigest())
                     return receiver.inventory(raw)
 
+                def signed_checkpoint():
+                    args = copy.copy(receiver_args)
+                    args.sender_inventory_sha256 = self.args.sender_inventory_sha256
+                    args.head_sha256 = self.args.head_sha256
+                    args.checkpoint = self.f.root / "actual-checkpoint.json"
+                    args.checkpoint.unlink(missing_ok=True)
+                    args.output = args.checkpoint
+                    exported = checkpoint.export(args)
+                    args.checkpoint_sha256 = exported["checkpoint_sha256"]
+                    args.output = self.f.root / "actual-checkpoint-message"
+                    args.output.unlink(missing_ok=True)
+                    checkpoint.prepare(args)
+                    self.openssl("pkeyutl", "-sign", "-inkey", self.private, "-rawin",
+                                 "-in", args.output, "-out", args.signature)
+                    args.output = self.f.root / "actual-checkpoint-review"
+                    args.output.unlink(missing_ok=True)
+                    verified = checkpoint.verify(args)
+                    self.no_authority(verified)
+                    return verified
+
                 first = deliver()
                 self.assertEqual(first.returncode, 2, first.stderr)
                 self.assertEqual(len(attempts), 1)
@@ -426,6 +449,11 @@ class ReceiverReviewTests(unittest.TestCase):
                 self.assertEqual(review["recorded_pending_without_receiver_claim"], 1)
                 self.assertEqual(review["sender_receiver_disagreement_count"], 1)
                 self.no_authority(review)
+                prior = signed_checkpoint()
+                self.assertEqual(prior["sender_receiver_disagreement_count"], 1)
+                self.assertEqual(prior["new_claim_count"], 1)
+                receiver_args.prior_receiver_head_sha256 = prior["receiver_ledger_head_sha256"]
+                receiver_args.prior_claim_count = prior["receiver_claim_count"]
 
                 status[0] = 204
                 second = deliver()
@@ -440,6 +468,12 @@ class ReceiverReviewTests(unittest.TestCase):
                 self.assertEqual(result["sender_receiver_disagreement_count"], 0)
                 self.assertNotIn(token.encode(), audit.canonical(result))
                 self.no_authority(result)
+                final = signed_checkpoint()
+                self.assertTrue(final["prior_prefix_verified"])
+                self.assertEqual(final["prior_claim_count"], 1)
+                self.assertEqual(final["new_claim_count"], 1)
+                self.assertEqual(final["recorded_accepted_with_receiver_claim"], 2)
+                self.assertEqual(final["sender_receiver_disagreement_count"], 0)
             finally:
                 server.shutdown()
                 thread.join(timeout=2)
