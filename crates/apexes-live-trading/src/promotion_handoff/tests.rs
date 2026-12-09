@@ -1,5 +1,5 @@
 use super::*;
-use apexes_core::{FillId, MarketType, Side, Venue};
+use apexes_core::{AssetClass, FillId, MarketType, Side, Venue};
 use chrono::Utc;
 use rust_decimal_macros::dec;
 use std::{collections::VecDeque, sync::Mutex, time::Instant};
@@ -455,4 +455,35 @@ async fn repeated_handoff_never_reinitializes_existing_baseline() {
     assert!(matches!(result, Err(PromotionHandoffError::Authority)));
     assert_eq!(orders.steps, previous);
     assert!(gate.is_engaged());
+}
+
+#[tokio::test]
+async fn durable_quiescence_loss_at_second_readback_never_consumes_startup_proof() {
+    let gate = gate();
+    let mut orders = clean();
+    orders.empty = VecDeque::from([true, false]);
+    let calls = Mutex::new(0);
+    let result = recover_promoted_spot(&mut orders, &instruments(), &gate, || {
+        *calls.lock().unwrap() += 1;
+        std::future::ready(Ok(snapshot(wallet())))
+    })
+    .await;
+    assert!(matches!(result, Err(PromotionHandoffError::WorkingOrders)));
+    assert_eq!(*calls.lock().unwrap(), 2);
+    assert_eq!(
+        orders.steps,
+        ["reconcile", "orders", "initialize", "orders"]
+    );
+    assert!(gate.is_engaged());
+    gate.startup_ready();
+    assert!(gate.blocks_submissions());
+    assert!(
+        recover_promoted_spot(&mut orders, &instruments(), &gate, || {
+            panic!("a failed handoff must never reread wallet in place");
+            #[allow(unreachable_code)]
+            std::future::ready(Ok(snapshot(wallet())))
+        })
+        .await
+        .is_err()
+    );
 }

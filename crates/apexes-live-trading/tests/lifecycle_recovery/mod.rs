@@ -711,3 +711,348 @@ async fn live_callback_direct_capital_uses_owned_oms_holds_and_refuses_unknown_p
         .await
         .unwrap();
 }
+
+/// A fresh owner with no venue orders must not inherit an orphaned
+/// allocation, a pending scheduler dispatch, or an unlinked child.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn promoted_handoff_refuses_unsettled_ems_journal_and_accepts_clean_history() {
+    let (admin, database) = recovery_test_database().await;
+    let schema = format!("live_recovery_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let separator = if database.contains('?') { '&' } else { '?' };
+    let url = format!("{database}{separator}options[search_path]={schema}");
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let gateway = Arc::new(MockExecutionGateway::new());
+    gateway.set_shutdown_query_fixture(vec![AssetClass::Spot], false, 0);
+    let registry = registry_with(gateway.clone(), Arc::new(SteadyFeed));
+    let mut store = OrderStore::new(&url).await.unwrap();
+    store
+        .bind_spot_inventory("promotion-ems-journal-fixture")
+        .await
+        .unwrap();
+    let mut manager = OrderManager::new(store, &registry).await.unwrap();
+    assert!(manager.verify_promotion_orders_quiescent().await.unwrap());
+
+    // Exact EMS fields used by production migrations. The fixture is
+    // intentionally isolated and directly mutates crash-state predicates.
+    for sql in [
+        "CREATE TABLE parent_orders (
+            id UUID PRIMARY KEY, symbol TEXT NOT NULL, venue TEXT NOT NULL,
+            side TEXT NOT NULL, total_quantity NUMERIC NOT NULL,
+            filled_quantity NUMERIC NOT NULL, status TEXT NOT NULL,
+            dispatch_pending BOOLEAN NOT NULL DEFAULT FALSE,
+            pending_dispatch_id UUID, pending_dispatch_quantity NUMERIC)",
+        "CREATE TABLE parent_order_children (
+            parent_order_id UUID NOT NULL REFERENCES parent_orders(id),
+            child_order_id UUID NOT NULL, dispatch_id UUID, sequence_number INT NOT NULL,
+            PRIMARY KEY(parent_order_id, child_order_id))",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    assert!(manager.verify_promotion_orders_quiescent().await.unwrap());
+
+    let parent = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO spot_parent_allocations
+        (id,symbol,side,total_quantity,budget,spend_asset,receipt_asset,commission_rate,
+         commission_at,reference_price)
+        VALUES ($1,'BTCUSDT','Buy',2,201,'USDT','BTC',0.001,NOW(),100)",
+    )
+    .bind(parent)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // A crash after allocation but before scheduler registration.
+    assert!(!manager.verify_promotion_orders_quiescent().await.unwrap());
+    sqlx::query("UPDATE spot_parent_allocations SET release_requested=TRUE WHERE id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !manager.verify_promotion_orders_quiescent().await.unwrap(),
+        "released orphan still needs an audited repair"
+    );
+    sqlx::query(
+        "INSERT INTO parent_orders
+        (id,symbol,venue,side,total_quantity,filled_quantity,status)
+        VALUES ($1,'BTCUSDT','Binance','Buy',2,0,'Scheduling')",
+    )
+    .bind(parent)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(!manager.verify_promotion_orders_quiescent().await.unwrap());
+    sqlx::query("UPDATE parent_orders SET status='Cancelled' WHERE id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(manager.verify_promotion_orders_quiescent().await.unwrap());
+
+    // Terminal parent status alone is not proof of a completed dispatch.
+    let dispatch = uuid::Uuid::new_v4();
+    for (sql, clean) in [
+        (
+            "UPDATE parent_orders SET dispatch_pending=TRUE WHERE id=$1",
+            false,
+        ),
+        (
+            "UPDATE parent_orders SET dispatch_pending=FALSE WHERE id=$1",
+            true,
+        ),
+        (
+            "UPDATE parent_orders SET pending_dispatch_id=id WHERE id=$1",
+            false,
+        ),
+        (
+            "UPDATE parent_orders SET pending_dispatch_id=NULL WHERE id=$1",
+            true,
+        ),
+        (
+            "UPDATE parent_orders SET pending_dispatch_quantity=1 WHERE id=$1",
+            false,
+        ),
+        (
+            "UPDATE parent_orders SET pending_dispatch_quantity=NULL WHERE id=$1",
+            true,
+        ),
+        (
+            "UPDATE parent_orders SET status='Completed' WHERE id=$1",
+            false,
+        ),
+        (
+            "UPDATE parent_orders SET status='Cancelled' WHERE id=$1",
+            true,
+        ),
+        (
+            "UPDATE parent_orders SET total_quantity=3 WHERE id=$1",
+            false,
+        ),
+        (
+            "UPDATE parent_orders SET total_quantity=2 WHERE id=$1",
+            true,
+        ),
+    ] {
+        sqlx::query(sql).bind(parent).execute(&pool).await.unwrap();
+        assert_eq!(
+            manager.verify_promotion_orders_quiescent().await.unwrap(),
+            clean,
+            "{sql}"
+        );
+    }
+
+    let child = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO orders
+        (id,exchange_order_id,symbol,venue,asset_class,side,order_type,quantity,price,
+         filled_quantity,status,created_at,updated_at,submission_state,
+         ems_parent_id,ems_dispatch_id,parent_allocation_id,
+         reserved_spend_asset,reserved_receipt_asset,reserved_amount,
+         parent_budget_settled,parent_consumed_quantity,parent_consumed_amount,
+         parent_consumed_discount_amount)
+        VALUES ($1,'fixture-child','BTCUSDT','Binance','Spot','Buy','Limit',1,100,
+         0,'Cancelled',NOW(),NOW(),'Accepted',$2,$3,$2,'USDT','BTC',100.1,
+         TRUE,1,0,0)",
+    )
+    .bind(child)
+    .bind(parent)
+    .bind(dispatch)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE spot_parent_allocations SET allocated_quantity=1 WHERE id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE parent_orders SET filled_quantity=1 WHERE id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !manager.verify_promotion_orders_quiescent().await.unwrap(),
+        "unlinked accepted child must not be ignored"
+    );
+    sqlx::query(
+        "INSERT INTO parent_order_children
+        (parent_order_id,child_order_id,dispatch_id,sequence_number) VALUES ($1,$2,$3,0)",
+    )
+    .bind(parent)
+    .bind(child)
+    .bind(dispatch)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(manager.verify_promotion_orders_quiescent().await.unwrap());
+
+    for (sql, clean) in [
+        (
+            "UPDATE orders SET parent_budget_settled=FALSE,parent_consumed_quantity=NULL,parent_consumed_amount=NULL,parent_consumed_discount_amount=NULL WHERE id=$1",
+            false,
+        ),
+        (
+            "UPDATE orders SET parent_budget_settled=TRUE,parent_consumed_quantity=1,parent_consumed_amount=0,parent_consumed_discount_amount=0 WHERE id=$1",
+            true,
+        ),
+        (
+            "UPDATE orders SET parent_consumed_discount_amount=0.01 WHERE id=$1",
+            false,
+        ),
+        (
+            "UPDATE orders SET parent_consumed_discount_amount=0 WHERE id=$1",
+            true,
+        ),
+        (
+            "UPDATE orders SET submission_state='Uncertain' WHERE id=$1",
+            false,
+        ),
+        (
+            "UPDATE orders SET submission_state='Accepted' WHERE id=$1",
+            true,
+        ),
+        (
+            "UPDATE orders SET reservation_breached=TRUE WHERE id=$1",
+            false,
+        ),
+        (
+            "UPDATE orders SET reservation_breached=FALSE WHERE id=$1",
+            true,
+        ),
+        (
+            "UPDATE orders SET reserved_receipt_asset='ETH' WHERE id=$1",
+            false,
+        ),
+        (
+            "UPDATE orders SET reserved_receipt_asset='BTC' WHERE id=$1",
+            true,
+        ),
+    ] {
+        sqlx::query(sql).bind(child).execute(&pool).await.unwrap();
+        assert_eq!(
+            manager.verify_promotion_orders_quiescent().await.unwrap(),
+            clean,
+            "{sql}"
+        );
+    }
+    sqlx::query("UPDATE spot_parent_allocations SET allocated_amount=0.0000000001 WHERE id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!manager.verify_promotion_orders_quiescent().await.unwrap());
+    sqlx::query("UPDATE spot_parent_allocations SET allocated_amount=0 WHERE id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (sql, clean) in [
+        (
+            "UPDATE parent_order_children SET sequence_number=1 WHERE child_order_id=$1",
+            false,
+        ),
+        (
+            "UPDATE parent_order_children SET sequence_number=0 WHERE child_order_id=$1",
+            true,
+        ),
+        (
+            "UPDATE parent_order_children SET dispatch_id=NULL WHERE child_order_id=$1",
+            false,
+        ),
+    ] {
+        sqlx::query(sql).bind(child).execute(&pool).await.unwrap();
+        assert_eq!(
+            manager.verify_promotion_orders_quiescent().await.unwrap(),
+            clean,
+            "{sql}"
+        );
+    }
+    sqlx::query("UPDATE parent_order_children SET dispatch_id=$2 WHERE child_order_id=$1")
+        .bind(child)
+        .bind(dispatch)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(manager.verify_promotion_orders_quiescent().await.unwrap());
+
+    // The actual child fill and quote commission determine settled spend.
+    // Coordinated edits of the allocation and child settlement must not
+    // produce a positive predicate without matching fill evidence.
+    let fill = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO fills
+        (id,order_id,exchange_trade_id,symbol,venue,side,price,quantity,fee,fee_currency,filled_at)
+        VALUES ($1,$2,'fixture-fill','BTCUSDT','Binance','Buy',100,0.25,0.025,'USDT',NOW())",
+    )
+    .bind(fill)
+    .bind(child)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(!manager.verify_promotion_orders_quiescent().await.unwrap());
+    sqlx::query("UPDATE orders SET filled_quantity=0.25,parent_consumed_amount=25 WHERE id=$1")
+        .bind(child)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE spot_parent_allocations SET allocated_amount=25 WHERE id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!manager.verify_promotion_orders_quiescent().await.unwrap());
+    sqlx::query("UPDATE orders SET parent_consumed_amount=25.025 WHERE id=$1")
+        .bind(child)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE spot_parent_allocations SET allocated_amount=25.025 WHERE id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(manager.verify_promotion_orders_quiescent().await.unwrap());
+    sqlx::query("UPDATE parent_orders SET filled_quantity=0 WHERE id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!manager.verify_promotion_orders_quiescent().await.unwrap());
+    sqlx::query("UPDATE parent_orders SET filled_quantity=1 WHERE id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(manager.verify_promotion_orders_quiescent().await.unwrap());
+
+    // A competing writer must not produce a positive read from a stale
+    // MVCC snapshot while mutating the same journal.
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE parent_orders SET status='Scheduling' WHERE id=$1")
+        .bind(parent)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    assert!(manager.verify_promotion_orders_quiescent().await.is_err());
+    writer.rollback().await.unwrap();
+    assert!(manager.verify_promotion_orders_quiescent().await.unwrap());
+
+    // Half-installed EMS schema is unavailable rather than direct-only.
+    sqlx::query("DROP TABLE parent_order_children")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(manager.verify_promotion_orders_quiescent().await.is_err());
+
+    drop(manager);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
