@@ -1,18 +1,20 @@
 //! Strict pre-dispatch handoff for a promoted Spot session. Never cancels
 //! foreign orders, manufactures inventory, or authorizes trading.
 use crate::{SpotRecoveryError, SpotWalletBalance, recover_spot_positions};
-use apexes_core::{AssetClass, Fill, Instrument};
+use apexes_core::{AssetClass, Fill, Instrument, SpotWalletSnapshot, spot_wallet::wallet_pair};
 use apexes_oms::{KillSwitch, OmsError, OrderManager};
 use apexes_strategy::Position;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
+const WALLET_STARTUP_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum PromotionHandoffError {
@@ -75,38 +77,98 @@ fn authority(gate: &KillSwitch) -> Result<(), PromotionHandoffError> {
     }
 }
 
-fn selected_assets(instruments: &[Instrument]) -> Result<HashSet<&str>, PromotionHandoffError> {
-    let mut assets = HashSet::new();
-    if instruments.is_empty() {
+fn validate_scope(instruments: &[Instrument]) -> Result<(), PromotionHandoffError> {
+    let mut symbols = HashSet::new();
+    if instruments.is_empty()
+        || instruments.len() > 128
+        || instruments
+            .iter()
+            .any(|i| wallet_pair(i).is_none() || !symbols.insert(&i.symbol))
+    {
         return Err(PromotionHandoffError::Scope);
     }
-    for i in instruments {
-        if i.asset_class != AssetClass::Spot {
-            return Err(PromotionHandoffError::Scope);
-        }
-        for asset in [&i.base_currency, &i.quote_currency] {
-            assets.insert(
-                asset
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .ok_or(PromotionHandoffError::Scope)?,
-            );
-        }
-    }
-    Ok(assets)
+    Ok(())
 }
 
-fn same_selected_wallet(
-    assets: &HashSet<&str>,
-    first: &HashMap<String, SpotWalletBalance>,
-    second: &HashMap<String, SpotWalletBalance>,
-) -> bool {
-    // Missing versus explicit zero remains distinguishable. Ignore assets
-    // outside the strategy's configured pair scope, which may change
-    // independently. Relevant locked funds are refused by inventory recovery.
-    assets
-        .iter()
-        .all(|asset| first.get(*asset) == second.get(*asset))
+/// Only explicit, exact selected asset rows from a fresh typed observation
+/// are allowed. Unknown is not zero, even for an empty predecessor ledger.
+struct SelectedWallet {
+    requested_at: DateTime<Utc>,
+    received_at: DateTime<Utc>,
+    balances: HashMap<String, SpotWalletBalance>,
+}
+
+impl SelectedWallet {
+    fn read(
+        snapshot: &SpotWalletSnapshot,
+        instruments: &[Instrument],
+        started: DateTime<Utc>,
+        completed: DateTime<Utc>,
+    ) -> Result<Self, PromotionHandoffError> {
+        let mut balances = HashMap::new();
+        let mut interval = None;
+        for instrument in instruments {
+            let (base, quote) = wallet_pair(instrument).ok_or(PromotionHandoffError::Scope)?;
+            let observation = snapshot
+                .observation(instrument, completed)
+                .filter(|o| {
+                    o.matches_at(instrument, completed)
+                        && o.requested_at() >= started
+                        && o.received_at() <= completed
+                })
+                .ok_or(PromotionHandoffError::Wallet)?;
+            let times = (observation.requested_at(), observation.received_at());
+            if interval.is_some_and(|prior| prior != times) {
+                return Err(PromotionHandoffError::Wallet);
+            }
+            interval = Some(times);
+            for (asset, value) in [(base, observation.base()), (quote, observation.quote())] {
+                let balance = SpotWalletBalance {
+                    free: value.free,
+                    locked: value.locked,
+                };
+                if balances
+                    .insert(asset.to_owned(), balance)
+                    .is_some_and(|old| old != balance)
+                {
+                    return Err(PromotionHandoffError::Wallet);
+                }
+            }
+        }
+        let (requested_at, received_at) = interval.ok_or(PromotionHandoffError::Scope)?;
+        Ok(Self {
+            requested_at,
+            received_at,
+            balances,
+        })
+    }
+
+    fn fresh_at(&self, now: DateTime<Utc>) -> bool {
+        self.requested_at <= self.received_at
+            && self.received_at <= now
+            && now - self.requested_at <= apexes_core::spot_wallet::SPOT_WALLET_MAX_AGE
+    }
+
+    fn agrees_with(&self, later: &Self) -> bool {
+        // Equal values from a cached or overlapping response do not qualify
+        // as two independent request intervals.
+        later.requested_at >= self.received_at
+            && later.received_at > self.received_at
+            && self.balances == later.balances
+    }
+}
+
+async fn observe_wallet<F, Fut>(
+    instruments: &[Instrument],
+    wallet: &mut F,
+) -> Result<SelectedWallet, PromotionHandoffError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<SpotWalletSnapshot, String>>,
+{
+    let start = Utc::now();
+    let snapshot = wallet().await.map_err(|_| PromotionHandoffError::Wallet)?;
+    SelectedWallet::read(&snapshot, instruments, start, Utc::now())
 }
 
 async fn handoff<O, F, Fut>(
@@ -118,9 +180,9 @@ async fn handoff<O, F, Fut>(
 where
     O: PromotionHandoffOrders,
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<HashMap<String, SpotWalletBalance>, String>>,
+    Fut: Future<Output = Result<SpotWalletSnapshot, String>>,
 {
-    let assets = selected_assets(instruments)?;
+    validate_scope(instruments)?;
     authority(gate)?;
     orders.reconcile().await?;
     authority(gate)?;
@@ -128,13 +190,14 @@ where
         return Err(PromotionHandoffError::WorkingOrders);
     }
     authority(gate)?;
-    let first = wallet().await.map_err(|_| PromotionHandoffError::Wallet)?;
+    let wallet_deadline = Instant::now() + WALLET_STARTUP_AGE;
+    let first = observe_wallet(instruments, &mut wallet).await?;
     authority(gate)?;
     let fills = orders.initialize_inventory_baseline().await?;
-    let positions = recover_spot_positions(instruments, &fills, &first, false)?;
+    let positions = recover_spot_positions(instruments, &fills, &first.balances, false)?;
     authority(gate)?;
-    let second = wallet().await.map_err(|_| PromotionHandoffError::Wallet)?;
-    if !same_selected_wallet(&assets, &first, &second) {
+    let second = observe_wallet(instruments, &mut wallet).await?;
+    if !first.agrees_with(&second) {
         return Err(PromotionHandoffError::WalletChanged);
     }
     authority(gate)?;
@@ -145,16 +208,17 @@ where
         return Err(PromotionHandoffError::BaselineChanged);
     }
     authority(gate)?;
-    let balances = assets
+    let now = Utc::now();
+    if !first.fresh_at(now)
+        || !second.fresh_at(now)
+        || !gate.qualify_promotion_handoff(wallet_deadline)
+    {
+        return Err(PromotionHandoffError::Wallet);
+    }
+    let balances = second
+        .balances
         .into_iter()
-        .filter_map(|asset| {
-            second.get(asset).map(|balance| {
-                // The position reconstruction already refused locked or
-                // negative selected balances. Only selected free funds seed
-                // the ledger; fills are not credited a second time.
-                (asset.to_owned(), balance.free)
-            })
-        })
+        .map(|(asset, balance)| (asset, balance.free))
         .collect();
     Ok(RecoveredPromotionInventory {
         balances,
@@ -175,8 +239,12 @@ pub async fn recover_promoted_spot<O, F, Fut>(
 where
     O: PromotionHandoffOrders,
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<HashMap<String, SpotWalletBalance>, String>>,
+    Fut: Future<Output = Result<SpotWalletSnapshot, String>>,
 {
+    if !gate.begin_promotion_handoff() {
+        gate.fault("promoted Spot inventory handoff admission refused");
+        return Err(PromotionHandoffError::Authority);
+    }
     let result = tokio::time::timeout(HANDOFF_TIMEOUT, handoff(orders, instruments, gate, wallet))
         .await
         .unwrap_or(Err(PromotionHandoffError::Timeout));

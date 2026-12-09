@@ -442,22 +442,28 @@ async fn promoted_handoff_reconciles_predecessor_fill_and_refuses_foreign_orders
 
     let config = base_config();
     let wallet = || {
-        HashMap::from([
-            (
-                "BTC".into(),
-                SpotWalletBalance {
-                    free: dec!(5.99),
-                    locked: dec!(0),
-                },
-            ),
-            (
-                "USDT".into(),
-                SpotWalletBalance {
-                    free: dec!(99900),
-                    locked: dec!(0),
-                },
-            ),
-        ])
+        let at = Utc::now();
+        apexes_core::SpotWalletSnapshot::new(
+            at,
+            at,
+            [
+                (
+                    "BTC".into(),
+                    apexes_core::SpotWalletBalance {
+                        free: dec!(5.99),
+                        locked: dec!(0),
+                    },
+                ),
+                (
+                    "USDT".into(),
+                    apexes_core::SpotWalletBalance {
+                        free: dec!(99900),
+                        locked: dec!(0),
+                    },
+                ),
+            ],
+        )
+        .unwrap()
     };
     for foreign in [1, 0] {
         gateway.set_shutdown_query_fixture(vec![AssetClass::Spot], false, foreign);
