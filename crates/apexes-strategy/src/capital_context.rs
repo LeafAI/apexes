@@ -1,5 +1,7 @@
 //! F04.03 — Local simulated Spot capital after tracked order reservations.
 //! This is neither an exchange free-balance query nor an admission decision.
+use crate::StrategyContext;
+use apexes_core::{AssetClass, MarketEvent, SpotWalletObservation};
 use rust_decimal::Decimal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +29,66 @@ impl CapitalObservation {
             return None;
         }
         Some(crate::depth_arithmetic::surplus_deficit(self.ledger_balance, self.reserved)?.1)
+    }
+}
+
+/// Pair-scoped view of independently sourced Spot capital. Local modeled
+/// reservations and account wallet balances are not interchangeable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotCapitalObservation {
+    pub base_currency: String,
+    pub quote_currency: String,
+    pub local_base: Option<CapitalObservation>,
+    pub local_quote: Option<CapitalObservation>,
+    pub venue_wallet: Option<SpotWalletObservation>,
+}
+
+impl StrategyContext<'_> {
+    /// Scope authenticated wallet evidence to the actual callback and exact
+    /// instrument. Neither a local ledger nor a missing wallet supplies it.
+    pub fn event_spot_wallet(&self, event: &MarketEvent) -> Option<SpotWalletObservation> {
+        self.market
+            .filter(|market| market.matches(event))?
+            .spot_wallet(self.now)
+    }
+
+    /// Observe local reservation rows for the selected Spot pair and, when
+    /// independently qualified, its venue wallet. Local rows must agree
+    /// with the current ledger and their exact reservation arithmetic.
+    /// No local or venue evidence means the entire view is unavailable.
+    pub fn spot_capital(&self, event: &MarketEvent) -> Option<SpotCapitalObservation> {
+        let market = self.market.filter(|market| market.matches(event))?;
+        let instrument = market.instrument();
+        if instrument.asset_class != AssetClass::Spot || instrument.multiplier != Decimal::ONE {
+            return None;
+        }
+        let base = instrument
+            .base_currency
+            .as_deref()
+            .filter(|s| !s.is_empty())?;
+        let quote = instrument
+            .quote_currency
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != base)?;
+        let local = |asset: &str| {
+            let row = *self.capital.as_ref()?.get(asset)?;
+            (self.ledger_balance(asset) == Some(row.ledger_balance)
+                && row.reservation_shortfall().is_some())
+            .then_some(row)
+        };
+        let local_base = local(base);
+        let local_quote = local(quote);
+        let venue_wallet = market.spot_wallet(self.now);
+        if local_base.is_none() && local_quote.is_none() && venue_wallet.is_none() {
+            return None;
+        }
+        Some(SpotCapitalObservation {
+            base_currency: base.into(),
+            quote_currency: quote.into(),
+            local_base,
+            local_quote,
+            venue_wallet,
+        })
     }
 }
 
@@ -107,3 +169,6 @@ mod tests {
         assert_eq!(fabricated.reservation_shortfall(), None);
     }
 }
+
+#[cfg(test)]
+mod spot_capital_tests;
