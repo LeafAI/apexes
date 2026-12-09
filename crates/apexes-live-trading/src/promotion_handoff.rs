@@ -1,7 +1,7 @@
 //! Strict pre-dispatch handoff for a promoted Spot session. Never cancels
 //! foreign orders, manufactures inventory, or authorizes trading.
 use crate::{SpotRecoveryError, SpotWalletBalance, recover_spot_positions};
-use apexes_core::{AssetClass, Fill, Instrument, SpotWalletSnapshot, spot_wallet::wallet_pair};
+use apexes_core::{Fill, Instrument, SpotWalletSnapshot, spot_wallet::wallet_pair};
 use apexes_oms::{KillSwitch, OmsError, OrderManager};
 use apexes_strategy::Position;
 use async_trait::async_trait;
@@ -24,7 +24,9 @@ pub enum PromotionHandoffError {
     Scope,
     #[error("promoted Spot handoff order readback failed")]
     Orders(#[from] OmsError),
-    #[error("promoted Spot handoff requires verified empty durable and venue orders")]
+    #[error(
+        "promoted Spot handoff requires verified quiescent durable and venue orders and EMS journal"
+    )]
     WorkingOrders,
     #[error("promoted Spot handoff wallet observation unavailable")]
     Wallet,
@@ -52,7 +54,7 @@ impl PromotionHandoffOrders for OrderManager {
         OrderManager::reconcile(self).await.map(|_| ())
     }
     async fn empty_orders(&mut self) -> Result<bool, OmsError> {
-        self.verify_shutdown_orders_empty(&[AssetClass::Spot]).await
+        self.verify_promotion_orders_quiescent().await
     }
     async fn initialize_inventory_baseline(&mut self) -> Result<Vec<Fill>, OmsError> {
         self.spot_inventory_fills().await

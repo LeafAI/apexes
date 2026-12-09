@@ -3070,6 +3070,23 @@ impl OrderManager {
         Ok(self.store.get_open_orders().await?.is_empty())
     }
 
+    /// Promoted startup additionally requires a settled durable parent and
+    /// child journal, not just empty local and venue order maps. Recheck
+    /// the journal on both sides of remote readback; neither result is an
+    /// atomic exchange snapshot.
+    pub async fn verify_promotion_orders_quiescent(&mut self) -> Result<bool, OmsError> {
+        if !self.store.verify_promotion_journal_quiescent().await? {
+            return Ok(false);
+        }
+        if !self
+            .verify_shutdown_orders_empty(&[AssetClass::Spot])
+            .await?
+        {
+            return Ok(false);
+        }
+        self.store.verify_promotion_journal_quiescent().await
+    }
+
     /// Inspect a persisted client ID using this manager's bound gateway.
     /// Unknown local IDs never cause a gateway call. No mutation, release
     /// of reservations, or retry authorization follows from this observation.

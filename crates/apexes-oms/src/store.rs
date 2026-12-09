@@ -47,6 +47,8 @@ mod fill_reconciliation;
 mod migrations;
 #[path = "parent_capital.rs"]
 mod parent_capital;
+#[path = "promotion_quiescence.rs"]
+mod promotion_quiescence;
 use crate::schema::{FillRow, OrderRow};
 pub(crate) use migrations::{
     REQUIRED_READ_ONLY_TABLES, REQUIRED_SEQUENCES, REQUIRED_TABLES, apply_schema_migrations,

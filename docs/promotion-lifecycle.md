@@ -649,3 +649,41 @@ not exchange-side atomic fencing or proof of actual rollback, and
 in-flight requests can outlive detection of a lost lease. Existing
 unbound releases retain strategy-only lease behavior where allowed;
 mainnet admission continues to require a commitment.
+
+### Durable EMS quiescence before promoted handoff
+
+Empty local and venue open-order lists alone are insufficient for an
+ordinary promoted restart or rollback. A previous engine might have
+reserved an EMS parent budget, committed only one side of a child
+dispatch, or left a scheduler intent without any working exchange
+order. The promoted Spot handoff now additionally checks the durable
+OMS and EMS journal both before and after each remote order readback.
+
+The check is a bounded, non-mutating database transaction on the
+original bound inventory backend. It checks the exact schema-local
+advisory lock and persisted owner and uses the existing checkpoint
+journal lock order, including a shared EMS schema initialization
+guard. Contention, incomplete schema and missing permissions refuse
+qualification; the transaction never attempts to repair records.
+
+It requires:
+
+- terminal, non-uncertain OMS orders without reservation breaches;
+- released parent allocations, with exact consumed totals matching
+  every settled child and the authoritative local fill/commission rows;
+- terminal EMS parent records with no pending dispatch flag, ID or
+  quantity, and matching parent allocation identity and submitted amount;
+- complete bidirectional parent/child/dispatch links, contiguous child
+  sequence numbers, and consistent symbol, venue and side.
+
+A genuinely fresh direct-only database without EMS tables is allowed
+only when its OMS journal contains no parent allocations or EMS links.
+Previously released but orphaned allocations, legacy child links
+without dispatch IDs, or ambiguous/overrun settlement evidence require
+audited reconciliation before promotion. There is no automatic release,
+cancel, rescheduling or fallback. Non-promoted startup and the ordinary
+shutdown readback API are unchanged.
+
+These are local locked predicates and separate exchange observations,
+not an atomic transaction with the venue. They do not establish actual
+mainnet rollback, source authenticity or continued exchange exclusivity.
