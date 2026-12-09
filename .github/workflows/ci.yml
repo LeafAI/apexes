@@ -657,6 +657,9 @@ jobs:
       - name: Qualify historical archive custody against actual native verifier
         timeout-minutes: 8
         run: cargo test --locked -p apexes-backtest --test historical_rule_source_cli actual_native_archive_dual_role_custody_campaign -- --ignored --exact
+      - name: Qualify signed observation coverage against both native verifiers
+        timeout-minutes: 8
+        run: cargo test --locked -p apexes-backtest --test context_observation_campaign actual_native_signed_context_observation_campaign -- --ignored --exact
       - name: Qualify actual Futures demo binary evidence offline
         timeout-minutes: 10
         run: |

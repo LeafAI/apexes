@@ -10,13 +10,13 @@ network credential, live session, or feature-closure authority is used.
 import argparse
 from contextlib import ExitStack
 import hashlib
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
 import attest_historical_rule_source as archive
+import bounded_native_review
 import canary_audit as audit
 import review_context_evidence as evidence
 import review_context_qualification as review
@@ -209,17 +209,11 @@ def native_coverage(args, spec, base, selected_coverage, manifest, events):
         for path, raw in zip(paths, (selection_raw, manifest, events)):
             private_file(path, raw)
         archived = snapshot_archives(root, Path(args.archives), base)
-        output = root / "coverage.json"
-        with output.open("xb") as stream:
-            result = subprocess.run(
-                [str(verifier), str(paths[0]), review.digest(selection_raw),
-                 str(paths[1]), str(paths[2]), str(archived)],
-                cwd=root, env={"PATH": os.defpath, "LC_ALL": "C"},
-                stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.DEVNULL,
-                timeout=120, check=False)
-        require(result.returncode == 0, "native observation coverage refused")
-        with output.open("rb") as stream:
-            return audit.parse(stream.read(MAX_RECEIPT + 1), MAX_RECEIPT)
+        raw = bounded_native_review.run(
+            [str(verifier), str(paths[0]), review.digest(selection_raw),
+             str(paths[1]), str(paths[2]), str(archived)],
+            root, MAX_RECEIPT, 120)
+        return audit.parse(raw, MAX_RECEIPT)
 
 
 def verify(args):
