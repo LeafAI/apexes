@@ -165,6 +165,9 @@ pub struct PromotionRuntimeConfig {
     pub catalog_selection: Option<CatalogRuntimeSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dataset_selection: Option<PromotionDatasetSelection>,
+    /// Independently retained, domain-separated Spot UID commitment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_account_sha256: Option<String>,
 }
 
 impl PromotionRuntimeConfig {
@@ -185,8 +188,38 @@ impl PromotionRuntimeConfig {
                     .into(),
             ));
         }
+        if let Some(pin) = &self.exchange_account_sha256
+            && (!valid_exchange_account_pin(pin) || self.catalog_selection.is_none())
+        {
+            return Err(LaunchConfigError::Promotion(
+                "invalid exchange account commitment or missing catalog scope".into(),
+            ));
+        }
         if let Some(selection) = &self.dataset_selection {
             selection.validate()?;
+        }
+        Ok(())
+    }
+
+    /// The commitment is part of the approved configuration. A local
+    /// catalog ID and alias alone do not establish exchange identity.
+    pub fn require_exchange_account(
+        &self,
+        network: BinanceNetwork,
+    ) -> Result<(), LaunchConfigError> {
+        if network == BinanceNetwork::Mainnet && self.exchange_account_sha256.is_none() {
+            return Err(LaunchConfigError::Promotion(
+                "mainnet requires independently selected exchange account commitment".into(),
+            ));
+        }
+        if self
+            .exchange_account_sha256
+            .as_ref()
+            .is_some_and(|pin| !valid_exchange_account_pin(pin) || self.catalog_selection.is_none())
+        {
+            return Err(LaunchConfigError::Promotion(
+                "invalid exchange account commitment".into(),
+            ));
         }
         Ok(())
     }
@@ -209,6 +242,13 @@ impl PromotionRuntimeConfig {
     }
 }
 
+pub fn valid_exchange_account_pin(pin: &str) -> bool {
+    pin.len() == 64
+        && pin
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Non-secret, verified account identity and exact selected configuration
 /// revision. The receipt digest commits to the credential alias and payload
 /// as well as account identity; no credential or connection URI is retained.
@@ -220,6 +260,8 @@ pub struct PromotionAccountScope {
     pub network: BinanceNetwork,
     pub configuration_revision: i64,
     pub configuration_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_account_sha256: Option<String>,
 }
 
 /// Caller-selected local evidence file and independent domain-separated digest.
@@ -498,6 +540,10 @@ impl LaunchConfig {
             network: stored.identity.network,
             configuration_revision: stored.receipt.revision,
             configuration_sha256: stored.receipt.sha256,
+            exchange_account_sha256: self
+                .promotion
+                .as_ref()
+                .and_then(|p| p.exchange_account_sha256.clone()),
         }))
     }
 
@@ -1293,6 +1339,7 @@ mod tests {
             version: 7,
             validation_receipt_id: "accepted-receipt".into(),
             dataset_selection: None,
+            exchange_account_sha256: None,
             catalog_selection: Some(
                 crate::account_catalog::runtime_selection_tests::test_runtime_selection(),
             ),
@@ -1338,6 +1385,7 @@ mod tests {
             version: 1,
             validation_receipt_id: "accepted-receipt".into(),
             dataset_selection: None,
+            exchange_account_sha256: None,
             catalog_selection: Some(
                 crate::account_catalog::runtime_selection_tests::test_runtime_selection(),
             ),
@@ -1410,6 +1458,7 @@ mod tests {
             version: 1,
             validation_receipt_id: "selected-receipt".into(),
             dataset_selection: None,
+            exchange_account_sha256: None,
             catalog_selection: Some(
                 crate::account_catalog::runtime_selection_tests::test_runtime_selection_for(
                     account,
@@ -1420,6 +1469,49 @@ mod tests {
         });
         config.validate().unwrap();
         config
+    }
+
+    #[test]
+    fn exchange_account_commitment_changes_release_configuration_and_is_required_for_admission() {
+        let mut config = mainnet_promotion_fixture(42, "binance-main", false);
+        let old = config.promotion_configuration_bytes().unwrap();
+        assert!(
+            config
+                .promotion
+                .as_ref()
+                .unwrap()
+                .require_exchange_account(BinanceNetwork::Mainnet)
+                .is_err()
+        );
+        config.promotion.as_mut().unwrap().exchange_account_sha256 = Some("a".repeat(64));
+        let first = config.promotion_configuration_bytes().unwrap();
+        assert_ne!(old, first);
+        assert_eq!(
+            config
+                .promotion_account_scope()
+                .unwrap()
+                .unwrap()
+                .exchange_account_sha256,
+            Some("a".repeat(64))
+        );
+        assert!(
+            config
+                .promotion
+                .as_ref()
+                .unwrap()
+                .require_exchange_account(BinanceNetwork::Mainnet)
+                .is_ok()
+        );
+        config.promotion.as_mut().unwrap().exchange_account_sha256 = Some("b".repeat(64));
+        assert_ne!(first, config.promotion_configuration_bytes().unwrap());
+        for invalid in ["", "abc", &"A".repeat(64), &"/".repeat(64)] {
+            config.promotion.as_mut().unwrap().exchange_account_sha256 = Some(invalid.into());
+            assert!(config.validate().is_err());
+            assert!(config.promotion_configuration_bytes().is_err());
+        }
+        config.promotion.as_mut().unwrap().exchange_account_sha256 = Some("a".repeat(64));
+        config.promotion.as_mut().unwrap().catalog_selection = None;
+        assert!(config.validate().is_err());
     }
 
     #[test]

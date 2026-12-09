@@ -19,6 +19,43 @@ struct WireBalance {
     locked: String,
 }
 
+/// Domain separated, network-specific commitment to the independently
+/// retained numeric Binance account UID. This is a stable identifier,
+/// not an anonymization mechanism.
+pub fn account_commitment(
+    network: apexes_core::binance_network::BinanceNetwork,
+    uid: u64,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if uid == 0 {
+        return None;
+    }
+    let raw = format!("apexes/binance/spot-account/v1\n{network}\n{uid}\n");
+    Some(format!("{:x}", Sha256::digest(raw.as_bytes())))
+}
+
+#[derive(Deserialize)]
+struct AccountIdentity {
+    uid: u64,
+}
+
+pub(super) fn parse_bound_snapshot(
+    raw: &str,
+    network: apexes_core::binance_network::BinanceNetwork,
+    expected: &str,
+    requested_at: DateTime<Utc>,
+    received_at: DateTime<Utc>,
+) -> Option<SpotWalletSnapshot> {
+    if raw.len() > MAX_RESPONSE_BYTES {
+        return None;
+    }
+    let Object(identity): Object<AccountIdentity> = serde_json::from_str(raw).ok()?;
+    if account_commitment(network, identity.uid)?.as_str() != expected {
+        return None;
+    }
+    parse_snapshot(raw, requested_at, received_at)
+}
+
 pub(super) fn parse_snapshot(
     raw: &str,
     requested_at: DateTime<Utc>,
@@ -220,5 +257,83 @@ mod exact_total_tests {
             Some(dec!(7922816251426433759354395034))
         );
         assert_eq!(view.base().free, Decimal::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use apexes_core::binance_network::BinanceNetwork;
+
+    fn parse(raw: &str, network: BinanceNetwork, expected: &str) -> bool {
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        parse_bound_snapshot(raw, network, expected, at, at).is_some()
+    }
+
+    #[test]
+    fn network_and_uid_are_bound_to_the_exact_typed_wallet() {
+        let raw = r#"{"uid":123456789,"balances":[{"asset":"USDT","free":"10","locked":"0"}]}"#;
+        let pin = account_commitment(BinanceNetwork::Mainnet, 123456789).unwrap();
+        assert_eq!(pin.len(), 64);
+        assert!(parse(raw, BinanceNetwork::Mainnet, &pin));
+        assert!(!parse(raw, BinanceNetwork::Testnet, &pin));
+        assert!(!parse(
+            raw,
+            BinanceNetwork::Mainnet,
+            &account_commitment(BinanceNetwork::Mainnet, 123456788).unwrap()
+        ));
+        assert!(account_commitment(BinanceNetwork::Mainnet, 0).is_none());
+    }
+
+    #[test]
+    fn identity_is_required_and_never_coerced_or_taken_from_duplicate_fields() {
+        let pin = account_commitment(BinanceNetwork::Mainnet, 123).unwrap();
+        for prefix in [
+            "",
+            "\"uid\":null,",
+            "\"uid\":\"123\",",
+            "\"uid\":123.0,",
+            "\"uid\":0,",
+            "\"uid\":-123,",
+            "\"uid\":18446744073709551616,",
+            "\"uid\":123,\"uid\":123,",
+            "\"uid\":123,\"uid\":999,",
+            "\"accountUid\":123,",
+        ] {
+            let raw = [
+                "{",
+                prefix,
+                r#""balances":[{"asset":"USDT","free":"1","locked":"0"}]}"#,
+            ]
+            .concat();
+            assert!(!parse(&raw, BinanceNetwork::Mainnet, &pin), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn correct_uid_cannot_qualify_incomplete_or_ambiguous_wallet_data() {
+        let pin = account_commitment(BinanceNetwork::Mainnet, 123).unwrap();
+        for raw in [
+            r#"{"uid":123,"balances":[]}"#,
+            r#"{"uid":123,"balances":[{"asset":"USDT","free":"1","locked":"-1"}]}"#,
+            r#"{"uid":123,"balances":[{"asset":"USDT","free":"1","locked":"0"},{"asset":"USDT","free":"1","locked":"0"}]}"#,
+            r#"{"uid":123,"balances":[{"asset":"USDT","free":"1","free":"2","locked":"0"}]}"#,
+            r#"{"uid":123,"balances":[["USDT","1","0"]]}"#,
+            r#"{"uid":123,"balances":[{"asset":"USDT","free":"1","locked":"0"}],"balances":[]}"#,
+        ] {
+            assert!(!parse(raw, BinanceNetwork::Mainnet, &pin));
+        }
+    }
+
+    #[test]
+    fn legacy_wallet_without_uid_remains_available_only_to_unbound_reader() {
+        let raw = r#"{"balances":[{"asset":"USDT","free":"10","locked":"0"}]}"#;
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        assert!(parse_snapshot(raw, at, at).is_some());
+        assert!(!parse(
+            raw,
+            BinanceNetwork::Mainnet,
+            &account_commitment(BinanceNetwork::Mainnet, 1).unwrap()
+        ));
     }
 }

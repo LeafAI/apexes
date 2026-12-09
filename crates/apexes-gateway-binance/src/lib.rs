@@ -28,3 +28,5 @@ pub use gateway::{BinanceExecutionGateway, ContextReadOnlyGateway, SpotBalance};
 pub use rest::{ApiFamily, BinanceRestClient};
 pub use user_data_stream::UserDataStreamHandle;
 pub use ws_user_stream::SpotStreamConfig;
+
+pub use gateway::spot_account_commitment;

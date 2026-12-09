@@ -278,3 +278,111 @@ async fn oversized_clock_refuses_before_signed_io() {
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].url.path(), "/api/v3/time");
 }
+
+#[test]
+fn selected_account_evidence_uses_exact_network_and_account_get_only() {
+    use apexes_core::binance_network::BinanceNetwork;
+    for network in [BinanceNetwork::Mainnet, BinanceNetwork::Testnet] {
+        let config = BinanceGatewayConfig {
+            api_key: "fixture-key".into(),
+            api_secret: "fixture-secret".into(),
+            spot_base_url: network.endpoints().spot_rest.into(),
+            futures_base_url: String::new(),
+            recv_window_ms: 5000,
+        };
+        let runtime = BinanceRestClient::new(config);
+        let selected = runtime.for_spot_account_evidence().unwrap();
+        assert_eq!(selected.spot_network(), Some(network));
+        assert_eq!(selected.retry.max_retries, 0);
+        assert_eq!(
+            selected.credential_fingerprint(),
+            runtime.credential_fingerprint()
+        );
+        assert!(Arc::ptr_eq(&selected.blocked_until, &runtime.blocked_until));
+        assert!(Arc::ptr_eq(&selected.spot_clock, &runtime.spot_clock));
+        assert!(selected.qualification_request_allowed(
+            "GET",
+            ApiFamily::Spot,
+            "/api/v3/account",
+            ""
+        ));
+        for (verb, family, route, params) in [
+            ("POST", ApiFamily::Spot, "/api/v3/order", ""),
+            (
+                "GET",
+                ApiFamily::Spot,
+                "/api/v3/account",
+                "omitZeroBalances=true",
+            ),
+            (
+                "GET",
+                ApiFamily::Spot,
+                "/api/v3/account/commission",
+                "symbol=",
+            ),
+            (
+                "GET",
+                ApiFamily::Spot,
+                "/api/v3/account/commission",
+                "symbol=BTCUSDT",
+            ),
+            ("GET", ApiFamily::Futures, "/fapi/v2/balance", ""),
+        ] {
+            assert!(!selected.qualification_request_allowed(verb, family, route, params));
+        }
+    }
+    let mut runtime = BinanceRestClient::for_context_qualification(
+        ApiFamily::Spot,
+        "BTCUSDT",
+        "k".into(),
+        "s".into(),
+    )
+    .unwrap();
+    runtime.config.spot_base_url = "https://example.invalid".into();
+    assert!(runtime.for_spot_account_evidence().is_err());
+}
+
+#[tokio::test]
+async fn selected_account_evidence_never_follows_redirect_or_retries_server_error() {
+    let server = MockServer::start().await;
+    let sink = MockServer::start().await;
+    let runtime = BinanceRestClient::for_context_qualification(
+        ApiFamily::Spot,
+        "BTCUSDT",
+        "k".into(),
+        "s".into(),
+    )
+    .unwrap();
+    let selected = runtime
+        .for_spot_account_evidence()
+        .unwrap()
+        .with_qualification_fixture_origin(&server.uri());
+    clock(&server, ApiFamily::Spot).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/account"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("Location", format!("{}/capture", sink.uri())),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (status, _) = selected
+        .signed_request("GET", ApiFamily::Spot, "/api/v3/account", "")
+        .await
+        .unwrap();
+    assert_eq!(status.as_u16(), 302);
+    assert!(sink.received_requests().await.unwrap().is_empty());
+    server.reset().await;
+    clock(&server, ApiFamily::Spot).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/account"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (status, _) = selected
+        .signed_request("GET", ApiFamily::Spot, "/api/v3/account", "")
+        .await
+        .unwrap();
+    assert_eq!(status.as_u16(), 500);
+}

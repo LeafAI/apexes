@@ -17,6 +17,7 @@ mod context_readonly;
 #[path = "spot_wallet.rs"]
 mod spot_wallet;
 pub use context_readonly::ContextReadOnlyGateway;
+pub use spot_wallet::account_commitment as spot_account_commitment;
 #[path = "usdm_position_risk.rs"]
 mod usdm_position_risk;
 #[path = "usdm_wallet.rs"]
@@ -66,6 +67,66 @@ pub struct BinanceExecutionGateway {
 }
 
 impl BinanceExecutionGateway {
+    /// Require the exact account commitment in the same signed response
+    /// as the wallet amounts, not a previous identity probe or alias.
+    pub async fn spot_wallet_snapshot_for_account(
+        &self,
+        expected: &str,
+    ) -> Result<apexes_core::SpotWalletSnapshot, String> {
+        if expected.len() != 64
+            || !expected
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("invalid selected Spot account commitment".into());
+        }
+        self.read_spot_wallet(Some(expected)).await
+    }
+
+    async fn read_spot_wallet(
+        &self,
+        expected: Option<&str>,
+    ) -> Result<apexes_core::SpotWalletSnapshot, String> {
+        let network = if expected.is_some() {
+            Some(
+                self.rest
+                    .spot_network()
+                    .filter(|_| self.spot_only)
+                    .ok_or("unqualified authenticated Spot account endpoint")?,
+            )
+        } else {
+            None
+        };
+        let selected;
+        let rest = if expected.is_some() {
+            selected = self.rest.for_spot_account_evidence()?;
+            &selected
+        } else {
+            &self.rest
+        };
+        let requested_at = Utc::now();
+        let started = std::time::Instant::now();
+        let (status, body) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            rest.signed_request("GET", ApiFamily::Spot, "/api/v3/account", ""),
+        )
+        .await
+        .map_err(|_| "Spot wallet request timed out".to_string())?
+        .map_err(|_| "Spot wallet request failed".to_string())?;
+        let received_at = Utc::now();
+        if !status.is_success() || started.elapsed() > std::time::Duration::from_secs(5) {
+            return Err("Spot wallet response unavailable".into());
+        }
+        match (expected, network) {
+            (Some(pin), Some(network)) => {
+                spot_wallet::parse_bound_snapshot(&body, network, pin, requested_at, received_at)
+            }
+            (None, None) => spot_wallet::parse_snapshot(&body, requested_at, received_at),
+            _ => None,
+        }
+        .ok_or_else(|| "invalid, mismatched or stale authenticated Spot wallet observation".into())
+    }
+
     pub fn new(config: BinanceGatewayConfig) -> Self {
         let signer: std::sync::Arc<dyn crate::auth::ParamSigner> = std::sync::Arc::new(
             crate::auth::HmacSigner::new(config.api_key.clone(), config.api_secret.clone()),
@@ -1245,22 +1306,7 @@ impl ExecutionGateway for BinanceExecutionGateway {
     }
 
     async fn spot_wallet_snapshot(&self) -> Result<apexes_core::SpotWalletSnapshot, String> {
-        let requested_at = Utc::now();
-        let started = std::time::Instant::now();
-        let (status, body) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.rest
-                .signed_request("GET", ApiFamily::Spot, "/api/v3/account", ""),
-        )
-        .await
-        .map_err(|_| "Spot wallet request timed out".to_string())?
-        .map_err(|_| "Spot wallet request failed".to_string())?;
-        let received_at = Utc::now();
-        if !status.is_success() || started.elapsed() > std::time::Duration::from_secs(5) {
-            return Err("Spot wallet response unavailable".into());
-        }
-        spot_wallet::parse_snapshot(&body, requested_at, received_at)
-            .ok_or_else(|| "invalid or stale authenticated Spot wallet observation".into())
+        self.read_spot_wallet(None).await
     }
 
     fn supports_usdm_position_risk(&self, instrument: &Instrument) -> bool {

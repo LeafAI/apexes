@@ -548,3 +548,63 @@ authorize promotion on its own: the existing distinct role decisions,
 active journal state and runtime lease remain mandatory. Native review
 may take time for large datasets and is rerun rather than relying on a
 mutable cache. The external source qualification gap remains open.
+
+## Bind the release to the actual Spot account
+
+A catalog account UUID and credential alias describe the selected local
+configuration, not an exchange account. Before preparing a new mainnet
+validation campaign, obtain the numeric Binance Spot account UID from
+an independently trusted account record. Keep the record private.
+
+Prepare the domain-separated commitment without placing the UID in
+command-line arguments or shell history:
+
+```sh
+apexes-promotion-account --network mainnet < /trusted/account-uid.txt
+```
+
+The input is a canonical positive decimal u64, optionally followed by a
+single line ending. The output is the lowercase SHA-256 of the UTF-8
+bytes "apexes/binance/spot-account/v1", a newline, the exact network
+label, a newline, the canonical UID, and a final newline. The helper
+also accepts an independently retained --expected-sha256 pin. It never
+queries the exchange or authenticates the input UID. The digest is a
+stable account identifier, not an anonymization mechanism; protect it
+along with the account evidence. Do not derive the expected pin from
+the candidate runtime response.
+
+Place the digest in the existing promotion object's
+exchange_account_sha256 field before exporting the canonical
+configuration. The launcher exposes the same field. The supervisor
+and approval/activation ingress refuse mainnet selections without
+this pin. The canonical release configuration binds it in the account
+scope alongside the catalog revision receipt. Changing only the pin
+changes the configuration artifact and invalidates its prior validation
+binding.
+
+At launch the engine checks the signed Spot account response before
+opening the user stream or opening the managed inventory store.
+Both subsequent typed wallet observations in the promoted inventory
+handoff must independently contain the same selected numeric UID.
+Missing, null, duplicate, noninteger, zero or mismatched UIDs refuse
+the startup. A correct UID cannot substitute for a valid wallet
+observation. The bound reader uses the exact selected network, TLS,
+a bounded response, no redirects or proxy, and no general retries
+(the explicit timestamp-rejection retry remains). It shares the
+runtime rate-limit and clock state, and allows only the signed account
+GET and the same-family clock. The normal unbound wallet reader is
+unchanged. No raw UID is emitted by this check.
+
+This intentionally changes new mainnet admission: earlier approved
+configurations lacking the UID commitment remain readable for audit,
+but require a new accepted account-bound validation artifact and
+authorized promotion to start or roll back under the new engine.
+Use a new strategy version when a previous promotion version cannot
+be reapproved. Unscoped Testnet remains compatible; a supplied
+Testnet commitment is checked against the Testnet account.
+
+This verifies the selected account returned by the authenticated API
+at startup, not a transferable exchange signature, external account
+ownership, every future request, API-key rotation safety, or actual
+mainnet rollback qualification. The existing inventory owner and
+runtime lease requirements are unchanged.

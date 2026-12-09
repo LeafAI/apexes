@@ -57,6 +57,7 @@ fn runtime() -> PromotionRuntimeConfig {
         version: 1,
         validation_receipt_id: "e".repeat(64),
         catalog_selection: None,
+        exchange_account_sha256: None,
         dataset_selection: None,
     }
 }

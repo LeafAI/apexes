@@ -69,6 +69,7 @@ pub struct LauncherForm {
     pub promotion_validation_receipt_id: String,
     pub promotion_clickhouse_url: String,
     pub promotion_research_store_path: String,
+    pub promotion_exchange_account_sha256: String,
     pub promotion_dataset_selection_path: String,
     pub promotion_dataset_selection_sha256: String,
     pub promotion_dataset_manifest_directory: String,
@@ -109,6 +110,7 @@ impl Default for LauncherForm {
             promotion_validation_receipt_id: String::new(),
             promotion_clickhouse_url: "http://localhost:8123".to_string(),
             promotion_research_store_path: "data/research".to_string(),
+            promotion_exchange_account_sha256: String::new(),
             promotion_dataset_selection_path: String::new(),
             promotion_dataset_selection_sha256: String::new(),
             promotion_dataset_manifest_directory: String::new(),
@@ -274,6 +276,14 @@ impl LauncherForm {
                         .into(),
                 });
             }
+            if !apexes_engine::launch_config::valid_exchange_account_pin(
+                self.promotion_exchange_account_sha256.trim(),
+            ) {
+                problems.push(FieldProblem {
+                    field: "promotion_exchange_account_sha256",
+                    message: "select independently retained exchange account commitment".into(),
+                });
+            }
             let selected = PromotionRuntimeConfig {
                 clickhouse_url: self.promotion_clickhouse_url.trim().to_string(),
                 research_store_path: PathBuf::from(self.promotion_research_store_path.trim()),
@@ -282,6 +292,10 @@ impl LauncherForm {
                 validation_receipt_id: self.promotion_validation_receipt_id.trim().to_string(),
                 catalog_selection: self.catalog_runtime_selection.clone(),
                 dataset_selection: Some(dataset_selection),
+                exchange_account_sha256: self
+                    .catalog_runtime_selection
+                    .as_ref()
+                    .map(|_| self.promotion_exchange_account_sha256.trim().to_owned()),
             };
             if version == 0 || u32::try_from(version).is_err() {
                 problems.push(FieldProblem {
@@ -528,6 +542,7 @@ mod tests {
         form.mainnet_confirmation = "MAINNET".into();
         assert!(problem_fields(&form).contains(&"promotion_validation_receipt_id"));
         form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.promotion_exchange_account_sha256 = "a".repeat(64);
         form.promotion_dataset_selection_path = "/trusted/selection.json".into();
         form.promotion_dataset_selection_sha256 = "a".repeat(64);
         form.promotion_dataset_manifest_directory = "/trusted/manifests".into();
@@ -542,6 +557,7 @@ mod tests {
         let mut form = LauncherForm::default();
         form.set_network(BinanceNetwork::Mainnet);
         form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.promotion_exchange_account_sha256 = "a".repeat(64);
         form.promotion_dataset_selection_path = "/trusted/selection.json".into();
         form.promotion_dataset_selection_sha256 = "a".repeat(64);
         form.promotion_dataset_manifest_directory = "/trusted/manifests".into();
@@ -562,6 +578,7 @@ mod tests {
         form.set_network(BinanceNetwork::Mainnet);
         form.mainnet_confirmation = "MAINNET".into();
         form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.promotion_exchange_account_sha256 = "a".repeat(64);
         form.promotion_dataset_selection_path = "/trusted/selection.json".into();
         form.promotion_dataset_selection_sha256 = "a".repeat(64);
         form.promotion_dataset_manifest_directory = "/trusted/manifests".into();
@@ -574,11 +591,35 @@ mod tests {
     }
 
     #[test]
+    fn mainnet_exchange_account_commitment_is_required_and_retained() {
+        let mut form = LauncherForm::default();
+        form.set_network(BinanceNetwork::Mainnet);
+        form.mainnet_confirmation = "MAINNET".into();
+        form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.catalog_runtime_selection = Some(valid_mainnet_catalog_selection());
+        form.promotion_dataset_selection_path = "/trusted/selection.json".into();
+        form.promotion_dataset_selection_sha256 = "a".repeat(64);
+        form.promotion_dataset_manifest_directory = "/trusted/manifests".into();
+        for invalid in ["", "abc", &"A".repeat(64)] {
+            form.promotion_exchange_account_sha256 = invalid.into();
+            assert!(problem_fields(&form).contains(&"promotion_exchange_account_sha256"));
+            assert!(form.to_request().is_err());
+        }
+        form.promotion_exchange_account_sha256 = "b".repeat(64);
+        let request = form.to_request().unwrap();
+        assert_eq!(
+            request.promotion.unwrap().exchange_account_sha256,
+            Some("b".repeat(64))
+        );
+    }
+
+    #[test]
     fn mainnet_dataset_evidence_is_explicit_and_carried_to_supervisor() {
         let mut form = LauncherForm::default();
         form.set_network(BinanceNetwork::Mainnet);
         form.mainnet_confirmation = "MAINNET".into();
         form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.promotion_exchange_account_sha256 = "a".repeat(64);
         form.catalog_runtime_selection = Some(valid_mainnet_catalog_selection());
         assert!(problem_fields(&form).contains(&"promotion_dataset_selection"));
         form.promotion_dataset_selection_path = "/trusted/selection.json".into();
@@ -605,6 +646,7 @@ mod tests {
         form.set_network(BinanceNetwork::Mainnet);
         form.mainnet_confirmation = "MAINNET".into();
         form.promotion_validation_receipt_id = "accepted-receipt".into();
+        form.promotion_exchange_account_sha256 = "a".repeat(64);
         form.promotion_dataset_selection_path = "/trusted/selection.json".into();
         form.promotion_dataset_selection_sha256 = "a".repeat(64);
         form.promotion_dataset_manifest_directory = "/trusted/manifests".into();
