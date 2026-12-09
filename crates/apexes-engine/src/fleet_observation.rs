@@ -43,6 +43,9 @@ fn project(
     switch: Option<&KillSwitch>,
     now: DateTime<Utc>,
 ) -> Option<Observation> {
+    if snapshot.is_placeholder() {
+        return None;
+    }
     let identity = snapshot.identity.as_ref()?;
     if !bounded(&identity.session_id)
         || !bounded(&identity.strategy)
@@ -230,5 +233,57 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["halted"], true);
         assert!(!String::from_utf8_lossy(&body).contains("private detail"));
+    }
+
+    #[tokio::test]
+    async fn placeholder_snapshot_and_shared_token_are_refused() {
+        let now = Utc::now();
+        let placeholder = snapshot(chrono::DateTime::UNIX_EPOCH);
+        assert!(placeholder.is_placeholder());
+        assert!(project(&placeholder, false, None, now).is_none());
+
+        let (_handle, command_tx, snapshot_rx) =
+            ControlHandle::new(std::time::Duration::from_secs(1), placeholder);
+        let (stop_tx, _stop_rx) = oneshot::channel();
+        let app = build_app_secured(
+            command_tx,
+            snapshot_rx,
+            stop_tx,
+            None,
+            ServerSecurity {
+                tokens: Some(Arc::new(
+                    TokenSet::from_values(
+                        Some("shared-operator-token-0123456789"),
+                        Some("reader:viewer:viewer-token-0123456789"),
+                    )
+                    .unwrap()
+                    .unwrap(),
+                )),
+                audit: None,
+            },
+        );
+        let request = |token: &str| {
+            Request::builder()
+                .method("GET")
+                .uri("/session/observation")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(request("shared-operator-token-0123456789"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app.oneshot(request("viewer-token-0123456789"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }
