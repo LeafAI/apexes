@@ -309,6 +309,18 @@ class ShadowSupervisorTests(unittest.TestCase):
         self.assertTrue(supervisor.process_matches(switched["state"]))
         self.assertTrue(supervisor.wait_process_exit(old_pid, 1))
 
+    def test_switch_shadow_preserves_running_process_when_target_artifact_is_invalid(self):
+        first = self.start()
+        self.running = first["state"]
+        config_path = self.artifacts / identity(self.stable) / "config"
+        config_path.write_bytes(b"tampered-config")
+        with self.assertRaisesRegex(ValueError, "release digest mismatch"):
+            supervisor.switch_shadow(self.database, self.stable, self.artifacts,
+                                     self.state, self.lock, self.workdir, "stable")
+        current = supervisor.read_state(self.state)
+        self.assertEqual(current, first["state"])
+        self.assertTrue(supervisor.process_matches(current))
+
     def test_policy_change_before_exec_closes_start_gate_and_clears_state(self):
         policy = self.journal.read()
         changed = dict(policy, generation=policy["generation"] + 1)
