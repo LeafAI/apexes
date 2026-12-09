@@ -1,0 +1,24 @@
+{
+  "kind": "contemporaneous_funding_provenance_selection",
+  "schema_version": 1,
+  "sources": [
+    {
+      "byte_count": 231,
+      "file": "binance_premium_index.json",
+      "finished_at": "2026-12-09T08:34:52.915952Z",
+      "sha256": "b35dda11cedf2e70ab47e3a129fc07f627f557c60722272782d125a45b2b4383",
+      "source_id": "binance-usdm-premium-index",
+      "started_at": "2026-12-09T08:34:52.382931Z",
+      "url": "https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT"
+    },
+    {
+      "byte_count": 524,
+      "file": "okx_funding_rate.json",
+      "finished_at": "2026-12-09T08:34:53.912865Z",
+      "sha256": "71e16b0b035d62aecfcd53cee84fd8e7e9d67d6c0fd75858a35b659e94f0c8b4",
+      "source_id": "okx-swap-funding-rate",
+      "started_at": "2026-12-09T08:34:52.917170Z",
+      "url": "https://www.okx.com/api/v5/public/funding-rate?instId=BTC-USDT-SWAP"
+    }
+  ]
+}
