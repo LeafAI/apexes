@@ -83,6 +83,7 @@ impl ValidationReportApp {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
+        let palette = crate::theme::palette_of(ui.ctx());
         let receipt = self.model.receipt();
         ui.heading("Retained walk-forward validation");
         ui.label("Exact immutable receipt closure verified; research-only evidence. No execution or promotion occurs.");
@@ -94,7 +95,10 @@ impl ValidationReportApp {
         ));
         ui.horizontal(|ui| {
             ui.strong("Retained verdict:");
-            ui.label(verdict(receipt.verdict));
+            ui.colored_label(
+                verdict_color(&palette, receipt.verdict),
+                verdict(receipt.verdict),
+            );
         });
         ui.separator();
         ui.heading("Chronological folds");
@@ -191,6 +195,7 @@ fn show_search(
     let page = pages.entry(id.to_owned()).or_default();
     *page = (*page).min(page_count - 1);
     ui.collapsing(format!("Retained search metrics — {total} trials"), |ui| {
+        ui.label(pareto_summary(&search.pareto));
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(*page > 0, egui::Button::new("Previous trials"))
@@ -216,17 +221,26 @@ fn show_search(
             .striped(true)
             .show(ui, |ui| {
                 for heading in [
-                    "Trial", "Net P&L", "Drawdown", "Turnover", "Trades", "Feasible",
+                    "Trial",
+                    "Net P&L",
+                    "Drawdown",
+                    "Turnover",
+                    "Trades",
+                    "Feasible",
+                    "Pareto",
+                    "Parameters",
+                    "Result",
                 ] {
                     ui.strong(heading);
                 }
                 ui.end_row();
                 for (index, trial) in rows.iter().enumerate() {
-                    ui.label((start + index).to_string());
+                    let global_index = start + index;
+                    ui.label(global_index.to_string());
                     if let Some(metrics) = trial.metrics {
-                        ui.label(metrics.net_pnl.to_string());
-                        ui.label(metrics.drawdown.to_string());
-                        ui.label(metrics.turnover.to_string());
+                        ui.label(crate::number_format::amount(metrics.net_pnl));
+                        ui.label(crate::number_format::amount(metrics.drawdown));
+                        ui.label(crate::number_format::amount(metrics.turnover));
                         ui.label(metrics.trade_count.to_string());
                     } else {
                         for _ in 0..4 {
@@ -234,10 +248,61 @@ fn show_search(
                         }
                     }
                     ui.label(if trial.feasible { "yes" } else { "no" });
+                    ui.label(if search.pareto.contains(&global_index) {
+                        "yes"
+                    } else {
+                        "no"
+                    });
+                    ui.monospace(format_parameters(&trial.parameters));
+                    ui.monospace(short_id(&trial.result_id));
                     ui.end_row();
                 }
             });
     });
+}
+
+fn pareto_summary(pareto: &[usize]) -> String {
+    if pareto.is_empty() {
+        return "Pareto frontier: none".into();
+    }
+    const MAX_SHOWN: usize = 16;
+    let shown: Vec<String> = pareto
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|index| format!("#{index}"))
+        .collect();
+    if pareto.len() > MAX_SHOWN {
+        format!(
+            "Pareto frontier ({} trials): {}, …",
+            pareto.len(),
+            shown.join(", ")
+        )
+    } else {
+        format!(
+            "Pareto frontier ({} trials): {}",
+            pareto.len(),
+            shown.join(", ")
+        )
+    }
+}
+
+fn format_parameters(parameters: &BTreeMap<String, rust_decimal::Decimal>) -> String {
+    if parameters.is_empty() {
+        return "—".into();
+    }
+    parameters
+        .iter()
+        .map(|(key, value)| format!("{key}={}", crate::number_format::amount(*value)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn short_id(id: &str) -> String {
+    if id.is_empty() {
+        "—".into()
+    } else {
+        id.chars().take(12).collect()
+    }
 }
 
 fn verdict(value: Verdict) -> &'static str {
@@ -245,6 +310,14 @@ fn verdict(value: Verdict) -> &'static str {
         Verdict::Accepted => "Accepted",
         Verdict::Rejected => "Rejected",
         Verdict::NotEvaluated => "Not evaluated",
+    }
+}
+
+fn verdict_color(palette: &crate::theme::Palette, value: Verdict) -> egui::Color32 {
+    match value {
+        Verdict::Accepted => palette.good,
+        Verdict::Rejected => palette.danger,
+        Verdict::NotEvaluated => palette.muted,
     }
 }
 
@@ -265,7 +338,11 @@ fn show_case(
 
 impl eframe::App for ValidationReportApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.show(ui);
+        crate::theme::page(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                self.show(ui);
+            });
+        });
     }
 }
 
@@ -388,5 +465,76 @@ mod tests {
         let mut harness =
             egui_kittest::Harness::builder().build_eframe(|_cc| ValidationReportApp::new(model));
         harness.step();
+    }
+
+    #[test]
+    fn formats_pareto_frontier_parameters_and_renders_themes() {
+        use apexes_optimize::constrained::{Metrics, SearchReceipt, TrialRecord};
+        use egui_kittest::kittest::Queryable;
+        use rust_decimal_macros::dec;
+
+        assert_eq!(pareto_summary(&[]), "Pareto frontier: none");
+        assert_eq!(
+            pareto_summary(&[0, 3]),
+            "Pareto frontier (2 trials): #0, #3"
+        );
+        assert!(pareto_summary(&(0..20).collect::<Vec<_>>()).ends_with(", …"));
+
+        let mut params = BTreeMap::new();
+        params.insert("fast".into(), dec!(5.00000000));
+        params.insert("slow".into(), dec!(20.50000000));
+        assert_eq!(format_parameters(&params), "fast=5, slow=20.5");
+        assert_eq!(format_parameters(&BTreeMap::new()), "—");
+        assert_eq!(short_id(""), "—");
+        assert_eq!(short_id("0123456789abcdef"), "0123456789ab");
+
+        for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
+            let receipt = ValidationReceipt {
+                plan_id: "plan-id".into(),
+                folds: vec![],
+                final_selection: Selection {
+                    training_result: "search-id".into(),
+                    parameters: Some(params.clone()),
+                },
+                frozen_selection_id: "frozen-id".into(),
+                holdout: CaseResult {
+                    name: "holdout".into(),
+                    result: None,
+                    verdict: Verdict::Accepted,
+                },
+                stress: vec![],
+                verdict: Verdict::Accepted,
+            };
+            let mut model = ValidationReportModel::from_verified("validation-id".into(), receipt);
+            model.searches.insert(
+                "search-id".into(),
+                SearchReceipt {
+                    plan_id: "search-plan".into(),
+                    trials: vec![TrialRecord {
+                        parameters: params.clone(),
+                        result_id: "abcdef0123456789".into(),
+                        metrics: Some(Metrics {
+                            net_pnl: dec!(12.34000000),
+                            drawdown: dec!(0.05000000),
+                            turnover: dec!(3.00000000),
+                            trade_count: 4,
+                        }),
+                        feasible: true,
+                    }],
+                    pareto: vec![0],
+                },
+            );
+            let mut harness = egui_kittest::Harness::builder().build_eframe(move |cc| {
+                cc.egui_ctx.set_visuals(visuals.clone());
+                ValidationReportApp::new(model)
+            });
+            harness.step();
+            assert!(
+                harness
+                    .query_all_by_label_contains("Accepted")
+                    .next()
+                    .is_some()
+            );
+        }
     }
 }
