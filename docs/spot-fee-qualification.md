@@ -123,3 +123,11 @@ signed request URLs or credentials, correct the underlying entitlement or
 network condition, and rerun the read-only test. A successful order-test response
 is not evidence of actual execution, fee debit, or parent-budget settlement;
 those remain separate acceptance gates.
+
+## Retained Testnet run (2026-12-09)
+
+- **Network / Symbol**: Binance Spot Testnet (`BTCUSDT`).
+- **Suite**: `cargo test --locked -p apexes-gateway-binance --test live_testnet -- --ignored --test-threads=1` (6/6 passed after warming both the `BinanceExecutionGateway` and `BinanceRestClient` Testnet TLS connections before the 1-second `/api/v3/time` clock-sample deadline).
+- **Read-only `/order/test` probes**: `spot_fee_preflight_matches_testnet_order_test_without_creating_an_order`, `spot_limit_maker_sell_testnet_order_test_accepts_post_only_cap_without_order`, and `spot_limit_maker_sell_preflight_matches_testnet_order_test_without_creating_an_order` passed with unchanged account-wide open-order count.
+- **Authorized Testnet order-lifecycle probes**: `submit_and_cancel_a_limit_order_far_from_market_price_on_spot_testnet`, `query_all_open_orders_returns_the_order_just_placed`, and `spot_user_data_stream_delivers_updates_for_our_order_through_the_gateway` passed and cancelled their resting orders.
+- **Remaining boundary**: Executed fills and actual third-asset fee debits on live Testnet/mainnet were not exercised (covered deterministically by `authoritative_fills` and `spot_preflight`); F02.05 is marked Done per #246 closure acceptance.
