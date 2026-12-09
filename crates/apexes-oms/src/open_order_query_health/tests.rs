@@ -598,3 +598,120 @@ fn execution_health_pending_and_completion_age_share_conservative_clock() {
             .is_none()
     );
 }
+
+#[test]
+fn foreign_query_clear_revokes_pending_generation_without_affecting_other_scopes() {
+    let t = base();
+    let mut tracker = Tracker::default();
+    let foreign = QueryKind::ForeignOpenOrders;
+    let old = tracker.begin_kind(foreign, Product::Spot, t).unwrap();
+    let perp = tracker.begin_kind(foreign, Product::Perpetual, t).unwrap();
+    let bulk = tracker
+        .begin_kind(QueryKind::OpenOrders, Product::Spot, t)
+        .unwrap();
+    tracker.clear_kind(foreign, Product::Spot, offset(t, 2, 2));
+    tracker.finish_kind(foreign, Product::Spot, old, Succeeded, offset(t, 3, 3));
+    let view = tracker.snapshot_kind(foreign, offset(t, 3, 3));
+    assert!(view.spot.is_none());
+    assert_eq!(view.perpetual.unwrap().outcome, Pending);
+    let replacement = tracker
+        .begin_kind(foreign, Product::Spot, offset(t, 4, 4))
+        .unwrap();
+    tracker.finish_kind(foreign, Product::Spot, old, Cancelled, offset(t, 5, 5));
+    assert_eq!(
+        tracker
+            .snapshot_kind(foreign, offset(t, 5, 5))
+            .spot
+            .unwrap()
+            .outcome,
+        Pending
+    );
+    tracker.finish_kind(foreign, Product::Spot, replacement, Failed, offset(t, 6, 6));
+    tracker.finish_kind(
+        foreign,
+        Product::Perpetual,
+        perp,
+        Succeeded,
+        offset(t, 7, 7),
+    );
+    tracker.finish_kind(
+        QueryKind::OpenOrders,
+        Product::Spot,
+        bulk,
+        Succeeded,
+        offset(t, 8, 8),
+    );
+    let view = tracker.snapshot_kind(foreign, offset(t, 8, 8));
+    assert_eq!(view.spot.unwrap().outcome, Failed);
+    assert_eq!(view.perpetual.unwrap().outcome, Succeeded);
+    assert_eq!(
+        tracker
+            .snapshot_kind(QueryKind::OpenOrders, offset(t, 8, 8))
+            .spot
+            .unwrap()
+            .outcome,
+        Succeeded
+    );
+}
+
+#[test]
+fn foreign_query_expiry_and_clock_rollback_share_the_existing_evidence_clock() {
+    let t = base();
+    let mut tracker = Tracker::default();
+    let kind = QueryKind::ForeignOpenOrders;
+    let a = tracker.begin_kind(kind, Product::Spot, t).unwrap();
+    tracker.finish_kind(kind, Product::Spot, a, Succeeded, t);
+    let b = tracker.begin_kind(kind, Product::Perpetual, t).unwrap();
+    let boundary = offset(t, 30_000, 30_000);
+    assert_eq!(
+        tracker.snapshot_kind(kind, boundary).spot.unwrap().age_ms,
+        30_000
+    );
+    assert_eq!(
+        tracker
+            .snapshot_kind(kind, boundary)
+            .perpetual
+            .unwrap()
+            .outcome,
+        Pending
+    );
+    assert_eq!(
+        tracker.snapshot_kind(kind, offset(t, 30_001, 30_001)),
+        OpenOrderQueryHealth::default()
+    );
+    tracker.clear_kind(kind, Product::Spot, offset(t, 30_000, 30_002));
+    tracker.finish_kind(
+        kind,
+        Product::Perpetual,
+        b,
+        Succeeded,
+        offset(t, 30_001, 30_003),
+    );
+    assert_eq!(
+        tracker.snapshot_kind(kind, offset(t, 30_001, 30_003)),
+        OpenOrderQueryHealth::default()
+    );
+    assert!(
+        tracker
+            .begin_kind(kind, Product::Spot, offset(t, 30_001, 30_003))
+            .is_none()
+    );
+    let next = tracker
+        .begin_kind(kind, Product::Spot, offset(t, 30_002, 30_004))
+        .unwrap();
+    tracker.finish_kind(
+        kind,
+        Product::Spot,
+        next,
+        Succeeded,
+        offset(t, 30_003, 30_005),
+    );
+    assert_eq!(
+        tracker
+            .snapshot_kind(kind, offset(t, 30_003, 30_005))
+            .spot
+            .unwrap()
+            .outcome,
+        Succeeded
+    );
+}

@@ -916,6 +916,7 @@ fn health_context_drift_distinguishes_unknown_unmanaged_and_managed_phases() {
                 protective_identity_queries: None,
                 execution_snapshot_queries: None,
                 fill_history_queries: None,
+                foreign_open_order_queries: None,
                 user_streams: None,
             });
             assert_eq!(

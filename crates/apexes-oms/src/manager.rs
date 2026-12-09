@@ -2618,14 +2618,32 @@ impl OrderManager {
         asset_classes: &[AssetClass],
     ) -> Result<usize, OmsError> {
         let mut total = 0;
-        for asset_class in asset_classes {
+        for &asset_class in asset_classes {
             total += self
-                .gateway
-                .count_foreign_open_orders(*asset_class)
+                .query_foreign_open_orders(asset_class)
                 .await
                 .map_err(|reason| OmsError::QueryFailed { reason })?;
         }
         Ok(total)
+    }
+
+    async fn query_foreign_open_orders(&self, asset_class: AssetClass) -> Result<usize, String> {
+        use crate::open_order_query_health::QueryKind;
+        let attempt = self.kill_switch.as_ref().and_then(|gate| {
+            if self.gateway.supports_foreign_open_order_query(asset_class) {
+                gate.begin_order_query(QueryKind::ForeignOpenOrders, asset_class)
+            } else {
+                gate.clear_order_query(QueryKind::ForeignOpenOrders, asset_class);
+                None
+            }
+        });
+        // Always preserve the existing method call and result. Capability
+        // controls only whether its outcome constitutes transport evidence.
+        let result = self.gateway.count_foreign_open_orders(asset_class).await;
+        if let Some(attempt) = attempt {
+            attempt.complete(result.is_ok());
+        }
+        result
     }
 
     /// Best-effort cancel of every open order. Runs `reconcile()` first
@@ -2830,6 +2848,27 @@ mod tests {
                 }
                 10 => Err("controlled execution snapshot failure".into()),
                 _ => self.exchange.query_order_execution(order).await,
+            }
+        }
+
+        fn supports_foreign_open_order_query(&self, asset: AssetClass) -> bool {
+            use std::sync::atomic::Ordering;
+            matches!(asset, AssetClass::Spot | AssetClass::Perpetual)
+                && matches!(self.mode.load(Ordering::SeqCst), 13..=17)
+                && !(self.mode.load(Ordering::SeqCst) == 17 && asset == AssetClass::Perpetual)
+        }
+
+        async fn count_foreign_open_orders(&self, asset: AssetClass) -> Result<usize, String> {
+            use std::sync::atomic::Ordering;
+            match self.mode.load(Ordering::SeqCst) {
+                14 => Err("controlled foreign count failure".into()),
+                15 => {
+                    self.entered.notify_one();
+                    std::future::pending().await
+                }
+                16 => Ok(if asset == AssetClass::Spot { 2 } else { 3 }),
+                17 if asset == AssetClass::Spot => Ok(2),
+                _ => Ok(0),
             }
         }
 
@@ -3181,6 +3220,133 @@ mod tests {
             .await
             .unwrap();
         admin.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn foreign_order_query_health_distinguishes_synthetic_zero_and_real_outcomes() {
+        use apexes_strategy::OpenOrderQueryOutcome::*;
+        use std::sync::atomic::Ordering;
+        let (manager, gateway, gate, order, admin, schema) = execution_health_fixture().await;
+        let view = || {
+            gate.health_observation()
+                .foreign_open_order_queries
+                .unwrap()
+        };
+        let initial = gate.health_observation().managed_gate_ready();
+        assert_eq!(view(), apexes_strategy::OpenOrderQueryHealth::default());
+        let products = [AssetClass::Spot, AssetClass::Perpetual];
+
+        // A default zero on an unsupported gateway remains a legacy result,
+        // not evidence of a completed remote query.
+        assert_eq!(
+            manager.foreign_open_order_count(&products).await.unwrap(),
+            0
+        );
+        assert_eq!(view(), apexes_strategy::OpenOrderQueryHealth::default());
+
+        gateway.mode.store(13, Ordering::SeqCst);
+        assert_eq!(
+            manager.foreign_open_order_count(&products).await.unwrap(),
+            0
+        );
+        assert_eq!(view().spot.unwrap().outcome, Succeeded);
+        assert_eq!(view().perpetual.unwrap().outcome, Succeeded);
+        gateway.mode.store(16, Ordering::SeqCst);
+        assert_eq!(
+            manager.foreign_open_order_count(&products).await.unwrap(),
+            5
+        );
+        assert_eq!(view().spot.unwrap().outcome, Succeeded);
+        assert_eq!(view().perpetual.unwrap().outcome, Succeeded);
+
+        gateway.mode.store(14, Ordering::SeqCst);
+        assert!(matches!(
+            manager.foreign_open_order_count(&[AssetClass::Spot]).await,
+            Err(OmsError::QueryFailed { .. })
+        ));
+        assert_eq!(view().spot.unwrap().outcome, Failed);
+        assert_eq!(view().perpetual.unwrap().outcome, Succeeded);
+
+        gateway.mode.store(15, Ordering::SeqCst);
+        {
+            let future = manager.foreign_open_order_count(&[AssetClass::Perpetual]);
+            tokio::pin!(future);
+            tokio::select! {
+                _ = &mut future => panic!("controlled pending foreign count completed"),
+                _ = gateway.entered.notified() => {}
+            }
+            assert_eq!(view().perpetual.unwrap().outcome, Pending);
+            assert_eq!(view().spot.unwrap().outcome, Failed);
+        }
+        assert_eq!(view().perpetual.unwrap().outcome, Cancelled);
+
+        gateway.mode.store(17, Ordering::SeqCst);
+        assert_eq!(
+            manager.foreign_open_order_count(&products).await.unwrap(),
+            2
+        );
+        assert_eq!(view().spot.unwrap().outcome, Succeeded);
+        assert!(view().perpetual.is_none());
+        gateway.mode.store(0, Ordering::SeqCst);
+        assert_eq!(
+            manager
+                .foreign_open_order_count(&[AssetClass::Spot])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(view(), apexes_strategy::OpenOrderQueryHealth::default());
+        assert_eq!(gate.health_observation().managed_gate_ready(), initial);
+        assert!(manager.open_orders().contains_key(&order.id));
+        assert!(
+            gate.health_observation()
+                .open_order_queries
+                .unwrap()
+                .spot
+                .is_none()
+        );
+        assert!(
+            gate.health_observation()
+                .open_order_queries
+                .unwrap()
+                .perpetual
+                .is_none()
+        );
+        clean_execution_health_fixture(manager, admin, schema).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn foreign_order_query_health_does_not_relabel_empty_or_unsupported_scope() {
+        use apexes_strategy::OpenOrderQueryOutcome::Succeeded;
+        use std::sync::atomic::Ordering;
+        let (manager, gateway, gate, _, admin, schema) = execution_health_fixture().await;
+        gateway.mode.store(16, Ordering::SeqCst);
+        let view = || {
+            gate.health_observation()
+                .foreign_open_order_queries
+                .unwrap()
+        };
+        assert_eq!(manager.foreign_open_order_count(&[]).await.unwrap(), 0);
+        assert_eq!(view(), apexes_strategy::OpenOrderQueryHealth::default());
+        assert_eq!(
+            manager
+                .foreign_open_order_count(&[AssetClass::Spot])
+                .await
+                .unwrap(),
+            2
+        );
+        let before = view();
+        assert_eq!(before.spot.unwrap().outcome, Succeeded);
+        assert!(before.perpetual.is_none());
+        assert_eq!(manager.foreign_open_order_count(&[]).await.unwrap(), 0);
+        assert_eq!(
+            view().spot.unwrap().started_at,
+            before.spot.unwrap().started_at
+        );
+        assert!(view().perpetual.is_none());
+        clean_execution_health_fixture(manager, admin, schema).await;
     }
 
     #[tokio::test]
