@@ -23,6 +23,16 @@ MAX_RECEIPT = 64 * 1024 * 1024
 TRADE_FIELDS = frozenset(("symbol", "id", "orderId", "side", "positionSide",
                          "price", "qty", "quoteQty", "commission", "commissionAsset",
                          "realizedPnl", "time", "buyer", "maker"))
+OPTIONAL_TRADE_FIELDS = frozenset(("pair", "baseQty", "marginAsset"))
+
+
+def validate_trade_row_fields(row):
+    require(type(row) is dict and TRADE_FIELDS <= set(row)
+            and set(row) <= (TRADE_FIELDS | OPTIONAL_TRADE_FIELDS),
+            "unsupported report fields")
+    for key in OPTIONAL_TRADE_FIELDS:
+        if key in row:
+            require(type(row[key]) is str, "invalid optional USD-M trade field")
 
 
 def contracts(raw, selected, statement):
@@ -81,7 +91,7 @@ def venue_rows(selected, load):
         require(len(retained) + len(page) <= aggregate.MAX_RETAINED_TRADES,
                 "selected trade count exceeds capacity")
         for row in page:
-            fields(row, TRADE_FIELDS)
+            validate_trade_row_fields(row)
             require(row["symbol"] == symbol, "unexpected USD-M symbol")
             key = (symbol, str(aggregate.integer(row["id"])))
             require(key not in retained, "duplicate USD-M trade identity")

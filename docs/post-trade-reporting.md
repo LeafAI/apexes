@@ -1468,3 +1468,35 @@ Tests exercise wire-shaped fixtures, HTTP error redaction, saturated-page
 bisection, and end-to-end interoperability with `review_usdm_trade_evidence.py`
 and `review_usdm_income.py`; real USD-M Demo/Mainnet account qualification
 remains separate.
+
+### Real USD-M Futures Demo database and venue qualification
+
+An end-to-end USD-M Perpetual post-trade export, read-only venue capture, and
+trade/income reconciliation drill was qualified on macOS against real Binance
+USD-M Futures Demo (`https://demo-fapi.binance.com`) and a restricted
+PostgreSQL login role (`apexes_report_reader`, `SELECT`-only on `orders`,
+`fills`, and `oms_pre_trade_risk_refusals`):
+
+- **Demo Perpetual fills (`demo-fapi.binance.com`)**: Placed a flat
+  round-trip `BTCUSDT` Perpetual `MARKET` sequence (`BUY` `0.0020` @
+  `50510.10`, order `28721346220`, trade `567380173`; `SELL` `0.0020` @
+  `50480.10`, order `28721346333`, trade `567380257`; position flat `0.0000`)
+  and verified real wire responses for `/fapi/v1/userTrades` (including
+  `pair`, `baseQty`, and `marginAsset`) and `/fapi/v1/income` (where a closing
+  fill emits both `REALIZED_PNL` `-0.06000000` `USDT` and `COMMISSION`
+  `-0.04038408` `USDT` under the same `tranId`, keyed by `(incomeType, tranId)`).
+- **Restricted database export (`export-execution-report`)**: Complete export
+  reconciled 2 orders and 2 fills (`reconciled=true`, exit 0); windowed export
+  and `--trade-evidence` for `[2026-12-09T15:05:20Z, 2026-12-09T15:05:40Z)`
+  exited 0 against the pinned `journal_sha256`.
+- **Read-only USD-M Demo capture (`capture_usdm_history.py`)**: Queried
+  `https://demo-fapi.binance.com/fapi/v1/userTrades` and `/fapi/v1/income`
+  for `BTCUSDT` over the same UTC window (exit 0, 2 trade rows, 3 income rows).
+- **Trade and income reviews (`review_usdm_trade_evidence.py`, `review_usdm_income.py`)**:
+  Both exited 0 with `selected_trade_identity_match=true`,
+  `selected_trade_quote_match=true`, `fully_matched_trade_count=2`, and
+  `venue_reported_realized_pnl_by_asset` `USDT` `signed_net=-0.06`.
+
+This qualifies interoperability against real USD-M Demo wire responses and a
+restricted PostgreSQL principal; live-engine USD-M session execution, external S3
+COMPLIANCE retention, and regulatory certification remain separate.
