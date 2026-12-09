@@ -1318,3 +1318,43 @@ and cannot produce a quote review. The existing exact trade identity
 receipt schema is unchanged. The reviewer uses only pinned local
 files, enforces capture and output bounds, and publishes a private
 exclusive receipt. No account credentials or network calls are needed.
+
+### Verified capital-journal sequence intervals
+
+Retain the independently selected journal identity and exact evidence at
+both boundaries. The new native offline interval API and CLI require the
+same account and exact raw genesis and operation prefix, including the
+original UUID, command and outcome bytes. Both heads are independently
+replayed against their separately retained selections. A semantically
+equivalent but rewritten earlier row is not an append-only extension.
+
+```sh
+cargo run --locked -p apexes-oms --bin verify-capital-journal-interval -- \
+  prior-selection.json prior-evidence.json \
+  current-selection.json current-evidence.json
+```
+
+The distinct version-1 interval report covers operation sequences
+`(prior, current]`, not UTC time. Opening and closing state come from the
+verified selected prefixes. Gross spend, receipts, native fees and
+operation counts are recomputed from the suffix using the native report
+arithmetic, with prior fill identities seeded to prevent double-counting
+exact retries (including atomic batches). Refusal and freeze diagnostics
+retain the original sequence and local classifications. A freeze that
+predates the interval is not a new transition. An identical head gives
+an empty activity interval, retaining its opening/closing state.
+
+Risk-bound exposure peaks are recomputed across the opening state and
+each intervening state under the original fixed policy, rather than
+subtracting lifetime peaks. An unbound account has unavailable exposure.
+No new risk rules, submission behavior, journal encoding or existing
+full-prefix report format are changed. Both input selections retain
+the existing 10,000-operation and byte bounds independently; the
+existing offline verification is required for each. The command emits
+one JSON report on success and no success report on invalid evidence.
+It does not require a database, exchange connection or trading secrets.
+
+An append-only match is conditional on independently trusted selected
+heads; it is not source authentication, exchange completeness, external
+reconciliation, time-window evidence, regulatory certification, or
+trading authority. Keep the input evidence and output private.

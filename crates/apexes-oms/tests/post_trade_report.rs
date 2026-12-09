@@ -135,6 +135,9 @@ async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
             CapitalOutcome::Applied
         );
     }
+    let (prior_evidence, prior_selection) =
+        store.export_post_trade_evidence(&account).await.unwrap();
+    assert_eq!(prior_selection.sequence, 3);
     apply(&store, &account, &fill, CapitalOutcome::Applied).await;
     let ids = BTreeSet::from([execution.fill_id.clone()]);
     apply(
@@ -209,6 +212,19 @@ async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
     );
     let (evidence, selected) = reopened.export_post_trade_evidence(&account).await.unwrap();
     assert_eq!(evidence.verify(&selected).unwrap(), report);
+    let interval = evidence
+        .verify_interval(&selected, &prior_evidence, &prior_selection)
+        .unwrap();
+    assert_eq!(interval.operation_count, 5);
+    assert_eq!(interval.unique_fills, 0);
+    assert_eq!(interval.repeated_fills, 1);
+    assert_eq!(interval.applied, 3);
+    assert_eq!(interval.frozen_operations, 2);
+    assert!(interval.gross_spent.is_empty());
+    assert!(interval.fees.is_empty());
+    assert_eq!(interval.opening, interval.closing);
+    assert_eq!(interval.last_applied_reconciliation_in_interval, Some(6));
+    assert_eq!(interval.exceptions.len(), 2);
     let wire = evidence.encode(&selected).unwrap();
     let decoded =
         apexes_oms::account_capital::CapitalJournalEvidence::decode(wire.as_slice(), &selected)
@@ -220,6 +236,38 @@ async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
     let evidence_file = root.join("evidence.json");
     std::fs::write(&selection_file, serde_json::to_vec(&selected).unwrap()).unwrap();
     std::fs::write(&evidence_file, wire).unwrap();
+    let prior_file = root.join("prior-selection.json");
+    let prior_bundle = root.join("prior-evidence.json");
+    std::fs::write(&prior_file, serde_json::to_vec(&prior_selection).unwrap()).unwrap();
+    std::fs::write(
+        &prior_bundle,
+        prior_evidence.encode(&prior_selection).unwrap(),
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_verify-capital-journal-interval"))
+        .args([&prior_file, &prior_bundle, &selection_file, &evidence_file])
+        .env_remove("APEXES_POST_TRADE_TEST_POSTGRES_URL")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "interval CLI refused: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<apexes_oms::account_capital::CapitalJournalIntervalReport>(
+            &output.stdout
+        )
+        .unwrap(),
+        interval
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_verify-capital-journal-interval"))
+        .args([&selection_file, &evidence_file, &prior_file, &prior_bundle])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+
     let run = || {
         std::process::Command::new(env!("CARGO_BIN_EXE_verify-post-trade-evidence"))
             .arg(&selection_file)
