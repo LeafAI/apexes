@@ -328,6 +328,19 @@ jobs:
           path: qualification-evidence/okx-funding-provenance-review.json
           if-no-files-found: error
           retention-days: 30
+      - name: Verify contemporaneous funding provenance
+        run: |
+          set -euo pipefail
+          mkdir -p qualification-evidence
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_verify_funding_stream_provenance.py -v
+          python3 -B -W error::ResourceWarning scripts/verify_funding_stream_provenance.py > qualification-evidence/contemporaneous-funding-provenance-review.json
+      - name: Retain contemporaneous funding provenance review
+        uses: actions/upload-artifact@v4
+        with:
+          name: contemporaneous-funding-provenance-review
+          path: qualification-evidence/contemporaneous-funding-provenance-review.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Qualify offline shadow cohort routing
         run: python3 -m unittest discover -s scripts -p test_canary_routing.py -v
       - name: Qualify fenced shadow process supervision

@@ -104,3 +104,28 @@ leaves source-signature verification, publication-time verification and
 production qualification false. This second venue adds authentic independent
 historical rate evidence and a separate accounting/benchmark calculation, but
 does not close the historical no-lookahead publication-time question.
+
+## Contemporaneous cross-venue observation review
+
+Because historical Binance and OKX funding REST endpoints lack a distinct
+final-rate publication timestamp, `crates/apexes-backtest/tests/fixtures/contemporaneous-funding-2026-12-09`
+retains contemporaneous public responses from both Binance USDⓈ-M
+`/fapi/v1/premiumIndex` and OKX `/api/v5/public/funding-rate` for the same
+aligned 8-hour settlement boundary (`1796832000000` ms UTC), each carrying its
+own pre-boundary exchange observation timestamp (`time` on Binance, `ts` on OKX).
+
+Run the independent verifier:
+
+```sh
+python3 -B -W error::ResourceWarning -m unittest discover \
+  -s scripts -p test_verify_funding_stream_provenance.py -v
+python3 -B -W error::ResourceWarning scripts/verify_funding_stream_provenance.py \
+  > contemporaneous-funding-provenance-review.json
+```
+
+This checks exact response digests, retrieval windows, pre-boundary exchange
+observation timestamps, cross-venue settlement boundary alignment, and
+stream-observation payload commitments (`FundingRateObservationEvidence`).
+Like the historical verifiers, it does not prove exchange cryptographic
+signatures or retroactively establish historical final-rate publication times;
+`F03.05` remains **In Progress** pending final methodology sign-off.
