@@ -259,3 +259,44 @@ reading to three seconds, and retains admission until an authenticated,
 validated backend operation actually terminates even if the caller
 disconnects. An uncertain response still requires exact-operation
 reconciliation, not a fresh mutation.
+
+## Runtime lease liveness and dispatch fencing
+
+The runtime lease uses a detached, dedicated PostgreSQL connection before
+requesting the session-level advisory lock. A canceled or refused acquisition
+cannot return a locked session to the pool. It remembers the original
+backend PID and exact 64-bit key and probes the matching granted exclusive
+advisory lock via that same connection. A failed, false or canceled probe
+permanently invalidates that lease; it never reconnects or reacquires a lock
+on behalf of a running engine.
+
+The engine requires a successful initial probe before exposing its control
+endpoint or beginning live recovery. A market-independent monitor probes
+once per second with a one-second timeout. Successful observations extend
+a monotonic dispatch deadline to three seconds from **probe start**, not
+receipt time. An expired or lost deadline cannot be renewed. New OMS
+submissions, including explicit flatten/Spot-unwind paths, and order
+amendments are fenced at admission and at final dispatch even if the
+monitor stalls. A failed probe latches the managed kill switch and the
+existing cancellation path remains available. The monitor does not initiate
+a liquidation, revive authority, or deliberately release a still-held lock
+while the halted session is cleaning up. A normal session exit retires
+authority and tears down its monitor/connection.
+
+This is a bounded **detection and local admission** mechanism, not an
+atomic exchange fencing token. An order already in flight or dispatched
+between database loss and its detection can still complete. A database
+failover or network partition can release the old lock before the engine
+observes the loss. Do not treat acquisition of a successor lease as evidence
+that the old process is stopped or its positions and orders are reconciled.
+An operator must confirm the old engine has stopped, recover any uncertain
+orders and reconcile positions before starting a successor or rollback.
+Actual live rollback/position reconciliation and independent historical
+dataset qualification remain outstanding.
+
+Tests exercise exact lock readback, explicit unlock, backend termination,
+canceled acquisition, idle monitor fault and timeout, startup refusal,
+monotonic expiry, and OMS mutation refusal with cancellation preserved.
+PostgreSQL tests are synthetic and use the existing hosted service fixture
+(or a separately provisioned private PostgreSQL database via
+`APEXES_PROMOTION_LEASE_POSTGRES_URL`). They do not contact an exchange.

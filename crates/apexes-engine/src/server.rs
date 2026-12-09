@@ -523,7 +523,11 @@ async fn forward_command(
                     (SessionCommand::Halt { reason, flatten }, Some(ks)) => {
                         // Request first: the runner reads it when `engage` wakes it.
                         if *flatten && !ks.request_flatten() {
-                            let reason = "cancel-and-stop is pending; flatten refused";
+                            let reason = if !ks.promotion_authority_valid() {
+                                "runtime promotion lease lost; flatten refused"
+                            } else {
+                                "cancel-and-stop is pending; flatten refused"
+                            };
                             security.audit(actor, "command_denied", serde_json::json!({"command":"Halt","reason":reason}));
                             return Forwarded::Denied(reason.into());
                         }
@@ -550,6 +554,11 @@ async fn forward_command(
                         }
                     }
                     (SessionCommand::UnwindSpot { symbol }, Some(ks)) => {
+                        if !ks.promotion_authority_valid() {
+                            let reason = "runtime promotion lease lost; Spot unwind refused";
+                            security.audit(actor, "command_denied", serde_json::json!({"command":"UnwindSpot","reason":reason}));
+                            return Forwarded::Denied(reason.into());
+                        }
                         ks.request_spot_unwind(symbol.clone());
                     }
                     (

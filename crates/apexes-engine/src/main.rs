@@ -31,6 +31,7 @@
 //!   buses up by `Venue`.
 
 mod fee_pricing;
+mod promotion_monitor;
 mod stop_timing;
 
 use std::collections::HashMap;
@@ -497,16 +498,13 @@ fn main() {
 
     let exit_code = futures::executor::block_on(run(
         launch_config,
-        strategy,
+        (strategy, promotion_lease),
         stop_timing,
         cli.dex_backtest_config,
         cli.inbox_backtest_config,
         cli.inbox_paper_config,
         cli.inbox_paper_tail_config,
     ));
-    // Keep the database advisory lease alive across the entire live session.
-    // Dropping it closes its dedicated connection and permits the next promotion.
-    drop(promotion_lease);
     std::process::exit(exit_code);
 }
 
@@ -1020,7 +1018,7 @@ fn load_launch_config(path: &PathBuf) -> Result<LaunchConfig, EngineError> {
 
 async fn run(
     launch_config: LaunchConfig,
-    strategy: StrategyStartup<Box<dyn Strategy>>,
+    startup: (StrategyStartup<Box<dyn Strategy>>, Option<PromotionLease>),
     stop_timing: Option<stop_timing::StopTimingOutput>,
     dex_backtest_config: Option<PathBuf>,
     inbox_backtest_config: Option<PathBuf>,
@@ -1029,7 +1027,7 @@ async fn run(
 ) -> i32 {
     match run_inner(
         launch_config,
-        strategy,
+        startup,
         stop_timing,
         dex_backtest_config,
         inbox_backtest_config,
@@ -1067,13 +1065,19 @@ async fn run(
 /// but binding first is simplest to reason about and costs nothing).
 async fn run_inner(
     launch_config: LaunchConfig,
-    strategy: StrategyStartup<Box<dyn Strategy>>,
+    startup: (StrategyStartup<Box<dyn Strategy>>, Option<PromotionLease>),
     stop_timing: Option<stop_timing::StopTimingOutput>,
     dex_backtest_config: Option<PathBuf>,
     inbox_backtest_config: Option<PathBuf>,
     inbox_paper_config: Option<PathBuf>,
     inbox_paper_tail_config: Option<PathBuf>,
 ) -> Result<(), EngineError> {
+    let (strategy, promotion_lease) = startup;
+    if launch_config.promotion.is_some() != promotion_lease.is_some() {
+        return Err(EngineError::Promotion(
+            "promotion lease missing or unexpected".into(),
+        ));
+    }
     if [
         dex_backtest_config.is_some(),
         inbox_backtest_config.is_some(),
@@ -1200,6 +1204,17 @@ async fn run_inner(
     } else {
         apexes_oms::KillSwitch::new()
     });
+    // Verify the lease before publishing the operator endpoint or starting
+    // any live recovery or dispatch. The monitor owns it through run_inner.
+    let _promotion_monitor = if let Some(lease) = promotion_lease {
+        Some(
+            promotion_monitor::PromotionMonitor::start(lease, kill_switch.clone())
+                .await
+                .map_err(|reason| EngineError::Promotion(reason.into()))?,
+        )
+    } else {
+        None
+    };
     spawn_snapshot_gauges(snapshot_rx.clone());
     let app = build_app_secured(
         command_tx,

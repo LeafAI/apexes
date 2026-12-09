@@ -23,6 +23,9 @@ pub struct PromotionLease {
     strategy: String,
     generation: u64,
     release: ReleaseBinding,
+    lock_key: i64,
+    backend_pid: i32,
+    lost: bool,
 }
 
 impl PromotionLease {
@@ -38,16 +41,49 @@ impl PromotionLease {
         &self.release
     }
 
+    /// Observe the exact lock held by the original PostgreSQL backend.
+    /// No reconnect, reacquire, or substitute session is permitted. A
+    /// failed/canceled probe permanently invalidates this lease object.
+    pub async fn verify_held(&mut self) -> Result<(), PromotionError> {
+        if self.lost {
+            return Err(invalid("runtime promotion lease already lost"));
+        }
+        // Set before awaiting so cancellation cannot leave a reusable proof.
+        self.lost = true;
+        let connection = self
+            .connection
+            .as_mut()
+            .ok_or_else(|| invalid("runtime promotion connection absent"))?;
+        let held: bool = sqlx::query_scalar(
+            "SELECT pg_backend_pid() = $1 AND EXISTS (
+                SELECT 1 FROM pg_locks
+                WHERE locktype = 'advisory' AND granted AND mode = 'ExclusiveLock'
+                  AND pid = pg_backend_pid()
+                  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                  AND objsubid = 1
+                  AND classid::bigint = (($2::bigint >> 32) & 4294967295::bigint)
+                  AND objid::bigint = ($2::bigint & 4294967295::bigint)
+            )",
+        )
+        .bind(self.backend_pid)
+        .bind(self.lock_key)
+        .fetch_one(connection)
+        .await?;
+        if !held {
+            return Err(invalid("runtime promotion lock no longer held"));
+        }
+        self.lost = false;
+        Ok(())
+    }
+
     /// Release the runtime lock explicitly. Dropping the guard closes its
     /// dedicated connection, which also releases the session-level lock.
     pub async fn release(mut self) -> Result<(), PromotionError> {
         if let Some(mut connection) = self.connection.take() {
-            let unlocked: bool = sqlx::query_scalar(
-                "SELECT pg_advisory_unlock(hashtextextended(current_schema() || ':' || $1, 2026120203))",
-            )
-            .bind(&self.strategy)
-            .fetch_one(&mut connection)
-            .await?;
+            let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+                .bind(self.lock_key)
+                .fetch_one(&mut connection)
+                .await?;
             if !unlocked {
                 return Err(invalid("runtime promotion lock was not held"));
             }
@@ -318,40 +354,34 @@ impl PromotionStore {
         if !label(&binding.strategy) {
             return Err(invalid("invalid strategy identity"));
         }
-        let mut pooled = self.pool.acquire().await?;
-        sqlx::query(
-            "SELECT pg_advisory_lock(hashtextextended(current_schema() || ':' || $1, 2026120203))",
+        // Detach before any session-level lock acquisition. Cancellation or
+        // failure must close this connection, never return a session with
+        // a held (or still pending) advisory lock to the pool.
+        let mut connection = self.pool.acquire().await?.detach();
+        let (lock_key, backend_pid): (i64, i32) = sqlx::query_as(
+            "SELECT hashtextextended(current_schema() || ':' || $1, 2026120203), pg_backend_pid()",
         )
         .bind(&binding.strategy)
-        .execute(&mut *pooled)
+        .fetch_one(&mut connection)
         .await?;
-
-        let snapshot = async {
-            let mut tx = pooled.begin().await?;
-            let (snapshot, _) = Self::replay(&mut tx, &binding.strategy).await?;
-            tx.commit().await?;
-            Ok::<PromotionSnapshot, PromotionError>(snapshot)
-        }
-        .await;
-        let snapshot = match snapshot {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                let connection = pooled.detach();
-                let _ = connection.close().await;
-                return Err(error);
-            }
-        };
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(lock_key)
+            .execute(&mut connection)
+            .await?;
+        let mut tx = connection.begin().await?;
+        let (snapshot, _) = Self::replay(&mut tx, &binding.strategy).await?;
+        tx.commit().await?;
         if snapshot.active.as_ref() != Some(binding) {
-            let connection = pooled.detach();
-            let _ = connection.close().await;
             return Err(invalid("verified release is not the active promotion"));
         }
-        let connection = pooled.detach();
         Ok(PromotionLease {
             connection: Some(connection),
             strategy: binding.strategy.clone(),
             generation: snapshot.generation,
             release: binding.clone(),
+            lock_key,
+            backend_pid,
+            lost: false,
         })
     }
 
@@ -428,5 +458,170 @@ impl PromotionStore {
         let (snapshot, _) = Self::replay(&mut tx, strategy).await?;
         tx.commit().await?;
         Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    use chrono::Utc;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    async fn selected(pool: &PgPool) -> (PromotionStore, VerifiedRelease) {
+        let store = PromotionStore::new(pool.clone()).await.unwrap();
+        let release = VerifiedRelease(ReleaseBinding {
+            strategy: format!("lease-probe-{}", Uuid::new_v4()),
+            version: 1,
+            source_hash: "source".into(),
+            parameters: Default::default(),
+            strategy_artifact: "strategy".into(),
+            configuration_artifact: "config".into(),
+            validation_plan: "plan".into(),
+            validation_receipt: "receipt".into(),
+            frozen_selection: "selection".into(),
+            holdout_dataset: "dataset".into(),
+            runtime: "runtime".into(),
+        });
+        let approved = Approval {
+            id: "one".into(),
+            approver: "reviewer".into(),
+            reason: "synthetic test".into(),
+            action: PromotionAction::Promote,
+            expected_generation: 0,
+            expires_at_ms: Utc::now().timestamp_millis() + 120_000,
+            release: release.binding().clone(),
+        };
+        assert_eq!(
+            store.approve("approve", &release, approved).await.unwrap(),
+            Decision::Applied
+        );
+        assert_eq!(
+            store
+                .activate(
+                    "activate",
+                    "one",
+                    "operator",
+                    PromotionAction::Promote,
+                    0,
+                    &release
+                )
+                .await
+                .unwrap(),
+            Decision::Applied
+        );
+        (store, release)
+    }
+
+    async fn pool() -> PgPool {
+        let url = std::env::var("APEXES_PROMOTION_LEASE_POSTGRES_URL")
+            .unwrap_or_else(|_| "postgres://apexes:apexes@localhost:5432/apexes".into());
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn exact_lock_loss_is_permanent_even_if_backend_survives() {
+        let pool = pool().await;
+        let (store, selected) = selected(&pool).await;
+        let mut lease = store.acquire_runtime_lease(&selected).await.unwrap();
+        lease.verify_held().await.unwrap();
+        let conn = lease.connection.as_mut().unwrap();
+        let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(lease.lock_key)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!(unlocked);
+        // A different advisory lock on the same backend is insufficient.
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(lease.lock_key.wrapping_add(1))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert!(lease.verify_held().await.is_err());
+        // Even an administratively restored exact lock cannot refresh a
+        // lease that has already failed its observation.
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(lease.lock_key)
+            .execute(lease.connection.as_mut().unwrap())
+            .await
+            .unwrap();
+        assert!(lease.verify_held().await.is_err());
+        drop(lease);
+        let mut next = store.acquire_runtime_lease(&selected).await.unwrap();
+        next.verify_held().await.unwrap();
+        next.release().await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn terminated_backend_cannot_be_replaced_by_another_lease() {
+        let pool = pool().await;
+        let (store, selected) = selected(&pool).await;
+        let mut original = store.acquire_runtime_lease(&selected).await.unwrap();
+        original.verify_held().await.unwrap();
+        let killed: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(original.backend_pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(killed);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), original.verify_held())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let mut successor = tokio::time::timeout(
+            Duration::from_secs(3),
+            store.acquire_runtime_lease(&selected),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_ne!(successor.backend_pid, original.backend_pid);
+        assert!(original.verify_held().await.is_err());
+        successor.verify_held().await.unwrap();
+        successor.release().await.unwrap();
+        drop(original);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn cancelled_waiting_acquisition_does_not_leak_session_lock_into_pool() {
+        let pool = pool().await;
+        let (store, selected) = selected(&pool).await;
+        let mut held = store.acquire_runtime_lease(&selected).await.unwrap();
+        let waiting_store = store.clone();
+        let waiting_release = selected.clone();
+        let mut waiting =
+            tokio::spawn(
+                async move { waiting_store.acquire_runtime_lease(&waiting_release).await },
+            );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+                .await
+                .is_err()
+        );
+        waiting.abort();
+        assert!(matches!(waiting.await, Err(error) if error.is_cancelled()));
+        held.verify_held().await.unwrap();
+        held.release().await.unwrap();
+        let next = tokio::time::timeout(
+            Duration::from_secs(5),
+            store.acquire_runtime_lease(&selected),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        next.release().await.unwrap();
+        pool.close().await;
     }
 }

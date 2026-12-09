@@ -8,6 +8,7 @@ use crate::open_order_query_health::{Product, QueryKind, Stamp, Tracker};
 use apexes_strategy::OpenOrderQueryOutcome;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use tokio::sync::Notify;
 
@@ -43,8 +44,17 @@ struct Health {
 }
 
 #[derive(Debug, Default)]
+enum PromotionAuthority {
+    #[default]
+    Unrestricted,
+    Fresh(Instant),
+    Lost,
+}
+
+#[derive(Debug, Default)]
 pub struct KillSwitch {
     engaged: AtomicBool,
+    promotion_authority: Mutex<PromotionAuthority>,
     flatten_requested: AtomicBool,
     shutdown_cancel_requested: AtomicBool,
     shutdown_cancel_ready: AtomicBool,
@@ -89,11 +99,74 @@ impl KillSwitch {
                 "cancel-and-stop: awaiting scoped cancellation readback".into()
             });
         }
+        if !self.promotion_authority_valid() {
+            return Some("runtime promotion lease lost; reconcile before restart".into());
+        }
         self.health_lock().as_ref().map(|h| h.reason.clone())
     }
 
+    /// A mainnet engine opts in before any startup recovery. A monotonic
+    /// deadline also fences new submissions if the monitor stalls. A lost
+    /// deadline can never be refreshed in this process.
+    pub fn require_promotion_authority(&self, deadline: Instant) -> bool {
+        let mut state = self
+            .promotion_authority
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !matches!(*state, PromotionAuthority::Unrestricted) || deadline <= Instant::now() {
+            *state = PromotionAuthority::Lost;
+            return false;
+        }
+        *state = PromotionAuthority::Fresh(deadline);
+        true
+    }
+
+    pub fn refresh_promotion_authority(&self, deadline: Instant) -> bool {
+        let mut state = self
+            .promotion_authority
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        if matches!(*state, PromotionAuthority::Fresh(prior) if prior > now) && deadline > now {
+            *state = PromotionAuthority::Fresh(deadline);
+            true
+        } else {
+            *state = PromotionAuthority::Lost;
+            false
+        }
+    }
+
+    pub fn promotion_authority_valid(&self) -> bool {
+        let mut state = self
+            .promotion_authority
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match *state {
+            PromotionAuthority::Unrestricted => true,
+            PromotionAuthority::Fresh(deadline) if deadline > Instant::now() => true,
+            _ => {
+                *state = PromotionAuthority::Lost;
+                false
+            }
+        }
+    }
+
+    /// Normal session teardown revokes authority without reporting a fault.
+    pub fn retire_promotion_authority(&self) {
+        *self
+            .promotion_authority
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = PromotionAuthority::Lost;
+    }
+
+    pub fn lose_promotion_authority(&self) {
+        self.retire_promotion_authority();
+        self.fault("runtime promotion lease lost; reconcile before restart");
+    }
+
     pub fn blocks_submissions(&self) -> bool {
-        self.shutdown_cancel_requested()
+        !self.promotion_authority_valid()
+            || self.shutdown_cancel_requested()
             || self.is_engaged()
             || self.phase().is_some_and(|p| p != SessionPhase::Running)
     }
@@ -102,6 +175,7 @@ impl KillSwitch {
     /// the health lock; no free-form fault message is returned to scripts.
     pub fn health_observation(&self) -> apexes_strategy::HealthObservation {
         use apexes_strategy::{HealthObservation, HealthPhase};
+        let promotion_valid = self.promotion_authority_valid();
         let mut health = self.health_lock();
         let phase = health.as_ref().map(|h| match h.phase {
             SessionPhase::Initializing => HealthPhase::Initializing,
@@ -115,7 +189,8 @@ impl KillSwitch {
         HealthObservation {
             phase,
             kill_switch_engaged,
-            blocks_submissions: self.shutdown_cancel_requested()
+            blocks_submissions: !promotion_valid
+                || self.shutdown_cancel_requested()
                 || kill_switch_engaged
                 || phase.is_some_and(|p| p != HealthPhase::Running),
             open_order_queries: health.as_mut().map(|h| {
@@ -229,6 +304,10 @@ impl KillSwitch {
 
     /// Only the startup path may advance to Running. Never clear a fault.
     pub fn startup_ready(&self) {
+        if !self.promotion_authority_valid() {
+            self.lose_promotion_authority();
+            return;
+        }
         let mut health = self.health_lock();
         if let Some(h) = health.as_mut()
             && h.phase == SessionPhase::Reconciling
@@ -295,6 +374,9 @@ impl KillSwitch {
     /// cancel-all sweep has finished. Call BEFORE [`Self::engage`] so the
     /// runner sees the request when it wakes. Cleared on release.
     pub fn request_flatten(&self) -> bool {
+        if !self.promotion_authority_valid() {
+            return false;
+        }
         let _health = self.health_lock();
         if self.shutdown_cancel_requested() {
             return false;
@@ -975,5 +1057,66 @@ mod tests {
         ks.request_spot_unwind(Some("BTCUSDT".into()));
         assert_eq!(ks.take_spot_unwind_request(), Some(Some("BTCUSDT".into())));
         assert_eq!(ks.take_spot_unwind_request(), None);
+    }
+}
+
+#[cfg(test)]
+mod promotion_authority_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn unmanaged_and_managed_nonpromoted_sessions_retain_original_gate_behavior() {
+        let unmanaged = KillSwitch::new();
+        assert!(unmanaged.promotion_authority_valid());
+        assert!(!unmanaged.blocks_submissions());
+        let managed = KillSwitch::managed();
+        managed.begin_reconciliation();
+        managed.startup_ready();
+        assert!(managed.promotion_authority_valid());
+        assert!(!managed.blocks_submissions());
+    }
+
+    #[test]
+    fn fresh_authority_can_renew_but_lost_authority_never_recovers() {
+        let gate = KillSwitch::managed();
+        assert!(gate.require_promotion_authority(Instant::now() + Duration::from_secs(3)));
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        assert!(!gate.blocks_submissions());
+        assert!(gate.refresh_promotion_authority(Instant::now() + Duration::from_secs(3)));
+        gate.lose_promotion_authority();
+        assert!(gate.blocks_submissions());
+        assert!(gate.is_engaged());
+        assert!(!gate.promotion_authority_valid());
+        assert!(!gate.refresh_promotion_authority(Instant::now() + Duration::from_secs(3)));
+        assert!(!gate.require_promotion_authority(Instant::now() + Duration::from_secs(3)));
+        assert!(!gate.request_flatten());
+        assert!(gate.try_release().is_err());
+    }
+
+    #[test]
+    fn expired_authority_fences_dispatch_even_without_monitor() {
+        let gate = KillSwitch::managed();
+        assert!(gate.require_promotion_authority(Instant::now() + Duration::from_millis(10)));
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(gate.blocks_submissions());
+        assert!(gate.health_observation().blocks_submissions);
+        assert!(!gate.refresh_promotion_authority(Instant::now() + Duration::from_secs(3)));
+        assert!(!gate.request_flatten());
+    }
+
+    #[test]
+    fn expiry_during_startup_cannot_become_running() {
+        let gate = KillSwitch::managed();
+        assert!(gate.require_promotion_authority(Instant::now() + Duration::from_millis(10)));
+        gate.begin_reconciliation();
+        std::thread::sleep(Duration::from_millis(20));
+        gate.startup_ready();
+        assert!(gate.is_engaged());
+        assert!(gate.blocks_submissions());
+        assert_ne!(gate.phase(), Some(SessionPhase::Running));
     }
 }
