@@ -2073,6 +2073,16 @@ impl OrderManager {
         link: Option<crate::IntentLink>,
         child: Option<crate::ChildLink>,
     ) -> Result<OrderId, OmsError> {
+        if flatten
+            && self
+                .kill_switch
+                .as_ref()
+                .is_some_and(|gate| gate.shutdown_cancel_requested())
+        {
+            return Err(OmsError::TradingHalted {
+                reason: "cancel-and-stop does not permit flatten orders".into(),
+            });
+        }
         if (intent.reduce_only
             && (!intent.valid_reduce_only_scope()
                 || !self.gateway.supports_reduce_only()
@@ -2242,6 +2252,15 @@ impl OrderManager {
         order_id: OrderId,
         amend: crate::gateway::OrderAmend,
     ) -> Result<(), OmsError> {
+        if self
+            .kill_switch
+            .as_ref()
+            .is_some_and(|gate| gate.shutdown_cancel_requested())
+        {
+            return Err(OmsError::TradingHalted {
+                reason: "cancel-and-stop does not permit order amendments".into(),
+            });
+        }
         let order = self
             .open_orders
             .get(&order_id)
@@ -2931,6 +2950,43 @@ impl OrderManager {
             }
         }
         report
+    }
+
+    /// A distinct, fail-closed readback for cancel-and-stop. The ordinary
+    /// halt sweep only reports local cancellation outcomes and may use
+    /// legacy gateway fallbacks. This verifies configured product routes
+    /// even when the local map is empty; foreign orders are never cancelled.
+    pub async fn verify_shutdown_orders_empty(
+        &mut self,
+        products: &[AssetClass],
+    ) -> Result<bool, OmsError> {
+        self.store.verify_inventory_lease().await?;
+        if products.is_empty()
+            || !self.open_orders.is_empty()
+            || !self.store.get_open_orders().await?.is_empty()
+        {
+            return Ok(false);
+        }
+        for &product in products {
+            if !self.gateway.supports_open_order_query(product)
+                || !self.gateway.supports_foreign_open_order_query(product)
+            {
+                return Ok(false);
+            }
+            let orders = self
+                .query_open_orders(product)
+                .await
+                .map_err(|reason| OmsError::QueryFailed { reason })?;
+            let foreign = self
+                .query_foreign_open_orders(product)
+                .await
+                .map_err(|reason| OmsError::QueryFailed { reason })?;
+            if !orders.is_empty() || foreign != 0 {
+                return Ok(false);
+            }
+        }
+        self.store.verify_inventory_lease().await?;
+        Ok(self.store.get_open_orders().await?.is_empty())
     }
 
     /// Inspect a persisted client ID using this manager's bound gateway.
@@ -4097,6 +4153,43 @@ mod tests {
         assert_eq!(report.cancelled.len(), 3);
         assert!(report.is_complete());
         assert!(manager.open_orders().is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn shutdown_readback_requires_supported_fresh_empty_products_and_durable_map() {
+        let gateway = Arc::new(MockExecutionGateway::new());
+        let mut manager = fresh_manager(gateway.clone()).await;
+        let scope = [AssetClass::Spot, AssetClass::Perpetual];
+        assert!(!manager.verify_shutdown_orders_empty(&scope).await.unwrap());
+        gateway.set_shutdown_query_fixture(vec![AssetClass::Spot], false, 0);
+        assert!(!manager.verify_shutdown_orders_empty(&scope).await.unwrap());
+        gateway.set_shutdown_query_fixture(scope.to_vec(), true, 0);
+        assert!(manager.verify_shutdown_orders_empty(&scope).await.is_err());
+        gateway.set_shutdown_query_fixture(scope.to_vec(), false, 1);
+        assert!(!manager.verify_shutdown_orders_empty(&scope).await.unwrap());
+        gateway.set_shutdown_query_fixture(scope.to_vec(), false, 0);
+        assert!(manager.verify_shutdown_orders_empty(&scope).await.unwrap());
+        assert!(!manager.verify_shutdown_orders_empty(&[]).await.unwrap());
+
+        let order = manager
+            .submit_order(sample_intent(), &HashMap::new(), &HashMap::new())
+            .await
+            .unwrap();
+        assert!(!manager.verify_shutdown_orders_empty(&scope).await.unwrap());
+        let retained = manager.open_orders.remove(&order).unwrap();
+        assert!(
+            !manager.verify_shutdown_orders_empty(&scope).await.unwrap(),
+            "durable working orders must not be concealed by an empty map"
+        );
+        manager.open_orders.insert(order, retained);
+        assert!(manager.cancel_all_open().await.is_complete());
+        assert!(manager.verify_shutdown_orders_empty(&scope).await.unwrap());
+        gateway.set_exchange_state(order, OrderStatus::New);
+        assert!(
+            !manager.verify_shutdown_orders_empty(&scope).await.unwrap(),
+            "a venue order must not be concealed by empty local state"
+        );
     }
 
     #[tokio::test]

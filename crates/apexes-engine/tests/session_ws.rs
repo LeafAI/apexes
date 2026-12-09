@@ -803,6 +803,134 @@ async fn managed_health_is_visible_without_ticks_and_resume_is_denied() {
 }
 
 #[tokio::test]
+async fn cancel_and_stop_is_latched_without_firing_legacy_stop_signal() {
+    let (command_tx, mut command_rx) = mpsc::unbounded_channel::<SessionCommand>();
+    let (_snapshot_tx, snapshot_rx) = watch::channel(empty_snapshot());
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+    let gate = std::sync::Arc::new(apexes_oms::KillSwitch::managed());
+    gate.begin_reconciliation();
+    gate.startup_ready();
+    let app = apexes_engine::build_app_with_kill_switch(
+        command_tx,
+        snapshot_rx,
+        stop_tx,
+        Some(gate.clone()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/session/ws"))
+        .await
+        .unwrap();
+    let frame = |command| {
+        Message::Text(
+            serde_json::to_string(&SessionMessage::Command(command))
+                .unwrap()
+                .into(),
+        )
+    };
+    ws.send(frame(SessionCommand::StopAndCancel)).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), command_rx.recv())
+            .await
+            .unwrap(),
+        Some(SessionCommand::StopAndCancel)
+    );
+    assert!(gate.shutdown_cancel_requested() && gate.is_engaged());
+    assert!(!gate.shutdown_cancel_ready());
+    assert!(matches!(
+        stop_rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    gate.cancel_sweep_complete();
+    assert!(!gate.shutdown_cancel_ready());
+
+    ws.send(frame(SessionCommand::Halt {
+        reason: "competing request".into(),
+        flatten: true,
+    }))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Message::Text(text) = ws.next().await.unwrap().unwrap()
+                && let SessionMessage::Error { message } = serde_json::from_str(&text).unwrap()
+            {
+                assert!(message.contains("flatten refused"));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!gate.flatten_requested());
+    assert!(command_rx.try_recv().is_err());
+    // Legacy Stop is explicitly still available as an unsafe-to-assume-clean exit.
+    ws.send(frame(SessionCommand::Stop)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), &mut stop_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+}
+
+#[tokio::test]
+async fn cancel_and_stop_refused_on_unmanaged_or_starting_sessions() {
+    for gate in [
+        None,
+        Some(std::sync::Arc::new(apexes_oms::KillSwitch::new())),
+        Some(std::sync::Arc::new(apexes_oms::KillSwitch::managed())),
+    ] {
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel::<SessionCommand>();
+        let (_snapshot_tx, snapshot_rx) = watch::channel(empty_snapshot());
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+        let app = apexes_engine::build_app_with_kill_switch(
+            command_tx,
+            snapshot_rx,
+            stop_tx,
+            gate.clone(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/session/ws"))
+                .await
+                .unwrap();
+        ws.send(Message::Text(
+            serde_json::to_string(&SessionMessage::Command(SessionCommand::StopAndCancel))
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Message::Text(text) = ws.next().await.unwrap().unwrap()
+                    && let SessionMessage::Error { message } = serde_json::from_str(&text).unwrap()
+                {
+                    assert!(message.contains("cancel-and-stop"));
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(command_rx.try_recv().is_err());
+        assert!(matches!(
+            stop_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(gate.as_ref().is_none_or(|g| !g.shutdown_cancel_requested()));
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn unchanged_status_has_heartbeat_without_new_market_snapshots() {
     let (command_tx, _command_rx) = mpsc::unbounded_channel::<SessionCommand>();
     let (_snapshot_tx, snapshot_rx) = watch::channel(empty_snapshot());

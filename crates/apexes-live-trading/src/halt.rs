@@ -193,6 +193,42 @@ pub fn spawn_cancel_all_task(
     })
 }
 
+/// The explicitly requested shutdown has stronger readback requirements
+/// than a normal emergency halt. It never triggers flattening or cancels
+/// unknown orders, and an unsupported/failed read keeps the engine halted.
+pub fn spawn_shutdown_cancel_task(
+    gate: Arc<KillSwitch>,
+    manager: Arc<tokio::sync::Mutex<OrderManager>>,
+    mut products: Vec<apexes_core::AssetClass>,
+) -> JoinHandle<()> {
+    // Preserve configured scope, not the possibly empty working-order map.
+    let mut unique = std::collections::HashSet::new();
+    products.retain(|product| unique.insert(*product));
+    tokio::spawn(async move {
+        gate.wait_shutdown_cancel_requested().await;
+        gate.wait_engaged().await;
+        loop {
+            let complete = {
+                let mut manager = manager.lock().await;
+                let cancellation = manager.cancel_all_open().await;
+                cancellation.is_complete()
+                    && matches!(
+                        manager.verify_shutdown_orders_empty(&products).await,
+                        Ok(true)
+                    )
+            };
+            if complete {
+                gate.shutdown_cancel_complete();
+                return;
+            }
+            tracing::warn!(
+                "cancel-and-stop: scoped order readback incomplete; session remains halted"
+            );
+            tokio::time::sleep(CANCEL_RETRY_INTERVAL).await;
+        }
+    })
+}
+
 pub fn spawn_staleness_watchdog(
     kill_switch: Arc<KillSwitch>,
     clock: Arc<ActivityClock>,

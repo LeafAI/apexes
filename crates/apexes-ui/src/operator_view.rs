@@ -883,6 +883,7 @@ fn controls(ui: &mut egui::Ui, state: &mut OperatorState, out: &mut Vec<SessionC
     let halted = state.halted();
     let resume_blocked = state.status.as_ref().is_some_and(|s| s.resume_blocked);
     let paused = state.paused();
+    let cancel_and_stop = state.can_cancel_and_stop();
     let palette = palette_of(ui.ctx());
     let mut act =
         |ui: &mut egui::Ui, label: &str, hint: &str, action: OperatorAction, urgent: bool| {
@@ -934,6 +935,15 @@ fn controls(ui: &mut egui::Ui, state: &mut OperatorState, out: &mut Vec<SessionC
             "Pause strategy",
             hint,
             OperatorAction::PauseStrategy,
+            false,
+        );
+    }
+    if cancel_and_stop {
+        act(
+            ui,
+            "Cancel + stop...",
+            hint,
+            OperatorAction::StopAndCancel,
             false,
         );
     }

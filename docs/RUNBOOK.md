@@ -156,8 +156,9 @@ it is not a fault); `/readyz` returns 503.
 {"type":"Command","ResumeTrading":null}
 ```
 
-Resuming never happens automatically: confirm the cause, then send
-`ResumeTrading`.
+Resuming never happens automatically. Managed live sessions require
+reconciliation and restart after halt; only legacy unmanaged sessions
+can release with `ResumeTrading`.
 
 ### Flatten
 
@@ -176,13 +177,70 @@ checks — reducing exposure must not be blockable.
   `apexes_unflattened_positions` stays above zero: **close them manually**.
 - The automatic stale-data halt does not flatten (a dead feed is a poor moment
   to fire market orders unattended); send a `Halt` with `flatten` if you want it.
-- **After a stale-data halt the engine stays halted until you press Resume**, even
-  once data is flowing again (a person should look first). The gateway now
+- **After a stale-data halt a managed live engine stays halted until you
+  reconcile and restart**, even once data is flowing again. In-process
+  Resume is refused for managed sessions; feed recovery alone cannot grant
+  new trading authority. The gateway now
   replaces a connection that goes quiet for 30 s (trades: 120 s) by itself, so the
   feed normally recovers within a minute; if the halt reason shows a long gap, check
   the gateway log for `the connection looks dead, reconnecting`. A gateway that was
   started **before** this fix cannot recover from a silent connection: stop it and
   its sessions and start them again.
+
+## Operator shutdown policy
+
+There are three deliberately different operations. None implies that the
+account is flat.
+
+| Command | New submissions | Resting orders | Positions and Spot holdings |
+| --- | --- | --- | --- |
+| `Stop` (legacy console/launcher/supervisor) | Engine exits | May remain at venue | Unchanged by Stop |
+| `StopAndCancel` (managed live console/API) | Immediately blocked | Cancel managed orders, require scoped empty readback before exit | Unchanged |
+| `Halt { flatten: true }` | Blocked | Cancel managed orders | Explicit futures closing attempt; never sells Spot holdings |
+
+`Stop` remains the process lifecycle operation for backwards compatibility
+and for deliberate interrupted/recovery checkpoint workflows. It is not a
+cancel instruction. The operator and launcher confirmation state this
+explicitly. Do not assume a stopped process is a clean exchange account.
+
+Use **Cancel + stop…** in a connected managed live console, with an operator
+token and a second confirmation, for an orderly cancel-only shutdown. The
+same authenticated WebSocket command is:
+
+```json
+{"type":"Command","StopAndCancel":null}
+```
+
+The endpoint refuses paper/backtest, startup recovery, and a session with
+a prior flatten request. It latches a managed halt without waiting for
+market ticks. A later flatten request is refused; an already requested
+flatten must be assessed separately. The worker retries cancellation and
+fresh readback of every configured product: the local in-memory and
+durable working-order sets must be empty, and both qualified known-order
+and foreign-order queries must succeed with empty results. A missing
+capability, foreign order, unresolved cancellation, failed read or lost
+inventory lease keeps the engine halted, not successfully stopped.
+Foreign orders are never cancelled by the worker. The operator may
+inspect the account and resolve them independently. The engine status
+reason indicates pending scoped cancellation readback.
+
+When the readback completes, the existing out-of-band stop path exits
+even with no market events. A natural stream end or explicit legacy Stop
+that interrupts an incomplete cancel-and-stop exits with an error, not
+a successful cancellation claim. A process kill or crash cannot guarantee
+cancellation; normal startup reconciliation is still required. This is
+only a scoped observation using the gateway's supported product routes,
+not an atomic account-wide exchange snapshot, permission to submit,
+or a guarantee that an external actor cannot place orders after readback.
+
+**Spot unwind policy:** do not add a bulk sell-all operation. Spot assets
+may include long-term holdings and assets outside the session's owned
+inventory. An operator who intends to sell a specific owned quantity must
+use the existing explicitly confirmed, risk-checked manual Spot order
+workflow in a reconciled live session; no bypass or automatic sale is
+introduced. Futures flatten remains explicit. Automatic stale-data halt
+blocks new orders and retries cancellations, never triggers unattended
+market flatten; stale prices are not a basis for automatic liquidation.
 
 ## Operator console
 
@@ -203,7 +261,8 @@ What it does and does not let you do:
 
 - **HALT TRADING** is one click, always available to operators: stopping must
   never be behind a dialog. **Resume trading**, **Halt + flatten** and **Stop
-  session** ask for a second, explicit confirmation, and say what they will do.
+  session**, and **Cancel + stop** ask for a second, explicit confirmation,
+  and say what they will do.
 - A **viewer** token sees everything but every control is disabled; the engine
   enforces this too (a modified client is refused and the attempt audited).
 - Nothing is sent while disconnected, and anything clicked against a dead link
