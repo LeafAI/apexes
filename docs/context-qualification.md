@@ -329,36 +329,55 @@ until authoritative terminal evidence. Partial fills therefore can
 leave a modeled reservation shortfall. That is visible, not spendable
 negative capital or evidence of an exchange deficit.
 
-The projection is intentionally qualified only for a pure, bound,
-direct-order Spot session with an initialized and fully acknowledged
-execution prefix, a healthy managed gate, matching configured instrument
-scope and complete one-to-one order/reservation evidence. A bounded
-database query at baseline initialization must confirm that the durable
-parent allocation table is empty. A parent reserve, release or child
-dispatch attempt permanently disables this narrow projection for the
-current process. A nonempty parent callback map also refuses it. This
-does not qualify EMS parent budgets, even when individual child orders
-look complete. A restart does not infer parent absence from released
-or historical rows; those rows must still be absent to qualify this
-direct-only view. Do not delete parent records to force qualification.
+The projection is qualified for a pure, bound Spot session with an
+initialized and fully acknowledged execution prefix, a healthy managed
+gate, matching configured instrument scope and complete one-to-one
+order/reservation evidence. A bounded query at baseline initialization
+may establish an empty durable parent allocation table. Such a session
+has a direct-only fast path until its first parent mutation attempt.
 
-The callback reads orders and local capital under the same existing
-bounded OMS lock. It does not add a database query to every market
-event. When that lock times out, the legacy cached order map remains
-available but the local capital projection is absent. Unmanaged
-sessions, unbound stores, mixed or ambiguous scopes, dirty or pending
-execution delivery, a faulted gate, malformed holds, negative ledger
-amounts or nonrepresentable arithmetic likewise return unavailable.
-An explicit zero is distinct from a missing ledger row. Historical
-simulated arrival reservations retain their own independent projection.
-USD-M venue margin context and the current read-only source qualifier
-are unchanged; the latter must not infer a reconciled local ledger.
+For parent-managed sessions, the managed OMS additionally reads the
+active durable parent allocation and associated child rows in one
+read-only repeatable-read PostgreSQL transaction. It bounds the input
+to 512 parents and 8192 child rows, verifies scope and exact parent
+allocation totals against child rows, and rejects duplicate, overlapping,
+unsettled or inconsistent evidence. The currently scheduling parent IDs
+in the callback must match the unreleased durable allocations exactly.
 
-These are local modeled reservations, not actual exchange free funds,
-authoritative production reconciliation or trading admission. Local
-capital remains unavailable for parent-managed sessions pending a
-complete, coherent parent budget projection. The bound-store lease and
-the single managed writer are required; this does not protect against
-an independent database administrator changing rows behind the OMS.
-The PostgreSQL integration exercises the actual managed order and
-executor path with a synthetic venue and the busy-lock fallback.
+For each unreleased parent the additional reservation is the exact
+budget minus allocated amount. The full working child reservations are
+already counted once by the order projection; settled spend is not
+reserved again. A released parent contributes no additional budget,
+but its working children retain their full holds until terminal
+settlement. The same arithmetic applies independently to explicit
+third-asset commission budgets. A missing asset ledger row remains
+unknown, not a fabricated zero. Incomplete child evidence or a
+nonrepresentable aggregate refuses the entire projection.
+
+The callback reads orders and capital under the existing bounded OMS
+lock. Parent reserve, release, child or direct submission, amendment
+and reconciliation paths invalidate the parent cache before any
+mutation; the next eligible callback may refresh it within a 50 ms
+deadline. A failed or cancelled refresh leaves the projection
+unavailable until another managed mutation invalidates it. Normal
+events do not repeatedly query the database. A busy manager serves
+only the legacy cached order map, never cached capital. The durable
+parent snapshot is not evidence of an unchanged external database
+under a separate administrator's writes; the managed single-writer
+lease is a required assumption.
+
+Unmanaged sessions, unbound stores, mixed or ambiguous scopes, dirty
+or pending execution delivery, a faulted gate, malformed holds,
+negative ledger amounts or nonrepresentable arithmetic likewise
+return unavailable. Historical simulated arrival reservations retain
+their own projection. USD-M venue margin context and the read-only
+source qualifier are unchanged; neither infers a reconciled local
+ledger from this projection.
+
+These are modeled local reservations, not actual exchange free funds,
+authoritative production reconciliation or trading admission.
+PostgreSQL integration exercises actual bound OMS parent reserve,
+child dispatch, release and cancellation. Unit tests cover settled
+spend, discount-asset budgets, exact parent identity and stale child
+evidence. Actual authorized source observations and production capital
+reconciliation still need independent qualification.

@@ -56,6 +56,7 @@ pub(crate) use migrations::{
 pub use migrations::{
     parse_runtime_role_setting, postgres_runtime_role_required, verify_runtime_role_for_objects,
 };
+pub(crate) use parent_capital::projection::ParentHoldProjection;
 
 /// Durable submission state, separate from the exchange order lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

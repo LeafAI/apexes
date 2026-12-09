@@ -555,21 +555,23 @@ async fn live_callback_direct_capital_uses_owned_oms_holds_and_refuses_unknown_p
         .with_spot_scope(&instruments);
     assert!(
         manager
-            .callback_local_capital(&instruments, &balances, false)
+            .callback_local_capital(&instruments, &balances, &HashMap::new())
+            .await
             .is_none()
     );
     manager.spot_inventory_fills().await.unwrap();
     gate.begin_reconciliation();
     assert!(
         manager
-            .callback_local_capital(&instruments, &balances, false)
+            .callback_local_capital(&instruments, &balances, &HashMap::new())
+            .await
             .is_none()
     );
     gate.startup_ready();
     let manager = Arc::new(tokio::sync::Mutex::new(manager));
     let executor = OrderManagerExecutor::new(manager.clone());
     let empty = executor
-        .callback_order_state(&instruments, &balances, false)
+        .callback_order_state(&instruments, &balances, &HashMap::new())
         .await;
     assert!(empty.open_orders.is_empty());
     assert_eq!(empty.local_capital.unwrap()["USDT"].reserved, dec!(0));
@@ -584,7 +586,7 @@ async fn live_callback_direct_capital_uses_owned_oms_holds_and_refuses_unknown_p
         .await
         .unwrap();
     let held = executor
-        .callback_order_state(&instruments, &balances, false)
+        .callback_order_state(&instruments, &balances, &HashMap::new())
         .await;
     assert_eq!(held.open_orders.len(), 1);
     assert!(held.open_orders.contains_key(&id));
@@ -592,34 +594,40 @@ async fn live_callback_direct_capital_uses_owned_oms_holds_and_refuses_unknown_p
     assert_eq!(capital["USDT"].reserved, dec!(100.1));
     assert_eq!(capital["USDT"].unreserved, dec!(899.9));
     assert_eq!(capital["BTC"].reserved, dec!(0));
+    let unknown = HashMap::from([(
+        apexes_strategy::ParentOrderId(uuid::Uuid::new_v4()),
+        apexes_strategy::ParentOrderStatus::Scheduling,
+    )]);
     let parent = executor
-        .callback_order_state(&instruments, &balances, true)
+        .callback_order_state(&instruments, &balances, &unknown)
         .await;
     assert!(parent.local_capital.is_none());
     // The lock timeout may serve the cached order, never cached capital.
     let guard = manager.lock().await;
     let busy = executor
-        .callback_order_state(&instruments, &balances, false)
+        .callback_order_state(&instruments, &balances, &HashMap::new())
         .await;
     assert!(busy.open_orders.contains_key(&id));
     assert!(busy.local_capital.is_none());
     drop(guard);
 
-    // A parent attempt invalidates direct-only coverage, even if its
-    // admission is refused due to a conflicting direct reservation.
+    // A parent attempt invalidates the cached snapshot. A rejected
+    // attempt must never create a phantom parent or a different hold.
     let _ = manager
         .lock()
         .await
         .reserve_ems_parent(uuid::Uuid::new_v4(), callback_probe_intent(false))
         .await;
     let after = executor
-        .callback_order_state(&instruments, &balances, false)
+        .callback_order_state(&instruments, &balances, &HashMap::new())
         .await;
-    assert!(after.local_capital.is_none());
+    if let Some(rows) = after.local_capital {
+        assert_eq!(rows["USDT"].reserved, dec!(100.1));
+    }
     gate.fault("synthetic local capital gate fault");
     assert!(
         executor
-            .callback_order_state(&instruments, &balances, false)
+            .callback_order_state(&instruments, &balances, &HashMap::new())
             .await
             .local_capital
             .is_none()

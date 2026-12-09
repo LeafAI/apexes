@@ -14,6 +14,16 @@ pub(super) fn project(
     orders: &HashMap<OrderId, Order>,
     reservations: &HashMap<OrderId, SpotReservation>,
 ) -> Option<HashMap<String, CapitalObservation>> {
+    project_with_parents(instruments, balances, orders, reservations, &HashMap::new())
+}
+
+pub(super) fn project_with_parents(
+    instruments: &[Instrument],
+    balances: &HashMap<String, Decimal>,
+    orders: &HashMap<OrderId, Order>,
+    reservations: &HashMap<OrderId, SpotReservation>,
+    additional: &HashMap<String, Vec<Decimal>>,
+) -> Option<HashMap<String, CapitalObservation>> {
     if instruments.is_empty()
         || instruments.len() > 128
         || orders.len() > MAX_ORDERS
@@ -84,6 +94,9 @@ pub(super) fn project(
             }
             _ => return None,
         }
+    }
+    for (asset, amounts) in additional {
+        holds.entry(asset.as_str()).or_default().extend(amounts);
     }
     // Missing ledger rows remain missing. An invalid known amount or
     // nonrepresentable exact sum refuses the entire projection.

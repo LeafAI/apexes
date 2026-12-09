@@ -348,7 +348,7 @@ pub trait OrderExecutor: Send + Sync {
         &self,
         _instruments: &[apexes_core::Instrument],
         _balances: &HashMap<String, Decimal>,
-        _has_open_parents: bool,
+        _parents: &HashMap<ParentOrderId, crate::ParentOrderStatus>,
     ) -> CallbackOrderState {
         CallbackOrderState {
             open_orders: self.open_orders().await,
