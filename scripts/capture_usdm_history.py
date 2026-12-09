@@ -171,7 +171,7 @@ def _validate_trade_page(raw, symbol, begin, end, seen):
     require(type(page) is list and len(page) <= review.PAGE_LIMIT,
             "invalid USD-M trade page")
     for row in page:
-        fields(row, trade_review.TRADE_FIELDS)
+        trade_review.validate_trade_row_fields(row)
         require(row["symbol"] == symbol, "unexpected USD-M symbol")
         key = (symbol, str(review.integer(row["id"])))
         require(row["side"] in ("BUY", "SELL") and row["positionSide"] == "BOTH",
@@ -196,10 +196,13 @@ def _validate_income_page(raw, begin, end, seen):
         fields(row, income_review.INCOME_FIELDS)
         ts = review.integer(row["time"])
         require(begin <= ts < end, "USD-M income row outside requested interval")
+        kind = row["incomeType"]
+        require(type(kind) is str and len(kind) > 0, "invalid USD-M incomeType")
         tx = review.integer(row["tranId"], 0)
+        identity = (kind, tx)
         if len(page) < review.PAGE_LIMIT:
-            require(tx not in seen, "duplicate USD-M income tranId")
-            seen.add(tx)
+            require(identity not in seen, "duplicate USD-M income transaction identity")
+            seen.add(identity)
             require(len(seen) <= income_review.MAX_INCOME_ROWS,
                     "income row count exceeds capacity")
     return len(page)

@@ -37,12 +37,11 @@ pub enum SessionCommand {
     /// Resumes `Strategy::on_market_event` dispatch.
     Resume,
     /// Requests the unified loop exit after this tick, equivalent to
-    /// `stop_signal` firing. Leaves resting exchange orders open so an
-    /// operator or restarted engine can manage them explicitly; use
-    /// [`SessionCommand::StopAndCancel`] to cancel all open orders on exit.
+    /// `stop_signal` firing. Does not cancel venue orders or sell holdings.
     Stop,
-    /// Graceful shutdown that also cancels all resting open orders via
-    /// `OrderManager::cancel_all_open` before the live runner exits.
+    /// Managed live only: halt and verify scoped order cancellation before
+    /// exit. The engine endpoint latches this on the gate, independently of
+    /// market ticks; receiving the command in the loop alone cannot stop it.
     StopAndCancel,
     /// Unwinds free Spot base-asset balances with market sell orders.
     /// Unlike `Halt { flatten: true }` (which only closes derivative
@@ -375,7 +374,8 @@ impl ControlHandle {
                     }
                     SessionCommand::Pause => self.paused = true,
                     SessionCommand::Resume => self.paused = false,
-                    SessionCommand::Stop | SessionCommand::StopAndCancel => stop_requested = true,
+                    SessionCommand::Stop => stop_requested = true,
+                    SessionCommand::StopAndCancel => self.paused = true,
                     SessionCommand::UnwindSpot { .. } => {}
                     SessionCommand::Halt { .. } => self.paused = true,
                     SessionCommand::ResumeTrading => self.paused = false,

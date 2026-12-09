@@ -39,8 +39,10 @@ pub enum OperatorAction {
     /// Pause/resume strategy dispatch (does not touch orders).
     PauseStrategy,
     ResumeStrategy,
-    /// Terminate the session.
+    /// Terminate the session without cancelling venue orders.
     Stop,
+    /// Cancel resting orders and verify the live scope before termination.
+    StopAndCancel,
     SetParam {
         name: String,
         value: Decimal,
@@ -68,6 +70,7 @@ impl OperatorAction {
             OperatorAction::HaltAndFlatten
                 | OperatorAction::ResumeTrading
                 | OperatorAction::Stop
+                | OperatorAction::StopAndCancel
                 | OperatorAction::ManualOrder { .. }
                 | OperatorAction::CancelOrder { .. }
                 | OperatorAction::UpdateRiskLimits { .. }
@@ -81,7 +84,12 @@ impl OperatorAction {
                 "Halt trading, cancel all orders and CLOSE all open futures positions with market orders?"
             }
             OperatorAction::ResumeTrading => "Resume trading? New orders will be accepted again.",
-            OperatorAction::Stop => "Stop this session?",
+            OperatorAction::Stop => {
+                "Stop this session? Resting venue orders and holdings may remain; use Cancel + stop to verify cancellation first."
+            }
+            OperatorAction::StopAndCancel => {
+                "Halt, cancel managed orders and stop only after scoped exchange readback is empty? Positions and Spot holdings remain."
+            }
             OperatorAction::ManualOrder { .. } => {
                 "Submit this manual order to the live exchange? It will pass through the session risk checks."
             }
@@ -109,6 +117,7 @@ impl OperatorAction {
             OperatorAction::PauseStrategy => SessionCommand::Pause,
             OperatorAction::ResumeStrategy => SessionCommand::Resume,
             OperatorAction::Stop => SessionCommand::Stop,
+            OperatorAction::StopAndCancel => SessionCommand::StopAndCancel,
             OperatorAction::SetParam { name, value } => SessionCommand::SetParam {
                 name: name.clone(),
                 value: *value,
@@ -485,6 +494,20 @@ impl OperatorState {
         self.status.as_ref().is_some_and(|s| s.halted)
     }
 
+    /// Older engines and non-live sessions expose no managed health state.
+    /// The endpoint independently enforces the same policy.
+    pub fn can_cancel_and_stop(&self) -> bool {
+        self.can_command()
+            && self.status.as_ref().is_some_and(|s| {
+                s.resume_blocked
+                    && !s.flatten_requested
+                    && matches!(
+                        s.health_state.as_deref(),
+                        Some("Running" | "Degraded" | "Halted")
+                    )
+            })
+    }
+
     pub fn paused(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|s| s.paused)
     }
@@ -499,6 +522,11 @@ impl OperatorState {
         }
         if let OperatorAction::SetParam { name, value } = action {
             return self.request_parameter_at(name, value, Instant::now(), Utc::now());
+        }
+        if matches!(action, OperatorAction::StopAndCancel) && !self.can_cancel_and_stop() {
+            return self.refuse(
+                "cancel-and-stop requires a managed live session outside startup and flatten",
+            );
         }
         if action.needs_confirmation() {
             self.pending = Some(action);
@@ -607,6 +635,12 @@ impl OperatorState {
             .and_then(|snapshot| snapshot.identity.as_ref())
             .is_some_and(|identity| identity.mode == "live");
         match &action {
+            OperatorAction::StopAndCancel if !self.can_cancel_and_stop() => {
+                self.notice = Some(
+                    "cancel-and-stop is no longer available; review current live status".into(),
+                );
+                return None;
+            }
             OperatorAction::ManualOrder { .. } | OperatorAction::CancelOrder { .. }
                 if !live_session =>
             {
@@ -879,6 +913,45 @@ mod tests {
     }
 
     #[test]
+    fn cancel_and_stop_requires_managed_live_status_and_rechecks_confirmation() {
+        let mut s = operator();
+        assert!(matches!(
+            s.request(OperatorAction::StopAndCancel),
+            Requested::Refused(_)
+        ));
+        let mut live = status("operator", false);
+        live.health_state = Some("Running".into());
+        live.resume_blocked = true;
+        s.apply(SessionMessage::Status(live.clone()));
+        assert!(s.can_cancel_and_stop());
+        assert_eq!(
+            s.request(OperatorAction::StopAndCancel),
+            Requested::NeedsConfirmation
+        );
+        assert_eq!(s.confirm(), Some(SessionCommand::StopAndCancel));
+
+        assert_eq!(
+            s.request(OperatorAction::StopAndCancel),
+            Requested::NeedsConfirmation
+        );
+        live.flatten_requested = true;
+        s.apply(SessionMessage::Status(live.clone()));
+        assert_eq!(s.confirm(), None);
+        live.flatten_requested = false;
+        live.health_state = Some("Reconciling".into());
+        s.apply(SessionMessage::Status(live));
+        assert!(matches!(
+            s.request(OperatorAction::StopAndCancel),
+            Requested::Refused(_)
+        ));
+        assert!(
+            OperatorAction::Stop
+                .warning()
+                .contains("Resting venue orders")
+        );
+    }
+
+    #[test]
     fn confirming_sends_the_pending_command_once_and_cancel_discards_it() {
         let mut s = operator();
         s.request(OperatorAction::HaltAndFlatten);
@@ -904,6 +977,7 @@ mod tests {
             OperatorAction::Halt,
             OperatorAction::HaltAndFlatten,
             OperatorAction::Stop,
+            OperatorAction::StopAndCancel,
             OperatorAction::SetParam {
                 name: "x".into(),
                 value: dec!(1),

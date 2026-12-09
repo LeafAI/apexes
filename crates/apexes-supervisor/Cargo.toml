@@ -21,6 +21,7 @@ tokio = { workspace = true, features = ["rt", "time", "net", "macros"] }
 tokio-tungstenite = { workspace = true }
 rustix = { version = "1.1", features = ["process", "fs"] }
 uuid = { workspace = true }
+sha2 = { workspace = true }
 
 [[bin]]
 name = "fake-engine"
@@ -37,6 +38,5 @@ apexes-gateway-binance = { path = "../apexes-gateway-binance" }
 wiremock = "0.6"
 uuid = { workspace = true }
 rust_decimal_macros = "1.40"
-sha2 = { workspace = true }
 axum = { workspace = true, features = ["ws"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "sync"] }

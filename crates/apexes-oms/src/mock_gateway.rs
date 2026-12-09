@@ -31,6 +31,7 @@ pub struct MockExecutionGateway {
     fills: Mutex<HashMap<OrderId, Vec<crate::gateway::ExchangeFill>>>,
     /// Number of upcoming `query_fills_for_order` calls that must fail.
     failing_fill_queries: Mutex<u32>,
+    shutdown_query_fixture: Mutex<Option<ShutdownQueryFixture>>,
     spot_inventory: Mutex<Option<(String, rust_decimal::Decimal)>>,
     free_quote: Mutex<rust_decimal::Decimal>,
     spot_commission: Mutex<(rust_decimal::Decimal, Option<String>)>,
@@ -39,6 +40,14 @@ pub struct MockExecutionGateway {
     spot_fee_schedule: Mutex<Option<crate::SpotFeeSchedule>>,
     futures_fee_schedule: Mutex<Option<apexes_core::FuturesFeeSchedule>>,
     spot_wallet: Mutex<Option<apexes_core::SpotWalletSnapshot>>,
+}
+
+/// Explicit test-only evidence capabilities. Default mock query fallbacks
+/// remain unqualified.
+struct ShutdownQueryFixture {
+    products: Vec<AssetClass>,
+    fail: bool,
+    foreign: usize,
 }
 
 impl Default for MockExecutionGateway {
@@ -56,6 +65,7 @@ impl MockExecutionGateway {
             exchange_state: Mutex::new(HashMap::new()),
             fills: Mutex::new(HashMap::new()),
             failing_fill_queries: Mutex::new(0),
+            shutdown_query_fixture: Mutex::new(None),
             spot_inventory: Mutex::new(None),
             free_quote: Mutex::new(rust_decimal::Decimal::from(100000)),
             spot_commission: Mutex::new((rust_decimal::Decimal::new(1, 2), None)),
@@ -111,6 +121,19 @@ impl MockExecutionGateway {
             free,
             quote_price,
             observed_at,
+        });
+    }
+
+    pub fn set_shutdown_query_fixture(
+        &self,
+        products: Vec<AssetClass>,
+        fail: bool,
+        foreign: usize,
+    ) {
+        *self.shutdown_query_fixture.lock().unwrap() = Some(ShutdownQueryFixture {
+            products,
+            fail,
+            foreign,
         });
     }
 
@@ -404,10 +427,44 @@ impl ExecutionGateway for MockExecutionGateway {
             .map(|(exchange_order_id, status, _)| (exchange_order_id.clone(), *status)))
     }
 
+    fn supports_open_order_query(&self, product: AssetClass) -> bool {
+        self.shutdown_query_fixture
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|fixture| fixture.products.contains(&product))
+    }
+
+    fn supports_foreign_open_order_query(&self, product: AssetClass) -> bool {
+        self.supports_open_order_query(product)
+    }
+
+    async fn count_foreign_open_orders(&self, product: AssetClass) -> Result<usize, String> {
+        match self.shutdown_query_fixture.lock().unwrap().as_ref() {
+            Some(fixture) if fixture.products.contains(&product) => {
+                if fixture.fail {
+                    Err("fixture query unavailable".into())
+                } else {
+                    Ok(fixture.foreign)
+                }
+            }
+            _ => Ok(0),
+        }
+    }
+
     async fn query_all_open_orders(
         &self,
         asset_class: AssetClass,
     ) -> Result<Vec<(OrderId, Option<String>, OrderStatus)>, String> {
+        if self
+            .shutdown_query_fixture
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|fixture| fixture.products.contains(&asset_class) && fixture.fail)
+        {
+            return Err("fixture query unavailable".into());
+        }
         let state = self.exchange_state.lock().unwrap();
         Ok(state
             .iter()

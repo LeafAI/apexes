@@ -509,10 +509,7 @@ async fn forward_command(
                         identity.role.as_str()
                     ));
                 }
-                let is_stop = matches!(
-                    command,
-                    SessionCommand::Stop | SessionCommand::StopAndCancel
-                );
+                let is_stop = matches!(command, SessionCommand::Stop);
                 // Audited BEFORE it takes effect, so the record exists even if
                 // acting on it crashes the process.
                 security.audit(
@@ -525,10 +522,22 @@ async fn forward_command(
                 match (&command, kill_switch) {
                     (SessionCommand::Halt { reason, flatten }, Some(ks)) => {
                         // Request first: the runner reads it when `engage` wakes it.
-                        if *flatten {
-                            ks.request_flatten();
+                        if *flatten && !ks.request_flatten() {
+                            let reason = "cancel-and-stop is pending; flatten refused";
+                            security.audit(actor, "command_denied", serde_json::json!({"command":"Halt","reason":reason}));
+                            return Forwarded::Denied(reason.into());
                         }
                         ks.engage(reason.clone());
+                    }
+                    (SessionCommand::StopAndCancel, gate) => {
+                        let result = gate.ok_or("cancel-and-stop requires a managed live session")
+                            .and_then(KillSwitch::request_shutdown_cancel);
+                        if let Err(reason) = result {
+                            security.audit(actor, "command_denied", serde_json::json!({"command":"StopAndCancel","reason":reason}));
+                            return Forwarded::Denied(reason.into());
+                        }
+                        // Do not fire the legacy stop sender: cancellation
+                        // and fresh scoped readback must finish first.
                     }
                     (SessionCommand::ResumeTrading, Some(ks)) => {
                         if let Err(reason) = ks.try_release() {
@@ -540,16 +549,12 @@ async fn forward_command(
                             return Forwarded::Denied(reason.into());
                         }
                     }
-                    (SessionCommand::StopAndCancel, Some(ks)) => {
-                        ks.request_cancel_on_stop();
-                    }
                     (SessionCommand::UnwindSpot { symbol }, Some(ks)) => {
                         ks.request_spot_unwind(symbol.clone());
                     }
                     (
                         SessionCommand::Halt { .. }
                         | SessionCommand::ResumeTrading
-                        | SessionCommand::StopAndCancel
                         | SessionCommand::UnwindSpot { .. },
                         None,
                     ) => {

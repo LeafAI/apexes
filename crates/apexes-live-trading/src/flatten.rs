@@ -551,6 +551,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_and_stop_waits_for_scoped_exchange_readback_without_flatten() {
+        let _guard = DB_LOCK.lock().await;
+        let store = OrderStore::new(POSTGRES_URL).await.unwrap();
+        sqlx::query("TRUNCATE fills, orders")
+            .execute(&sqlx::PgPool::connect(POSTGRES_URL).await.unwrap())
+            .await
+            .unwrap();
+        let gateway = Arc::new(MockExecutionGateway::new());
+        let registry = Registry::new();
+        registry
+            .register::<Arc<dyn ExecutionGateway>, ()>(
+                (),
+                gateway.clone() as Arc<dyn ExecutionGateway>,
+            )
+            .unwrap();
+        // Submit through an unmanaged test fixture before attaching the
+        // managed gate; production admission is not relaxed.
+        let mut om = OrderManager::new(store, &registry).await.unwrap();
+        let resting = OrderIntent {
+            reduce_only: false,
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            asset_class: AssetClass::Perpetual,
+            side: Side::Buy,
+            order_type: OrderType::Limit,
+            quantity: dec!(1),
+            price: Some(dec!(50)),
+            stop_price: None,
+            execution_algo: None,
+            routing: OrderRouting::Fixed,
+            leverage: None,
+            margin_mode: None,
+        };
+        let id = om
+            .submit_order(resting, &HashMap::new(), &HashMap::new())
+            .await
+            .unwrap();
+        let gate = Arc::new(KillSwitch::managed());
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        let manager = Arc::new(tokio::sync::Mutex::new(om.with_kill_switch(gate.clone())));
+        gateway.set_shutdown_query_fixture(vec![AssetClass::Perpetual], false, 1);
+        let task = crate::halt::spawn_shutdown_cancel_task(
+            gate.clone(),
+            manager.clone(),
+            vec![AssetClass::Perpetual],
+        );
+        gate.request_shutdown_cancel().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if manager.lock().await.open_orders().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !gate.shutdown_cancel_ready(),
+            "foreign working orders prevent clean shutdown"
+        );
+        assert!(!gate.flatten_requested());
+        gateway.set_shutdown_query_fixture(vec![AssetClass::Perpetual], false, 0);
+        tokio::time::timeout(Duration::from_secs(6), gate.wait_shutdown_cancel_ready())
+            .await
+            .unwrap();
+        task.await.unwrap();
+        assert!(manager.lock().await.open_orders().is_empty());
+        assert!(
+            gateway
+                .query_all_open_orders(AssetClass::Perpetual)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            manager
+                .lock()
+                .await
+                .persisted_order(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            OrderStatus::Cancelled
+        );
+    }
+
+    #[tokio::test]
     async fn halt_with_flatten_cancels_resting_orders_then_closes_the_position() {
         let (f, source) = halt_with_resting_order(true).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
