@@ -1703,6 +1703,11 @@ async fn run_live_mode(
     // here so it stays alive across the whole `run_live_trading(...).await`
     // call below, rather than being dropped at the end of this
     // statement.
+    // Warm the gateway's Spot REST TLS connection before signed clock sampling
+    // so a cold TCP+TLS handshake does not trip the 1-second clock RTT deadline.
+    if let Some(first_symbol) = launch_config.instruments.first().map(|i| i.symbol.clone()) {
+        let _ = binance_gateway.last_prices(&[first_symbol]).await;
+    }
     let (_user_data_stream_handle, exchange_updates) = binance_gateway
         .start_user_data_stream_with_health(Some(Arc::clone(&kill_switch)))
         .await

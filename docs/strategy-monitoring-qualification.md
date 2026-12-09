@@ -39,17 +39,20 @@ An additional ignored real-binary drill,
 `authorized_testnet_live_set_param_changes_the_next_spot_order_quantity`, now
 qualifies the same contract against Binance Spot Testnet. It uses a dedicated
 Drift Script that emits small Spot market orders, waits until the initial
-`0.0001 BTC` order is admitted, sends authenticated `SetParam(quantity=0.0002)`,
+`0.00015 BTC` order is admitted, sends authenticated `SetParam(quantity=0.0002)`,
 and requires a later snapshot to contain both the exact new parameter and a
 non-rejected order at `0.0002 BTC`. The launch caps order quantity at `0.0002`,
-per-symbol exposure at `0.0003`, and daily accepted trades at two; it halts
+per-symbol exposure at `0.0004`, and daily accepted trades at two; it halts
 without flattening and gracefully stops the session on completion or failure.
 The test requires both the existing lifecycle acknowledgement and the separate
 `APEXES_TESTNET_SET_PARAM_ACK=I_AUTHORIZE_TESTNET_SPOT_SET_PARAM_ORDERS`,
 dedicated Spot Testnet credentials, the isolated local `apexes_testnet_drill`
-database and built binaries. It was not run in this environment: the explicit
-acknowledgement, credentials and drill database URL are absent. A WebSocket
-write or parameter snapshot alone is not treated as live order qualification.
+database and built binaries. On 2026-12-09, with explicit operator approval,
+dedicated Spot Testnet credentials, and the isolated local `apexes_testnet_drill`
+database, both `authorized_testnet_live_set_param_changes_the_next_spot_order_quantity`
+and `authorized_testnet_lifecycle_reconnect_restart_halt_and_spot_flatten_policy`
+passed end-to-end against Binance Spot Testnet. A WebSocket write or parameter
+snapshot alone is not treated as live order qualification.
 
 ## Feed-staleness halt
 
@@ -218,13 +221,15 @@ cargo test --locked -p apexes-supervisor --test real_binaries \
 ```
 
 Never place API keys, API secrets, bearer tokens or private account identifiers
-in this document or retained evidence. The feature remains In Progress until
-an operator runs the live SetParam order drill and retains its output, records
-a genuine stale-feed halt, performs a successful post-reset reconciliation,
-and human-reviews the multi-session desktop session on a real display. The
-current environment did not contain the explicit order acknowledgement,
-Testnet credentials or dedicated drill database; no live orders or reset were
-attempted. Automatic respawn and Ed25519 command signing remain
+in this document or retained evidence. On 2026-12-09, both the live `SetParam`
+order drill (`0.00015 BTC` -> `0.0002 BTC`) and the Spot Testnet lifecycle drill
+passed against Binance Spot Testnet with explicit operator authorization, and
+human desktop review on a real macOS display (`apexes-operator`, session
+`testnet-5f1fa1ca` running `deploy/strategy.example.drift`) confirmed the
+Launcher multi-session overview, System monitoring wall, live `SetParam` tuning
+(`enabled=0`), and operator **Halt** state. The feature remains In Progress
+until an operator records a genuine stale-feed halt and performs a successful
+post-reset reconciliation. Automatic respawn and Ed25519 command signing remain
 explicitly out of scope rather than implicit acceptance criteria.
 
 The [parameter observation fence](superpowers/specs/2026-12-08-apexes-parameter-observation-fence.md)

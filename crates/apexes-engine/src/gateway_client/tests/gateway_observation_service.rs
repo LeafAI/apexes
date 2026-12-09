@@ -231,11 +231,11 @@ async fn guarded_not_yet_closed_bar_faults_before_delivery() {
         kill_switch: kill.clone(),
         max_event_age: Duration::from_secs(180),
     };
-    // Choose a close 2–3 seconds ahead, deliberately inside the ordinary
-    // event freshness tolerance, so the closed-bar rule is what refuses.
+    // Choose a close 6 seconds ahead, outside the 5s clock-skew tolerance,
+    // so the closed-bar rule refuses it as not-yet-closed before freshness.
     let mut bar = closed_fixture("ETHUSDT", BarInterval::OneSecond);
-    bar.open_time += TimeDelta::seconds(3);
-    bar.close_time += TimeDelta::seconds(3);
+    bar.open_time += TimeDelta::seconds(6);
+    bar.close_time += TimeDelta::seconds(6);
     let task = tokio::spawn(run_connection_loop(
         "ws://127.0.0.1:1".into(),
         None,

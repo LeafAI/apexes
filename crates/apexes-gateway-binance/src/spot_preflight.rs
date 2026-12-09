@@ -275,12 +275,24 @@ fn commission_side_rates(
         .as_bool()
         .ok_or("missing symbol fee discount state")?;
     let discount_enabled = account && symbol_enabled;
+    let discount_rate = if discount_enabled {
+        let rate = number(discount, "discount")?;
+        if rate < Decimal::ZERO || rate > Decimal::ONE {
+            return Err("invalid discount rate".into());
+        }
+        rate
+    } else {
+        Decimal::ZERO
+    };
     // Binance may omit discountAsset and discount entirely when the account
-    // or symbol is not eligible. Those fields are required only when the
-    // exchange says the third-asset discount is actually enabled.
-    let asset = if discount_enabled {
-        Some(
-            discount["discountAsset"]
+    // or symbol is not eligible. Spot Testnet also returns enabled=true with
+    // discountAsset: null and discount: "0.00000000" when no third-asset
+    // discount is active.
+    let (discount_enabled, asset) = if discount_enabled {
+        if discount["discountAsset"].is_null() && discount_rate.is_zero() {
+            (false, None)
+        } else {
+            let asset = discount["discountAsset"]
                 .as_str()
                 .filter(|s| {
                     !s.is_empty()
@@ -294,19 +306,11 @@ fn commission_side_rates(
                         discount["discountAsset"]
                     )
                 })?
-                .to_owned(),
-        )
-    } else {
-        None
-    };
-    let discount_rate = if discount_enabled {
-        let rate = number(discount, "discount")?;
-        if rate < Decimal::ZERO || rate > Decimal::ONE {
-            return Err("invalid discount rate".into());
+                .to_owned();
+            (true, Some(asset))
         }
-        rate
     } else {
-        Decimal::ZERO
+        (false, None)
     };
     let discounted_maker = if discount_enabled {
         standard
@@ -416,15 +420,15 @@ pub(super) fn commission_schedule_evidence(
     wire.special_commission.validate()?;
     wire.tax_commission.validate()?;
     if wire.discount.enabled_for_account && wire.discount.enabled_for_symbol {
-        if wire.discount.discount_asset.is_none() {
-            return Err("missing discount asset".into());
-        }
-        strict_commission_decimal(
+        let rate = strict_commission_decimal(
             wire.discount
                 .discount
                 .as_deref()
                 .ok_or("missing discount rate")?,
         )?;
+        if wire.discount.discount_asset.is_none() && !rate.is_zero() {
+            return Err("missing discount asset".into());
+        }
     }
     // A derived struct can also deserialize positional JSON arrays. Require
     // the named-object wire shape; the typed pass above rejects duplicates.

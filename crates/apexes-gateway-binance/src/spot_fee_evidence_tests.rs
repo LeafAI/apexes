@@ -271,3 +271,18 @@ fn positional_json_arrays_are_not_commission_records() {
     ]);
     assert!(parse(&positional.to_string()).is_err());
 }
+
+#[test]
+fn null_discount_asset_with_zero_discount_is_treated_as_no_discount() {
+    let mut wire = response();
+    wire["discount"] = json!({
+        "enabledForAccount": true,
+        "enabledForSymbol": true,
+        "discountAsset": null,
+        "discount": "0.00000000"
+    });
+    let schedule = parse(&wire.to_string()).unwrap();
+    assert_eq!(schedule.discount_asset, None);
+    assert_eq!(schedule.discounted_maker_rate, schedule.maker_rate);
+    assert_eq!(schedule.discounted_taker_rate, schedule.taker_rate);
+}
