@@ -612,6 +612,49 @@ mod aggregate_tests {
     }
 
     #[test]
+    fn alert_counts_are_aggregated_without_losing_per_session_health_or_currency_scope() {
+        let mut alpha = row("fixture-11", Some("USDT"), Some(dec!(100)), Some(dec!(10)));
+        alpha.heartbeat = Heartbeat::Stale;
+        alpha.freshness = SnapshotFreshness::Stale;
+        alpha.halted = Some(true);
+        alpha.active_alerts = 2;
+        alpha.unacknowledged_alerts = 1;
+
+        let mut beta = row("fixture-12", Some("USDT"), Some(dec!(50)), Some(dec!(5)));
+        beta.active_alerts = 1;
+        beta.unacknowledged_alerts = 1;
+
+        let mut gamma = row("fixture-13", Some("USD"), Some(dec!(200)), Some(dec!(20)));
+        gamma.halted = Some(false);
+
+        let result = aggregate(&[alpha, beta, gamma]);
+        assert_eq!(result.health.sessions, 3);
+        assert_eq!(result.health.stale_heartbeats, 1);
+        assert_eq!(result.health.halted, 1);
+        assert_eq!(result.health.active_alerts, 3);
+        assert_eq!(result.health.unacknowledged_alerts, 2);
+        assert_eq!(result.health.sessions_with_alerts, 2);
+
+        let usdt = result
+            .currencies
+            .iter()
+            .find(|bucket| bucket.currency == "USDT")
+            .unwrap();
+        // Alpha remains visible in health/alert counts but its stale financial
+        // observation must not contribute to current currency totals.
+        assert_eq!(usdt.fresh_sessions, 1);
+        assert_eq!(usdt.equity, Some(dec!(50)));
+        assert_eq!(usdt.account_pnl, Some(dec!(5)));
+        let usd = result
+            .currencies
+            .iter()
+            .find(|bucket| bucket.currency == "USD")
+            .unwrap();
+        assert_eq!(usd.equity, Some(dec!(200)));
+        assert_eq!(usd.account_pnl, Some(dec!(20)));
+    }
+
+    #[test]
     fn missing_component_or_decimal_overflow_never_produces_a_partial_total() {
         let missing = vec![
             row("fixture-9", Some("USDT"), Some(dec!(100)), Some(dec!(10))),

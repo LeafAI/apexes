@@ -1243,7 +1243,20 @@ fn the_shipped_mean_reversion_script_runs_in_the_real_engine() {
 }
 
 const TESTNET_DRILL_ACK: &str = "I_AUTHORIZE_TESTNET_LIFECYCLE_AND_SPOT_FLATTEN_TEST";
+const TESTNET_SET_PARAM_ACK: &str = "I_AUTHORIZE_TESTNET_SPOT_SET_PARAM_ORDERS";
 const TESTNET_DRILL_DATABASE: &str = "apexes_testnet_drill";
+
+fn validate_testnet_set_param_authorization(
+    drill_ack: &str,
+    order_ack: &str,
+    database_url: &str,
+) -> Result<(), String> {
+    validate_testnet_drill_authorization(drill_ack, database_url)?;
+    if order_ack != TESTNET_SET_PARAM_ACK {
+        return Err("explicit Spot Testnet order-placement approval is missing".into());
+    }
+    Ok(())
+}
 
 fn validate_testnet_drill_authorization(ack: &str, database_url: &str) -> Result<(), String> {
     if ack != TESTNET_DRILL_ACK {
@@ -1353,6 +1366,31 @@ fn testnet_drill_requires_explicit_approval_and_a_local_dedicated_database() {
     );
 }
 
+#[test]
+fn live_set_param_order_drill_requires_a_separate_order_placement_acknowledgement() {
+    let database = "postgres://apexes:apexes@127.0.0.1:5432/apexes_testnet_drill";
+    assert!(
+        validate_testnet_set_param_authorization(
+            TESTNET_DRILL_ACK,
+            TESTNET_SET_PARAM_ACK,
+            database,
+        )
+        .is_ok()
+    );
+    assert!(validate_testnet_set_param_authorization(TESTNET_DRILL_ACK, "", database,).is_err());
+    assert!(
+        validate_testnet_set_param_authorization("", TESTNET_SET_PARAM_ACK, database,).is_err()
+    );
+    assert!(
+        validate_testnet_set_param_authorization(
+            TESTNET_DRILL_ACK,
+            TESTNET_SET_PARAM_ACK,
+            "postgres://db.example.com/apexes_testnet_drill",
+        )
+        .is_err()
+    );
+}
+
 /// Credentials alone are not enough to start the lifecycle drill. It must be
 /// explicitly opted into for a disposable Spot Testnet account; this test
 /// never accepts mainnet credentials or a mainnet launch request.
@@ -1366,6 +1404,30 @@ fn authorized_testnet_drill_credentials() -> (String, String) {
         "testnet credentials must not be empty"
     );
     (key, secret)
+}
+
+fn live_tuned_spot_order_strategy(home: &std::path::Path) -> PathBuf {
+    let path = home.join("live-tuned-spot-order.drift");
+    std::fs::write(
+        &path,
+        r#"function on_market_event(event, ctx) {
+  let quantity = param("quantity", 0.0001);
+  if (event.price > 0) {
+    return [{
+      symbol: event.symbol,
+      venue: "binance",
+      asset_class: "spot",
+      side: "buy",
+      order_type: "market",
+      quantity: quantity,
+    }];
+  }
+  return [];
+}
+"#,
+    )
+    .expect("write live-tuned Spot strategy");
+    path
 }
 
 fn no_order_strategy(home: &std::path::Path) -> PathBuf {
@@ -1531,6 +1593,190 @@ impl Drop for DrillCleanup<'_> {
 /// no-op, so this drill never creates a Spot order. `Halt(flatten=true)` only
 /// targets derivative positions; Spot balances are expected to remain intact.
 /// It requires a dedicated account and an isolated Postgres database.
+/// Real Spot Testnet qualification for `SetParam`: the first market order is
+/// admitted at the script's initial quantity, then an authenticated command
+/// changes the parameter and the next admitted order must carry the new
+/// quantity. A two-order daily cap and tight per-symbol exposure bound limit
+/// the drill; a separate acknowledgement explicitly authorizes testnet orders.
+#[test]
+#[ignore = "requires explicit lifecycle and SetParam order acknowledgements, dedicated Spot Testnet credentials, isolated Postgres and built binaries"]
+fn authorized_testnet_live_set_param_changes_the_next_spot_order_quantity() {
+    use apexes_backtest::SessionCommand;
+    use apexes_engine::SessionMessage;
+    use futures::{SinkExt, StreamExt};
+    use rust_decimal_macros::dec;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let (key, secret) = authorized_testnet_drill_credentials();
+    let drill_ack = std::env::var("APEXES_TESTNET_DRILL_ACK").unwrap_or_default();
+    let order_ack = std::env::var("APEXES_TESTNET_SET_PARAM_ACK").unwrap_or_default();
+    let database_url = std::env::var("APEXES_TESTNET_DRILL_POSTGRES_URL")
+        .expect("set APEXES_TESTNET_DRILL_POSTGRES_URL to local apexes_testnet_drill database");
+    validate_testnet_set_param_authorization(&drill_ack, &order_ack, &database_url)
+        .expect("live SetParam testnet preflight refused the requested environment");
+
+    let home = temp_home("live-set-param");
+    let strategy = live_tuned_spot_order_strategy(&home);
+    let sup = supervisor(&home, &key, &secret);
+    let id = SessionId::parse("t-live-set-param").unwrap();
+    let mut launch = request(id.as_str());
+    launch.strategy = StrategyRef::DriftScript { path: strategy };
+    launch.ems_postgres_url = database_url;
+    launch.risk_limits.max_order_notional = dec!(50);
+    launch.risk_limits.max_order_quantity = dec!(0.0002);
+    launch.risk_limits.max_position_per_symbol = dec!(0.0003);
+    launch.risk_limits.max_daily_trade_count = 2;
+    launch.snapshot_min_interval = Duration::from_millis(100);
+    let _cleanup = DrillCleanup {
+        supervisor: &sup,
+        home: &home,
+    };
+    let launched = sup
+        .launch(launch)
+        .expect("authorized Spot Testnet session startup");
+    let token = launched.info.token.clone().expect("session control token");
+    let url = launched.info.control_url.clone();
+    let initial_quantity = dec!(0.0001);
+    let tuned_quantity = dec!(0.0002);
+
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let outcome: Result<(), String> = runtime.block_on(async {
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|error| error.to_string())?;
+        request.headers_mut().insert(
+            "Authorization",
+            apexes_security::bearer_header_value(&token)
+                .parse()
+                .map_err(|_| "invalid bearer header".to_string())?,
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|error| format!("connect live SetParam console: {error}"))?;
+
+        // Wait until the initial-quantity order has actually been admitted.
+        tokio::time::timeout(Duration::from_secs(90), async {
+            while let Some(frame) = socket.next().await {
+                let Message::Text(text) = frame.map_err(|error| error.to_string())? else {
+                    continue;
+                };
+                let Ok(SessionMessage::Snapshot(snapshot)) =
+                    serde_json::from_str::<SessionMessage>(&text)
+                else {
+                    continue;
+                };
+                if snapshot.is_placeholder() {
+                    continue;
+                }
+                let is_testnet = snapshot
+                    .identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.network.as_deref() == Some("testnet"));
+                if !is_testnet {
+                    return Err("engine snapshot did not identify Binance Testnet".to_string());
+                }
+                if snapshot.recent_orders.iter().any(|order| {
+                    order.quantity == initial_quantity && order.status != "Rejected"
+                }) {
+                    println!("initial live order admitted at quantity {initial_quantity}");
+                    return Ok(());
+                }
+            }
+            Err("console socket closed before the initial order was admitted".to_string())
+        })
+        .await
+        .map_err(|_| "no initial-quantity order within 90s".to_string())??;
+
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&SessionMessage::Command(SessionCommand::SetParam {
+                    name: "quantity".into(),
+                    value: tuned_quantity,
+                }))
+                .map_err(|error| error.to_string())?
+                .into(),
+            ))
+            .await
+            .map_err(|error| format!("send SetParam: {error}"))?;
+
+        // The engine must publish the exact parameter and a subsequent
+        // non-rejected order at that new quantity. A WebSocket send alone is
+        // not accepted as evidence of live strategy application.
+        tokio::time::timeout(Duration::from_secs(90), async {
+            while let Some(frame) = socket.next().await {
+                let Message::Text(text) = frame.map_err(|error| error.to_string())? else {
+                    continue;
+                };
+                let Ok(SessionMessage::Snapshot(snapshot)) =
+                    serde_json::from_str::<SessionMessage>(&text)
+                else {
+                    continue;
+                };
+                if snapshot.is_placeholder() {
+                    continue;
+                }
+                let param_applied = snapshot.params.get("quantity") == Some(&tuned_quantity);
+                let order_admitted = snapshot.recent_orders.iter().any(|order| {
+                    order.quantity == tuned_quantity && order.status != "Rejected"
+                });
+                if param_applied && order_admitted {
+                    println!("SetParam confirmed by engine snapshot; next order quantity={tuned_quantity}");
+                    return Ok(());
+                }
+            }
+            Err("console socket closed before the tuned order was observed".to_string())
+        })
+        .await
+        .map_err(|_| "no tuned-quantity order within 90s".to_string())??;
+
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&SessionMessage::Command(SessionCommand::Halt {
+                    reason: "authorized live SetParam qualification complete".into(),
+                    flatten: false,
+                }))
+                .map_err(|error| error.to_string())?
+                .into(),
+            ))
+            .await
+            .map_err(|error| format!("send non-flattening Halt: {error}"))?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(frame) = socket.next().await {
+                let Message::Text(text) = frame.map_err(|error| error.to_string())? else {
+                    continue;
+                };
+                if let Ok(SessionMessage::Status(status)) =
+                    serde_json::from_str::<SessionMessage>(&text)
+                    && status.halted
+                    && !status.flatten_requested
+                {
+                    return Ok(());
+                }
+            }
+            Err("socket closed before non-flattening halt acknowledgement".to_string())
+        })
+        .await
+        .map_err(|_| "Halt was not acknowledged within 30s".to_string())??;
+        Ok(())
+    });
+
+    if outcome.is_err() {
+        // Best-effort safe stop: never request Spot flattening in this drill.
+        let _ = halt_testnet_session(&launched.info, false);
+    }
+    let stopped = sup.request_stop(&id, Duration::from_secs(30), false);
+    if let Err(message) = outcome {
+        let log = std::fs::read_to_string(sup.paths().session_log(&id)).unwrap_or_default();
+        println!("--- live SetParam testnet engine log ---\n{log}");
+        panic!("{message}");
+    }
+    stopped.expect("stop the live SetParam testnet session without flattening");
+    sup.forget(&id)
+        .expect("forget stopped live SetParam session");
+}
+
 #[test]
 #[allow(clippy::result_large_err)] // tungstenite's handshake callback owns its response type.
 fn halt_testnet_session_sends_and_waits_for_the_exact_flatten_request() {
