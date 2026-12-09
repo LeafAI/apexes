@@ -262,12 +262,8 @@ impl HistoricalRuleEvidence {
             if observed < self.effective_from
                 || observed >= self.effective_until_exclusive
                 || !instruments.iter().any(|i| {
-                    i.symbol == event.symbol()
-                        && i.venue == event.venue()
+                    event.matches_instrument(i)
                         && match event {
-                            MarketEvent::Depth(depth) => depth
-                                .asset_class
-                                .is_none_or(|product| product == i.asset_class),
                             MarketEvent::MarkPrice(_) => false,
                             MarketEvent::Bar(bar) => bar.open_time <= bar.close_time,
                             _ => true,

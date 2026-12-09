@@ -171,8 +171,8 @@ pub struct InstrumentContext<'a> {
 
 impl<'a> InstrumentContext<'a> {
     /// Resolve only a unique configured symbol with the event's venue.
-    /// MarketEvent does not identify asset class; duplicate symbols are
-    /// ambiguous even if their venues or asset classes differ.
+    /// Some market events carry product evidence, but the symbol-keyed
+    /// ledger still cannot disambiguate duplicate configured symbols.
     pub fn for_event(
         event: &MarketEvent,
         instruments: &'a [Instrument],
@@ -180,10 +180,7 @@ impl<'a> InstrumentContext<'a> {
     ) -> Option<Self> {
         let mut candidates = instruments.iter().filter(|i| i.symbol == event.symbol());
         let instrument = candidates.next()?;
-        if candidates.next().is_some()
-            || instrument.venue != event.venue()
-            || matches!(event, MarketEvent::Depth(depth) if depth.asset_class.is_some_and(|product| product != instrument.asset_class))
-        {
+        if candidates.next().is_some() || !event.matches_instrument(instrument) {
             return None;
         }
         Some(Self {
@@ -381,10 +378,47 @@ impl<'a> InstrumentContext<'a> {
             .filter(|a| a.matches_at(self.instrument, now))
     }
 
+    /// Requalify a retained context at the actual callback, rather than
+    /// trusting attachment-time historical provenance or final funding.
+    /// Ordinary modeled/session rules survive a provenance downgrade.
+    /// A caller-supplied different observation must not inherit the
+    /// original event's historical selection, even inside its interval.
+    pub fn for_callback(mut self, event: &MarketEvent, now: DateTime<Utc>) -> Option<Self> {
+        if !self.matches(event) {
+            return None;
+        }
+        let observed = historical_spot_event_at(event);
+        if self.historical_rules.is_some_and(|evidence| {
+            observed != self.historical_event_at
+                || !observed.is_some_and(|at| at <= now && evidence.covers(at))
+                || !evidence.covers(now)
+                || !self.rules.is_some_and(|rules| {
+                    evidence.matches_rules(self.instruments, self.instrument, rules)
+                })
+        }) {
+            self.historical_rules = None;
+            self.rules_source = Some(RuleContextSource::SimulatedBoundedSpotIoc);
+        }
+        self.historical_event_at = observed;
+        self.observed_funding = self
+            .observed_funding
+            .filter(|funding| funding.matches_at(self.instrument, now));
+        // Other detached observations have independent freshness and
+        // identity checks at readback; do not infer data for a new event.
+        self.modeled_depth_cost = self
+            .modeled_depth_cost
+            .filter(|observation| observation.matches_at(self.instrument, event, now));
+        self.live_next_funding = self.live_next_funding.map(|observation| {
+            observation.filter(|funding| funding.matches_at(self.instrument, now))
+        });
+        self.spot_wallet = self.spot_wallet(now);
+        self.usdm_wallet = self.usdm_wallet(now);
+        self.demo_account = self.demo_account(now);
+        Some(self)
+    }
+
     pub fn matches(self, event: &MarketEvent) -> bool {
-        self.instrument.symbol == event.symbol()
-            && self.instrument.venue == event.venue()
-            && !matches!(event, MarketEvent::Depth(depth) if depth.asset_class.is_some_and(|product| product != self.instrument.asset_class))
+        event.matches_instrument(self.instrument)
     }
 }
 
@@ -627,3 +661,6 @@ mod tests {
 
 #[cfg(test)]
 mod historical_policy_tests;
+
+#[cfg(test)]
+mod event_identity_tests;

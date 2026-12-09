@@ -244,15 +244,7 @@ fn spot_rule_provenance_never_attaches_to_mark_or_explicit_non_spot_depth() {
     });
     for bound in [false, true] {
         let evidence = selection(&scope, bound);
-        let market = InstrumentContext::for_event(&mark, &scope, &empty)
-            .unwrap()
-            .with_simulated_ioc_rules(&baseline)
-            .with_historical_ioc_evidence(&evidence, start());
-        assert!(market.historical_rules().is_none());
-        assert_eq!(
-            market.rules_source(),
-            Some(RuleContextSource::SimulatedBoundedSpotIoc)
-        );
+        assert!(InstrumentContext::for_event(&mark, &scope, &empty).is_none());
         assert!(
             InstrumentContext::for_event(
                 &depth(start(), Some(AssetClass::Perpetual)),

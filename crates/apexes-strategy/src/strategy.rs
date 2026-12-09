@@ -284,7 +284,19 @@ pub struct StrategyContext<'a> {
     pub health: Option<crate::HealthObservation>,
 }
 
-impl StrategyContext<'_> {
+impl<'a> StrategyContext<'a> {
+    /// Read the retained instrument context at this actual callback.
+    /// This refuses wrong-product events and rechecks any attached
+    /// historical rule, funding and account observations at the current
+    /// decision time. It never changes session rules or trading authority.
+    pub fn market_for_event(
+        &self,
+        event: &apexes_core::MarketEvent,
+    ) -> Option<crate::InstrumentContext<'a>> {
+        self.market
+            .and_then(|market| market.for_callback(event, self.now))
+    }
+
     /// Local session ledger value, not free/spendable exchange balance.
     /// Missing assets are distinct from an explicitly recorded zero.
     pub fn ledger_balance(&self, asset: &str) -> Option<Decimal> {
