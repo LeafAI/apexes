@@ -92,6 +92,9 @@ pub struct HealthObservation {
     pub execution_snapshot_queries: Option<OpenOrderQueryHealth>,
     /// Actual trade-history method outcome, not proof of committed fills.
     pub fill_history_queries: Option<OpenOrderQueryHealth>,
+    /// Capability-qualified foreign-order classification query outcomes.
+    /// A successful query is not a count or proof of ownership/reconciliation.
+    pub foreign_open_order_queries: Option<OpenOrderQueryHealth>,
     /// Recent actual gateway user-data transport lifecycle, not reconciliation.
     pub user_streams: Option<UserStreamHealth>,
 }
@@ -133,6 +136,7 @@ mod tests {
                         protective_identity_queries: None,
                         execution_snapshot_queries: None,
                         fill_history_queries: None,
+                        foreign_open_order_queries: None,
                         user_streams: None,
                     };
                     let expected = phase.map(|p| {

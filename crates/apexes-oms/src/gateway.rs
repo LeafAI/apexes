@@ -256,11 +256,23 @@ pub trait ExecutionGateway: Send + Sync {
         asset_class: AssetClass,
     ) -> Result<Vec<(OrderId, Option<String>, OrderStatus)>, String>;
 
+    /// Whether the foreign-order classification method queries an actual
+    /// endpoint for this exact product. This describes transport capability,
+    /// not account ownership or a guarantee that a response is complete.
+    ///
+    /// Legacy gateways may return a synthetic zero; opt in explicitly only
+    /// when the implementation can distinguish that fallback from an actual
+    /// product-scoped query. The capability does not change startup admission.
+    fn supports_foreign_open_order_query(&self, _asset_class: AssetClass) -> bool {
+        false
+    }
+
     /// Number of open orders in `asset_class` that were NOT placed through
     /// this system (e.g. entered by hand in the exchange UI), which
     /// `query_all_open_orders` cannot report because it has no `OrderId` for
     /// them. Startup recovery refuses to run beside such orders. The default
-    /// `Ok(0)` is for gateways with no way to tell.
+    /// `Ok(0)` is for gateways with no way to tell. That fallback is not
+    /// observable exchange-query evidence.
     async fn count_foreign_open_orders(&self, _asset_class: AssetClass) -> Result<usize, String> {
         Ok(0)
     }

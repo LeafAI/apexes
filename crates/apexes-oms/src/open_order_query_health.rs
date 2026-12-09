@@ -8,7 +8,7 @@ use apexes_strategy::{
 use chrono::{DateTime, Utc};
 use std::time::{Duration, Instant};
 
-const SLOT_COUNT: usize = 12;
+const SLOT_COUNT: usize = 14;
 const MAX_AGE: Duration = Duration::from_millis(OPEN_ORDER_QUERY_MAX_AGE_MS as u64);
 
 #[derive(Debug, Clone, Copy)]
@@ -63,6 +63,7 @@ pub(crate) enum QueryKind {
     ProtectiveIdentity,
     ExecutionSnapshot,
     FillHistory,
+    ForeignOpenOrders,
 }
 
 impl QueryKind {
@@ -74,6 +75,7 @@ impl QueryKind {
             Self::ProtectiveIdentity => 6,
             Self::ExecutionSnapshot => 8,
             Self::FillHistory => 10,
+            Self::ForeignOpenOrders => 12,
         };
         offset + product.index()
     }
@@ -171,6 +173,13 @@ impl Tracker {
             outcome: OpenOrderQueryOutcome::Pending,
         });
         Some(next)
+    }
+
+    /// Remove previous evidence when a query is now unsupported. Removing
+    /// the slot also invalidates any older in-flight guard for this scope.
+    pub(crate) fn clear_kind(&mut self, kind: QueryKind, product: Product, now: Stamp) {
+        self.slots[kind.index(product)] = None;
+        self.advance(now);
     }
 
     pub(crate) fn finish_kind(

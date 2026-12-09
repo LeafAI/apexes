@@ -1661,9 +1661,21 @@ impl ExecutionGateway for BinanceExecutionGateway {
             .collect())
     }
 
+    fn supports_foreign_open_order_query(&self, asset_class: AssetClass) -> bool {
+        // Spot-only intentionally returns an empty legacy Futures list.
+        // ApiFamily::from also has a fallback for unsupported asset classes;
+        // neither path constitutes evidence about that product.
+        match asset_class {
+            AssetClass::Spot => true,
+            AssetClass::Perpetual => !self.spot_only,
+            _ => false,
+        }
+    }
+
     async fn count_foreign_open_orders(&self, asset_class: AssetClass) -> Result<usize, String> {
-        // "Foreign" = a clientOrderId that is not one of ours (a UUID). An
-        // entry with a UUID but an unmapped status is still our own order.
+        // Legacy classification uses clientOrderId UUID syntax, not durable
+        // ownership. An unmapped status does not change that classification.
+        // A successful count is not proof that every UUID belongs to us.
         Ok(self
             .fetch_open_order_entries(asset_class)
             .await?

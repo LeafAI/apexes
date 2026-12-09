@@ -1286,6 +1286,135 @@ async fn query_order_by_client_id_errors_on_other_failures_instead_of_claiming_u
 }
 
 #[tokio::test]
+async fn foreign_query_capability_is_exact_product_scoped_and_never_uses_disabled_endpoint() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/openOrders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await.spot_only();
+    assert!(gateway.supports_foreign_open_order_query(AssetClass::Spot));
+    for asset in [
+        AssetClass::Perpetual,
+        AssetClass::Future,
+        AssetClass::Option,
+        AssetClass::Equity,
+    ] {
+        assert!(!gateway.supports_foreign_open_order_query(asset));
+    }
+    assert_eq!(
+        gateway
+            .count_foreign_open_orders(AssetClass::Perpetual)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        gateway
+            .count_foreign_open_orders(AssetClass::Spot)
+            .await
+            .unwrap(),
+        0
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/api/v3/openOrders")
+            .count(),
+        1
+    );
+    assert!(!requests.iter().any(|r| r.url.path().starts_with("/fapi/")));
+}
+
+#[tokio::test]
+async fn foreign_query_capability_requires_an_enabled_product_but_not_a_successful_result() {
+    let server = MockServer::start().await;
+    mount_clock(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/openOrders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"orderId": 1, "clientOrderId": "manual-spot", "status": "NEW"}
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/fapi/v1/openOrders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"orderId": 2, "clientOrderId": "manual-usdm", "status": "NEW"},
+            {"orderId": 3, "clientOrderId": Uuid::new_v4().to_string(), "status": "PENDING_CANCEL"},
+            {"orderId": 4, "clientOrderId": "manual-usdm-2", "status": "PARTIALLY_FILLED"}
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gateway = gateway_against(&server).await;
+    assert!(gateway.supports_foreign_open_order_query(AssetClass::Spot));
+    assert!(gateway.supports_foreign_open_order_query(AssetClass::Perpetual));
+    for asset in [AssetClass::Future, AssetClass::Option, AssetClass::Equity] {
+        assert!(!gateway.supports_foreign_open_order_query(asset));
+    }
+    assert_eq!(
+        gateway
+            .count_foreign_open_orders(AssetClass::Spot)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        gateway
+            .count_foreign_open_orders(AssetClass::Perpetual)
+            .await
+            .unwrap(),
+        2
+    );
+    let requests = server.received_requests().await.unwrap();
+    let open_order_requests: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path().ends_with("/openOrders"))
+        .collect();
+    assert_eq!(open_order_requests.len(), 2);
+    for request in open_order_requests {
+        let params: std::collections::HashMap<_, _> = request.url.query_pairs().collect();
+        assert!(params.contains_key("signature"));
+        assert!(params.contains_key("timestamp"));
+        assert!(!params.contains_key("symbol"));
+    }
+}
+
+#[tokio::test]
+async fn foreign_query_failures_do_not_manufacture_a_zero_count() {
+    for response in [
+        ResponseTemplate::new(401).set_body_string("unauthorized"),
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"unexpected": []})),
+        ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!([{"orderId": 1, "status": "NEW"}])),
+    ] {
+        let server = MockServer::start().await;
+        mount_clock(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/fapi/v1/openOrders"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gateway = gateway_against(&server).await;
+        assert!(gateway.supports_foreign_open_order_query(AssetClass::Perpetual));
+        assert!(
+            gateway
+                .count_foreign_open_orders(AssetClass::Perpetual)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn count_foreign_open_orders_counts_only_orders_not_placed_by_this_system() {
     let mock_server = MockServer::start().await;
     mount_clock(&mock_server).await;

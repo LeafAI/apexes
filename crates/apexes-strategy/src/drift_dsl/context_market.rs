@@ -1103,6 +1103,13 @@ fn health_value(health: &crate::HealthObservation) -> DriftValue {
             ),
         ),
         (
+            "foreign_open_order_queries",
+            query_health_value(
+                health.foreign_open_order_queries,
+                "oms_gateway_foreign_open_orders_query",
+            ),
+        ),
+        (
             "user_streams",
             user_stream_health_value(health.user_streams),
         ),
@@ -2336,6 +2343,71 @@ mod open_order_query_tests {
     }
 
     #[test]
+    fn foreign_order_query_group_has_independent_source_and_no_count_or_ownership_claim() {
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let row = OpenOrderQueryObservation {
+            outcome: OpenOrderQueryOutcome::Succeeded,
+            started_at: at,
+            completed_at: Some(at),
+            sampled_at: at,
+            age_ms: 0,
+            elapsed_ms: 0,
+        };
+        let mut health = HealthObservation {
+            phase: Some(HealthPhase::Running),
+            kill_switch_engaged: false,
+            blocks_submissions: false,
+            open_order_queries: Some(OpenOrderQueryHealth::default()),
+            order_status_queries: None,
+            client_id_queries: None,
+            protective_identity_queries: None,
+            execution_snapshot_queries: None,
+            fill_history_queries: None,
+            foreign_open_order_queries: Some(OpenOrderQueryHealth {
+                spot: Some(row),
+                perpetual: None,
+            }),
+            user_streams: None,
+        };
+        let DriftValue::Object(fields) = health_value(&health) else {
+            panic!("health object")
+        };
+        let Some(DriftValue::Object(group)) = fields.get("foreign_open_order_queries") else {
+            panic!("foreign query group")
+        };
+        assert_eq!(
+            group.get("source"),
+            Some(&string("oms_gateway_foreign_open_orders_query"))
+        );
+        assert_eq!(group.get("perpetual"), Some(&DriftValue::Null));
+        let Some(DriftValue::Object(spot)) = group.get("spot") else {
+            panic!("spot query")
+        };
+        assert_eq!(spot.get("outcome"), Some(&string("succeeded")));
+        for key in ["count", "foreign_count", "ownership_verified", "reconciled"] {
+            assert!(!spot.contains_key(key));
+        }
+        assert_eq!(health.managed_gate_ready(), Some(true));
+        health.foreign_open_order_queries = Some(OpenOrderQueryHealth::default());
+        let DriftValue::Object(fields) = health_value(&health) else {
+            panic!("health object")
+        };
+        let Some(DriftValue::Object(empty)) = fields.get("foreign_open_order_queries") else {
+            panic!("empty group")
+        };
+        assert_eq!(empty.get("spot"), Some(&DriftValue::Null));
+        assert_eq!(empty.get("perpetual"), Some(&DriftValue::Null));
+        health.foreign_open_order_queries = None;
+        let DriftValue::Object(fields) = health_value(&health) else {
+            panic!("health object")
+        };
+        assert_eq!(
+            fields.get("foreign_open_order_queries"),
+            Some(&DriftValue::Null)
+        );
+    }
+
+    #[test]
     fn execution_query_groups_preserve_source_product_and_unavailable_distinctions() {
         let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let row = |outcome| OpenOrderQueryObservation {
@@ -2365,6 +2437,7 @@ mod open_order_query_tests {
                 spot: Some(row(OpenOrderQueryOutcome::Failed)),
                 perpetual: Some(row(OpenOrderQueryOutcome::Cancelled)),
             }),
+            foreign_open_order_queries: None,
             user_streams: None,
         };
         let saved = health_value(&health);
@@ -2455,6 +2528,7 @@ mod open_order_query_tests {
             protective_identity_queries: None,
             execution_snapshot_queries: None,
             fill_history_queries: None,
+            foreign_open_order_queries: None,
             user_streams: None,
         };
         let saved = health_value(&health);
@@ -2511,6 +2585,7 @@ mod open_order_query_tests {
             protective_identity_queries: None,
             execution_snapshot_queries: None,
             fill_history_queries: None,
+            foreign_open_order_queries: None,
             user_streams: None,
         };
         let DriftValue::Object(fields) = health_value(&health) else {

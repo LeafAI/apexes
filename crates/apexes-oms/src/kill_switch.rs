@@ -127,6 +127,10 @@ impl KillSwitch {
                 h.open_order_queries
                     .snapshot_kind(QueryKind::FillHistory, now)
             }),
+            foreign_open_order_queries: health.as_mut().map(|h| {
+                h.open_order_queries
+                    .snapshot_kind(QueryKind::ForeignOpenOrders, now)
+            }),
             user_streams: health.as_mut().map(|h| h.user_streams.snapshot(now)),
         }
     }
@@ -177,6 +181,16 @@ impl KillSwitch {
             generation,
             finished: false,
         })
+    }
+
+    pub(crate) fn clear_order_query(&self, kind: QueryKind, asset: apexes_core::AssetClass) {
+        if let Some(product) = Product::from_asset_class(asset)
+            && let Some(health) = self.health_lock().as_mut()
+        {
+            health
+                .open_order_queries
+                .clear_kind(kind, product, Stamp::now());
+        }
     }
 
     pub fn begin_reconciliation(&self) {
@@ -620,6 +634,9 @@ mod tests {
                         apexes_strategy::OpenOrderQueryHealth::default()
                     ),
                     fill_history_queries: Some(apexes_strategy::OpenOrderQueryHealth::default()),
+                    foreign_open_order_queries: Some(
+                        apexes_strategy::OpenOrderQueryHealth::default()
+                    ),
                     user_streams: Some(apexes_strategy::UserStreamHealth::default()),
                 }
             );
@@ -657,6 +674,7 @@ mod tests {
                 protective_identity_queries: None,
                 execution_snapshot_queries: None,
                 fill_history_queries: None,
+                foreign_open_order_queries: None,
                 user_streams: None,
             }
         );
@@ -675,6 +693,7 @@ mod tests {
                 protective_identity_queries: None,
                 execution_snapshot_queries: None,
                 fill_history_queries: None,
+                foreign_open_order_queries: None,
                 user_streams: None,
             }
         );
