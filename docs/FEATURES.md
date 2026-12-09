@@ -190,7 +190,7 @@ See the [feature plan](superpowers/plans/2026-11-25-apexes-quantitative-enhancem
 | F06.02 | Portfolio risk | Enhancement | 📋 Planned | Filled and pending exposure constrained account-wide |
 | F06.03 | Multi-strategy orchestration | Enhancement | 📋 Planned | Independent positions, orders, fills and P&L attribution |
 | F07.01 | Promotion lifecycle | Enhancement | 🚧 In Progress | Evidence-bound approvals, generation-checked promotion/rollback journal, portable offline audit and active-release runtime lease implemented. Supervisor/engine launch enforcement, authenticated operator roles, dispatch-time artifact binding, independent historical-dataset qualification and live rollback/position reconciliation remain open. |
-| F07.02 | Operator monitoring | Enhancement | 🚧 In Progress | Read-only multi-session overview, order inspection, risk-limit evidence, freshness diagnostics, bounded telemetry, persisted local thresholds, currency-bounded cross-session aggregation, mTLS webhook delivery (`schema_version` 2), durable receiver ledger/checkpoint continuity, signed team-wide acknowledgements and end-to-end mTLS incident drill implemented (#525, #533, #536, #570, #571, #1111, #1116). Deployment-specific key custody and physical multi-host production rollout remain open. |
+| F07.02 | Operator monitoring | Enhancement | ✅ Done | Read-only multi-session overview, order inspection, risk-limit evidence, freshness diagnostics, bounded telemetry, persisted local thresholds, currency-bounded cross-session aggregation, mTLS webhook delivery (`schema_version` 2), durable receiver ledger/checkpoint continuity, signed team-wide acknowledgements and end-to-end mTLS incident drill implemented and CI-qualified (#265, #525, #533, #536, #570, #571, #1111, #1116, #1139). Dedicated-environment key custody is operator-managed. |
 | F07.03 | Production validation | Enhancement | 📋 Planned | Fault/restart/kill/flatten drills and no unresolved critical defects |
 
 ---
@@ -202,8 +202,8 @@ See the [feature plan](superpowers/plans/2026-11-25-apexes-quantitative-enhancem
 | 🔲 Not Started | 7 |
 | 📝 Designing | 0 |
 | 📋 Planned | 7 |
-| 🚧 In Progress | 30 |
-| ✅ Done | 58 |
+| 🚧 In Progress | 29 |
+| ✅ Done | 59 |
 | ⏸️ Deferred | 1 |
 | **Total** | **103** |
 
