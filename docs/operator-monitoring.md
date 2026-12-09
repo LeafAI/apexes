@@ -846,3 +846,77 @@ the actual wire bytes and idempotency key, responds with an uncertain
 status, then verifies an exact retry and the independently signed receiver
 inventory before and after sender acceptance. Physical multi-host drills
 and operational receiver provenance remain outstanding.
+
+#### Receiver-owned accepted wire-body ledger
+
+The optional offline `scripts/retain_fleet_receiver.py` tool provides
+a durable receiver-side source for the signed acceptance inventory. It is
+not an HTTP server or a replacement for the receiver's authenticated
+application transaction. The receiver operator must record only exact
+bodies it has independently accepted, using the actual Idempotency-Key
+header and body digest; do not populate it from a sender preview.
+
+Initialize a new ledger under a receiver-owned directory (mode 0700).
+The three independently selected pins identify the fleet, delivery
+configuration (including recipient), and baseline history head:
+
+```sh
+umask 077
+python3 scripts/retain_fleet_receiver.py initialize \
+  --ledger /private/receiver/claims.sqlite \
+  --config-sha256 "$FLEET_PIN" --delivery-config-sha256 "$DELIVERY_PIN" \
+  --baseline-head-sha256 "$BASELINE"
+```
+
+Retain the returned `receiver_ledger_head_sha256` separately. After an
+application acceptance, record the exact original body from the receiver:
+
+```sh
+python3 scripts/retain_fleet_receiver.py record \
+  --ledger /private/receiver/claims.sqlite \
+  --config-sha256 "$FLEET_PIN" --delivery-config-sha256 "$DELIVERY_PIN" \
+  --baseline-head-sha256 "$BASELINE" --receiver-head-sha256 "$RECEIVER_HEAD" \
+  --body /private/receiver/accepted-body.json --body-sha256 "$BODY_PIN" \
+  --idempotency-key "$RECEIVED_KEY"
+```
+
+The ledger checks canonical wire structure, bounds, flags, scope and the
+exact delivery-domain key. SQLite uses private files, a full synchronous
+transaction, bounded capacity and rollback journaling. Each claim commits
+its scope, arrival ordinal, prior ledger head, sweep sequence, key and
+body digest. Exact retries do not append or change the head; a different
+body for the same sequence refuses. A stale head pin refuses rather than
+silently advancing. Retain the returned new head independently after
+each append. `inspect` accepts the same scope and head pins to revalidate
+without recording or exporting. The ledger does not solve the external
+atomicity problem between application acceptance, local retention and
+independent head-pin publication; an interrupted handoff requires
+operator reconciliation, not an automatic retry or a new trusted pin.
+
+When the independently selected fleet history is available on the
+receiver, export the canonical inventory for the existing signing flow:
+
+```sh
+python3 scripts/retain_fleet_receiver.py export \
+  --ledger /private/receiver/claims.sqlite \
+  --config-sha256 "$FLEET_PIN" --delivery-config-sha256 "$DELIVERY_PIN" \
+  --baseline-head-sha256 "$BASELINE" --receiver-head-sha256 "$RECEIVER_HEAD" \
+  --config selected-fleet.json --delivery-config delivery.json \
+  --history selected-history.sqlite --head-sha256 "$HEAD" \
+  --output receiver.json
+```
+
+The exporter replays the exact pinned receiver chain and selected history,
+requires byte-for-byte correspondence of every retained claim within the
+selected suffix, and emits sorted key/digest rows only. It refuses
+claims outside the selected history instead of silently filtering them;
+sparse and empty inventories remain explicit. It never modifies either
+database or overwrites an existing output. Retain the returned inventory
+digest and follow the separate receiver-key signing and comparison steps.
+Neither the ledger nor the signature independently proves that a real
+HTTP request arrived, that the receiver's inventory is complete, or that
+downstream delivery, recovery, acknowledgement, or trading is authorized.
+The local HTTPS drill now uses the actual durable receiver ledger and
+signs its exported claims after an uncertain response and an exact retry.
+Deployment-specific custody, authenticated receiver integration and
+multi-host qualification remain external.
