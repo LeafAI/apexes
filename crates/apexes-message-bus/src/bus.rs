@@ -598,6 +598,65 @@ mod tests {
             "a lagged receiver must not end the adapted stream"
         );
     }
+
+    #[tokio::test]
+    async fn subscribe_downsampled_rejects_out_of_bounds_intervals_without_connecting() {
+        let mock = MockMarketDataProvider::new();
+        let handle = mock.handle();
+        let bus = MarketEventBus::new(Box::new(mock));
+        let instruments = vec![sample_instrument()];
+
+        assert!(
+            bus.subscribe_downsampled(&instruments, Duration::ZERO)
+                .await
+                .is_err()
+        );
+        assert!(
+            bus.subscribe_downsampled(&instruments, Duration::from_secs(86_401))
+                .await
+                .is_err()
+        );
+        assert_eq!(handle.subscribe_call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn subscribe_downsampled_keeps_separate_buckets_for_tick_and_trade_on_same_symbol() {
+        let mock = MockMarketDataProvider::new();
+        let handle = mock.handle();
+        let bus = MarketEventBus::new(Box::new(mock));
+        let instruments = vec![sample_instrument()];
+
+        let mut downsampled = bus
+            .subscribe_downsampled(&instruments, Duration::from_millis(50))
+            .await
+            .unwrap();
+        handle.push_event(sample_tick_event("BTCUSDT", dec!(100)));
+        handle.push_event(sample_trade_event("BTCUSDT"));
+        handle.push_event(sample_tick_event("BTCUSDT", dec!(102)));
+
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), downsampled.recv())
+                .await
+                .expect("window must flush both tick and trade buckets")
+                .unwrap();
+            received.push(ev);
+        }
+        assert_eq!(received.len(), 2);
+        let tick = received
+            .iter()
+            .find_map(|e| match e {
+                MarketEvent::Tick(t) => Some(t.clone()),
+                _ => None,
+            })
+            .expect("tick bucket must not be overwritten by trade");
+        assert_eq!(tick.bid_price, dec!(102));
+        assert!(
+            received
+                .iter()
+                .any(|e| matches!(e, MarketEvent::Trade(t) if t.symbol == "BTCUSDT"))
+        );
+    }
 }
 
 #[cfg(test)]
