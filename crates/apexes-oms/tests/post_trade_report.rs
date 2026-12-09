@@ -212,6 +212,19 @@ async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
     );
     let (evidence, selected) = reopened.export_post_trade_evidence(&account).await.unwrap();
     assert_eq!(evidence.verify(&selected).unwrap(), report);
+    let inventory = evidence.verify_execution_inventory(&selected).unwrap();
+    assert_eq!(inventory.total.unique_fills, 1);
+    assert_eq!(inventory.total.repeated_fills, 1);
+    assert_eq!(inventory.total.fees, report.fees);
+    assert_eq!(inventory.total.gross_spent, report.gross_spent);
+    assert_eq!(inventory.total.gross_received, report.gross_received);
+    assert_eq!(inventory.executions[0].first_sequence, 3);
+    assert_eq!(inventory.executions[0].repeat_count, 1);
+    assert_eq!(inventory.executions[0].strategy, "alpha");
+    assert_eq!(inventory.occurrences[1].sequence, 4);
+    assert!(inventory.occurrences[1].repeated);
+    assert_eq!(inventory.non_applied_operations, 3);
+    assert!(inventory.frozen);
     let interval = evidence
         .verify_interval(&selected, &prior_evidence, &prior_selection)
         .unwrap();
@@ -236,6 +249,32 @@ async fn report_reconciles_native_flows_exposure_refusals_and_freeze() {
     let evidence_file = root.join("evidence.json");
     std::fs::write(&selection_file, serde_json::to_vec(&selected).unwrap()).unwrap();
     std::fs::write(&evidence_file, wire).unwrap();
+    let output =
+        std::process::Command::new(env!("CARGO_BIN_EXE_verify-capital-execution-inventory"))
+            .args([&selection_file, &evidence_file])
+            .env_clear()
+            .output()
+            .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<apexes_oms::account_capital::CapitalExecutionInventory>(
+            &output.stdout
+        )
+        .unwrap(),
+        inventory
+    );
+    let output =
+        std::process::Command::new(env!("CARGO_BIN_EXE_verify-capital-execution-inventory"))
+            .args([&evidence_file, &selection_file])
+            .output()
+            .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+
     let prior_file = root.join("prior-selection.json");
     let prior_bundle = root.join("prior-evidence.json");
     std::fs::write(&prior_file, serde_json::to_vec(&prior_selection).unwrap()).unwrap();

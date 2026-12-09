@@ -356,6 +356,10 @@ impl AccountCapitalState {
         &self.reservations
     }
 
+    pub(super) fn retained_fills(&self) -> &BTreeMap<String, (Uuid, ExecutionDebit)> {
+        &self.fills
+    }
+
     pub fn frozen(&self) -> bool {
         self.frozen
     }
