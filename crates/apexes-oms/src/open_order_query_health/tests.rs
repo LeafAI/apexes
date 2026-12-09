@@ -728,6 +728,8 @@ fn bulk_capability_clear_does_not_touch_other_product_or_query_kinds() {
         QueryKind::ExecutionSnapshot,
         QueryKind::FillHistory,
         QueryKind::ForeignOpenOrders,
+        QueryKind::AccountWallet,
+        QueryKind::AccountCommission,
     ];
     for kind in kinds {
         for product in [Product::Spot, Product::Perpetual] {
@@ -812,5 +814,73 @@ fn bulk_capability_clear_on_clock_regression_revokes_all_old_evidence() {
             .unwrap()
             .outcome,
         Succeeded
+    );
+}
+
+#[test]
+fn account_read_slots_expire_and_regress_with_existing_transport_clock() {
+    let t = base();
+    let mut tracker = Tracker::default();
+    let kinds = [QueryKind::AccountWallet, QueryKind::AccountCommission];
+    for kind in kinds {
+        let id = tracker.begin_kind(kind, Product::Spot, t).unwrap();
+        tracker.finish_kind(kind, Product::Spot, id, Succeeded, t);
+        tracker.begin_kind(kind, Product::Perpetual, t).unwrap();
+    }
+    for kind in kinds {
+        let view = tracker.snapshot_kind(kind, offset(t, 20_000, 20_000));
+        assert_eq!(view.spot.unwrap().age_ms, 20_000);
+        assert_eq!(view.perpetual.unwrap().outcome, Pending);
+    }
+    for kind in kinds {
+        let view = tracker.snapshot_kind(kind, offset(t, 20_000, 30_000));
+        assert_eq!(view.spot.unwrap().age_ms, 30_000);
+        assert_eq!(view.perpetual.unwrap().elapsed_ms, 30_000);
+    }
+    for kind in kinds {
+        assert_eq!(
+            tracker.snapshot_kind(kind, offset(t, 20_000, 30_001)),
+            OpenOrderQueryHealth::default()
+        );
+    }
+    let new = tracker
+        .begin_kind(
+            QueryKind::AccountWallet,
+            Product::Spot,
+            offset(t, 20_001, 30_002),
+        )
+        .unwrap();
+    tracker.finish_kind(
+        QueryKind::AccountWallet,
+        Product::Spot,
+        new,
+        Succeeded,
+        offset(t, 20_001, 30_002),
+    );
+    assert_eq!(
+        tracker.snapshot_kind(QueryKind::AccountCommission, offset(t, 20_000, 30_003)),
+        OpenOrderQueryHealth::default()
+    );
+    assert_eq!(
+        tracker.snapshot_kind(QueryKind::AccountWallet, offset(t, 20_001, 30_004)),
+        OpenOrderQueryHealth::default()
+    );
+    assert!(
+        tracker
+            .begin_kind(
+                QueryKind::AccountCommission,
+                Product::Perpetual,
+                offset(t, 20_001, 30_004)
+            )
+            .is_none()
+    );
+    assert!(
+        tracker
+            .begin_kind(
+                QueryKind::AccountCommission,
+                Product::Perpetual,
+                offset(t, 20_002, 30_005)
+            )
+            .is_some()
     );
 }

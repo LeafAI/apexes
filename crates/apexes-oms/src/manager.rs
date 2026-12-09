@@ -164,6 +164,29 @@ pub type UsdmWalletRequest =
 pub type SpotWalletRequest =
     Pin<Box<dyn Future<Output = Result<apexes_core::SpotWalletSnapshot, String>> + Send + 'static>>;
 
+/// Observe the actual polled method, not construction of an owned request.
+async fn observe_account_request<T>(
+    gate: Option<Arc<KillSwitch>>,
+    kind: crate::open_order_query_health::QueryKind,
+    asset: AssetClass,
+    supported: bool,
+    request: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let guard = gate.as_ref().and_then(|gate| {
+        if supported {
+            gate.begin_order_query(kind, asset)
+        } else {
+            gate.clear_order_query(kind, asset);
+            None
+        }
+    });
+    let result = request.await;
+    if let Some(guard) = guard {
+        guard.complete(result.is_ok());
+    }
+    result
+}
+
 impl OrderManager {
     /// Build an owned read-only fee observation request. The returned future
     /// owns the gateway handle, so callers can release the OMS lock before
@@ -173,7 +196,18 @@ impl OrderManager {
         instrument: Instrument,
     ) -> Pin<Box<dyn Future<Output = Result<SpotFeeSchedule, String>> + Send + 'static>> {
         let gateway = Arc::clone(&self.gateway);
-        Box::pin(async move { gateway.spot_fee_schedule(&instrument).await })
+        let gate = self.kill_switch.clone();
+        Box::pin(async move {
+            observe_account_request(
+                gate,
+                crate::open_order_query_health::QueryKind::AccountCommission,
+                AssetClass::Spot,
+                instrument.asset_class == AssetClass::Spot
+                    && gateway.supports_fee_schedule(&instrument),
+                gateway.spot_fee_schedule(&instrument),
+            )
+            .await
+        })
     }
 
     /// Owned fee request for read-only USD-M strategy context.
@@ -184,7 +218,18 @@ impl OrderManager {
         Box<dyn Future<Output = Result<apexes_core::FuturesFeeSchedule, String>> + Send + 'static>,
     > {
         let gateway = Arc::clone(&self.gateway);
-        Box::pin(async move { gateway.futures_fee_schedule(&instrument).await })
+        let gate = self.kill_switch.clone();
+        Box::pin(async move {
+            observe_account_request(
+                gate,
+                crate::open_order_query_health::QueryKind::AccountCommission,
+                AssetClass::Perpetual,
+                instrument.asset_class == AssetClass::Perpetual
+                    && gateway.supports_fee_schedule(&instrument),
+                gateway.futures_fee_schedule(&instrument),
+            )
+            .await
+        })
     }
 
     /// An owned read-only USD-M request for the managed live executor.
@@ -209,9 +254,17 @@ impl OrderManager {
             return None;
         }
         let gateway = Arc::clone(&self.gateway);
-        Some(Box::pin(
-            async move { gateway.usdm_wallet_snapshot().await },
-        ))
+        let gate = self.kill_switch.clone();
+        Some(Box::pin(async move {
+            observe_account_request(
+                gate,
+                crate::open_order_query_health::QueryKind::AccountWallet,
+                AssetClass::Perpetual,
+                gateway.supports_wallet_snapshot(AssetClass::Perpetual),
+                gateway.usdm_wallet_snapshot(),
+            )
+            .await
+        }))
     }
 
     /// The request is scoped to the exact inventory-bound Spot session.
@@ -227,9 +280,17 @@ impl OrderManager {
             return None;
         }
         let gateway = Arc::clone(&self.gateway);
-        Some(Box::pin(
-            async move { gateway.spot_wallet_snapshot().await },
-        ))
+        let gate = self.kill_switch.clone();
+        Some(Box::pin(async move {
+            observe_account_request(
+                gate,
+                crate::open_order_query_health::QueryKind::AccountWallet,
+                AssetClass::Spot,
+                gateway.supports_wallet_snapshot(AssetClass::Spot),
+                gateway.spot_wallet_snapshot(),
+            )
+            .await
+        }))
     }
 
     /// Constructs a new manager, rebuilding `open_orders` from
@@ -4514,3 +4575,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod account_read_health_tests;

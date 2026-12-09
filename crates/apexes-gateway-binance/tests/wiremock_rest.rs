@@ -2313,3 +2313,32 @@ async fn spot_wallet_exact_total_qualifies_signed_account_response_only() {
         assert!(!requests.iter().any(|r| r.url.path().starts_with("/fapi")));
     }
 }
+
+#[tokio::test]
+async fn account_read_capabilities_match_exact_product_and_fee_route_without_io() {
+    let server = MockServer::start().await;
+    let full = gateway_against(&server).await;
+    let spot = gateway_against(&server).await.spot_only();
+    for gateway in [&full, &spot] {
+        assert!(gateway.supports_wallet_snapshot(AssetClass::Spot));
+        assert!(!gateway.supports_wallet_snapshot(AssetClass::Future));
+        assert!(gateway.supports_fee_schedule(&spot_instrument()));
+        let mut invalid = spot_instrument();
+        invalid.symbol = "BTC/USDT".into();
+        assert!(!gateway.supports_fee_schedule(&invalid));
+        invalid = spot_instrument();
+        invalid.venue = Venue::Okx;
+        assert!(!gateway.supports_fee_schedule(&invalid));
+        invalid = spot_instrument();
+        invalid.symbol.clear();
+        assert!(!gateway.supports_fee_schedule(&invalid));
+    }
+    assert!(full.supports_wallet_snapshot(AssetClass::Perpetual));
+    assert!(!spot.supports_wallet_snapshot(AssetClass::Perpetual));
+    assert!(full.supports_fee_schedule(&usdm_fee_instrument()));
+    assert!(!spot.supports_fee_schedule(&usdm_fee_instrument()));
+    let mut invalid = usdm_fee_instrument();
+    invalid.multiplier = dec!(2);
+    assert!(!full.supports_fee_schedule(&invalid));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

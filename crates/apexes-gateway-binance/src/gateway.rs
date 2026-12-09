@@ -1213,6 +1213,31 @@ impl ExecutionGateway for BinanceExecutionGateway {
     fn supports_reduce_only(&self) -> bool {
         !self.spot_only
     }
+    fn supports_wallet_snapshot(&self, asset: AssetClass) -> bool {
+        match asset {
+            AssetClass::Spot => true,
+            AssetClass::Perpetual => !self.spot_only,
+            _ => false,
+        }
+    }
+
+    fn supports_fee_schedule(&self, instrument: &Instrument) -> bool {
+        match instrument.asset_class {
+            AssetClass::Spot => {
+                instrument.venue == Venue::Binance
+                    && !instrument.symbol.is_empty()
+                    && instrument
+                        .symbol
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            }
+            AssetClass::Perpetual => {
+                !self.spot_only && apexes_core::FuturesFeeSchedule::supports(instrument)
+            }
+            _ => false,
+        }
+    }
+
     async fn spot_wallet_snapshot(&self) -> Result<apexes_core::SpotWalletSnapshot, String> {
         let requested_at = Utc::now();
         let started = std::time::Instant::now();

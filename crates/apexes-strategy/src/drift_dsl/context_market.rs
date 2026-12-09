@@ -1161,6 +1161,20 @@ fn health_value(health: &crate::HealthObservation) -> DriftValue {
             ),
         ),
         (
+            "account_wallet_queries",
+            query_health_value(
+                health.account_wallet_queries,
+                "oms_gateway_account_wallet_query",
+            ),
+        ),
+        (
+            "account_commission_queries",
+            query_health_value(
+                health.account_commission_queries,
+                "oms_gateway_account_commission_query",
+            ),
+        ),
+        (
             "user_streams",
             user_stream_health_value(health.user_streams),
         ),
@@ -2515,6 +2529,103 @@ mod open_order_query_tests {
     }
 
     #[test]
+    fn account_read_health_distinguishes_products_outcomes_and_unavailable() {
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut health = HealthObservation {
+            phase: Some(HealthPhase::Running),
+            kill_switch_engaged: false,
+            blocks_submissions: false,
+            open_order_queries: None,
+            order_status_queries: None,
+            client_id_queries: None,
+            protective_identity_queries: None,
+            execution_snapshot_queries: None,
+            fill_history_queries: None,
+            foreign_open_order_queries: None,
+            account_wallet_queries: None,
+            account_commission_queries: None,
+            user_streams: None,
+        };
+        for (outcome, label) in [
+            (OpenOrderQueryOutcome::Pending, "pending"),
+            (OpenOrderQueryOutcome::Succeeded, "succeeded"),
+            (OpenOrderQueryOutcome::Failed, "failed"),
+            (OpenOrderQueryOutcome::Cancelled, "cancelled"),
+        ] {
+            let row = OpenOrderQueryObservation {
+                outcome,
+                started_at: at,
+                completed_at: (outcome != OpenOrderQueryOutcome::Pending).then_some(at),
+                sampled_at: at,
+                age_ms: 0,
+                elapsed_ms: 0,
+            };
+            health.account_wallet_queries = Some(OpenOrderQueryHealth {
+                spot: Some(row),
+                perpetual: None,
+            });
+            health.account_commission_queries = Some(OpenOrderQueryHealth {
+                spot: None,
+                perpetual: Some(row),
+            });
+            let DriftValue::Object(fields) = health_value(&health) else {
+                panic!("health object")
+            };
+            for (name, source, product, unavailable) in [
+                (
+                    "account_wallet_queries",
+                    "oms_gateway_account_wallet_query",
+                    "spot",
+                    "perpetual",
+                ),
+                (
+                    "account_commission_queries",
+                    "oms_gateway_account_commission_query",
+                    "perpetual",
+                    "spot",
+                ),
+            ] {
+                let Some(DriftValue::Object(group)) = fields.get(name) else {
+                    panic!("group")
+                };
+                assert_eq!(group.get("source"), Some(&string(source)));
+                assert_eq!(group.get(unavailable), Some(&DriftValue::Null));
+                let Some(DriftValue::Object(row)) = group.get(product) else {
+                    panic!("row")
+                };
+                assert_eq!(row.get("outcome"), Some(&string(label)));
+                assert_eq!(row.get("max_age_ms"), Some(&DriftValue::Number(30000.0)));
+                for private_or_inferred in [
+                    "symbol",
+                    "fee",
+                    "balance",
+                    "ready",
+                    "error",
+                    "spendable",
+                    "published",
+                ] {
+                    assert!(!row.contains_key(private_or_inferred));
+                }
+            }
+            assert_eq!(health.managed_gate_ready(), Some(true));
+        }
+        health.account_wallet_queries = None;
+        health.account_commission_queries = Some(OpenOrderQueryHealth::default());
+        let DriftValue::Object(fields) = health_value(&health) else {
+            panic!("health object")
+        };
+        assert_eq!(
+            fields.get("account_wallet_queries"),
+            Some(&DriftValue::Null)
+        );
+        let Some(DriftValue::Object(group)) = fields.get("account_commission_queries") else {
+            panic!("managed group")
+        };
+        assert_eq!(group.get("spot"), Some(&DriftValue::Null));
+        assert_eq!(group.get("perpetual"), Some(&DriftValue::Null));
+    }
+
+    #[test]
     fn foreign_order_query_group_has_independent_source_and_no_count_or_ownership_claim() {
         let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         let row = OpenOrderQueryObservation {
@@ -2539,6 +2650,8 @@ mod open_order_query_tests {
                 spot: Some(row),
                 perpetual: None,
             }),
+            account_wallet_queries: None,
+            account_commission_queries: None,
             user_streams: None,
         };
         let DriftValue::Object(fields) = health_value(&health) else {
@@ -2610,6 +2723,8 @@ mod open_order_query_tests {
                 perpetual: Some(row(OpenOrderQueryOutcome::Cancelled)),
             }),
             foreign_open_order_queries: None,
+            account_wallet_queries: None,
+            account_commission_queries: None,
             user_streams: None,
         };
         let saved = health_value(&health);
@@ -2701,6 +2816,8 @@ mod open_order_query_tests {
             execution_snapshot_queries: None,
             fill_history_queries: None,
             foreign_open_order_queries: None,
+            account_wallet_queries: None,
+            account_commission_queries: None,
             user_streams: None,
         };
         let saved = health_value(&health);
@@ -2758,6 +2875,8 @@ mod open_order_query_tests {
             execution_snapshot_queries: None,
             fill_history_queries: None,
             foreign_open_order_queries: None,
+            account_wallet_queries: None,
+            account_commission_queries: None,
             user_streams: None,
         };
         let DriftValue::Object(fields) = health_value(&health) else {

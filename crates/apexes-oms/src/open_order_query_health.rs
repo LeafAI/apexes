@@ -8,7 +8,7 @@ use apexes_strategy::{
 use chrono::{DateTime, Utc};
 use std::time::{Duration, Instant};
 
-const SLOT_COUNT: usize = 14;
+const SLOT_COUNT: usize = 18;
 const MAX_AGE: Duration = Duration::from_millis(OPEN_ORDER_QUERY_MAX_AGE_MS as u64);
 
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +64,8 @@ pub(crate) enum QueryKind {
     ExecutionSnapshot,
     FillHistory,
     ForeignOpenOrders,
+    AccountWallet,
+    AccountCommission,
 }
 
 impl QueryKind {
@@ -76,6 +78,8 @@ impl QueryKind {
             Self::ExecutionSnapshot => 8,
             Self::FillHistory => 10,
             Self::ForeignOpenOrders => 12,
+            Self::AccountWallet => 14,
+            Self::AccountCommission => 16,
         };
         offset + product.index()
     }
