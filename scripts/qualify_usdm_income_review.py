@@ -10,6 +10,7 @@ import canary_audit as audit
 import review_spot_trade_aggregates as aggregate
 import review_usdm_income as income
 import review_usdm_trade_evidence as trades
+import review_usdm_wallet_bridge as wallet
 
 
 def qualify(directory, code):
@@ -93,7 +94,59 @@ def qualify(directory, code):
                   and receipt["comparison_counts"]["matched"] == 2
                   and receipt["selected_funding_rows"][0]["amount"] == "0.125"
                   and not receipt["funding_reconciled"], "native income fixture mismatch")
+    # Independently specified synthetic wallet balances: 100 - .01
+    # commission - .25 realized P&L + .125 funding = 99.865.
     output.unlink()
+    wallet_dir = private/"wallets"
+    wallet_dir.mkdir(mode=0o700)
+    wallet_path = private/"wallet-selection.json"
+    wallet_rows = {
+        name: [{"asset": "USDT", "balance": amount, "crossWalletBalance": "90",
+                "crossUnPnl": "-2", "availableBalance": "80", "maxWithdrawAmount": "70",
+                "marginAvailable": True, "updateTime": 0}]
+        for name, amount in (("opening", "100"), ("closing", "99.865"))
+    }
+
+    def wallet_command():
+        cmd = command()
+        cmd[2] = str(Path(wallet.__file__).resolve())
+        value = {
+            "schema_version": 1, "kind": wallet.KIND, "account_scope_sha256": scope,
+            **{key: statement[key] for key in ("database_identity_sha256", "journal_sha256",
+                                               "selection_sha256", "report_sha256", "window")},
+            "trade_evidence_sha256": attest.sha(evidence.read_bytes()),
+            "trade_manifest_sha256": attest.sha(manifest_path.read_bytes()),
+            "contracts_sha256": attest.sha(contract_path.read_bytes()),
+            "income_manifest_sha256": attest.sha(income_path.read_bytes()),
+            "selected_assets": ["USDT"],
+        }
+        for name, boundary in (("opening", first), ("closing", last)):
+            raw = audit.canonical(wallet_rows[name])
+            (wallet_dir/(name+".json")).write_bytes(raw)
+            value[name] = {"endpoint": "/fapi/v2/balance", "asset_filter": None,
+                           "boundary_time_ms": boundary, "requested_at_ms": boundary,
+                           "received_at_ms": boundary, "response_sha256": attest.sha(raw)}
+        wallet_path.write_bytes(audit.canonical(value))
+        cmd.extend(["--wallet-dir", str(wallet_dir), "--wallet-selection", str(wallet_path),
+                    "--wallet-selection-sha256", attest.sha(wallet_path.read_bytes())])
+        return cmd
+
+    result = run(wallet_command(), code)
+    audit.require(result["selected_wallet_arithmetic_match"]
+                  and result["native_wallet_bridge"][0]["observed_wallet_delta"] == "-0.135"
+                  and not result["actual_wallet_balances_reconciled"],
+                  "native wallet bridge mismatch")
+    output.unlink()
+    wallet_rows["closing"][0]["balance"] = "99.864"
+    result = run(wallet_command(), 2)
+    audit.require(not result["selected_wallet_arithmetic_match"]
+                  and result["native_wallet_bridge"][0]["wallet_delta_minus_retained_income"] == "-0.001",
+                  "native wallet discrepancy missed")
+    output.unlink()
+    cmd = wallet_command()
+    (wallet_dir/"opening.json").write_bytes(b"[]")
+    run(cmd, 1)
+    audit.require(not output.exists(), "tampered wallet capture published receipt")
     rows[0]["income"] = "-0.02"
     receipt = run(command(), 2)
     audit.require(receipt["comparison_counts"]["amount_mismatch"] == 1, "income discrepancy missed")
@@ -102,7 +155,8 @@ def qualify(directory, code):
     income_capture.write_bytes(b"[]")
     run(cmd, 1)
     audit.require(not output.exists(), "tampered capture published receipt")
-    return {"native_usdm_income_review_verified": True, "fixture": "synthetic_private_postgresql"}
+    return {"native_usdm_income_review_verified": True, "native_usdm_wallet_bridge_verified": True,
+            "fixture": "synthetic_private_postgresql"}
 
 
 def main():

@@ -1158,6 +1158,7 @@ async fn readonly_execution_export_binds_principal_snapshot_and_window() {
     );
     let income_receipt: serde_json::Value = serde_json::from_slice(&income_result.stdout).unwrap();
     assert_eq!(income_receipt["native_usdm_income_review_verified"], true);
+    assert_eq!(income_receipt["native_usdm_wallet_bridge_verified"], true);
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../scripts/qualify_usdm_trade_review.py");
     let result = std::process::Command::new("python3")
