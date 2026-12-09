@@ -444,3 +444,41 @@ credential alias resolves to the intended exchange account, the runtime
 database is correct and the previous engine has stopped with its orders
 and positions reconciled. This change does not itself qualify exchange
 ownership, database routing or actual live rollback.
+
+## Promoted runtime inventory handoff
+
+A promoted Spot launch now performs a bounded pre-dispatch inventory
+handoff while the original runtime promotion lease is explicitly fresh.
+This applies to ordinary promoted restarts as well as rollback launches.
+The normal unpromoted Testnet startup path is unchanged.
+
+1. Reconcile the bound local order store.
+2. Require explicit supported Spot known-order and foreign-order readback,
+   with no local or persisted working orders. No unknown or foreign order
+   is canceled by the handoff.
+3. Read the account wallet; reconstruct strategy-owned Spot inventory
+   from the durable fills using the existing lifecycle baseline. Do not
+   credit the historical fills to the wallet again.
+4. Read the wallet independently a second time, requiring the selected
+   base and quote balances (including missing versus explicit zero) to
+   agree exactly. Refuse locked relevant assets or insufficient owned
+   inventory; ignore changes to unrelated assets.
+5. Repeat the order readback and verify that the exact persisted fill
+   list and fill/terminal sequence checkpoints still match the initialized
+   baseline. Do not reset or silently advance the baseline.
+6. Confirm fresh promotion authority again. The handoff does not release
+   the trading gate; the ordinary subsequent startup checks still apply.
+
+The entire handoff has a 30-second deadline; any failure halts startup.
+There is no retry in place after the baseline has been initialized.
+Private amounts and account identifiers are not emitted by this new
+handoff path. The returned values are used only for the in-memory
+ledger. An operator must confirm the old engine stopped and reconcile
+uncertain orders before starting a replacement.
+
+This is not an atomic venue snapshot or an exchange fencing token:
+activity between observations, after the last readback, and on another
+unmanaged process cannot be ruled out. The local inventory lease and
+promotion monitor remain necessary. Actual mainnet rollback/position
+reconciliation must still be independently qualified with authorized
+live evidence; synthetic integration tests do not establish it.

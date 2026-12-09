@@ -151,6 +151,23 @@ impl KillSwitch {
         }
     }
 
+    /// Promoted startup requires an explicitly installed fresh authority;
+    /// an unrestricted legacy gate is not a promotion lease.
+    pub fn promotion_authority_required_and_valid(&self) -> bool {
+        let mut state = self
+            .promotion_authority
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match *state {
+            PromotionAuthority::Fresh(deadline) if deadline > Instant::now() => true,
+            PromotionAuthority::Unrestricted => false,
+            _ => {
+                *state = PromotionAuthority::Lost;
+                false
+            }
+        }
+    }
+
     /// Normal session teardown revokes authority without reporting a fault.
     pub fn retire_promotion_authority(&self) {
         *self
