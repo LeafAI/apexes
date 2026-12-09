@@ -432,3 +432,57 @@ reservations, risk admission or session readiness. The existing
 read-only qualification receipts remain venue-only and do not claim
 a managed local comparison. The PostgreSQL test exercises actual
 managed OMS projection and separate synthetic wallet inputs.
+
+## Selected historical observation coverage across rule changes
+
+The native read-only verifier additionally checks a sealed schema-2
+(observation-ordered) historical dataset against a selected partition of
+historical Spot rule archives. This is complementary to the dual-key
+custody review, not a replacement for it. It operates on exact local
+inputs and never contacts a venue or places an order.
+
+Retain the canonical selected dataset manifest (the bytes produced by
+`DatasetManifest::encode_selected_manifest`), its independently selected
+domain-separated manifest digest, and the original JSON array of
+`MarketEvent` values. Separately select its raw SHA-256. Construct a
+schema-1 coverage selection with the fields:
+
+- `symbol`, `base_currency`, `quote_currency` (one Binance Spot pair);
+- `manifest_sha256` (native selected manifest commitment, not a plain file hash);
+- `events_sha256` (raw SHA-256 of the exact event JSON);
+- `from`, `until_exclusive` (UTC half-open observation interval);
+- `slices` (1–32 ordered objects with `rule_sha256`,
+  `declaration_sha256`, and `response_sha256`).
+
+Use the same independently selected archive commitments as in the
+combined custody review; each numbered archive subdirectory (000, 001,
+...) contains `selection.json`, `declaration.json` and `response.json`.
+Retain the signatures separately or in the same archive subdirectory;
+this native tool does not check the custody signatures. Pin the
+coverage selection bytes independently before invocation.
+
+```sh
+verify-historical-rule-coverage selection.json "$SELECTION_SHA256" \
+  canonical-manifest.json events.json archives/
+```
+
+The verifier checks the selected manifest's native partition and ordered
+event hashes, exact event byte digest, the native V2 rule commitments and
+archived response comparisons, exact scope, and contiguous declared
+intervals. It uses the causal observation time (bar close time, not
+open time). A bar spanning a rule boundary is refused. Every slice
+must contain at least one event. A boundary event belongs to the new
+slice; observations outside the selected interval are refused. The
+dataset day inventory must exactly enclose the selected interval.
+Rule increments may change between slices. No sorting or deduplication
+is performed by the verifier.
+
+A successful receipt records each slice's first and last observation
+time, count, archive pins and the overall selected manifest, event
+and replay commitments. The receipt establishes coverage only of the
+supplied sealed observations. It does not prove upstream completeness,
+source origin, effective-time authenticity, performance, fill execution
+or trading authorization. It does not close F04.03; actual authorized
+source observations, independent archive custody and production
+qualification remain separate requirements. The current source and
+custody review can be retained alongside this native coverage receipt.
