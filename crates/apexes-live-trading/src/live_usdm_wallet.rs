@@ -1,35 +1,14 @@
 //! Owned session USD-M wallet view. No lock is held across gateway I/O.
+pub(crate) use crate::wallet_clock::Stamp;
+use crate::wallet_clock::{WalletClock, within_budget};
 use apexes_core::{FuturesFeeSchedule, Instrument, UsdmWalletObservation, UsdmWalletSnapshot};
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MAX_SCOPE: usize = 32;
 const MAX_AGE: Duration = Duration::from_secs(30);
-
-#[derive(Clone, Copy)]
-pub(crate) struct Stamp {
-    wall: DateTime<Utc>,
-    mono: Instant,
-}
-impl Stamp {
-    pub(crate) fn now() -> Self {
-        Self {
-            wall: Utc::now(),
-            mono: Instant::now(),
-        }
-    }
-
-    fn age(self, earlier: Self) -> Option<Duration> {
-        Some(
-            (self.wall - earlier.wall)
-                .to_std()
-                .ok()?
-                .max(self.mono.checked_duration_since(earlier.mono)?),
-        )
-    }
-}
 
 pub(crate) fn supported_scope(instruments: &[Instrument]) -> bool {
     !instruments.is_empty() && instruments.len() <= MAX_SCOPE && {
@@ -53,22 +32,25 @@ struct State {
     active: bool,
     revoked: bool,
     projection: Option<Projection>,
-    clock: Option<Stamp>,
+    clock: WalletClock,
     accepted: Option<(DateTime<Utc>, DateTime<Utc>)>,
 }
 
 impl State {
-    fn advance(&mut self, stamp: Stamp) -> bool {
-        if self
-            .clock
-            .is_some_and(|previous| stamp.age(previous).is_none())
-        {
+    fn advance(&mut self, stamp: Stamp) -> Option<DateTime<Utc>> {
+        let Some(effective) = self.clock.advance(stamp) else {
             self.projection = None;
             self.revoked |= self.active;
-            return false;
+            return None;
+        };
+        if self
+            .projection
+            .as_ref()
+            .is_some_and(|p| !within_budget(stamp, effective, p.started, MAX_AGE))
+        {
+            self.projection = None;
         }
-        self.clock = Some(stamp);
-        true
+        Some(effective)
     }
 }
 
@@ -100,7 +82,8 @@ impl LiveUsdmWallet {
         }
         let mut state = self.state.lock().ok()?;
         let started = clock();
-        if !state.advance(started) || state.active {
+        state.advance(started)?;
+        if state.active {
             return None;
         }
         // Starting a new request explicitly withdraws previous evidence.
@@ -122,20 +105,16 @@ impl LiveUsdmWallet {
     ) -> Option<UsdmWalletObservation> {
         let mut state = self.state.try_lock().ok()?;
         let now = clock();
-        if !state.advance(now) {
-            return None;
-        }
+        let effective = state.advance(now)?;
         let projection = state.projection.as_ref()?;
-        if now.age(projection.started).is_none_or(|age| age > MAX_AGE) {
-            state.projection = None;
-            return None;
-        }
         if decision > now.wall {
             return None;
         }
         let view = projection.views.get(&instrument.symbol)?;
-        (view.matches_at(instrument, decision) && view.matches_at(instrument, now.wall))
-            .then(|| view.clone())
+        (view.matches_at(instrument, decision)
+            && view.matches_at(instrument, now.wall)
+            && view.matches_at(instrument, effective))
+        .then(|| view.clone())
     }
 }
 
@@ -161,9 +140,12 @@ impl Refresh<'_> {
         };
         let now = clock();
         self.finished = true;
-        let valid_clock = state.advance(now);
+        let effective = state.advance(now);
         state.active = false;
-        if !valid_clock || state.revoked || now.age(self.started).is_none_or(|age| age > MAX_AGE) {
+        let Some(effective) = effective else {
+            return false;
+        };
+        if state.revoked || !within_budget(now, effective, self.started, MAX_AGE) {
             return false;
         }
         let Some(snapshot) = snapshot else {
@@ -183,10 +165,14 @@ impl Refresh<'_> {
         let requested = first.requested_at();
         let received = first.received_at();
         if requested < self.started.wall
+            || !state.clock.permits_request(requested)
             || state
                 .accepted
                 .is_some_and(|(r, c)| requested <= r || received < c)
         {
+            return false;
+        }
+        if effective - requested > apexes_core::usdm_wallet::USDM_WALLET_MAX_AGE {
             return false;
         }
         state.accepted = Some((requested, received));

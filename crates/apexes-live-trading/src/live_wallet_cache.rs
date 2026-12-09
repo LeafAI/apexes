@@ -1,6 +1,7 @@
 //! F04.03 — session-local read-only Spot wallet observations.
 //! Single-flight refresh, exact configured scope, causal observation
 //! admission, and fail-closed cancellation. No order-admission authority.
+use crate::wallet_clock::{Stamp as Clock, WalletClock, within_budget};
 use apexes_core::{
     Instrument, SpotWalletObservation, SpotWalletSnapshot, spot_wallet::wallet_pair,
 };
@@ -11,23 +12,6 @@ use std::time::{Duration, Instant};
 
 const MAX_SCOPE: usize = 32;
 const MAX_AGE: Duration = Duration::from_secs(30);
-
-#[derive(Debug, Clone, Copy)]
-struct Clock {
-    wall: DateTime<Utc>,
-    mono: Instant,
-}
-
-impl Clock {
-    fn elapsed(self, earlier: Self) -> Option<Duration> {
-        Some(
-            (self.wall - earlier.wall)
-                .to_std()
-                .ok()?
-                .max(self.mono.checked_duration_since(earlier.mono)?),
-        )
-    }
-}
 
 fn normalized_scope(instruments: &[Instrument]) -> Option<Vec<Instrument>> {
     if instruments.is_empty() || instruments.len() > MAX_SCOPE {
@@ -60,8 +44,9 @@ impl Projection {
         snapshot: &SpotWalletSnapshot,
         started: Clock,
         now: Clock,
+        effective: DateTime<Utc>,
     ) -> Option<Self> {
-        if now.elapsed(started)? > MAX_AGE {
+        if !within_budget(now, effective, started, MAX_AGE) {
             return None;
         }
         let pairs: HashMap<_, _> = scope
@@ -94,28 +79,23 @@ struct State {
     watermark: Option<(DateTime<Utc>, DateTime<Utc>)>,
     active: bool,
     obsolete: bool,
-    clock: Option<Clock>,
-    recovery_after: Option<DateTime<Utc>>,
+    clock: WalletClock,
 }
 
 impl State {
-    fn advance(&mut self, now: Clock) -> bool {
-        if let Some(previous) = self.clock
-            && now.elapsed(previous).is_none()
-        {
-            self.recovery_after = Some(previous.wall);
+    fn advance(&mut self, now: Clock) -> Option<DateTime<Utc>> {
+        let Some(effective) = self.clock.advance(now) else {
             self.invalidate();
             self.obsolete |= self.active;
-            return false;
-        }
-        self.clock = Some(now);
+            return None;
+        };
         if self.projection.as_ref().is_some_and(|p| {
-            now.elapsed(p.started).is_none_or(|age| age > MAX_AGE)
-                || now.wall - p.requested_at > apexes_core::spot_wallet::SPOT_WALLET_MAX_AGE
+            !within_budget(now, effective, p.started, MAX_AGE)
+                || effective - p.requested_at > apexes_core::spot_wallet::SPOT_WALLET_MAX_AGE
         }) {
             self.invalidate();
         }
-        true
+        Some(effective)
     }
 
     fn invalidate(&mut self) {
@@ -131,9 +111,7 @@ impl State {
     }
 
     fn accept(&mut self, projection: Projection) -> bool {
-        if self
-            .recovery_after
-            .is_some_and(|at| projection.requested_at <= at)
+        if !self.clock.permits_request(projection.requested_at)
             || self.watermark.is_some_and(|(requested, received)| {
                 projection.requested_at <= requested || projection.received_at < received
             })
@@ -165,9 +143,7 @@ impl LiveWalletCache {
         let mut state = self.state.write().ok()?;
         let (wall, mono) = clock();
         let started = Clock { wall, mono };
-        if !state.advance(started) {
-            return None;
-        }
+        state.advance(started)?;
         let Some(scope) = scope else {
             state.replace_scope(Vec::new());
             state.invalidate();
@@ -195,14 +171,16 @@ impl LiveWalletCache {
     ) -> Option<SpotWalletObservation> {
         let mut state = self.state.try_write().ok()?;
         let (wall, mono) = clock();
-        if !state.advance(Clock { wall, mono }) || decision > wall {
+        let effective = state.advance(Clock { wall, mono })?;
+        if decision > wall {
             return None;
         }
         if !state.scope.iter().any(|selected| selected == instrument) {
             return None;
         }
         let view = *state.projection.as_ref()?.pairs.get(&instrument.symbol)?;
-        (view.matches_at(instrument, decision) && view.valid_at(wall)).then_some(view)
+        (view.matches_at(instrument, decision) && view.valid_at(wall) && view.valid_at(effective))
+            .then_some(view)
     }
 
     #[cfg(test)]
@@ -211,7 +189,7 @@ impl LiveWalletCache {
         instruments: &[Instrument],
         started: DateTime<Utc>,
     ) -> Option<WalletRefresh<'_>> {
-        self.begin_with_clock(instruments, || (started, Instant::now()))
+        self.begin_with_clock(instruments, || (started, fixture_instant()))
     }
 
     #[cfg(test)]
@@ -221,7 +199,7 @@ impl LiveWalletCache {
         decision: DateTime<Utc>,
         wall: DateTime<Utc>,
     ) -> Option<SpotWalletObservation> {
-        self.observation_with_clock(instrument, decision, || (wall, Instant::now()))
+        self.observation_with_clock(instrument, decision, || (wall, fixture_instant()))
     }
 }
 
@@ -251,15 +229,17 @@ impl WalletRefresh<'_> {
         };
         let (wall, mono) = clock();
         let now = Clock { wall, mono };
-        let valid = state.advance(now);
+        let effective = state.advance(now);
         state.active = false;
-        if !valid || state.obsolete || state.scope != self.scope {
+        if state.obsolete || state.scope != self.scope || effective.is_none() {
             state.invalidate();
             return false;
         }
-        if let Some(projection) =
-            snapshot.and_then(|snapshot| Projection::new(&self.scope, &snapshot, self.started, now))
-        {
+        if let Some(projection) = effective.and_then(|effective| {
+            snapshot.and_then(|snapshot| {
+                Projection::new(&self.scope, &snapshot, self.started, now, effective)
+            })
+        }) {
             state.accept(projection)
         } else {
             state.invalidate();
@@ -269,7 +249,7 @@ impl WalletRefresh<'_> {
 
     #[cfg(test)]
     pub(crate) fn finish(self, snapshot: Option<SpotWalletSnapshot>, now: DateTime<Utc>) -> bool {
-        self.finish_with_clock(snapshot, || (now, Instant::now()))
+        self.finish_with_clock(snapshot, || (now, fixture_instant()))
     }
 }
 
@@ -282,6 +262,12 @@ impl Drop for WalletRefresh<'_> {
             state.invalidate();
         }
     }
+}
+
+#[cfg(test)]
+fn fixture_instant() -> Instant {
+    static ANCHOR: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *ANCHOR.get_or_init(Instant::now)
 }
 
 #[cfg(test)]

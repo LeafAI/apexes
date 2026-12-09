@@ -9,8 +9,12 @@ use apexes_core::{
 use apexes_oms::{ExchangeFill, ExecutionGateway, GatewayOutcome, SpotFeeSchedule};
 use apexes_strategy::{OrderIntent, Position};
 
+#[path = "spot_wallet.rs"]
+mod spot_wallet;
 #[path = "usdm_wallet.rs"]
 mod usdm_wallet;
+#[path = "wallet_wire.rs"]
+mod wallet_wire;
 
 #[path = "spot_evidence.rs"]
 mod spot_evidence;
@@ -1209,22 +1213,21 @@ impl ExecutionGateway for BinanceExecutionGateway {
     }
     async fn spot_wallet_snapshot(&self) -> Result<apexes_core::SpotWalletSnapshot, String> {
         let requested_at = Utc::now();
-        let balances = self.spot_balances().await?;
-        let received_at = Utc::now();
-        apexes_core::SpotWalletSnapshot::new(
-            requested_at,
-            received_at,
-            balances.into_iter().map(|(asset, balance)| {
-                (
-                    asset,
-                    apexes_core::SpotWalletBalance {
-                        free: balance.free,
-                        locked: balance.locked,
-                    },
-                )
-            }),
+        let started = std::time::Instant::now();
+        let (status, body) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.rest
+                .signed_request("GET", ApiFamily::Spot, "/api/v3/account", ""),
         )
-        .ok_or_else(|| "invalid or stale authenticated Spot wallet observation".into())
+        .await
+        .map_err(|_| "Spot wallet request timed out".to_string())?
+        .map_err(|_| "Spot wallet request failed".to_string())?;
+        let received_at = Utc::now();
+        if !status.is_success() || started.elapsed() > std::time::Duration::from_secs(5) {
+            return Err("Spot wallet response unavailable".into());
+        }
+        spot_wallet::parse_snapshot(&body, requested_at, received_at)
+            .ok_or_else(|| "invalid or stale authenticated Spot wallet observation".into())
     }
 
     async fn usdm_wallet_snapshot(&self) -> Result<apexes_core::UsdmWalletSnapshot, String> {
@@ -1232,6 +1235,7 @@ impl ExecutionGateway for BinanceExecutionGateway {
             return Err("authenticated USD-M wallet unavailable for Spot-only gateway".into());
         }
         let requested_at = Utc::now();
+        let started = std::time::Instant::now();
         let (status, body) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.rest
@@ -1241,6 +1245,9 @@ impl ExecutionGateway for BinanceExecutionGateway {
         .map_err(|_| "USD-M wallet request timed out".to_string())?
         .map_err(|_| "USD-M wallet request failed".to_string())?;
         let received_at = Utc::now();
+        if started.elapsed() > std::time::Duration::from_secs(5) {
+            return Err("USD-M wallet response outside elapsed-time bound".into());
+        }
         if !status.is_success() {
             return Err(format!("USD-M wallet response: HTTP {status}"));
         }

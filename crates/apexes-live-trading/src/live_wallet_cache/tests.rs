@@ -764,3 +764,217 @@ fn clock_is_sampled_only_after_successful_nonblocking_lock() {
     drop(writer);
     assert!(cache.observation(&btc, at(), at()).is_some());
 }
+
+#[test]
+fn scope_replacement_cannot_reset_effective_wallet_age() {
+    let btc = pair("BTC", "USDT");
+    let eth = pair("ETH", "USDT");
+    let mono = Instant::now();
+    for cleared in [vec![], vec![btc.clone(), btc.clone()]] {
+        let cache = LiveWalletCache::default();
+        seed_with_clock(&cache, std::slice::from_ref(&btc), at(), mono);
+        let lagged = at() + TimeDelta::milliseconds(1);
+        let m = mono + Duration::from_secs(31);
+        assert!(cache.begin_with_clock(&cleared, || (lagged, m)).is_none());
+        assert!(cache.state.read().unwrap().projection.is_none());
+        let ticket = cache
+            .begin_with_clock(std::slice::from_ref(&eth), || (lagged, m))
+            .unwrap();
+        assert!(!ticket.finish_with_clock(
+            Some(snapshot(
+                lagged,
+                lagged,
+                &[("ETH", dec!(2)), ("USDT", dec!(100))]
+            )),
+            || (lagged, m)
+        ));
+        assert!(
+            cache
+                .observation_with_clock(&eth, lagged, || (lagged, m))
+                .is_none()
+        );
+        let recovered = at() + TimeDelta::seconds(32);
+        let m = mono + Duration::from_secs(32);
+        let ticket = cache
+            .begin_with_clock(std::slice::from_ref(&eth), || (recovered, m))
+            .unwrap();
+        assert!(ticket.finish_with_clock(
+            Some(snapshot(
+                recovered,
+                recovered,
+                &[("ETH", dec!(3)), ("USDT", dec!(100))]
+            )),
+            || (recovered, m)
+        ));
+        assert_eq!(
+            cache
+                .observation_with_clock(&eth, recovered, || (recovered, m))
+                .unwrap()
+                .base
+                .free,
+            dec!(3)
+        );
+        assert!(
+            cache
+                .observation_with_clock(&btc, recovered, || (recovered, m))
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn jump_then_stall_retires_projection_at_inclusive_effective_boundary() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    let mono = Instant::now();
+    seed_with_clock(&cache, std::slice::from_ref(&btc), at(), mono);
+    let wall = at() + TimeDelta::seconds(20);
+    let first = mono + Duration::from_secs(1);
+    assert!(
+        cache
+            .observation_with_clock(&btc, wall, || (wall, first))
+            .is_some()
+    );
+    let edge = first + Duration::from_secs(10);
+    assert!(
+        cache
+            .observation_with_clock(&btc, wall, || (wall, edge))
+            .is_some()
+    );
+    assert!(
+        cache
+            .observation_with_clock(&btc, wall, || (wall, edge + Duration::from_nanos(1)))
+            .is_none()
+    );
+    let state = cache.state.read().unwrap();
+    assert!(state.projection.is_none());
+    assert_eq!(state.watermark, Some((at(), at())));
+}
+
+#[test]
+fn delayed_dispatch_does_not_restart_effective_request_budget() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    let mono = Instant::now();
+    let ticket = cache
+        .begin_with_clock(std::slice::from_ref(&btc), || (at(), mono))
+        .unwrap();
+    let request = at() + TimeDelta::seconds(20);
+    assert!(
+        cache
+            .observation_with_clock(&btc, request, || (request, mono + Duration::from_secs(1)))
+            .is_none()
+    );
+    let received = request + TimeDelta::milliseconds(1);
+    assert!(!ticket.finish_with_clock(
+        Some(snapshot(
+            request,
+            received,
+            &[("BTC", dec!(2)), ("USDT", dec!(100))]
+        )),
+        || (
+            received,
+            mono + Duration::from_secs(11) + Duration::from_nanos(1)
+        )
+    ));
+    assert!(cache.state.read().unwrap().projection.is_none());
+}
+
+#[test]
+fn rollback_boundary_tracks_projected_clock_not_stalled_wall() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    let eth = pair("ETH", "USDT");
+    let mono = Instant::now();
+    seed_with_clock(&cache, std::slice::from_ref(&btc), at(), mono);
+    let lagged = at() + TimeDelta::seconds(1);
+    assert!(
+        cache
+            .observation_with_clock(&btc, lagged, || (lagged, mono + Duration::from_secs(10)))
+            .is_some()
+    );
+    let pending = cache
+        .begin_with_clock(std::slice::from_ref(&btc), || {
+            (lagged, mono + Duration::from_secs(11))
+        })
+        .unwrap();
+    assert!(
+        cache
+            .observation_with_clock(&btc, at(), || (at(), mono + Duration::from_secs(12)))
+            .is_none()
+    );
+    let boundary = at() + TimeDelta::seconds(11);
+    let m = mono + Duration::from_secs(13);
+    assert!(!pending.finish_with_clock(Some(btc_snapshot(boundary, dec!(9))), || (boundary, m)));
+    let next = cache
+        .begin_with_clock(std::slice::from_ref(&eth), || (boundary, m))
+        .unwrap();
+    assert!(!next.finish_with_clock(
+        Some(snapshot(
+            boundary,
+            boundary,
+            &[("ETH", dec!(7)), ("USDT", dec!(100))]
+        )),
+        || (boundary, m)
+    ));
+    let after = boundary + TimeDelta::nanoseconds(1);
+    let next = cache
+        .begin_with_clock(std::slice::from_ref(&eth), || (after, m))
+        .unwrap();
+    assert!(next.finish_with_clock(
+        Some(snapshot(
+            after,
+            after,
+            &[("ETH", dec!(8)), ("USDT", dec!(100))]
+        )),
+        || (after, m)
+    ));
+    assert_eq!(
+        cache
+            .observation_with_clock(&eth, after, || (after, m))
+            .unwrap()
+            .base
+            .free,
+        dec!(8)
+    );
+    assert!(
+        cache
+            .observation_with_clock(&btc, after, || (after, m))
+            .is_none()
+    );
+}
+
+#[test]
+fn projected_time_does_not_authorize_future_response_or_decision() {
+    let cache = LiveWalletCache::default();
+    let btc = pair("BTC", "USDT");
+    let mono = Instant::now();
+    let ticket = cache
+        .begin_with_clock(std::slice::from_ref(&btc), || (at(), mono))
+        .unwrap();
+    let wall = at() + TimeDelta::seconds(1);
+    let future = at() + TimeDelta::seconds(2);
+    let m = mono + Duration::from_secs(3);
+    assert!(!ticket.finish_with_clock(
+        Some(snapshot(
+            at(),
+            future,
+            &[("BTC", dec!(1)), ("USDT", dec!(100))]
+        )),
+        || (wall, m)
+    ));
+    let next = cache
+        .begin_with_clock(std::slice::from_ref(&btc), || (wall, m))
+        .unwrap();
+    assert!(next.finish_with_clock(Some(btc_snapshot(wall, dec!(2))), || (wall, m)));
+    assert!(
+        cache
+            .observation_with_clock(&btc, future, || (wall, m))
+            .is_none()
+    );
+    assert!(
+        cache
+            .observation_with_clock(&btc, wall, || (wall, m))
+            .is_some()
+    );
+}
