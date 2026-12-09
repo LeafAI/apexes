@@ -2200,16 +2200,62 @@ impl OrderManager {
         result
     }
 
+    fn begin_individual_query(
+        &self,
+        kind: crate::open_order_query_health::QueryKind,
+        order: &Order,
+    ) -> Option<crate::kill_switch::OpenOrderQueryGuard> {
+        use crate::{IndividualOrderQuery, open_order_query_health::QueryKind};
+        let route = match kind {
+            QueryKind::ExchangeId => IndividualOrderQuery::ExchangeId,
+            QueryKind::ClientId | QueryKind::ProtectiveIdentity => IndividualOrderQuery::ClientId,
+            QueryKind::ExecutionSnapshot => IndividualOrderQuery::ExecutionSnapshot,
+            QueryKind::FillHistory => IndividualOrderQuery::FillHistory,
+            _ => return None,
+        };
+        self.kill_switch.as_ref().and_then(|gate| {
+            if self.gateway.supports_individual_order_query(route, order) {
+                gate.begin_order_query(kind, order.asset_class)
+            } else {
+                // A fallback or disabled route invalidates older evidence
+                // in this slot, including any superseded pending guard.
+                gate.clear_order_query(kind, order.asset_class);
+                None
+            }
+        })
+    }
+
+    async fn query_client_identity(
+        &self,
+        order: &Order,
+    ) -> Result<Option<(String, OrderStatus)>, String> {
+        let attempt =
+            self.begin_individual_query(crate::open_order_query_health::QueryKind::ClientId, order);
+        let result = self.gateway.query_order_by_client_id(order).await;
+        if let Some(attempt) = attempt {
+            attempt.complete_lookup(&result);
+        }
+        result
+    }
+
+    async fn query_exchange_status(&self, order: &Order) -> Result<Option<OrderStatus>, String> {
+        let attempt = self
+            .begin_individual_query(crate::open_order_query_health::QueryKind::ExchangeId, order);
+        let result = self.gateway.query_order_status(order).await;
+        if let Some(attempt) = attempt {
+            attempt.complete_lookup(&result);
+        }
+        result
+    }
+
     async fn query_protective_identity(
         &self,
         order: &Order,
     ) -> Result<Option<(String, OrderStatus)>, String> {
-        let attempt = self.kill_switch.as_ref().and_then(|gate| {
-            gate.begin_order_query(
-                crate::open_order_query_health::QueryKind::ProtectiveIdentity,
-                order.asset_class,
-            )
-        });
+        let attempt = self.begin_individual_query(
+            crate::open_order_query_health::QueryKind::ProtectiveIdentity,
+            order,
+        );
         let result = self.gateway.query_order_by_client_id(order).await;
         if let Some(attempt) = attempt {
             attempt.complete_lookup(&result);
@@ -2221,12 +2267,10 @@ impl OrderManager {
         &self,
         order: &Order,
     ) -> Result<crate::OrderExecutionSnapshot, String> {
-        let attempt = self.kill_switch.as_ref().and_then(|gate| {
-            gate.begin_order_query(
-                crate::open_order_query_health::QueryKind::ExecutionSnapshot,
-                order.asset_class,
-            )
-        });
+        let attempt = self.begin_individual_query(
+            crate::open_order_query_health::QueryKind::ExecutionSnapshot,
+            order,
+        );
         let result = self.gateway.query_order_execution(order).await;
         if let Some(attempt) = attempt {
             attempt.complete(result.is_ok());
@@ -2235,12 +2279,10 @@ impl OrderManager {
     }
 
     async fn query_fill_history(&self, order: &Order) -> Result<Vec<crate::ExchangeFill>, String> {
-        let attempt = self.kill_switch.as_ref().and_then(|gate| {
-            gate.begin_order_query(
-                crate::open_order_query_health::QueryKind::FillHistory,
-                order.asset_class,
-            )
-        });
+        let attempt = self.begin_individual_query(
+            crate::open_order_query_health::QueryKind::FillHistory,
+            order,
+        );
         let result = self.gateway.query_fills_for_order(order).await;
         if let Some(attempt) = attempt {
             attempt.complete(result.is_ok());
@@ -2521,16 +2563,7 @@ impl OrderManager {
                 // No exchange id: submission outcome was Uncertain, or the
                 // acknowledgement was lost in a crash. Resolve by OUR id.
                 let order_snapshot = order.clone();
-                let attempt = self.kill_switch.as_ref().and_then(|gate| {
-                    gate.begin_order_query(
-                        crate::open_order_query_health::QueryKind::ClientId,
-                        order_snapshot.asset_class,
-                    )
-                });
-                let result = self.gateway.query_order_by_client_id(&order_snapshot).await;
-                if let Some(attempt) = attempt {
-                    attempt.complete_lookup(&result);
-                }
+                let result = self.query_client_identity(&order_snapshot).await;
                 match result {
                     Ok(Some((exchange_order_id, status))) => {
                         let new_fills = self
@@ -2562,16 +2595,7 @@ impl OrderManager {
             };
             let order_snapshot = order.clone();
 
-            let attempt = self.kill_switch.as_ref().and_then(|gate| {
-                gate.begin_order_query(
-                    crate::open_order_query_health::QueryKind::ExchangeId,
-                    order_snapshot.asset_class,
-                )
-            });
-            let result = self.gateway.query_order_status(&order_snapshot).await;
-            if let Some(attempt) = attempt {
-                attempt.complete_lookup(&result);
-            }
+            let result = self.query_exchange_status(&order_snapshot).await;
             match result {
                 Ok(Some(status)) => {
                     let new_fills = self
@@ -2801,6 +2825,21 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ExecutionGateway for HealthQueryGateway {
+        fn supports_individual_order_query(
+            &self,
+            query: crate::IndividualOrderQuery,
+            order: &Order,
+        ) -> bool {
+            use crate::IndividualOrderQuery::*;
+            let mode = self.mode.load(std::sync::atomic::Ordering::SeqCst);
+            matches!(order.asset_class, AssetClass::Spot | AssetClass::Perpetual)
+                && mode != 21
+                && !(mode == 22 && order.asset_class == AssetClass::Perpetual)
+                && !(mode == 23 && query == FillHistory)
+                && !(mode == 24 && query == ClientId)
+                && (query == ClientId || order.exchange_order_id.is_some())
+        }
+
         async fn submit_order(&self, order: &Order) -> GatewayOutcome {
             self.exchange.submit_order(order).await
         }
@@ -3240,6 +3279,7 @@ mod tests {
     }
 
     mod bulk_query_capability_tests;
+    mod individual_query_capability_tests;
 
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL"]

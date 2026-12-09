@@ -6,7 +6,9 @@ use apexes_core::{
     AssetClass, FundMovement, FundMovementStatus, Instrument, MarginMode, Order, OrderId,
     OrderStatus, Venue, WalletId,
 };
-use apexes_oms::{ExchangeFill, ExecutionGateway, GatewayOutcome, SpotFeeSchedule};
+use apexes_oms::{
+    ExchangeFill, ExecutionGateway, GatewayOutcome, IndividualOrderQuery, SpotFeeSchedule,
+};
 use apexes_strategy::{OrderIntent, Position};
 
 #[path = "spot_wallet.rs"]
@@ -1483,6 +1485,38 @@ impl ExecutionGateway for BinanceExecutionGateway {
                 Err(outcome) => outcome,
             },
             Err(reason) => GatewayOutcome::Uncertain { reason },
+        }
+    }
+
+    fn supports_individual_order_query(&self, query: IndividualOrderQuery, order: &Order) -> bool {
+        if !self.supports_open_order_query(order.asset_class)
+            || order.venue != Venue::Binance
+            || order.id.0.is_nil()
+            || order.symbol.is_empty()
+            || order.symbol.len() > 128
+            || !order
+                .symbol
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return false;
+        }
+        if order.reduce_only && !order.valid_reduce_only_scope() {
+            return false;
+        }
+        if query == IndividualOrderQuery::ClientId {
+            return order.asset_class != AssetClass::Spot
+                || spot_order_response::validate_scope(order).is_ok();
+        }
+        // Missing exchange IDs return synthetic absence/empty fills in
+        // legacy methods; malformed IDs are local errors, not transport.
+        match order.asset_class {
+            AssetClass::Spot => spot_order_response::selected_exchange_id(order).is_ok(),
+            AssetClass::Perpetual => order
+                .exchange_order_id
+                .as_deref()
+                .is_some_and(valid_futures_order_id),
+            _ => false,
         }
     }
 
