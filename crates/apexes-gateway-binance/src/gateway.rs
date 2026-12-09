@@ -12,8 +12,11 @@ use apexes_oms::{
 };
 use apexes_strategy::{OrderIntent, Position};
 
+#[path = "context_readonly.rs"]
+mod context_readonly;
 #[path = "spot_wallet.rs"]
 mod spot_wallet;
+pub use context_readonly::ContextReadOnlyGateway;
 #[path = "usdm_position_risk.rs"]
 mod usdm_position_risk;
 #[path = "usdm_wallet.rs"]

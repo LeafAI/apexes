@@ -212,3 +212,43 @@ An internally consistent pair alone cannot satisfy actual authorized
 service qualification or historical archive provenance. CI independently
 reviews all ten Rust-generated synthetic fixture receipts as well as
 adversarial Python cases; these tests are not real-service evidence.
+
+## Credential-bearing transport boundary
+
+The qualifier registers a dedicated `ContextReadOnlyGateway` rather than
+the ordinary full trading gateway. It delegates only the selected product's
+wallet and exact-instrument commission observation, plus the exact USD-M
+position-risk observation. A selected instrument includes increments,
+currencies, venue and contract type; matching a symbol string alone does
+not grant a capability.
+
+All submission, bounded-buy, amend, cancellation, recovery, individual
+order and open-order queries are refused locally. In particular an
+unsupported foreign-order query cannot fabricate zero foreign orders.
+This remains true even if the isolated managed observation gate appears
+Running. It cannot subscribe to a credential-bearing user-data stream.
+
+The underlying signed REST client independently enforces the following
+exact GET allowlist before clock synchronization, signing or dispatch:
+
+| Product | Wallet | Commission | Position risk |
+| --- | --- | --- | --- |
+| Spot | `/api/v3/account` | `/api/v3/account/commission` | unavailable |
+| USD-M | `/fapi/v2/balance` | `/fapi/v1/commissionRate` | `/fapi/v2/positionRisk` |
+
+Wallet requests take no extra parameters. The other signed requests
+take exactly the independently selected ASCII symbol. Only the same
+product's unsigned clock route may be used for synchronization. The
+qualification transport refuses other methods, routes, parameters and
+product families, including calls through the idempotent request entry
+point. It uses one fixed HTTPS mainnet origin, no proxy, no redirects,
+no permissive client fallback, and bounded response reads. The ordinary
+trading REST client's configuration and behavior are unchanged.
+
+This is an application-level defense in depth, not proof of the key's
+exchange-side permissions, host eligibility, account ownership, network
+authenticity, or production reconciliation. A separately provisioned
+read-only key remains mandatory. A venue refusal stays unavailable;
+neither the qualifier nor its tests switch to an alternate route.
+Local wire fixtures verify allowed observations and zero HTTP requests
+for forbidden operations; they are not genuine account evidence.

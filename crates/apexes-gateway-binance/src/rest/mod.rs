@@ -132,6 +132,32 @@ fn build_http_client() -> reqwest::Client {
         })
 }
 
+/// Private qualification-only route guard. Check before clock sampling,
+/// signing, retry/backoff or constructing a request with an API key.
+#[derive(Clone)]
+struct QualificationScope {
+    family: ApiFamily,
+    symbol: String,
+}
+
+impl QualificationScope {
+    fn allows(&self, method: &str, family: ApiFamily, path: &str, params: &str) -> bool {
+        if method != "GET" || family != self.family {
+            return false;
+        }
+        match (family, path) {
+            (ApiFamily::Spot, "/api/v3/account") | (ApiFamily::Futures, "/fapi/v2/balance") => {
+                params.is_empty()
+            }
+            (ApiFamily::Spot, "/api/v3/account/commission")
+            | (ApiFamily::Futures, "/fapi/v1/commissionRate" | "/fapi/v2/positionRisk") => {
+                params.strip_prefix("symbol=") == Some(self.symbol.as_str())
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Thin wrapper around a `reqwest::Client` plus the config needed to
 /// build and sign Binance requests. `BinanceExecutionGateway` (Task 16)
 /// holds one of these. Besides "build the URL, sign the query string,
@@ -145,6 +171,7 @@ fn build_http_client() -> reqwest::Client {
 pub struct BinanceRestClient {
     http: reqwest::Client,
     config: BinanceGatewayConfig,
+    qualification_scope: Option<QualificationScope>,
     retry: RetryConfig,
     /// Requests are held back until this instant (set by 429/418).
     blocked_until: Arc<Mutex<Option<Instant>>>,
@@ -171,11 +198,98 @@ impl BinanceRestClient {
         Self {
             http: build_http_client(),
             config,
+            qualification_scope: None,
             retry: RetryConfig::default(),
             blocked_until: Arc::new(Mutex::new(None)),
             spot_clock: Arc::new(tokio::sync::Mutex::new(ClockState::default())),
             futures_clock: Arc::new(tokio::sync::Mutex::new(ClockState::default())),
         }
+    }
+
+    /// No caller-provided origins, proxy, redirects or permissive fallback
+    /// client. The only public request is the unsigned same-family clock.
+    pub(crate) fn for_context_qualification(
+        family: ApiFamily,
+        symbol: &str,
+        api_key: String,
+        api_secret: String,
+    ) -> Result<Self, &'static str> {
+        if symbol.is_empty()
+            || symbol.len() > 32
+            || !symbol
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            || api_key.is_empty()
+            || api_secret.is_empty()
+        {
+            return Err("invalid qualification REST scope");
+        }
+        let http = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|_| "qualification HTTP client unavailable")?;
+        Ok(Self {
+            http,
+            config: BinanceGatewayConfig {
+                api_key,
+                api_secret,
+                spot_base_url: if family == ApiFamily::Spot {
+                    apexes_core::binance_network::BinanceNetwork::Mainnet
+                        .endpoints()
+                        .spot_rest
+                        .into()
+                } else {
+                    String::new()
+                },
+                futures_base_url: if family == ApiFamily::Futures {
+                    "https://fapi.binance.com".into()
+                } else {
+                    String::new()
+                },
+                recv_window_ms: 5000,
+            },
+            qualification_scope: Some(QualificationScope {
+                family,
+                symbol: symbol.into(),
+            }),
+            retry: RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            },
+            blocked_until: Arc::new(Mutex::new(None)),
+            spot_clock: Arc::new(tokio::sync::Mutex::new(ClockState::default())),
+            futures_clock: Arc::new(tokio::sync::Mutex::new(ClockState::default())),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_qualification_fixture_origin(mut self, origin: &str) -> Self {
+        assert!(self.qualification_scope.is_some());
+        self.http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        self.config.spot_base_url = origin.into();
+        self.config.futures_base_url = origin.into();
+        self
+    }
+
+    fn qualification_request_allowed(
+        &self,
+        method: &str,
+        family: ApiFamily,
+        path: &str,
+        params: &str,
+    ) -> bool {
+        self.qualification_scope
+            .as_ref()
+            .is_none_or(|scope| scope.allows(method, family, path, params))
     }
 
     pub fn with_retry_config(mut self, retry: RetryConfig) -> Self {
@@ -187,6 +301,9 @@ impl BinanceRestClient {
     /// no signature: the data is public, so the credentials stay out of it.
     /// `query` is an already URL-encoded `key=value` string.
     pub async fn public_get(&self, path: &str, query: &str) -> Result<String, String> {
+        if self.qualification_scope.is_some() {
+            return Err("public route outside context qualification boundary".into());
+        }
         let url = format!("{}{path}?{query}", self.base_url(ApiFamily::Spot));
         let response = self
             .http
@@ -316,6 +433,13 @@ impl BinanceRestClient {
     /// Refresh once per family across all clones. This lock is only for
     /// clock sampling, not the OMS or a general request lock.
     pub(crate) async fn signed_timestamp(&self, family: ApiFamily) -> Result<i64, &'static str> {
+        if self
+            .qualification_scope
+            .as_ref()
+            .is_some_and(|scope| scope.family != family)
+        {
+            return Err("clock route outside context qualification boundary");
+        }
         if !(1..=60_000).contains(&self.config.recv_window_ms) {
             return Err("invalid_recv_window");
         }
@@ -379,7 +503,14 @@ impl BinanceRestClient {
         if !status.is_success() {
             return Err("time_http_error");
         }
-        let time: ServerTime = response.json().await.map_err(|_| "invalid_time_response")?;
+        let time: ServerTime = if self.qualification_scope.is_some() {
+            let raw = bounded_qualification_body(response, 4096)
+                .await
+                .map_err(|_| "invalid_time_response")?;
+            serde_json::from_str(&raw).map_err(|_| "invalid_time_response")?
+        } else {
+            response.json().await.map_err(|_| "invalid_time_response")?
+        };
         let end = Instant::now();
         let rtt = end.saturating_duration_since(start);
         let max_rtt = MAX_CLOCK_RTT.min(Duration::from_millis(self.config.recv_window_ms / 2));
@@ -425,6 +556,9 @@ impl BinanceRestClient {
         extra_params: &str,
         idempotent: bool,
     ) -> Result<(reqwest::StatusCode, String), String> {
+        if !self.qualification_request_allowed(method, family, path, extra_params) {
+            return Err("signed route outside context qualification boundary".into());
+        }
         let mut attempt = 0u32;
         let mut timestamp_retry_used = false;
         loop {
@@ -527,6 +661,9 @@ impl BinanceRestClient {
         extra_params: &str,
         timestamp: i64,
     ) -> Result<(reqwest::StatusCode, String, Option<Duration>), String> {
+        if !self.qualification_request_allowed(method, family, path, extra_params) {
+            return Err("signed route outside context qualification boundary".into());
+        }
         let query = self.build_signed_query(extra_params, timestamp);
         let url = format!("{}{path}?{query}", self.base_url(family));
 
@@ -551,13 +688,44 @@ impl BinanceRestClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        let body = response
-            .text()
-            .await
-            .map_err(|error| format!("failed to read response body: {}", error.without_url()))?;
+        let body = if self.qualification_scope.is_some() {
+            bounded_qualification_body(response, 256 * 1024).await?
+        } else {
+            response
+                .text()
+                .await
+                .map_err(|error| format!("failed to read response body: {}", error.without_url()))?
+        };
         Ok((status, body, retry_after))
     }
 }
+
+async fn bounded_qualification_body(
+    mut response: reqwest::Response,
+    maximum: usize,
+) -> Result<String, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > maximum as u64)
+    {
+        return Err("qualification response exceeds capacity".into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "qualification response unavailable".to_owned())?
+    {
+        if chunk.len() > maximum - bytes.len() {
+            return Err("qualification response exceeds capacity".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| "invalid qualification response encoding".into())
+}
+
+#[cfg(test)]
+mod qualification_tests;
 
 #[cfg(test)]
 mod tests {
