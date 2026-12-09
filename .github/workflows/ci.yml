@@ -357,6 +357,20 @@ jobs:
           path: qualification-evidence/synthetic-canary-lifecycle.json
           if-no-files-found: error
           retention-days: 30
+      - name: Qualify canary recovery, reconciliation and audit drill
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_canary_recovery_drill.py -v
+          mkdir -p qualification-evidence
+          python3 -B -W error::ResourceWarning scripts/qualify_canary_recovery_drill.py > qualification-evidence/canary-recovery-drill.json
+      - name: Retain canary recovery drill receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-recovery-drill-${{ github.run_id }}-${{ github.run_attempt }}
+          path: qualification-evidence/canary-recovery-drill.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Qualify isolated synthetic PostgreSQL backup and restore
         timeout-minutes: 5
         shell: bash
