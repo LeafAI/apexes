@@ -39,13 +39,32 @@ pub fn show(
     let mut actions = Vec::new();
     ui.heading("Start a Binance Spot session");
     network_picker(ui, state);
-    ui.add_space(4.0);
-    form_fields(ui, state, &mut actions);
-    ui.add_space(6.0);
-    launch_button(ui, state, &mut actions);
-    ui.separator();
-    sessions(ui, state, pending_stop, &mut actions);
+    // A real-funds launch has more evidence controls than testnet.
+    // Keep them reachable even on a short desktop viewport.
+    if state.form.network == BinanceNetwork::Mainnet {
+        egui::ScrollArea::vertical()
+            .id_salt("mainnet_launcher")
+            .show(ui, |ui| {
+                launcher_content(ui, state, pending_stop, &mut actions)
+            });
+    } else {
+        launcher_content(ui, state, pending_stop, &mut actions);
+    }
     actions
+}
+
+fn launcher_content(
+    ui: &mut egui::Ui,
+    state: &mut LauncherState,
+    pending_stop: Option<&str>,
+    actions: &mut Vec<LauncherAction>,
+) {
+    ui.add_space(4.0);
+    form_fields(ui, state, actions);
+    ui.add_space(6.0);
+    launch_button(ui, state, actions);
+    ui.separator();
+    sessions(ui, state, pending_stop, actions);
 }
 
 fn network_picker(ui: &mut egui::Ui, state: &mut LauncherState) {
@@ -173,6 +192,26 @@ fn form_fields(ui: &mut egui::Ui, state: &mut LauncherState, actions: &mut Vec<L
             if state.catalog_selection_busy {
                 ui.spinner();
             }
+        });
+        // Keep the existing account-verification actions in their original
+        // location. Dataset evidence is mandatory for launch, but its
+        // additional fields must not push those actions out of view.
+        ui.collapsing("Historical dataset evidence", |ui| {
+            egui::Grid::new("launcher_dataset_evidence")
+                .num_columns(2)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    let form = &mut state.form;
+                    ui.label("Independent dataset selection JSON");
+                    ui.text_edit_singleline(&mut form.promotion_dataset_selection_path);
+                    ui.end_row();
+                    ui.label("Independent dataset selection SHA-256");
+                    ui.text_edit_singleline(&mut form.promotion_dataset_selection_sha256);
+                    ui.end_row();
+                    ui.label("Selected dataset manifests directory");
+                    ui.text_edit_singleline(&mut form.promotion_dataset_manifest_directory);
+                    ui.end_row();
+                });
         });
         if let Some(selection) = &state.form.catalog_runtime_selection {
             let matches_current_form = state.form.to_request().is_ok();

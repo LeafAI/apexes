@@ -198,6 +198,25 @@ fn consume_budget(total: &mut usize, length: usize) -> Result<(), PromotionError
     Ok(())
 }
 
+/// Require an independently selected historical campaign to bind the
+/// exact already verified release receipt and plan. Reject a different
+/// campaign before loading any of its artifacts or manifests.
+pub fn review_release_datasets(
+    store: &ResearchStore,
+    release: &super::VerifiedRelease,
+    selection_bytes: &[u8],
+    selection_sha256: &str,
+    load_manifest: impl FnMut(&str) -> Result<Vec<u8>, PromotionError>,
+) -> Result<DatasetReviewReport, PromotionError> {
+    let selection = DatasetReviewSelection::decode(selection_bytes, selection_sha256)?;
+    if selection.validation_receipt != release.binding().validation_receipt
+        || selection.validation_plan != release.binding().validation_plan
+    {
+        return Err(invalid("dataset selection does not bind verified release"));
+    }
+    review_selected_datasets(store, selection_bytes, selection_sha256, load_manifest)
+}
+
 /// Validate the complete receipt/plan, match the independent role
 /// inventory, and verify exact retained event bytes against each selected
 /// canonical observation manifest. The loader receives only validated

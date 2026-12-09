@@ -10,7 +10,8 @@ mod store;
 pub use audit::{AuditReport, AuditSelection, MAX_AUDIT_WIRE_BYTES, PromotionAudit};
 pub use dataset_review::{
     DatasetPeriodReview, DatasetReviewReport, DatasetReviewSelection, DatasetRole,
-    MAX_DATASET_REVIEW_SELECTION_BYTES, SelectedDatasetPeriod, review_selected_datasets,
+    MAX_DATASET_REVIEW_SELECTION_BYTES, SelectedDatasetPeriod, review_release_datasets,
+    review_selected_datasets,
 };
 pub use evidence::{ReleaseBinding, VerifiedRelease};
 pub use journal::{Approval, Decision, PromotionAction, PromotionSnapshot};

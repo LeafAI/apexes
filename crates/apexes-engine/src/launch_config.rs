@@ -119,6 +119,34 @@ pub enum SessionMode {
     },
 }
 
+/// Independently retained historical dataset selection. Local paths
+/// are transport, not part of the canonical research configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromotionDatasetSelection {
+    pub selection_path: std::path::PathBuf,
+    pub selection_sha256: String,
+    pub manifest_directory: std::path::PathBuf,
+}
+
+impl PromotionDatasetSelection {
+    pub fn validate(&self) -> Result<(), LaunchConfigError> {
+        if self.selection_path.as_os_str().is_empty()
+            || self.manifest_directory.as_os_str().is_empty()
+            || self.selection_sha256.len() != 64
+            || !self
+                .selection_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(LaunchConfigError::Promotion(
+                "invalid independently pinned dataset selection".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Evidence selectors required to pin a real-funds live session to an
 /// independently approved promotion. Database credentials remain in the
 /// live EMS connection configuration and never cross the supervisor wire
@@ -135,6 +163,8 @@ pub struct PromotionRuntimeConfig {
     /// sessions. The mutable catalog head is never consulted at launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_selection: Option<CatalogRuntimeSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_selection: Option<PromotionDatasetSelection>,
 }
 
 impl PromotionRuntimeConfig {
@@ -154,6 +184,26 @@ impl PromotionRuntimeConfig {
                 "invalid ClickHouse URL, research store, strategy version or validation receipt"
                     .into(),
             ));
+        }
+        if let Some(selection) = &self.dataset_selection {
+            selection.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Required for actual mainnet approval/activation and launch, but
+    /// not when exporting the research configuration before validation.
+    pub fn require_dataset_selection(
+        &self,
+        network: BinanceNetwork,
+    ) -> Result<(), LaunchConfigError> {
+        if network == BinanceNetwork::Mainnet && self.dataset_selection.is_none() {
+            return Err(LaunchConfigError::Promotion(
+                "mainnet requires independently pinned historical dataset selection".into(),
+            ));
+        }
+        if let Some(selection) = &self.dataset_selection {
+            selection.validate()?;
         }
         Ok(())
     }
@@ -1242,6 +1292,7 @@ mod tests {
             strategy_name: "alpha".into(),
             version: 7,
             validation_receipt_id: "accepted-receipt".into(),
+            dataset_selection: None,
             catalog_selection: Some(
                 crate::account_catalog::runtime_selection_tests::test_runtime_selection(),
             ),
@@ -1286,6 +1337,7 @@ mod tests {
             strategy_name: "alpha".into(),
             version: 1,
             validation_receipt_id: "accepted-receipt".into(),
+            dataset_selection: None,
             catalog_selection: Some(
                 crate::account_catalog::runtime_selection_tests::test_runtime_selection(),
             ),
@@ -1357,6 +1409,7 @@ mod tests {
             strategy_name: "alpha".into(),
             version: 1,
             validation_receipt_id: "selected-receipt".into(),
+            dataset_selection: None,
             catalog_selection: Some(
                 crate::account_catalog::runtime_selection_tests::test_runtime_selection_for(
                     account,
@@ -1367,6 +1420,25 @@ mod tests {
         });
         config.validate().unwrap();
         config
+    }
+
+    #[test]
+    fn independent_dataset_selection_does_not_change_prevalidation_configuration_bytes() {
+        let mut config = mainnet_promotion_fixture(42, "binance-main", false);
+        let prior = config.promotion_configuration_bytes().unwrap();
+        config.promotion.as_mut().unwrap().dataset_selection = Some(PromotionDatasetSelection {
+            selection_path: "/trusted/datasets.json".into(),
+            selection_sha256: "a".repeat(64),
+            manifest_directory: "/trusted/manifests".into(),
+        });
+        assert!(config.validate().is_ok());
+        assert_eq!(prior, config.promotion_configuration_bytes().unwrap());
+        let serialized = serde_json::to_vec(&config).unwrap();
+        let reloaded: LaunchConfig = serde_json::from_slice(&serialized).unwrap();
+        assert_eq!(
+            reloaded.promotion.unwrap().dataset_selection,
+            config.promotion.unwrap().dataset_selection
+        );
     }
 
     #[test]

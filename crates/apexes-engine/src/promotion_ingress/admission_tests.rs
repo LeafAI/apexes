@@ -226,6 +226,7 @@ impl Backend for Controlled {
             active_release_sha256: None,
             previous_release_sha256: None,
             account_scope: None,
+            dataset_selection_sha256: None,
         })
     }
 

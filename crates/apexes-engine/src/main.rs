@@ -521,13 +521,16 @@ async fn load_promoted_startup_strategy(
         .as_ref()
         .ok_or_else(|| EngineError::Promotion("missing promotion selection".into()))?;
     let SessionMode::Live {
-        ems_postgres_url, ..
+        ems_postgres_url,
+        network,
+        ..
     } = &config.mode
     else {
         return Err(EngineError::Promotion(
             "promotion selection requires Live mode".into(),
         ));
     };
+    promotion.require_dataset_selection(*network)?;
     let apexes_strategy_loader::StrategyRef::DriftScript { path: script } = &config.strategy_ref
     else {
         return Err(EngineError::Promotion(
@@ -580,6 +583,11 @@ async fn load_promoted_startup_strategy(
         &configuration,
         &runtime,
         &promotion.validation_receipt_id,
+    )
+    .map_err(|error| EngineError::Promotion(error.to_string()))?;
+
+    apexes_engine::promotion_dataset::verify_release_dataset_selection(
+        *network, promotion, &research, &verified,
     )
     .map_err(|error| EngineError::Promotion(error.to_string()))?;
 

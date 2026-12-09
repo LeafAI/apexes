@@ -125,6 +125,8 @@ struct Selection {
     previous_release_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     account_scope: Option<crate::launch_config::PromotionAccountScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dataset_selection_sha256: Option<String>,
 }
 
 fn digest(binding: &ReleaseBinding) -> Result<String, &'static str> {
@@ -435,14 +437,22 @@ impl JournalBackend {
                 .promotion_configuration_bytes()
                 .map_err(|_| IngressError::Unavailable)?;
             let runtime = executable_identity(&engine).map_err(|_| IngressError::Unavailable)?;
-            VerifiedRelease::load(
+            let verified = VerifiedRelease::load(
                 &research,
                 &version,
                 &configuration,
                 &runtime,
                 &promotion.validation_receipt_id,
             )
-            .map_err(|_| IngressError::Unavailable)
+            .map_err(|_| IngressError::Unavailable)?;
+            let crate::launch_config::SessionMode::Live { network, .. } = launch.mode else {
+                return Err(IngressError::Unavailable);
+            };
+            crate::promotion_dataset::verify_release_dataset_selection(
+                network, promotion, &research, &verified,
+            )
+            .map_err(|_| IngressError::Unavailable)?;
+            Ok(verified)
         })
         .await
         .map_err(|_| IngressError::Unavailable)?
@@ -500,6 +510,12 @@ impl Backend for JournalBackend {
                 .launch
                 .promotion_account_scope()
                 .map_err(|_| IngressError::Unavailable)?,
+            dataset_selection_sha256: self
+                .launch
+                .promotion
+                .as_ref()
+                .and_then(|p| p.dataset_selection.as_ref())
+                .map(|s| s.selection_sha256.clone()),
         })
     }
     async fn approve(
@@ -558,11 +574,16 @@ pub async fn build_promotion_app(
         .as_ref()
         .ok_or("promotion selection required")?;
     let SessionMode::Live {
-        ems_postgres_url, ..
+        ems_postgres_url,
+        network,
+        ..
     } = &launch.mode
     else {
         return Err("live launch required");
     };
+    promotion
+        .require_dataset_selection(*network)
+        .map_err(|_| "independent dataset selection required or invalid")?;
     if !engine.is_absolute() {
         return Err("absolute engine path required");
     }
@@ -669,6 +690,7 @@ mod tests {
                 active_release_sha256: None,
                 previous_release_sha256: None,
                 account_scope: None,
+                dataset_selection_sha256: None,
             })
         }
         async fn approve(

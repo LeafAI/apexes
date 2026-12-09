@@ -107,6 +107,11 @@ impl LaunchRequest {
                 ));
             }
         }
+        if let Some(promotion) = &self.promotion {
+            promotion
+                .require_dataset_selection(self.network)
+                .map_err(|error| RequestError::Config(error.to_string()))?;
+        }
         Ok(ValidRequest {
             request: self,
             session_id,
@@ -252,6 +257,7 @@ pub(crate) mod tests {
                 strategy_name: "strategy".into(),
                 version: 1,
                 validation_receipt_id: "receipt".into(),
+                dataset_selection: None,
                 catalog_selection: None,
             }),
             stale_data_timeout_secs: Some(30),
