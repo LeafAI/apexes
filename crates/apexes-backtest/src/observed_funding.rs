@@ -1,13 +1,14 @@
 //! F03.05: caller-supplied, boundary-specific funding observations for verified replay.
 
 use crate::funding_attribution::{FundingMovement, FundingPriceSource};
+use apexes_core::funding_wire::{RetainedFundingHistoryRow, parse_exact_funding_decimal};
 use apexes_core::{ApexesError, AssetClass, Instrument, MarketEvent, Venue};
 use apexes_strategy::Position;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::{collections::BTreeSet, str::FromStr};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,27 +86,18 @@ pub struct ObservedFundingReferenceReceipt {
     pub raw_response: String,
 }
 
-pub const MAX_FUNDING_SOURCE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_FUNDING_SOURCE_RESPONSE_BYTES: usize =
+    apexes_core::funding_wire::MAX_FUNDING_HISTORY_BYTES;
 pub const MAX_FUNDING_TLS_CERTIFICATE_BYTES: usize = 64 * 1024;
 pub const MAX_FUNDING_REFERENCE_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_FUNDING_REFERENCE_BATCH: usize = 64;
 const BINANCE_FUNDING_ENDPOINT: &str = "https://fapi.binance.com/fapi/v1/fundingRate?";
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct BinanceFundingRateRecord {
-    symbol: String,
-    funding_time: i64,
-    funding_rate: String,
-    mark_price: String,
-    rate_type: String,
-}
-
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
-fn binance_endpoint_window(endpoint: &str, symbol: &str) -> Option<(i64, i64)> {
+fn binance_endpoint_window(endpoint: &str, symbol: &str) -> Option<(i64, i64, usize)> {
     if endpoint.len() > 2048
         || !endpoint.starts_with(BINANCE_FUNDING_ENDPOINT)
         || endpoint.chars().any(char::is_control)
@@ -127,73 +119,38 @@ fn binance_endpoint_window(endpoint: &str, symbol: &str) -> Option<(i64, i64)> {
     let start = values.get("startTime")?.parse::<i64>().ok()?;
     let end = values.get("endTime")?.parse::<i64>().ok()?;
     let limit = values.get("limit")?.parse::<u16>().ok()?;
-    (start >= 0 && end >= start && (1..=1000).contains(&limit)).then_some((start, end))
+    (start >= 0 && end >= start && (1..=1000).contains(&limit)).then_some((
+        start,
+        end,
+        usize::from(limit),
+    ))
 }
 
 fn parse_binance_funding_response(bytes: &[u8]) -> Result<Vec<FundingObservation>, ApexesError> {
-    if bytes.is_empty() || bytes.len() > MAX_FUNDING_SOURCE_RESPONSE_BYTES {
-        return Err(invalid(
-            "raw funding response is empty or exceeds the byte limit",
-        ));
-    }
-    let records: Vec<BinanceFundingRateRecord> = serde_json::from_slice(bytes)
-        .map_err(|_| invalid("invalid Binance funding response JSON"))?;
-    if records.is_empty() || records.len() > 4096 {
-        return Err(invalid(
-            "funding response record count is outside the supported bound",
-        ));
-    }
-    let mut observations = Vec::with_capacity(records.len());
-    let mut previous: Option<(i64, String)> = None;
-    for record in records {
-        if record.rate_type != "Regular"
-            || record.symbol.is_empty()
-            || record.symbol.len() > 128
-            || !record
-                .symbol
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-            || previous
-                .as_ref()
-                .is_some_and(|prior| (record.funding_time, record.symbol.clone()) <= *prior)
-        {
-            return Err(invalid(
-                "unsupported, malformed, duplicate or reordered funding response row",
-            ));
-        }
-        let scheduled_ms = record.funding_time.div_euclid(28_800_000) * 28_800_000;
-        if record.funding_time < scheduled_ms || record.funding_time - scheduled_ms > 1_000 {
-            return Err(invalid(
-                "funding timestamp is outside the one-second settlement tolerance",
-            ));
-        }
-        let boundary = DateTime::from_timestamp_millis(scheduled_ms)
-            .ok_or_else(|| invalid("funding timestamp is outside UTC range"))?;
-        let rate = Decimal::from_str(&record.funding_rate)
-            .map_err(|_| invalid("invalid funding rate decimal"))?;
-        let rate_bps = rate
-            .checked_mul(Decimal::from(10_000))
-            .ok_or_else(|| invalid("funding rate conversion overflow"))?;
-        let settlement_price = Decimal::from_str(&record.mark_price)
-            .map_err(|_| invalid("invalid funding mark-price decimal"))?;
-        if settlement_price <= Decimal::ZERO || rate_bps.abs() > Decimal::from(10_000) {
-            return Err(invalid(
-                "funding response price or rate is outside supported bounds",
-            ));
-        }
-        previous = Some((record.funding_time, record.symbol.clone()));
-        observations.push(FundingObservation {
-            symbol: record.symbol,
-            venue: Venue::Binance,
-            boundary,
-            // The historical endpoint exposes fundingTime but no separate
-            // publication timestamp. Do not claim pre-boundary availability.
-            published_at: boundary,
-            rate_bps,
-            settlement_price,
-        });
-    }
-    Ok(observations)
+    RetainedFundingHistoryRow::decode_page(bytes)
+        .map_err(invalid)
+        .map(|rows| {
+            rows.into_iter()
+                .map(|row| FundingObservation {
+                    symbol: row.symbol,
+                    venue: Venue::Binance,
+                    boundary: row.boundary,
+                    // Historical sources expose fundingTime, not separate
+                    // publication timestamps. Retain the modeled boundary.
+                    published_at: row.boundary,
+                    rate_bps: row.rate_bps,
+                    settlement_price: row.settlement_price,
+                })
+                .collect()
+        })
+}
+
+fn funding_page_matches_endpoint(endpoint: &str, observations: &[FundingObservation]) -> bool {
+    observations.iter().all(|o| {
+        binance_endpoint_window(endpoint, &o.symbol).is_some_and(|(start, end, limit)| {
+            observations.len() <= limit && (start..=end).contains(&o.boundary.timestamp_millis())
+        })
+    })
 }
 
 fn reference_endpoint_matches(endpoint: &str, symbol: &str, boundary: DateTime<Utc>) -> bool {
@@ -276,20 +233,22 @@ fn mark_reference_range(
                 "mark-price candle timestamps do not match the requested reference window",
             ));
         }
-        let high = Decimal::from_str(
-            row[2]
+        let price = |index: usize| {
+            row[index]
                 .as_str()
-                .ok_or_else(|| invalid("missing mark candle high"))?,
-        )
-        .map_err(|_| invalid("invalid mark candle high"))?;
-        let low = Decimal::from_str(
-            row[3]
-                .as_str()
-                .ok_or_else(|| invalid("missing mark candle low"))?,
-        )
-        .map_err(|_| invalid("invalid mark candle low"))?;
-        if low <= Decimal::ZERO || high < low {
-            return Err(invalid("invalid mark-price candle range"));
+                .and_then(parse_exact_funding_decimal)
+                .ok_or_else(|| invalid("invalid mark candle price decimal"))
+        };
+        let open_price = price(1)?;
+        let high = price(2)?;
+        let low = price(3)?;
+        let close_price = price(4)?;
+        if low <= Decimal::ZERO
+            || high < low
+            || !(low..=high).contains(&open_price)
+            || !(low..=high).contains(&close_price)
+        {
+            return Err(invalid("invalid mark-price candle range or OHLC"));
         }
         if index == 0 {
             first_range = Some((low, high));
@@ -561,11 +520,7 @@ impl ObservedFundingPolicy {
             .map_err(|_| invalid("funding response is not UTF-8 JSON"))?
             .to_owned();
         let observations = parse_binance_funding_response(raw_response)?;
-        if observations.iter().any(|o| {
-            binance_endpoint_window(&endpoint, &o.symbol).is_none_or(|(start, end)| {
-                o.boundary.timestamp_millis() < start || o.boundary.timestamp_millis() > end
-            })
-        }) {
+        if !funding_page_matches_endpoint(&endpoint, &observations) {
             return Err(invalid(
                 "endpoint must be the Binance USD-M fundingRate route for the response symbol",
             ));
@@ -783,11 +738,7 @@ impl ObservedFundingSourceReceipt {
         }
         let observations = parse_binance_funding_response(self.raw_response.as_bytes())?;
         if observations.len() != self.record_count as usize
-            || observations.iter().any(|o| {
-                binance_endpoint_window(&self.endpoint, &o.symbol).is_none_or(|(start, end)| {
-                    o.boundary.timestamp_millis() < start || o.boundary.timestamp_millis() > end
-                })
-            })
+            || !funding_page_matches_endpoint(&self.endpoint, &observations)
         {
             return Err(invalid(
                 "raw source receipt endpoint or record count does not match response",
@@ -2067,3 +2018,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod exact_history_tests;
