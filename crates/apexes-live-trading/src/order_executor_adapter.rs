@@ -1200,9 +1200,9 @@ mod tests {
                 .finish(Some(snapshot), at)
         );
         let view = cache.observation(&pair, at, at).unwrap();
-        assert_eq!(view.base.free, Decimal::ZERO);
-        assert_eq!(view.base.locked, dec!(2));
-        assert_eq!(view.quote.free, dec!(100));
+        assert_eq!(view.base().free, Decimal::ZERO);
+        assert_eq!(view.base().locked, dec!(2));
+        assert_eq!(view.quote().free, dec!(100));
         assert!(
             cache
                 .observation(&pair, at - chrono::TimeDelta::nanoseconds(1), at)
