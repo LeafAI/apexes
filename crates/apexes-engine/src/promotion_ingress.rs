@@ -123,6 +123,8 @@ struct Selection {
     generation: u64,
     active_release_sha256: Option<String>,
     previous_release_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_scope: Option<crate::launch_config::PromotionAccountScope>,
 }
 
 fn digest(binding: &ReleaseBinding) -> Result<String, &'static str> {
@@ -494,6 +496,10 @@ impl Backend for JournalBackend {
                 .map(digest)
                 .transpose()
                 .map_err(|_| IngressError::Unavailable)?,
+            account_scope: self
+                .launch
+                .promotion_account_scope()
+                .map_err(|_| IngressError::Unavailable)?,
         })
     }
     async fn approve(
@@ -662,6 +668,7 @@ mod tests {
                 generation: 7,
                 active_release_sha256: None,
                 previous_release_sha256: None,
+                account_scope: None,
             })
         }
         async fn approve(

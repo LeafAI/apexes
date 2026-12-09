@@ -159,6 +159,19 @@ impl PromotionRuntimeConfig {
     }
 }
 
+/// Non-secret, verified account identity and exact selected configuration
+/// revision. The receipt digest commits to the credential alias and payload
+/// as well as account identity; no credential or connection URI is retained.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromotionAccountScope {
+    pub schema_version: u32,
+    pub account_id: uuid::Uuid,
+    pub network: BinanceNetwork,
+    pub configuration_revision: i64,
+    pub configuration_sha256: String,
+}
+
 /// Caller-selected local evidence file and independent domain-separated digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -400,12 +413,53 @@ impl LaunchConfig {
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
-    /// Canonical bytes for the configuration that actually governs a live
-    /// strategy. Connection endpoints, credentials references, process/session
-    /// identity and the strategy's filesystem location are deliberately
-    /// excluded; strategy source bytes and the executable digest are pinned
-    /// independently by the release binding.
+    /// Resolve the selected account through the complete independently
+    /// retained catalog chain. Never consult the catalog head or accept a
+    /// caller-provided account ID without validating its exact launch scope.
+    pub fn promotion_account_scope(
+        &self,
+    ) -> Result<Option<PromotionAccountScope>, LaunchConfigError> {
+        let mainnet = matches!(
+            self.mode,
+            SessionMode::Live {
+                network: BinanceNetwork::Mainnet,
+                ..
+            }
+        );
+        let selected = self
+            .promotion
+            .as_ref()
+            .and_then(|p| p.catalog_selection.as_ref());
+        if !mainnet && selected.is_none() {
+            return Ok(None);
+        }
+        // The normal validation also compares network, alias, symbols,
+        // risk limits and stale policy with the resolved account revision.
+        self.validate()?;
+        let selected = selected.ok_or_else(|| {
+            LaunchConfigError::CatalogSelection("mainnet promotion account scope required".into())
+        })?;
+        let stored = selected
+            .resolve()
+            .map_err(|error| LaunchConfigError::CatalogSelection(error.to_string()))?;
+        Ok(Some(PromotionAccountScope {
+            schema_version: 1,
+            account_id: stored.identity.account_id,
+            network: stored.identity.network,
+            configuration_revision: stored.receipt.revision,
+            configuration_sha256: stored.receipt.sha256,
+        }))
+    }
+
+    /// Canonical bytes governing the actual release. Connection endpoints,
+    /// credentials, session identity and source location are excluded.
+    /// Mainnet additionally binds the verified account/revision receipt.
+    /// Legacy unscoped testnet/research bytes remain unchanged; legacy
+    /// account-agnostic mainnet artifacts cannot authorize new launches.
     pub fn promotion_configuration_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let scope = self
+            .promotion_account_scope()
+            .map_err(serde::ser::Error::custom)?;
         let mut selected = self.clone();
         selected.session_id.clear();
         selected.gateway_url.clear();
@@ -422,9 +476,17 @@ impl LaunchConfig {
             credentials_ref.clear();
             ems_postgres_url.clear();
         }
-        // Round-trip through serde_json::Value first: its object map has a
-        // stable key order, unlike the source HashMaps in LaunchConfig.
-        serde_json::to_vec(&serde_json::to_value(&selected)?)
+        // Round-trip through Value for stable ordering of HashMap keys.
+        let configuration = serde_json::to_value(&selected)?;
+        match scope {
+            Some(scope) => serde_json::to_vec(&serde_json::json!({
+                "schema_version": 2,
+                "kind": "account_bound_promotion_configuration",
+                "configuration": configuration,
+                "account_scope": scope,
+            })),
+            None => serde_json::to_vec(&configuration),
+        }
     }
 
     /// Checks the parts of a config that serde cannot: live risk limits are
@@ -1269,6 +1331,220 @@ mod tests {
             first.promotion_configuration_bytes().unwrap(),
             second.promotion_configuration_bytes().unwrap()
         );
+    }
+
+    fn mainnet_promotion_fixture(
+        account: u128,
+        alias: &str,
+        second_revision: bool,
+    ) -> LaunchConfig {
+        let mut config = sample_live_config();
+        config.strategy_ref = StrategyRef::DriftScript {
+            path: PathBuf::from("/trusted/alpha.drift"),
+        };
+        if let SessionMode::Live {
+            network,
+            credentials_ref,
+            ..
+        } = &mut config.mode
+        {
+            *network = BinanceNetwork::Mainnet;
+            *credentials_ref = alias.into();
+        }
+        config.promotion = Some(PromotionRuntimeConfig {
+            clickhouse_url: "https://registry.example.invalid:8123".into(),
+            research_store_path: PathBuf::from("/trusted/research"),
+            strategy_name: "alpha".into(),
+            version: 1,
+            validation_receipt_id: "selected-receipt".into(),
+            catalog_selection: Some(
+                crate::account_catalog::runtime_selection_tests::test_runtime_selection_for(
+                    account,
+                    alias,
+                    second_revision,
+                ),
+            ),
+        });
+        config.validate().unwrap();
+        config
+    }
+
+    #[test]
+    fn promotion_configuration_binds_account_even_with_identical_trading_policy() {
+        let first = mainnet_promotion_fixture(42, "binance-main", false);
+        let second = mainnet_promotion_fixture(43, "binance-main", false);
+        let first_scope = first.promotion_account_scope().unwrap().unwrap();
+        let second_scope = second.promotion_account_scope().unwrap().unwrap();
+        assert_ne!(first_scope.account_id, second_scope.account_id);
+        assert_ne!(
+            first_scope.configuration_sha256,
+            second_scope.configuration_sha256
+        );
+        assert_ne!(
+            first.promotion_configuration_bytes().unwrap(),
+            second.promotion_configuration_bytes().unwrap()
+        );
+        let changed_alias = mainnet_promotion_fixture(42, "binance-other", false);
+        assert_ne!(
+            first.promotion_configuration_bytes().unwrap(),
+            changed_alias.promotion_configuration_bytes().unwrap()
+        );
+        let changed_revision = mainnet_promotion_fixture(42, "binance-main", true);
+        assert_eq!(
+            changed_revision
+                .promotion_account_scope()
+                .unwrap()
+                .unwrap()
+                .configuration_revision,
+            2
+        );
+        assert_ne!(
+            first.promotion_configuration_bytes().unwrap(),
+            changed_revision.promotion_configuration_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn scoped_configuration_does_not_reveal_connection_or_catalog_history() {
+        let first = mainnet_promotion_fixture(42, "binance-main", false);
+        let mut second = first.clone();
+        second.session_id = "private-session-identifier".into();
+        second.gateway_url = "ws://private-gateway.invalid/market".into();
+        second.strategy_ref = StrategyRef::DriftScript {
+            path: PathBuf::from("/private/path/strategy.drift"),
+        };
+        if let SessionMode::Live {
+            ems_postgres_url, ..
+        } = &mut second.mode
+        {
+            *ems_postgres_url =
+                "postgres://private-user:private-secret@private-db.invalid/other".into();
+        }
+        let promotion = second.promotion.as_mut().unwrap();
+        promotion.clickhouse_url = "https://private-registry.invalid".into();
+        promotion.research_store_path = "/private/artifacts".into();
+        let raw = second.promotion_configuration_bytes().unwrap();
+        assert_eq!(raw, first.promotion_configuration_bytes().unwrap());
+        let text = std::str::from_utf8(&raw).unwrap();
+        for private in [
+            "private-",
+            "/private/",
+            "binance-main",
+            "selected-receipt",
+            "catalog_selection",
+            "credentials_ref\":\"binance-main",
+        ] {
+            assert!(!text.contains(private), "{private}");
+        }
+        let envelope: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(envelope["schema_version"], 2);
+        assert_eq!(envelope["kind"], "account_bound_promotion_configuration");
+        assert_eq!(
+            envelope["account_scope"],
+            serde_json::to_value(first.promotion_account_scope().unwrap().unwrap()).unwrap()
+        );
+        assert!(envelope["configuration"]["promotion"].is_null());
+    }
+
+    #[test]
+    fn scoped_configuration_is_stable_for_extended_history_at_same_revision() {
+        let first = mainnet_promotion_fixture(42, "binance-main", false);
+        let mut extended = mainnet_promotion_fixture(42, "binance-main", true);
+        let selected = extended
+            .promotion
+            .as_mut()
+            .unwrap()
+            .catalog_selection
+            .as_mut()
+            .unwrap();
+        selected.selected_receipt = selected.selection.receipts[0].clone();
+        assert!(extended.validate().is_ok());
+        assert_eq!(
+            first.promotion_configuration_bytes().unwrap(),
+            extended.promotion_configuration_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn invalid_mainnet_catalog_or_launch_never_yields_promotion_bytes() {
+        let selected = mainnet_promotion_fixture(42, "binance-main", false);
+        for mode in [
+            "missing_promotion",
+            "missing_catalog",
+            "changed_receipt",
+            "changed_alias",
+            "changed_risk",
+        ] {
+            let mut bad = selected.clone();
+            match mode {
+                "missing_promotion" => bad.promotion = None,
+                "missing_catalog" => bad.promotion.as_mut().unwrap().catalog_selection = None,
+                "changed_receipt" => {
+                    bad.promotion
+                        .as_mut()
+                        .unwrap()
+                        .catalog_selection
+                        .as_mut()
+                        .unwrap()
+                        .selected_receipt
+                        .sha256 = "a".repeat(64)
+                }
+                "changed_alias" => {
+                    if let SessionMode::Live {
+                        credentials_ref, ..
+                    } = &mut bad.mode
+                    {
+                        *credentials_ref = "different-alias".into();
+                    }
+                }
+                "changed_risk" => {
+                    if let SessionMode::Live { risk_limits, .. } = &mut bad.mode {
+                        risk_limits.max_order_notional = dec!(101);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            assert!(bad.promotion_configuration_bytes().is_err(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn legacy_account_agnostic_mainnet_configuration_cannot_match_new_release() {
+        use apexes_research::{Artifact, ArtifactKind};
+        use std::collections::BTreeMap;
+        let selected = mainnet_promotion_fixture(42, "binance-main", false);
+        let mut legacy = selected.clone();
+        legacy.session_id.clear();
+        legacy.gateway_url.clear();
+        legacy.promotion = None;
+        legacy.strategy_ref = StrategyRef::DriftScript {
+            path: PathBuf::from("<verified-strategy-source>"),
+        };
+        if let SessionMode::Live {
+            credentials_ref,
+            ems_postgres_url,
+            ..
+        } = &mut legacy.mode
+        {
+            credentials_ref.clear();
+            ems_postgres_url.clear();
+        }
+        let old_bytes = serde_json::to_vec(&serde_json::to_value(legacy).unwrap()).unwrap();
+        let new_bytes = selected.promotion_configuration_bytes().unwrap();
+        assert_ne!(old_bytes, new_bytes);
+        let artifact = |bytes| {
+            Artifact::new(
+                ArtifactKind::Configuration,
+                "live-configuration",
+                "1",
+                BTreeMap::new(),
+                bytes,
+            )
+            .unwrap()
+            .id()
+            .unwrap()
+        };
+        assert_ne!(artifact(old_bytes), artifact(new_bytes));
     }
 
     fn config_date_range(config: &LaunchConfig) -> Range<NaiveDate> {

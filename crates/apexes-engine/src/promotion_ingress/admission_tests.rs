@@ -225,6 +225,7 @@ impl Backend for Controlled {
             generation: 7,
             active_release_sha256: None,
             previous_release_sha256: None,
+            account_scope: None,
         })
     }
 
