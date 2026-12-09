@@ -1964,6 +1964,19 @@ fn selected_historical_rule_evidence_is_verified_before_callbacks_and_retained()
                         evidence.instrument_scope,
                         selected.evidence.instrument_scope
                     );
+                    let SimulatedExecution::BoundedSpotIoc {
+                        rules,
+                        max_reference_age_ms,
+                    } = &selected.evidence.execution
+                    else {
+                        panic!("bounded fixture")
+                    };
+                    assert_eq!(&evidence.selected_rules, rules);
+                    assert_eq!(evidence.max_reference_age_ms, *max_reference_age_ms);
+                    assert_eq!(
+                        evidence.selected_rules.get(&market.instrument().symbol),
+                        market.rules()
+                    );
                     assert_eq!(evidence.expected_sha256, selected.expected_sha256);
                     assert_eq!(evidence.source_id, selected.evidence.source_id);
                     assert_eq!(evidence.published_at, selected.evidence.published_at);

@@ -61,13 +61,29 @@ impl MatchingEngineOrderExecutor {
         mut self,
         selection: Option<&crate::historical_rule_evidence::HistoricalRuleSelection>,
     ) -> Self {
-        self.historical_rules = selection.map(|s| apexes_strategy::HistoricalRuleContext {
-            instrument_scope: s.evidence.instrument_scope.clone(),
-            source_id: s.evidence.source_id.clone(),
-            expected_sha256: s.expected_sha256.clone(),
-            published_at: s.evidence.published_at,
-            effective_from: s.evidence.effective_from,
-            effective_until_exclusive: s.evidence.effective_until_exclusive,
+        self.historical_rules = selection.and_then(|s| {
+            let crate::SimulatedExecution::BoundedSpotIoc {
+                rules,
+                max_reference_age_ms,
+            } = &s.evidence.execution
+            else {
+                return None;
+            };
+            // The selected policy must be the one the shared simulator
+            // actually uses, even if a future caller bypasses runner preflight.
+            if self.lock_engine().execution_policy() != &s.evidence.execution {
+                return None;
+            }
+            Some(apexes_strategy::HistoricalRuleContext {
+                instrument_scope: s.evidence.instrument_scope.clone(),
+                selected_rules: rules.clone(),
+                max_reference_age_ms: *max_reference_age_ms,
+                source_id: s.evidence.source_id.clone(),
+                expected_sha256: s.expected_sha256.clone(),
+                published_at: s.evidence.published_at,
+                effective_from: s.evidence.effective_from,
+                effective_until_exclusive: s.evidence.effective_until_exclusive,
+            })
         });
         self
     }
@@ -363,6 +379,109 @@ mod tests {
     use apexes_core::{AssetClass, DepthUpdate, PriceLevel, Side, TradeEvent, Venue};
     use apexes_strategy::OrderRouting;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn historical_callback_evidence_is_bound_to_actual_engine_policy() {
+        use crate::historical_rule_evidence::{HistoricalRuleEvidence, HistoricalRuleSelection};
+        use apexes_core::{Instrument, MarketType, SymbolRules};
+        use std::collections::BTreeMap;
+        let instrument = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let scope = [instrument.clone()];
+        let selected_policy = crate::SimulatedExecution::BoundedSpotIoc {
+            rules: BTreeMap::from([(
+                instrument.symbol.clone(),
+                SymbolRules {
+                    quantity_step: dec!(0.001),
+                    min_quantity: dec!(0.001),
+                    max_quantity: dec!(100),
+                    price_tick: dec!(0.01),
+                    min_notional: dec!(5),
+                },
+            )]),
+            max_reference_age_ms: 1000,
+        };
+        let start = Utc::now();
+        let evidence = HistoricalRuleEvidence {
+            source_id: "selected fixture".into(),
+            published_at: start,
+            effective_from: start,
+            effective_until_exclusive: start + chrono::TimeDelta::seconds(1),
+            execution: selected_policy.clone(),
+            instrument_scope: None,
+        }
+        .bind_instrument_scope(&scope)
+        .unwrap();
+        let selection = HistoricalRuleSelection {
+            expected_sha256: evidence.selected_sha256(&scope, &selected_policy).unwrap(),
+            evidence,
+        };
+        let engine_for = |policy| {
+            Arc::new(Mutex::new(
+                MatchingEngine::new(
+                    CostModel {
+                        fee_schedule: Box::new(FlatFeeSchedule {
+                            maker_bps: dec!(0),
+                            taker_bps: dec!(0),
+                        }),
+                        funding_rate_bps: None,
+                    },
+                    Decimal::ZERO,
+                )
+                .with_execution(policy),
+            ))
+        };
+        let exact = MatchingEngineOrderExecutor::new(engine_for(selected_policy.clone()))
+            .with_verified_historical_rules(Some(&selection));
+        let callback = exact.historical_ioc_rule_context().unwrap();
+        assert_eq!(callback.expected_sha256, selection.expected_sha256);
+        assert_eq!(callback.instrument_scope.as_deref(), Some(scope.as_slice()));
+        assert_eq!(callback.max_reference_age_ms, 1000);
+        assert!(callback.matches_rules(
+            &scope,
+            &instrument,
+            &exact.simulated_ioc_rules(&instrument).unwrap()
+        ));
+        let mut age_mismatch = selected_policy.clone();
+        let crate::SimulatedExecution::BoundedSpotIoc {
+            max_reference_age_ms,
+            ..
+        } = &mut age_mismatch
+        else {
+            unreachable!()
+        };
+        *max_reference_age_ms = 2000;
+        let mut rule_mismatch = selected_policy;
+        let crate::SimulatedExecution::BoundedSpotIoc { rules, .. } = &mut rule_mismatch else {
+            unreachable!()
+        };
+        rules.get_mut("BTCUSDT").unwrap().min_notional = dec!(10);
+        for policy in [
+            crate::SimulatedExecution::UnrestrictedMarket,
+            age_mismatch,
+            rule_mismatch,
+        ] {
+            let executor = MatchingEngineOrderExecutor::new(engine_for(policy))
+                .with_verified_historical_rules(Some(&selection));
+            assert!(executor.historical_ioc_rule_context().is_none());
+        }
+        assert!(
+            exact
+                .with_verified_historical_rules(None)
+                .historical_ioc_rule_context()
+                .is_none()
+        );
+    }
 
     fn engine_with_book() -> Arc<Mutex<MatchingEngine>> {
         let cost_model = CostModel {

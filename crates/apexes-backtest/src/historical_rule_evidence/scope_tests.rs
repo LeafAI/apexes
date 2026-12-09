@@ -313,3 +313,58 @@ fn altered_scope_bytes_are_not_admitted_even_with_same_policy() {
         .is_err()
     );
 }
+
+#[test]
+fn both_versions_refuse_explicit_wrong_product_and_invalid_bar_interval() {
+    use apexes_core::{Bar, BarInterval, MarkPriceUpdate};
+    let (instrument, legacy) = fixture();
+    let scope = [instrument];
+    let bound = legacy.clone().bind_instrument_scope(&scope).unwrap();
+    for evidence in [legacy, bound] {
+        let start = evidence.effective_from;
+        let mark = MarketEvent::MarkPrice(MarkPriceUpdate {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            mark_price: dec!(100),
+            timestamp: start,
+            funding: None,
+        });
+        let mut depth = DepthUpdate {
+            source: None,
+            source_range: None,
+            asset_class: Some(AssetClass::Perpetual),
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            timestamp: start,
+            bids: vec![],
+            asks: vec![],
+            sequence: None,
+            is_snapshot: true,
+        };
+        let mut bar = Bar {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            open: dec!(100),
+            high: dec!(100),
+            low: dec!(100),
+            close: dec!(100),
+            volume: dec!(1),
+            interval: BarInterval::OneMinute,
+            open_time: start + chrono::TimeDelta::seconds(1),
+            close_time: start,
+        };
+        let verify =
+            |event: MarketEvent| evidence.verify_events(&scope, &evidence.execution, &[event]);
+        assert!(verify(mark).is_err());
+        assert!(verify(MarketEvent::Depth(depth.clone())).is_err());
+        assert!(verify(MarketEvent::Bar(bar.clone())).is_err());
+        depth.asset_class = None;
+        assert!(verify(MarketEvent::Depth(depth.clone())).is_ok());
+        depth.asset_class = Some(AssetClass::Spot);
+        assert!(verify(MarketEvent::Depth(depth)).is_ok());
+        bar.open_time = start - chrono::TimeDelta::seconds(60);
+        assert!(verify(MarketEvent::Bar(bar.clone())).is_ok());
+        bar.close_time = evidence.effective_until_exclusive;
+        assert!(verify(MarketEvent::Bar(bar)).is_err());
+    }
+}
