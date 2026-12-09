@@ -82,6 +82,12 @@ async fn safe_resting_limit_price(spot_base_url: &str, qty: rust_decimal::Decima
 #[ignore]
 async fn submit_and_cancel_a_limit_order_far_from_market_price_on_spot_testnet() {
     let gateway = BinanceExecutionGateway::new(testnet_config());
+    assert!(
+        gateway
+            .last_prices(&["BTCUSDT".to_string()])
+            .await
+            .contains_key("BTCUSDT")
+    );
 
     // A limit price derived from the live testnet price (see
     // `safe_resting_limit_price`'s doc comment): far enough below
@@ -144,6 +150,12 @@ async fn submit_and_cancel_a_limit_order_far_from_market_price_on_spot_testnet()
 #[ignore]
 async fn query_all_open_orders_returns_the_order_just_placed() {
     let gateway = BinanceExecutionGateway::new(testnet_config());
+    assert!(
+        gateway
+            .last_prices(&["BTCUSDT".to_string()])
+            .await
+            .contains_key("BTCUSDT")
+    );
 
     let quantity = dec!(0.001);
     let price = safe_resting_limit_price("https://testnet.binance.vision", quantity).await;
@@ -204,6 +216,12 @@ async fn spot_user_data_stream_delivers_updates_for_our_order_through_the_gatewa
             .expect("set APEXES_BINANCE_TESTNET_API_KEY to run this ignored test"),
         std::env::var("APEXES_BINANCE_TESTNET_API_SECRET")
             .expect("set APEXES_BINANCE_TESTNET_API_SECRET to run this ignored test"),
+    );
+    assert!(
+        gateway
+            .last_prices(&["BTCUSDT".to_string()])
+            .await
+            .contains_key("BTCUSDT")
     );
     let (_handle, stream) = gateway
         .start_user_data_stream()
@@ -332,6 +350,9 @@ async fn spot_limit_maker_sell_testnet_order_test_accepts_post_only_cap_without_
     };
     let warmup = gateway.last_prices(&["BTCUSDT".to_string()]).await;
     assert!(warmup.contains_key("BTCUSDT"));
+    rest.public_get("/api/v3/ticker/price", "symbol=BTCUSDT")
+        .await
+        .expect("warm Testnet REST TLS connection");
     let open_before = gateway
         .account_open_order_count()
         .await
@@ -431,6 +452,9 @@ async fn spot_fee_preflight_matches_testnet_order_test_without_creating_an_order
         "fetch a public Testnet price before signed clock sampling"
     );
 
+    rest.public_get("/api/v3/ticker/price", "symbol=BTCUSDT")
+        .await
+        .expect("warm Testnet REST TLS connection");
     let open_before = gateway
         .account_open_order_count()
         .await
@@ -613,6 +637,9 @@ async fn spot_limit_maker_sell_preflight_matches_testnet_order_test_without_crea
     // validates the request but never submits it to the matching engine.
     let warmup = gateway.last_prices(&["BTCUSDT".to_string()]).await;
     assert!(warmup.contains_key("BTCUSDT"));
+    rest.public_get("/api/v3/ticker/price", "symbol=BTCUSDT")
+        .await
+        .expect("warm Testnet REST TLS connection");
     let open_before = gateway
         .account_open_order_count()
         .await
