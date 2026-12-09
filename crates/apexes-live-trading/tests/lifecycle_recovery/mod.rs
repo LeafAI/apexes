@@ -385,3 +385,129 @@ async fn restarted_reconciliation_never_infers_terminal_from_missing_exchange_or
 }
 
 mod ems_dispatch;
+
+/// Exercise the promoted handoff with the real bound PostgreSQL order
+/// manager. Exchange order state and balances are deterministic fixtures.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn promoted_handoff_reconciles_predecessor_fill_and_refuses_foreign_orders() {
+    let (admin, database) = recovery_test_database().await;
+    let schema = format!("live_recovery_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let separator = if database.contains('?') { '&' } else { '?' };
+    let url = format!("{database}{separator}options[search_path]={schema}");
+    let gateway = Arc::new(MockExecutionGateway::new());
+    let registry = registry_with(gateway.clone(), Arc::new(SteadyFeed));
+    let mut store = OrderStore::new(&url).await.unwrap();
+    store
+        .bind_spot_inventory("promoted-handoff-fixture")
+        .await
+        .unwrap();
+    let gate = Arc::new(apexes_oms::KillSwitch::managed());
+    let mut predecessor = OrderManager::new(store, &registry)
+        .await
+        .unwrap()
+        .with_kill_switch(gate.clone());
+    predecessor.spot_inventory_fills().await.unwrap();
+    gate.begin_reconciliation();
+    gate.startup_ready();
+    let id = predecessor
+        .submit_correlated_order(
+            callback_probe_intent(false),
+            &HashMap::new(),
+            &HashMap::new(),
+            apexes_oms::IntentLink {
+                run_scope: uuid::Uuid::new_v4(),
+                intent_id: IntentId(1),
+            },
+        )
+        .await
+        .unwrap();
+    gateway.set_fills_for_order(
+        id,
+        vec![ExchangeFill {
+            exchange_trade_id: "promotion-predecessor-fill".into(),
+            price: dec!(100),
+            quantity: dec!(1),
+            fee: dec!(0.01),
+            fee_currency: Some("BTC".into()),
+            filled_at: Utc::now() - chrono::Duration::seconds(1),
+        }],
+    );
+    gateway.set_exchange_state(id, OrderStatus::Filled);
+    drop(predecessor);
+
+    let config = base_config();
+    let wallet = || {
+        HashMap::from([
+            (
+                "BTC".into(),
+                SpotWalletBalance {
+                    free: dec!(5.99),
+                    locked: dec!(0),
+                },
+            ),
+            (
+                "USDT".into(),
+                SpotWalletBalance {
+                    free: dec!(99900),
+                    locked: dec!(0),
+                },
+            ),
+        ])
+    };
+    for foreign in [1, 0] {
+        gateway.set_shutdown_query_fixture(vec![AssetClass::Spot], false, foreign);
+        let mut store = OrderStore::new(&url).await.unwrap();
+        store
+            .bind_spot_inventory("promoted-handoff-fixture")
+            .await
+            .unwrap();
+        let gate = Arc::new(apexes_oms::KillSwitch::managed());
+        assert!(
+            gate.require_promotion_authority(std::time::Instant::now() + Duration::from_secs(60))
+        );
+        gate.begin_reconciliation();
+        let mut manager = OrderManager::new(store, &registry)
+            .await
+            .unwrap()
+            .with_kill_switch(gate.clone());
+        let result = apexes_live_trading::recover_promoted_spot(
+            &mut manager,
+            &config.instruments,
+            &gate,
+            || std::future::ready(Ok(wallet())),
+        )
+        .await;
+        if foreign != 0 {
+            assert!(matches!(
+                result,
+                Err(apexes_live_trading::PromotionHandoffError::WorkingOrders)
+            ));
+            assert!(gate.is_engaged());
+            assert!(manager.fill_delivery_progress().is_none());
+        } else {
+            let recovered = result.unwrap();
+            assert_eq!(recovered.positions["BTCUSDT"].quantity, dec!(0.99));
+            assert_eq!(recovered.balances["BTC"], dec!(5.99));
+            let marker = manager.terminal_evidence(id).await.unwrap().unwrap();
+            assert_eq!(
+                manager
+                    .terminal_delivery_progress()
+                    .unwrap()
+                    .recovered_through,
+                marker.sequence
+            );
+            assert!(manager.open_orders().is_empty());
+            assert!(gate.blocks_submissions());
+        }
+        drop(manager);
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+}

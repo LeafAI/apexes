@@ -160,6 +160,8 @@ enum EngineError {
     Recovery(#[from] apexes_live_trading::RecoveryError),
     #[error("spot inventory recovery failed: {0}")]
     SpotRecovery(#[from] apexes_live_trading::SpotRecoveryError),
+    #[error("promotion inventory handoff failed: {0}")]
+    PromotionHandoff(#[from] apexes_live_trading::PromotionHandoffError),
     #[error(
         "live sessions require control tokens and an audit log: set APEXES_CONTROL_TOKEN and/or APEXES_CONTROL_TOKENS (and APEXES_AUDIT_LOG, or provide a writable $HOME)"
     )]
@@ -1787,59 +1789,88 @@ async fn run_live_mode(
         );
     }
     kill_switch.begin_reconciliation();
-    let mut wallet = HashMap::new();
-    let recovered = apexes_live_trading::recover_live_state(
-        &mut order_manager,
-        &[apexes_core::AssetClass::Spot],
-        async {
-            wallet = binance_gateway
-                .spot_balances()
-                .await?
-                .into_iter()
-                .map(|(asset, balance)| {
-                    (
-                        asset,
-                        apexes_live_trading::SpotWalletBalance {
-                            free: balance.free,
-                            locked: balance.locked,
-                        },
-                    )
+    let (session_balances, recovered_positions) = if launch_config.promotion.is_some() {
+        let recovered = apexes_live_trading::recover_promoted_spot(
+            &mut order_manager,
+            &launch_config.instruments,
+            &kill_switch,
+            || async {
+                Ok(binance_gateway
+                    .spot_balances()
+                    .await?
+                    .into_iter()
+                    .map(|(asset, balance)| {
+                        (
+                            asset,
+                            apexes_live_trading::SpotWalletBalance {
+                                free: balance.free,
+                                locked: balance.locked,
+                            },
+                        )
+                    })
+                    .collect())
+            },
+        )
+        .await?;
+        tracing::info!("promoted startup: verified bounded inventory handoff");
+        (recovered.balances, recovered.positions)
+    } else {
+        let mut wallet = HashMap::new();
+        let recovered = apexes_live_trading::recover_live_state(
+            &mut order_manager,
+            &[apexes_core::AssetClass::Spot],
+            async {
+                wallet = binance_gateway
+                    .spot_balances()
+                    .await?
+                    .into_iter()
+                    .map(|(asset, balance)| {
+                        (
+                            asset,
+                            apexes_live_trading::SpotWalletBalance {
+                                free: balance.free,
+                                locked: balance.locked,
+                            },
+                        )
+                    })
+                    .collect();
+                Ok(apexes_live_trading::ExchangeSnapshot {
+                    balances: wallet
+                        .iter()
+                        .map(|(asset, balance)| (asset.clone(), balance.free + balance.locked))
+                        .collect(),
+                    positions: HashMap::new(),
                 })
-                .collect();
-            Ok(apexes_live_trading::ExchangeSnapshot {
-                balances: wallet
-                    .iter()
-                    .map(|(asset, balance)| (asset.clone(), balance.free + balance.locked))
-                    .collect(),
-                positions: HashMap::new(),
-            })
-        },
-    )
-    .await?;
-    let fills = order_manager.spot_inventory_fills().await?;
-    let recovered_positions = apexes_live_trading::recover_spot_positions(
-        &launch_config.instruments,
-        &fills,
-        &wallet,
-        !order_manager.open_orders().is_empty(),
-    )?;
-    tracing::info!(
-        positions = recovered_positions.len(),
-        fills = fills.len(),
-        "strategy-owned spot inventory recovered from durable fills"
-    );
-    // Keep account wallet balances and strategy positions distinct;
-    // replayed executions must not be credited to the wallet again.
-    let (session_balances, ignored_assets) =
-        session_balances(recovered.snapshot.balances, &launch_config.instruments);
-    if ignored_assets > 0 {
+            },
+        )
+        .await?;
+        let fills = order_manager.spot_inventory_fills().await?;
+        let recovered_positions = apexes_live_trading::recover_spot_positions(
+            &launch_config.instruments,
+            &fills,
+            &wallet,
+            !order_manager.open_orders().is_empty(),
+        )?;
         tracing::info!(
-            ignored_assets,
-            kept = session_balances.len(),
-            "apexes-engine: ledger seeded with the assets this session trades; other account \
-             assets are ignored (they cannot be priced and would distort equity)"
+            positions = recovered_positions.len(),
+            fills = fills.len(),
+            "strategy-owned spot inventory recovered from durable fills"
         );
-    }
+        // Keep account wallet balances and strategy positions distinct;
+        // replayed executions must not be credited to the wallet again.
+        let (session_balances, ignored_assets) =
+            session_balances(recovered.snapshot.balances, &launch_config.instruments);
+        if ignored_assets > 0 {
+            tracing::info!(
+                ignored_assets,
+                kept = session_balances.len(),
+                "apexes-engine: ledger seeded with the assets this session trades; other account \
+             assets are ignored (they cannot be priced and would distort equity)"
+            );
+        }
+
+        (session_balances, recovered_positions)
+    };
 
     let symbols: Vec<String> = launch_config
         .instruments

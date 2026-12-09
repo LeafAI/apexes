@@ -474,6 +474,28 @@ impl OrderManager {
         Ok(fills)
     }
 
+    /// Confirm the just-recovered inventory baseline is still the exact
+    /// durable fill and terminal prefix. No baseline is reset here.
+    pub async fn verify_recovered_inventory_baseline(
+        &mut self,
+        expected: &[Fill],
+    ) -> Result<bool, OmsError> {
+        self.store.verify_inventory_lease().await?;
+        let Some(delivery) = self.fill_delivery.as_ref() else {
+            return Ok(false);
+        };
+        if delivery.dirty || delivery.failed || delivery.notification_failed {
+            return Ok(false);
+        }
+        let fills = self.store.spot_inventory_fills().await?;
+        let sequence = self.store.latest_fill_sequence().await?;
+        let terminal = self.store.latest_terminal_sequence().await?;
+        self.store.verify_inventory_lease().await?;
+        Ok(fills == expected
+            && sequence == delivery.recovered_checkpoint
+            && terminal == delivery.recovered_terminal_checkpoint)
+    }
+
     /// Legacy managed runners must not bypass an existing checkpoint or
     /// a previous startup claim. Unbound standalone callers are unchanged.
     pub async fn check_legacy_strategy_startup(

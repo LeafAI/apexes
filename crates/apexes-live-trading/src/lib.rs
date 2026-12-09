@@ -92,6 +92,11 @@ pub use runner::{
     run_live_trading_with_periodic_candidates_on_stop,
     run_live_trading_with_risk_boundary_handoffs_on_stop, run_live_trading_with_startup,
 };
+mod promotion_handoff;
+pub use promotion_handoff::{
+    PromotionHandoffError, PromotionHandoffOrders, RecoveredPromotionInventory,
+    recover_promoted_spot,
+};
 pub use spot_recovery::{SpotRecoveryError, SpotWalletBalance, recover_spot_positions};
 pub use startup_recovery::{
     ExchangeSnapshot, RecoveredState, RecoveryError, RecoveryOrders, recover_live_state,
