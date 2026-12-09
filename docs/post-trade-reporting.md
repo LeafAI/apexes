@@ -1511,7 +1511,13 @@ PostgreSQL login role (`apexes_report_reader`, `SELECT`-only on `orders`,
   CSV-injection-safe CSV with `regulatory_certification=false` and
   `submission_authorized=false`.
 
-This qualifies interoperability against real USD-M Demo wire responses and a
-restricted PostgreSQL principal; live-engine USD-M session execution, external S3
-COMPLIANCE retention, Linux `memfd_create` replay, and regulatory certification
-remain separate.
+- **Linux `memfd_create` replay and retention suites (`colima`, `python:3.13-slim`)**:
+  Qualified all 150 tests across `test_replay_*.py` (70/70),
+  `test_qualify_signed_execution_replay.py`,
+  `test_review_execution_replay_bundle.py`, and `test_retain_*.py` (80/80)
+  inside a Linux container with `os.memfd_create` and `F_ADD_SEALS`.
+
+This qualifies interoperability against real USD-M Demo wire responses, a
+restricted PostgreSQL principal, and Linux `memfd_create` replay; live-engine
+USD-M session execution, external S3 COMPLIANCE retention, and regulatory
+certification remain separate.
