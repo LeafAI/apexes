@@ -15,6 +15,7 @@ import attest_execution_export as attest
 import canary_audit as audit
 import replay_execution_export as replay
 import review_execution_windows as windows
+import review_execution_replay_bundle as bundle
 
 MAX_CAMPAIGN_SECONDS = 600
 MAX_TOTAL_REPLAY_BYTES = windows.MAX_TOTAL_REPORT_BYTES
@@ -35,6 +36,10 @@ def replay_partition(args, environment=None, *, clock=time.monotonic):
     identity_pin = audit.sha(args.database_identity_sha256)
     journal_pin = audit.sha(args.journal_sha256)
     deadline = clock() + MAX_CAMPAIGN_SECONDS
+    bundle_output = getattr(args, "bundle_output", None)
+    output = getattr(args, "output", None)
+    require((output is None) != (bundle_output is None), "select exactly one output")
+    destination = output if output is not None else bundle_output
 
     with windows.admitted_partition(args) as (partition, inputs):
         require(partition["signer_key_sha256"] == signer_pin,
@@ -44,9 +49,10 @@ def replay_partition(args, environment=None, *, clock=time.monotonic):
         require(partition["journal_sha256"] == journal_pin,
                 "partition journal differs from independent selection")
         require(len(inputs) == len(partition["exports"]), "incomplete replay inventory")
-        require(not args.output.exists() and not args.output.is_symlink(),
+        require(not destination.exists() and not destination.is_symlink(),
                 "receipt destination already exists")
         results = []
+        retained_reports = []
         total = 0
         # Pin and seal exactly once. No path-based re-execution on later windows.
         with replay.pinned_exporter(args.exporter, exporter_pin) as fd:
@@ -61,37 +67,19 @@ def replay_partition(args, environment=None, *, clock=time.monotonic):
                 )
                 require(len(raw) <= maximum, "partition replay output exceeds capacity")
                 total += len(raw)
-                details = replay.verify_replay(selection, retained, raw, code)
-                require(code == (0 if partition["snapshot_reconciled"] else 2),
-                        "partition replay exit status differs")
-                # Tie every replay result to its admitted signed member and order.
-                results.append({
-                    "index": index,
-                    "report_kind": statement["report_kind"],
-                    **partition["exports"][index],
-                    "reported_exit_code": code,
-                    **details,
-                })
+                results.append(bundle.member(partition, index, selection, retained,
+                                             statement, raw, code))
+                if bundle_output is not None:
+                    retained_reports.append(raw)
                 require(clock() < deadline, "partition replay deadline exceeded")
         # No private per-member receipts; an exception at any point discards
         # the accumulated results. The context exit rechecks pinned evidence.
-        receipt = {
-            **partition,
-            "kind": "selected_signed_execution_partition_replay",
-            "exporter_sha256": exporter_pin,
-            "exports": results,
-            "replayed_export_count": len(results),
-            "total_replayed_report_bytes": total,
-            "all_exact_report_bytes_matched": all(
-                item["exact_report_bytes_matched"] for item in results),
-            "database_replayed": True,
-            "selected_exporter_replay_matched": True,
-            "single_shared_database_transaction": False,
-            "exporter_build_provenance_verified": False,
-            "external_custody_verified": False,
-        }
+        receipt = bundle.receipt(partition, exporter_pin, results)
     require(clock() < deadline, "partition replay deadline exceeded")
-    audit.write_exclusive(args.output, audit.canonical(receipt))
+    payload = (audit.canonical(receipt) if bundle_output is None
+               else bundle.encode(receipt, retained_reports))
+    require(clock() < deadline, "partition replay deadline exceeded")
+    audit.write_exclusive(destination, payload)
     return receipt
 
 
@@ -102,7 +90,9 @@ def main(argv=None):
         parser.add_argument("--" + name + "-sha256", required=True)
     for name in ("signer-key", "database-identity", "journal"):
         parser.add_argument("--" + name + "-sha256", required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    publication = parser.add_mutually_exclusive_group(required=True)
+    publication.add_argument("--output", type=Path)
+    publication.add_argument("--bundle-output", type=Path)
     args = parser.parse_args(argv)
     try:
         result = replay_partition(args)

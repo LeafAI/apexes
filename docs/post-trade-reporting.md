@@ -1184,3 +1184,64 @@ reconstruction of every order-to-fill relationship: same-window event
 ordering and unlinked fill ownership are not independently proved. Native
 replay remains the additional source check; neither signed review nor
 native replay establishes external venue completeness or custody.
+
+### Portable retained partition replay evidence
+
+The signed partition replay tool can publish a single bounded bundle
+instead of its JSON-only receipt. Use the same independently selected
+manifest, signer, journal, database identity and executable pins, but
+replace `--output replay.json` with `--bundle-output replay.bundle`.
+The JSON receipt remains available on standard output. The two output
+options are mutually exclusive: there is no second publication that
+can fail after the first has succeeded.
+
+The bundle retains the actual complete and window report byte strings
+returned by the selected sealed exporter. It uses a fixed versioned
+magic header, a big-endian unsigned 64-bit member count, a length-prefixed
+canonical JSON receipt, then one length-prefixed byte string for each
+replayed report, in manifest order. There are no filenames, extraction,
+compression, implicit truncation or trailing bytes. The normal
+128 MiB aggregate report limit and 64 MiB member limit apply, with an
+additional 256 KiB receipt bound. This is private evidence that may
+contain trading/account identifiers; handle it with the same access
+controls as the signed report inventory. A successful run publishes
+only after every replay and input pin check succeeds, using the
+existing exclusive mode-0600 file writer. It does not overwrite an
+existing destination. An interrupted write is not a trusted bundle:
+retain the complete file digest independently.
+
+A separate reviewer can now revalidate the bundle on an offline
+machine with the original selected signed manifest and its files:
+
+```sh
+python3 scripts/review_execution_replay_bundle.py \
+  --manifest manifest.json --manifest-sha256 "$MANIFEST_PIN" \
+  --bundle replay.bundle --bundle-sha256 "$BUNDLE_PIN" \
+  --exporter-sha256 "$EXPORTER_PIN" \
+  --signer-key-sha256 "$SIGNER_PIN" \
+  --database-identity-sha256 "$DATABASE_PIN" --journal-sha256 "$JOURNAL_PIN" \
+  --output offline-review.json
+```
+
+The offline reviewer needs no exporter binary, private signing key,
+database credentials or network connection. It rechecks original
+report signatures and window partition integrity, reconstructs every
+member's typed equality, raw byte equality, digest, length, order and
+reconciliation status, then compares the entire reconstructed producer
+receipt to the retained receipt. Reformatted but typed-equal replay
+bytes do not become exact byte matches. Missing, duplicated, reordered
+or altered report preimages, forged counts or status flags, changed
+signatures and mismatched independent pins refuse without new output.
+Warnings retain their existing exit-two and amount-availability
+semantics; structural exceptions continue to suppress amounts.
+
+The offline review explicitly records that it did not replay the
+database or execute the exporter. A selected bundle digest binds its
+bytes, not the identity of the producer or the fact that the producer
+actually executed the selected binary. Reconstructed producer claims
+are not independent database execution evidence: someone could copy
+the signed original bytes into a bundle. External custody, exporter
+build provenance, authenticated exchange reconciliation and regulatory
+certification remain outside this qualification. The private native
+PostgreSQL fixture now exercises the actual portable producer and
+offline verifier for both clean and warning-bearing reports.
