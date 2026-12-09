@@ -523,7 +523,7 @@ jobs:
         run: |
           cargo test -p apexes-oms --locked -- --include-ignored --test-threads=1 --skip readonly_execution_export_binds_principal_snapshot_and_window
           cargo test -p apexes-ems --locked -- --include-ignored --test-threads=1
-          cargo test -p apexes-live-trading --locked -- --include-ignored --test-threads=1
+          cargo test -p apexes-live-trading --locked -- --include-ignored --test-threads=1 --skip context_qualification_integrates_managed_gateway_and_market_callbacks
           cargo test -p apexes-engine --locked --test account_catalog -- --ignored --test-threads=1
           cargo test -p apexes-gateway-binance --locked --lib durable_fixture -- --ignored --test-threads=1
       - name: Qualify restricted execution report export in private PostgreSQL
@@ -536,6 +536,9 @@ jobs:
             sudo apt-get install -y --no-install-recommends postgresql
           fi
           python3 -B scripts/qualify_execution_report_export.py --pg-bindir "$(pg_config --bindir)"
+      - name: Qualify integrated live context in private PostgreSQL
+        timeout-minutes: 8
+        run: python3 -B scripts/qualify_live_context.py --pg-bindir "$(pg_config --bindir)"
       - name: Qualify isolated native ClickHouse backup and restore
         timeout-minutes: 8
         shell: bash
