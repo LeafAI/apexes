@@ -628,6 +628,8 @@ fn page_controls(ui: &mut egui::Ui, page: &mut usize, last: usize, count: usize,
 
 impl eframe::App for ReportApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::ScrollArea::vertical().show(ui, |ui| self.show(ui));
+        crate::theme::page(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| self.show(ui));
+        });
     }
 }
