@@ -276,21 +276,32 @@ impl ArrivalQueue {
         self.watermark = Some(at);
         true
     }
-    fn reserved(&self, asset: &str, excluding: Option<ParentOrderId>) -> Option<Decimal> {
+    fn reservation_holds<'a>(
+        &'a self,
+        asset: &'a str,
+        excluding: Option<ParentOrderId>,
+    ) -> impl Iterator<Item = &'a CapitalHold> {
         self.holds
             .values()
             .chain(
                 self.parents
                     .iter()
-                    .filter(|(id, _)| Some(**id) != excluding)
+                    .filter(move |(id, _)| Some(**id) != excluding)
                     .map(|(_, p)| &p.hold),
             )
             .chain(self.resting.values().map(|r| &r.hold))
-            .filter(|h| h.asset == asset)
+            .filter(move |h| h.asset == asset)
+    }
+
+    fn reserved(&self, asset: &str, excluding: Option<ParentOrderId>) -> Option<Decimal> {
+        // Legacy admission arithmetic remains unchanged.
+        self.reservation_holds(asset, excluding)
             .try_fold(Decimal::ZERO, |sum, h| sum.checked_add(h.amount))
     }
 
-    /// Read the same reservation totals used for admission. Scope this to
+    /// Read the same recorded holds used for admission, but aggregate
+    /// exactly for observational evidence rather than reuse rounded sums.
+    /// Scope this to
     /// configured unit-multiplier Spot assets; leveraged/mixed sessions
     /// need a distinct margin-aware availability contract.
     pub(crate) fn capital_snapshot(
@@ -332,10 +343,20 @@ impl ArrivalQueue {
         let mut result = HashMap::new();
         for asset in assets {
             if let Some(balance) = balances.get(asset) {
-                // Overflow or invalid ledger values are unavailable, never zero.
-                if let Some(observation) = self.reserved(asset, None).and_then(|reserved| {
-                    apexes_strategy::CapitalObservation::from_balances(*balance, reserved)
-                }) {
+                // Every stored hold for this asset must be plain Spot
+                // evidence. Do not report an incomplete sum if a hold is
+                // inconsistent with the otherwise all-Spot scope.
+                let holds = self.reservation_holds(asset, None);
+                if self
+                    .reservation_holds(asset, None)
+                    .any(|hold| hold.margin.is_some())
+                {
+                    continue;
+                }
+                if let Some(observation) = apexes_strategy::CapitalObservation::from_reservations(
+                    *balance,
+                    holds.map(|h| h.amount),
+                ) {
                     result.insert(asset.to_owned(), observation);
                 }
             }
@@ -1066,3 +1087,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod exact_capital_tests;
