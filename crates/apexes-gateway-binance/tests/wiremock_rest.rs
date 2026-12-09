@@ -2247,3 +2247,6 @@ async fn usdm_wallet_snapshot_refuses_missing_fields_and_distinguishes_missing_q
             .is_some()
     );
 }
+
+#[path = "wiremock_rest/bulk_query_capability.rs"]
+mod bulk_query_capability;

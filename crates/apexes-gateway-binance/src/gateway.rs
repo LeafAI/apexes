@@ -1661,7 +1661,7 @@ impl ExecutionGateway for BinanceExecutionGateway {
             .collect())
     }
 
-    fn supports_foreign_open_order_query(&self, asset_class: AssetClass) -> bool {
+    fn supports_open_order_query(&self, asset_class: AssetClass) -> bool {
         // Spot-only intentionally returns an empty legacy Futures list.
         // ApiFamily::from also has a fallback for unsupported asset classes;
         // neither path constitutes evidence about that product.
@@ -1670,6 +1670,10 @@ impl ExecutionGateway for BinanceExecutionGateway {
             AssetClass::Perpetual => !self.spot_only,
             _ => false,
         }
+    }
+
+    fn supports_foreign_open_order_query(&self, asset_class: AssetClass) -> bool {
+        self.supports_open_order_query(asset_class)
     }
 
     async fn count_foreign_open_orders(&self, asset_class: AssetClass) -> Result<usize, String> {
