@@ -59,6 +59,9 @@ impl LiveGuard {
     }
 }
 
+const MAX_FUTURE_CLOCK_SKEW_SECS: i64 = 10;
+const CLOSED_BAR_FUTURE_CLOCK_SKEW_SECS: i64 = 5;
+
 fn event_fresh(event: &MarketEvent, max_event_age: Duration) -> bool {
     let timestamp = match event {
         MarketEvent::Trade(e) => e.timestamp,
@@ -68,7 +71,8 @@ fn event_fresh(event: &MarketEvent, max_event_age: Duration) -> bool {
         MarketEvent::MarkPrice(e) => e.timestamp,
     };
     let age = chrono::Utc::now().signed_duration_since(timestamp);
-    age >= -chrono::Duration::seconds(5) && age.to_std().map_or(true, |age| age <= max_event_age)
+    age >= -chrono::Duration::seconds(MAX_FUTURE_CLOCK_SKEW_SECS)
+        && age.to_std().map_or(true, |age| age <= max_event_age)
 }
 
 /// Tracks the exponential-backoff delay across reconnect attempts,
@@ -369,7 +373,13 @@ async fn terminal_next(
                             || matches!(&event, MarketEvent::Depth(depth) if depth.is_invalidation()) {
                             return Err(terminal_error("terminal gateway scope, freshness or depth refused"));
                         }
-                        state.closed_bars.observe(&event, chrono::Utc::now())
+                        state
+                            .closed_bars
+                            .observe(
+                                &event,
+                                chrono::Utc::now()
+                                    + chrono::Duration::seconds(CLOSED_BAR_FUTURE_CLOCK_SKEW_SECS),
+                            )
                             .map_err(|error| terminal_error(error.reason()))?;
                         return Ok(Some((event, state)));
                     }
@@ -562,7 +572,13 @@ async fn receive_connection(
                         if !filter.allows(&event) { continue; }
                         if let Some(guard) = guard {
                             if !guard.fresh(&event) { return "market data gateway sent stale event"; }
-                            if let Err(error) = closed_bars.observe(&event, chrono::Utc::now()) { return error.reason(); }
+                            if let Err(error) = closed_bars.observe(
+                                &event,
+                                chrono::Utc::now()
+                                    + chrono::Duration::seconds(CLOSED_BAR_FUTURE_CLOCK_SKEW_SECS),
+                            ) {
+                                return error.reason();
+                            }
                             if matches!(&event, MarketEvent::Depth(depth) if depth.is_invalidation()) {
                                 guard.halt("market data order book invalidated");
                             }

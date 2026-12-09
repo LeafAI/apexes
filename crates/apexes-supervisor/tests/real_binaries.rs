@@ -28,6 +28,21 @@ use spot_testnet_readonly::{SpotTestnetReadOnlyClient, assert_spot_testnet_quies
 
 fn target_debug() -> PathBuf {
     let exe = std::env::current_exe().expect("current exe");
+    if let Some(dir) = exe.ancestors().find(|p| {
+        p.join("apexes-engine").is_file() && p.join("apexes-market-data-gateway").is_file()
+    }) {
+        return dir.to_path_buf();
+    }
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        let candidate = PathBuf::from(target_dir).join("debug");
+        if candidate.join("apexes-engine").is_file() {
+            return candidate;
+        }
+    }
+    let workspace_debug = workspace().join("target").join("debug");
+    if workspace_debug.join("apexes-engine").is_file() {
+        return workspace_debug;
+    }
     exe.parent()
         .and_then(|p| p.parent())
         .expect("target/debug")
@@ -1411,7 +1426,7 @@ fn live_tuned_spot_order_strategy(home: &std::path::Path) -> PathBuf {
     std::fs::write(
         &path,
         r#"function on_market_event(event, ctx) {
-  let quantity = param("quantity", 0.0001);
+  let quantity = param("quantity", 0.00015);
   if (event.price > 0) {
     return [{
       symbol: event.symbol,
@@ -1625,7 +1640,7 @@ fn authorized_testnet_live_set_param_changes_the_next_spot_order_quantity() {
     launch.ems_postgres_url = database_url;
     launch.risk_limits.max_order_notional = dec!(50);
     launch.risk_limits.max_order_quantity = dec!(0.0002);
-    launch.risk_limits.max_position_per_symbol = dec!(0.0003);
+    launch.risk_limits.max_position_per_symbol = dec!(0.0004);
     launch.risk_limits.max_daily_trade_count = 2;
     launch.snapshot_min_interval = Duration::from_millis(100);
     let _cleanup = DrillCleanup {
@@ -1637,7 +1652,7 @@ fn authorized_testnet_live_set_param_changes_the_next_spot_order_quantity() {
         .expect("authorized Spot Testnet session startup");
     let token = launched.info.token.clone().expect("session control token");
     let url = launched.info.control_url.clone();
-    let initial_quantity = dec!(0.0001);
+    let initial_quantity = dec!(0.00015);
     let tuned_quantity = dec!(0.0002);
 
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");

@@ -325,10 +325,12 @@ pub fn assert_spot_testnet_quiescent(
 
 fn valid_asset(asset: &str) -> bool {
     !asset.is_empty()
-        && asset.len() <= 24
-        && asset
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        && asset.chars().count() <= 24
+        && asset.chars().all(|ch| {
+            ch.is_ascii_uppercase()
+                || ch.is_ascii_digit()
+                || (!ch.is_ascii() && !ch.is_control() && !ch.is_whitespace())
+        })
 }
 
 fn valid_symbol(symbol: &str) -> bool {
