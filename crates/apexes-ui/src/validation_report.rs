@@ -82,7 +82,12 @@ impl ValidationReportApp {
         }
     }
 
+    pub fn result_id(&self) -> &str {
+        self.model.id()
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui) {
+        let palette = crate::theme::palette_of(ui.ctx());
         let receipt = self.model.receipt();
         ui.heading("Retained walk-forward validation");
         ui.label("Exact immutable receipt closure verified; research-only evidence. No execution or promotion occurs.");
@@ -94,7 +99,10 @@ impl ValidationReportApp {
         ));
         ui.horizontal(|ui| {
             ui.strong("Retained verdict:");
-            ui.label(verdict(receipt.verdict));
+            ui.colored_label(
+                verdict_color(&palette, receipt.verdict),
+                verdict(receipt.verdict),
+            );
         });
         ui.separator();
         ui.heading("Chronological folds");
@@ -224,9 +232,9 @@ fn show_search(
                 for (index, trial) in rows.iter().enumerate() {
                     ui.label((start + index).to_string());
                     if let Some(metrics) = trial.metrics {
-                        ui.label(metrics.net_pnl.to_string());
-                        ui.label(metrics.drawdown.to_string());
-                        ui.label(metrics.turnover.to_string());
+                        ui.label(crate::number_format::amount(metrics.net_pnl));
+                        ui.label(crate::number_format::amount(metrics.drawdown));
+                        ui.label(crate::number_format::amount(metrics.turnover));
                         ui.label(metrics.trade_count.to_string());
                     } else {
                         for _ in 0..4 {
@@ -248,6 +256,14 @@ fn verdict(value: Verdict) -> &'static str {
     }
 }
 
+fn verdict_color(palette: &crate::theme::Palette, value: Verdict) -> egui::Color32 {
+    match value {
+        Verdict::Accepted => palette.good,
+        Verdict::Rejected => palette.danger,
+        Verdict::NotEvaluated => palette.muted,
+    }
+}
+
 fn show_case(
     ui: &mut egui::Ui,
     model: &ValidationReportModel,
@@ -265,7 +281,11 @@ fn show_case(
 
 impl eframe::App for ValidationReportApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.show(ui);
+        crate::theme::page(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                self.show(ui);
+            });
+        });
     }
 }
 
@@ -385,8 +405,66 @@ mod tests {
             verdict: Verdict::Rejected,
         };
         let model = ValidationReportModel::from_verified("validation-id".into(), receipt);
-        let mut harness =
-            egui_kittest::Harness::builder().build_eframe(|_cc| ValidationReportApp::new(model));
+        assert_eq!(model.id(), "validation-id");
+        let app = ValidationReportApp::new(model);
+        assert_eq!(app.result_id(), "validation-id");
+        let mut harness = egui_kittest::Harness::builder().build_eframe(|_cc| app);
         harness.step();
+    }
+
+    #[test]
+    fn renders_in_light_and_dark_themes_with_formatted_metrics() {
+        use apexes_optimize::constrained::{Metrics, SearchReceipt, TrialRecord};
+        use egui_kittest::kittest::Queryable;
+        use rust_decimal_macros::dec;
+
+        for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
+            let receipt = ValidationReceipt {
+                plan_id: "plan-id".into(),
+                folds: vec![],
+                final_selection: Selection {
+                    training_result: "search-id".into(),
+                    parameters: None,
+                },
+                frozen_selection_id: "frozen-id".into(),
+                holdout: CaseResult {
+                    name: "holdout".into(),
+                    result: None,
+                    verdict: Verdict::Accepted,
+                },
+                stress: vec![],
+                verdict: Verdict::Accepted,
+            };
+            let mut model = ValidationReportModel::from_verified("validation-id".into(), receipt);
+            model.searches.insert(
+                "search-id".into(),
+                SearchReceipt {
+                    plan_id: "search-plan".into(),
+                    trials: vec![TrialRecord {
+                        parameters: BTreeMap::new(),
+                        result_id: "trial-0".into(),
+                        metrics: Some(Metrics {
+                            net_pnl: dec!(12.34000000),
+                            drawdown: dec!(0.05000000),
+                            turnover: dec!(3.00000000),
+                            trade_count: 4,
+                        }),
+                        feasible: true,
+                    }],
+                    pareto: vec![],
+                },
+            );
+            let mut harness = egui_kittest::Harness::builder().build_eframe(move |cc| {
+                cc.egui_ctx.set_visuals(visuals.clone());
+                ValidationReportApp::new(model)
+            });
+            harness.step();
+            assert!(
+                harness
+                    .query_all_by_label_contains("Accepted")
+                    .next()
+                    .is_some()
+            );
+        }
     }
 }

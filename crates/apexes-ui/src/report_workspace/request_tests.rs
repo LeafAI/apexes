@@ -5,8 +5,10 @@ fn primary_selection(fixture: &Fixture, id: &str) -> ReportSelection {
     ReportSelection::new(&fixture.root.display().to_string(), id, "").unwrap()
 }
 
-fn open(fixture: &Fixture, id: &str) -> ReportApp {
-    ReportApp::new(ReportModel::load(&fixture.store, id).unwrap(), None).unwrap()
+fn open(fixture: &Fixture, id: &str) -> LoadedReport {
+    LoadedReport::Backtest(Box::new(
+        ReportApp::new(ReportModel::load(&fixture.store, id).unwrap(), None).unwrap(),
+    ))
 }
 
 #[test]
@@ -117,6 +119,7 @@ fn editing_while_loading_discards_result_and_preserves_worker_bound() {
             ReportModel::load(&store, selection.primary()).unwrap(),
             None,
         )
+        .map(|app| LoadedReport::Backtest(Box::new(app)))
         .map_err(|e| e.to_string())
     });
     let mut workspace = ReportWorkspace::default();
@@ -228,4 +231,33 @@ fn worker_disconnect_returns_selected_failure_and_does_not_stay_busy() {
     assert!(workspace.notice().unwrap().contains("worker has stopped"));
     workspace.submit_load(&worker);
     assert!(!workspace.is_loading());
+}
+
+#[test]
+fn walk_forward_selection_refuses_comparison_and_kind_mismatch() {
+    let fixture = Fixture::new();
+    let id = fixture.result("first", "dataset");
+    let other = fixture.result("second", "dataset");
+    assert!(
+        ReportSelection::new_with_kind(
+            ReportKind::WalkForward,
+            &fixture.root.display().to_string(),
+            &id,
+            &other,
+        )
+        .is_err()
+    );
+
+    let report = open(&fixture, &id);
+    let mut workspace = ReportWorkspace::default();
+    workspace.set_kind(ReportKind::WalkForward);
+    workspace.set_selection(fixture.root.display().to_string(), &id, "");
+    let request = ReportRequest::new(workspace.selection().unwrap());
+    workspace.pending = Some(request.clone());
+    workspace.complete(ReportCompletion {
+        request,
+        result: Ok(report),
+    });
+    assert!(!workspace.has_report());
+    assert!(workspace.notice().unwrap().contains("identities differ"));
 }

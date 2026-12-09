@@ -3,20 +3,32 @@
 //! Report loading runs on the shell worker so opening a large local receipt
 //! never blocks session controls or the UI event loop.
 
-use crate::backtest_report::ReportApp;
-use crate::report_worker::{ReportCompletion, ReportRequest, ReportSelection, ReportWorker};
+use crate::report_worker::{
+    LoadedReport, ReportCompletion, ReportKind, ReportRequest, ReportSelection, ReportWorker,
+};
 
 #[derive(Default)]
 pub struct ReportWorkspace {
+    kind: ReportKind,
     store_path: String,
     primary_id: String,
     comparison_id: String,
     pending: Option<ReportRequest>,
     notice: Option<String>,
-    report: Option<ReportApp>,
+    report: Option<LoadedReport>,
 }
 
 impl ReportWorkspace {
+    pub fn set_kind(&mut self, kind: ReportKind) {
+        if self.kind != kind {
+            self.kind = kind;
+            if kind == ReportKind::WalkForward {
+                self.comparison_id.clear();
+            }
+            self.invalidate("Report kind changed; load the exact retained result.");
+        }
+    }
+
     pub fn set_selection(
         &mut self,
         store_path: impl Into<String>,
@@ -33,7 +45,11 @@ impl ReportWorkspace {
     }
 
     fn selection(&self) -> Result<ReportSelection, &'static str> {
-        ReportSelection::new(&self.store_path, &self.primary_id, &self.comparison_id)
+        let comparison = match self.kind {
+            ReportKind::Backtest => self.comparison_id.as_str(),
+            ReportKind::WalkForward => "",
+        };
+        ReportSelection::new_with_kind(self.kind, &self.store_path, &self.primary_id, comparison)
     }
 
     fn invalidate(&mut self, notice: &str) {
@@ -63,11 +79,12 @@ impl ReportWorkspace {
         self.pending = None;
         match completion.result {
             Ok(report)
-                if report.result_ids()
-                    == (
-                        completion.request.selection.primary(),
-                        completion.request.selection.comparison(),
-                    ) =>
+                if report.kind() == completion.request.selection.kind()
+                    && report.result_ids()
+                        == (
+                            completion.request.selection.primary(),
+                            completion.request.selection.comparison(),
+                        ) =>
             {
                 self.report = Some(report);
                 self.notice = Some("Loaded exact retained result evidence (read-only).".into());
@@ -82,6 +99,17 @@ impl ReportWorkspace {
         ui.label("Read-only research evidence. Loading a report never runs a strategy or connects to an exchange.");
         ui.group(|ui| {
             ui.strong("Select immutable result evidence");
+            let mut selected_kind = self.kind;
+            ui.horizontal(|ui| {
+                ui.label("Report kind:");
+                ui.selectable_value(&mut selected_kind, ReportKind::Backtest, "Backtest report");
+                ui.selectable_value(
+                    &mut selected_kind,
+                    ReportKind::WalkForward,
+                    "Walk-forward validation",
+                );
+            });
+            self.set_kind(selected_kind);
             let previous = self.selection();
             ui.label("Existing research store directory");
             ui.add(
@@ -89,22 +117,33 @@ impl ReportWorkspace {
                     .desired_width(f32::INFINITY)
                     .hint_text("/path/to/research-artifacts"),
             );
-            ui.label("Primary result ID (exact immutable receipt)");
+            ui.label(match self.kind {
+                ReportKind::Backtest => "Primary result ID (exact immutable receipt)",
+                ReportKind::WalkForward => "Validation result ID (exact immutable receipt)",
+            });
             ui.add(
                 egui::TextEdit::singleline(&mut self.primary_id)
                     .desired_width(f32::INFINITY)
                     .hint_text("64-character result artifact ID"),
             );
-            ui.label("Optional comparison result ID");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.comparison_id)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("leave blank for a single report"),
-            );
+            if self.kind == ReportKind::Backtest {
+                ui.label("Optional comparison result ID");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.comparison_id)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("leave blank for a single report"),
+                );
+            } else {
+                ui.weak("Walk-forward validation inspects a single immutable validation receipt.");
+            }
             if self.selection() != previous {
                 self.invalidate("Selection changed; load the exact retained result.");
             }
-            let load = ui.add_enabled(!worker.busy(), egui::Button::new("Load retained report"));
+            let load_label = match self.kind {
+                ReportKind::Backtest => "Load retained report",
+                ReportKind::WalkForward => "Load walk-forward validation",
+            };
+            let load = ui.add_enabled(!worker.busy(), egui::Button::new(load_label));
             if load.clicked() {
                 self.submit_load(worker);
             }
@@ -161,7 +200,7 @@ impl ReportWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backtest_report::ReportModel;
+    use crate::backtest_report::{ReportApp, ReportModel};
     use apexes_backtest::{
         BacktestConfig, CostModel, FlatFeeSchedule, InMemoryMarketDataSource, OrderIntent,
         ReplaySpeed, Strategy, StrategyContext, run_backtest,
@@ -312,7 +351,7 @@ mod tests {
         }
     }
 
-    fn loaded_workspace(fixture: &Fixture, id: &str, report: ReportApp) -> ReportWorkspace {
+    fn loaded_workspace(fixture: &Fixture, id: &str, report: LoadedReport) -> ReportWorkspace {
         let mut workspace = ReportWorkspace::default();
         workspace.set_selection(fixture.root.display().to_string(), id, "");
         let request = ReportRequest::new(workspace.selection().unwrap());
@@ -340,7 +379,11 @@ mod tests {
         let fixture = Fixture::new();
         let id = fixture.result("embedded", "dataset");
         let model = ReportModel::load(&fixture.store, &id).unwrap();
-        let workspace = loaded_workspace(&fixture, &id, ReportApp::new(model, None).unwrap());
+        let workspace = loaded_workspace(
+            &fixture,
+            &id,
+            LoadedReport::Backtest(Box::new(ReportApp::new(model, None).unwrap())),
+        );
         let worker = ReportWorker::spawn();
         let mut harness =
             Harness::builder().build_eframe(move |_cc| ReportHarnessApp { workspace, worker });
@@ -480,8 +523,11 @@ mod tests {
         assert_eq!(model.trades().len(), 1);
         assert!(!model.equity().is_empty());
 
-        let workspace =
-            loaded_workspace(&fixture, &result_id, ReportApp::new(model, None).unwrap());
+        let workspace = loaded_workspace(
+            &fixture,
+            &result_id,
+            LoadedReport::Backtest(Box::new(ReportApp::new(model, None).unwrap())),
+        );
         let worker = ReportWorker::spawn();
         let mut harness =
             Harness::builder().build_eframe(move |_cc| ReportHarnessApp { workspace, worker });

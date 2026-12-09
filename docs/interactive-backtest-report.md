@@ -150,7 +150,9 @@ refused. Payloads with both metadata fields absent are treated as legacy v1
 for backwards compatibility. A future incompatible producer must increment
 its version and add an explicit viewer decoder before publication.
 
-Walk-forward results have a separate receipt viewer:
+Walk-forward results have a separate receipt viewer and are also selectable
+from the operator shell's **Backtest reports** tab (via the **Walk-forward
+validation** kind selector, using the same bounded read-only background worker):
 
 ```sh
 cargo run --locked -p apexes-ui --bin apexes-walk-forward-report -- \\
@@ -163,7 +165,9 @@ search receipt, and recomputed aggregate verdict before displaying anything.
 It then loads each referenced search receipt and displays per-trial net P&L,
 drawdown, turnover, trade count and feasibility alongside fold-forward,
 holdout and stress verdicts. Not-evaluated and rejected stages remain explicit.
-This is research evidence only, not a promotion decision.
+This is research evidence only, not a promotion decision. The standalone
+walk-forward viewer renders inside `theme::page` with vertical scrolling and
+formats trial metrics with `number_format`.
 
 2026-12-07: the headless large-comparison smoke test measured 94 ms for five
 render frames with two synthetic reports of 12,000 equity samples and 12,000
