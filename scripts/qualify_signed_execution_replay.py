@@ -15,6 +15,7 @@ import attest_execution_export as attest
 import canary_audit as audit
 import replay_execution_export as replay
 import review_execution_windows as windows
+import review_execution_replay_bundle as bundle
 
 ROOT = Path(__file__).resolve().parent
 require = audit.require
@@ -250,6 +251,35 @@ def capture(args, env):
             "native partition result differs from fixture")
     inspect_partitions(root, entries[1:], args.order_id, args.fill_id)
     verify_partition_replay(root, manifest, exporter, root / "partition-replay.json", env, code)
+    # Independently retain the actual output bytes of the sealed native
+    # exporter, then verify them with an offline process without a DB URL.
+    bundle_path = root / "partition-replay.bundle"
+    portable = command("replay_execution_partition.py", [
+        "--manifest", path, "--manifest-sha256", file_pin(path)["sha256"],
+        "--signer-key-sha256", signer, "--database-identity-sha256", args.identity,
+        "--journal-sha256", args.journal, "--exporter", exporter,
+        "--exporter-sha256", file_pin(exporter)["sha256"], "--bundle-output", bundle_path,
+    ], code, env)
+    require(portable == bundle.decode(bundle_path.read_bytes())[0]
+            and portable == audit.parse((root / "partition-replay.json").read_bytes(), attest.MAX_REPORT),
+            "native portable producer receipt differs")
+    review_path = root / "partition-bundle-review.json"
+    offline = command("review_execution_replay_bundle.py", [
+        "--manifest", path, "--manifest-sha256", file_pin(path)["sha256"],
+        "--bundle", bundle_path, "--bundle-sha256", file_pin(bundle_path)["sha256"],
+        "--signer-key-sha256", signer, "--database-identity-sha256", args.identity,
+        "--journal-sha256", args.journal, "--exporter-sha256", file_pin(exporter)["sha256"],
+        "--output", review_path,
+    ], code, {key: value for key, value in env.items() if key != replay.URL_ENV})
+    require(offline == audit.parse(review_path.read_bytes(), attest.MAX_REPORT)
+            and offline["exports"] == portable["exports"]
+            and offline["retained_replay_report_preimages_verified"]
+            and offline["all_exact_report_bytes_matched"]
+            and offline["producer_receipt_reconstructed"]
+            and not offline["database_replayed"]
+            and not offline["exporter_execution_independently_verified"]
+            and not offline["bundle_producer_identity_verified"],
+            "native portable offline review differs")
     receipts = [verify_report_entry(root, entry, manifest, exporter,
                                    root / f"replay-{index}.json", env, code)
                 for index, entry in enumerate(entries)]
