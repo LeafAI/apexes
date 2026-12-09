@@ -549,9 +549,17 @@ async fn forward_command(
                             return Forwarded::Denied(reason.into());
                         }
                     }
-                    (SessionCommand::Halt { .. } | SessionCommand::ResumeTrading, None) => {
+                    (SessionCommand::UnwindSpot { symbol }, Some(ks)) => {
+                        ks.request_spot_unwind(symbol.clone());
+                    }
+                    (
+                        SessionCommand::Halt { .. }
+                        | SessionCommand::ResumeTrading
+                        | SessionCommand::UnwindSpot { .. },
+                        None,
+                    ) => {
                         tracing::warn!(
-                            "apexes-engine server: halt/resume received but no kill switch is configured (non-live session)"
+                            "apexes-engine server: kill-switch command received but no kill switch is configured (non-live session)"
                         );
                     }
                     _ => {}

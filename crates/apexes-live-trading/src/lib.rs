@@ -76,7 +76,11 @@ pub mod timer_checkpoint_inspection;
 pub mod timer_history_retention;
 pub mod timing_retention;
 
-pub use flatten::{FlattenConfig, FlattenReport, FlattenSetup, PositionSource, flatten_positions};
+pub use flatten::{
+    FlattenConfig, FlattenReport, FlattenSetup, PositionSource, SpotUnwindSetup, flatten_positions,
+    unwind_spot_positions,
+};
+pub use halt::StaleDataHaltPolicy;
 pub use order_executor_adapter::{
     LiveLiquidationPolicy, LiveSupplementalFillSource, OrderManagerExecutor,
 };

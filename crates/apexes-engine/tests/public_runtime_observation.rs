@@ -115,6 +115,7 @@ fn config(instruments: Vec<Instrument>, url: String, health: Arc<KillSwitch>) ->
         control: None,
         kill_switch: Some(health),
         stale_data_timeout: Some(Duration::from_secs(30)),
+        stale_data_halt_policy: Default::default(),
         resync: None,
         position_source: None,
     }

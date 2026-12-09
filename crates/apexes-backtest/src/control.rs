@@ -43,6 +43,14 @@ pub enum SessionCommand {
     /// exit. The engine endpoint latches this on the gate, independently of
     /// market ticks; receiving the command in the loop alone cannot stop it.
     StopAndCancel,
+    /// Unwinds free Spot base-asset balances with market sell orders.
+    /// Unlike `Halt { flatten: true }` (which only closes derivative
+    /// positions and leaves Spot holdings untouched), this is an explicit
+    /// operator action. `symbol: None` unwinds all configured Spot symbols.
+    UnwindSpot {
+        #[serde(default)]
+        symbol: Option<String>,
+    },
     /// Engages the live kill switch (blocks new orders, cancels all open
     /// orders) and pauses strategy dispatch. The switch itself is engaged
     /// by the engine's control endpoint directly -- this loop only drains
@@ -368,6 +376,7 @@ impl ControlHandle {
                     SessionCommand::Resume => self.paused = false,
                     SessionCommand::Stop => stop_requested = true,
                     SessionCommand::StopAndCancel => self.paused = true,
+                    SessionCommand::UnwindSpot { .. } => {}
                     SessionCommand::Halt { .. } => self.paused = true,
                     SessionCommand::ResumeTrading => self.paused = false,
                     SessionCommand::ManualOrder {
@@ -795,5 +804,21 @@ mod tests {
         let result = handle.drain_commands(&mut strategy);
 
         assert!(result.stop_requested);
+    }
+    #[test]
+    fn stop_and_cancel_and_unwind_spot_serde_roundtrip() {
+        for cmd in [
+            SessionCommand::StopAndCancel,
+            SessionCommand::UnwindSpot { symbol: None },
+            SessionCommand::UnwindSpot {
+                symbol: Some("BTCUSDT".into()),
+            },
+        ] {
+            let json = serde_json::to_string(&cmd).unwrap();
+            let decoded: SessionCommand = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, cmd);
+        }
+        let default_unwind: SessionCommand = serde_json::from_str(r#"{"UnwindSpot":{}}"#).unwrap();
+        assert_eq!(default_unwind, SessionCommand::UnwindSpot { symbol: None });
     }
 }

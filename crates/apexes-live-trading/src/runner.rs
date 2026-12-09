@@ -107,6 +107,8 @@ pub struct LiveTradingConfig {
     /// Engage `kill_switch` automatically if no market event arrives
     /// for this long. Requires `kill_switch`; `None` disables.
     pub stale_data_timeout: Option<Duration>,
+    /// Policy applied when `stale_data_timeout` engages `kill_switch`.
+    pub stale_data_halt_policy: crate::halt::StaleDataHaltPolicy,
     /// Notified when the exchange push stream (re)connects; triggers an
     /// immediate `reconcile()`. `None` relies on `reconcile_interval` only.
     pub resync: Option<Arc<tokio::sync::Notify>>,
@@ -871,10 +873,29 @@ async fn run_live_trading_inner<S: Strategy>(
                 ),
                 config: crate::flatten::FlattenConfig::default(),
             });
+        let spot_unwind = config
+            .instruments
+            .iter()
+            .any(|i| i.asset_class == apexes_core::AssetClass::Spot)
+            .then(|| crate::flatten::SpotUnwindSetup {
+                instruments: Arc::new(
+                    config
+                        .instruments
+                        .iter()
+                        .map(|i| (i.symbol.clone(), i.clone()))
+                        .collect(),
+                ),
+                config: crate::flatten::FlattenConfig::default(),
+            });
         halt_tasks.push(crate::halt::spawn_cancel_all_task(
             Arc::clone(kill_switch),
             Arc::clone(&order_manager),
             flatten,
+        ));
+        halt_tasks.push(crate::halt::spawn_spot_unwind_task(
+            Arc::clone(kill_switch),
+            Arc::clone(&order_manager),
+            spot_unwind,
         ));
         halt_tasks.push(crate::halt::spawn_shutdown_cancel_task(
             Arc::clone(kill_switch),
@@ -882,10 +903,11 @@ async fn run_live_trading_inner<S: Strategy>(
             config.instruments.iter().map(|i| i.asset_class).collect(),
         ));
         if let Some(stale_after) = config.stale_data_timeout {
-            halt_tasks.push(crate::halt::spawn_staleness_watchdog(
+            halt_tasks.push(crate::halt::spawn_staleness_watchdog_with_policy(
                 Arc::clone(kill_switch),
                 Arc::clone(&activity_clock),
                 stale_after,
+                config.stale_data_halt_policy,
             ));
         }
     } else if config.stale_data_timeout.is_some() {
@@ -921,11 +943,12 @@ async fn run_live_trading_inner<S: Strategy>(
                 let activity_clock = Arc::clone(&activity_clock);
                 let kill_switch = config.kill_switch.clone();
                 let stale_after = config.stale_data_timeout;
+                let stale_policy = config.stale_data_halt_policy;
                 move |event| {
                     // Check before refreshing, so the first event after a long
                     // stall cannot conceal the outage before the strategy runs.
                     if let (Some(ks), Some(limit)) = (&kill_switch, stale_after) {
-                        activity_clock.enforce(ks, limit);
+                        activity_clock.enforce_with_policy(ks, limit, stale_policy);
                     }
                     if let Some(ks) = &kill_switch
                         && matches!(event, MarketEvent::Depth(depth) if depth.is_invalidation())

@@ -1858,6 +1858,7 @@ async fn run_live_mode(
         control: Some(control_handle.with_lifetime_spot_pnl(lifetime_pnl)),
         kill_switch: Some(Arc::clone(&kill_switch)),
         stale_data_timeout: Some(stale_data_timeout.unwrap_or(std::time::Duration::from_secs(30))),
+        stale_data_halt_policy: Default::default(),
         resync: Some(_user_data_stream_handle.resync_notifier()),
         position_source: Some(Arc::new(BinancePositionSource(Arc::clone(
             &binance_gateway,
