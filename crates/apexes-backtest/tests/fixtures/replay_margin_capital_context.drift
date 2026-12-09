@@ -3,15 +3,20 @@ function on_market_event(event, ctx) {
     if (mc == null || mc.source != "local_ledger_margin_allocation" ||
         mc.quote_currency != "USDT" || mc.ledger_balance == null ||
         mc.allocation_scope != "configured_ledger_quote_currency" || mc.other_quote_positions != 0 ||
-        mc.unallocated_quote == null || mc.allocation_shortfall != 0) {
+        mc.unallocated_quote == null || mc.allocation_shortfall != 0 || mc.venue_wallet != null) {
         return [];
     }
     if (mc.scoped_positions == 0 && mc.total_allocated_margin == 0 && mc.event_allocated_margin == 0 &&
-        mc.unallocated_quote == mc.ledger_balance) {
+        mc.unallocated_quote == mc.ledger_balance && mc.cross_positions == 0 && mc.isolated_positions == 0 &&
+        mc.cross_allocated_margin == 0 && mc.isolated_allocated_margin == 0 && mc.event_margin_mode == null) {
         return [{symbol: event.symbol, venue: event.venue, asset_class: "perpetual", side: "buy", order_type: "market", quantity: 1}];
     }
     if (mc.scoped_positions == 1 && mc.total_allocated_margin == 10 && mc.event_allocated_margin == 10 &&
-        mc.unallocated_quote == mc.ledger_balance - 10) {
+        mc.unallocated_quote == mc.ledger_balance - 10 &&
+        ((mc.event_margin_mode == "cross" && mc.cross_positions == 1 && mc.isolated_positions == 0 &&
+          mc.cross_allocated_margin == 10 && mc.isolated_allocated_margin == 0) ||
+         (mc.event_margin_mode == "isolated" && mc.isolated_positions == 1 && mc.cross_positions == 0 &&
+          mc.isolated_allocated_margin == 10 && mc.cross_allocated_margin == 0))) {
         return [{symbol: event.symbol, venue: event.venue, asset_class: "perpetual", side: "buy", order_type: "market", quantity: 2}];
     }
     return [];

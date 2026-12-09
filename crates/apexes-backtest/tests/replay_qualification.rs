@@ -2491,6 +2491,11 @@ fn margin_capital_observation_matches_actual_leveraged_ledger() {
                     assert_eq!(mc.quote_currency, "USDT");
                     assert_eq!(mc.total_allocated_margin, Decimal::ZERO);
                     assert_eq!(mc.scoped_positions, 0);
+                    assert_eq!((mc.cross_positions, mc.isolated_positions), (0, 0));
+                    assert_eq!(mc.cross_allocated_margin, Decimal::ZERO);
+                    assert_eq!(mc.isolated_allocated_margin, Decimal::ZERO);
+                    assert_eq!(mc.event_margin_mode, None);
+                    assert!(mc.venue_wallet.is_none());
                     assert_eq!(mc.other_quote_positions, 0);
                     assert_eq!(mc.event_allocated_margin, Decimal::ZERO);
                     assert_eq!(mc.unallocated_quote, mc.ledger_balance);
@@ -2509,6 +2514,20 @@ fn margin_capital_observation_matches_actual_leveraged_ledger() {
                     assert_eq!(mc.total_allocated_margin, position.allocated_margin);
                     assert_eq!(mc.event_allocated_margin, dec!(10));
                     assert_eq!(mc.scoped_positions, 1);
+                    assert_eq!(mc.event_margin_mode, position.margin_mode);
+                    assert!(mc.venue_wallet.is_none());
+                    match position.margin_mode.unwrap() {
+                        apexes_core::MarginMode::Isolated => {
+                            assert_eq!((mc.cross_positions, mc.isolated_positions), (0, 1));
+                            assert_eq!(mc.cross_allocated_margin, Decimal::ZERO);
+                            assert_eq!(mc.isolated_allocated_margin, position.allocated_margin);
+                        }
+                        apexes_core::MarginMode::Cross => {
+                            assert_eq!((mc.cross_positions, mc.isolated_positions), (1, 0));
+                            assert_eq!(mc.cross_allocated_margin, position.allocated_margin);
+                            assert_eq!(mc.isolated_allocated_margin, Decimal::ZERO);
+                        }
+                    }
                     assert_eq!(mc.other_quote_positions, 0);
                     assert_eq!(
                         mc.unallocated_quote,

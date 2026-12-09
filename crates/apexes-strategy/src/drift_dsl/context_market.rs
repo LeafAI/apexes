@@ -895,8 +895,40 @@ fn margin_capital_value(capital: crate::MarginCapitalObservation) -> DriftValue 
             number(capital.total_allocated_margin),
         ),
         (
+            "cross_allocated_margin",
+            number(capital.cross_allocated_margin),
+        ),
+        (
+            "isolated_allocated_margin",
+            number(capital.isolated_allocated_margin),
+        ),
+        (
+            "cross_positions",
+            DriftValue::Number(capital.cross_positions as f64),
+        ),
+        (
+            "isolated_positions",
+            DriftValue::Number(capital.isolated_positions as f64),
+        ),
+        (
             "event_allocated_margin",
             number(capital.event_allocated_margin),
+        ),
+        (
+            "event_margin_mode",
+            capital.event_margin_mode.map_or(DriftValue::Null, |mode| {
+                string(match mode {
+                    apexes_core::MarginMode::Cross => "cross",
+                    apexes_core::MarginMode::Isolated => "isolated",
+                })
+            }),
+        ),
+        (
+            "venue_wallet",
+            capital
+                .venue_wallet
+                .as_ref()
+                .map_or(DriftValue::Null, usdm_wallet_value),
         ),
         (
             "unallocated_quote",
@@ -1248,6 +1280,14 @@ mod tests {
         assert!(matches!(view.get("updated_at"), Some(DriftValue::Null)));
         assert!(matches!(fields.get("spot_wallet"), Some(DriftValue::Null)));
         assert!(matches!(fields.get("demo_account"), Some(DriftValue::Null)));
+        let Some(DriftValue::Object(capital)) = fields.get("margin_capital") else {
+            panic!("local margin capital")
+        };
+        assert_eq!(capital.get("venue_wallet"), fields.get("usdm_wallet"));
+        assert_eq!(capital.get("ledger_balance"), Some(&DriftValue::Null));
+        assert_eq!(capital.get("unallocated_quote"), Some(&DriftValue::Null));
+        assert_eq!(capital.get("allocation_shortfall"), Some(&DriftValue::Null));
+        assert_eq!(capital.get("event_margin_mode"), Some(&DriftValue::Null));
         assert!(context.capital.is_none());
         context.now += TimeDelta::seconds(31);
         let mut value = DriftValue::Object(HashMap::new());
@@ -1256,6 +1296,10 @@ mod tests {
             panic!("context object")
         };
         assert!(matches!(fields.get("usdm_wallet"), Some(DriftValue::Null)));
+        let Some(DriftValue::Object(capital)) = fields.get("margin_capital") else {
+            panic!("local capital survives stale wallet")
+        };
+        assert_eq!(capital.get("venue_wallet"), Some(&DriftValue::Null));
     }
 
     #[test]
@@ -2097,6 +2141,12 @@ mod tests {
             quote_currency: "USDT".into(),
             ledger_balance: Some(dec!(10000)),
             total_allocated_margin: dec!(6200),
+            cross_allocated_margin: dec!(1200),
+            isolated_allocated_margin: dec!(5000),
+            cross_positions: 1,
+            isolated_positions: 1,
+            event_margin_mode: Some(apexes_core::MarginMode::Isolated),
+            venue_wallet: None,
             scoped_positions: 2,
             other_quote_positions: 1,
             event_allocated_margin: dec!(5000),
@@ -2141,10 +2191,35 @@ mod tests {
             Some(DriftValue::Number(v)) if *v == 1.0
         ));
 
+        assert_eq!(
+            fields.get("cross_allocated_margin"),
+            Some(&number(dec!(1200)))
+        );
+        assert_eq!(
+            fields.get("isolated_allocated_margin"),
+            Some(&number(dec!(5000)))
+        );
+        assert_eq!(
+            fields.get("cross_positions"),
+            Some(&DriftValue::Number(1.0))
+        );
+        assert_eq!(
+            fields.get("isolated_positions"),
+            Some(&DriftValue::Number(1.0))
+        );
+        assert_eq!(fields.get("event_margin_mode"), Some(&string("isolated")));
+        assert_eq!(fields.get("venue_wallet"), Some(&DriftValue::Null));
+
         let missing = crate::MarginCapitalObservation {
             quote_currency: "USDT".into(),
             ledger_balance: None,
             total_allocated_margin: dec!(1000),
+            cross_allocated_margin: dec!(1000),
+            isolated_allocated_margin: Decimal::ZERO,
+            cross_positions: 1,
+            isolated_positions: 0,
+            event_margin_mode: Some(apexes_core::MarginMode::Cross),
+            venue_wallet: None,
             scoped_positions: 1,
             other_quote_positions: 0,
             event_allocated_margin: dec!(1000),

@@ -1,6 +1,6 @@
 //! F04.03 — Read-only local ledger margin context for a unique event instrument.
 //! Not an exchange balance, available capital calculation or admission decision.
-use crate::{InstrumentContext, Position, StrategyContext};
+use crate::{InstrumentContext, Position, StrategyContext, depth_arithmetic as exact};
 use apexes_core::{AssetClass, Instrument, MarginMode, MarketEvent};
 use rust_decimal::Decimal;
 
@@ -41,11 +41,21 @@ pub struct MarginCapitalObservation {
     pub ledger_balance: Option<Decimal>,
     /// Sum of managed allocations in the selected quote currency only.
     pub total_allocated_margin: Decimal,
+    /// Exact local allocations by margin mode, in the same quote currency.
+    pub cross_allocated_margin: Decimal,
+    pub isolated_allocated_margin: Decimal,
+    pub cross_positions: usize,
+    pub isolated_positions: usize,
     /// Number of active managed positions in the selected quote.
     pub scoped_positions: usize,
     /// Active managed positions denominated in other known quotes.
     pub other_quote_positions: usize,
     pub event_allocated_margin: Decimal,
+    /// Absent for a flat event instrument; never inferred from other positions.
+    pub event_margin_mode: Option<MarginMode>,
+    /// Independently qualified venue-reported wallet evidence for this
+    /// instrument at this callback. Not used in local allocation arithmetic.
+    pub venue_wallet: Option<apexes_core::UsdmWalletObservation>,
     pub unallocated_quote: Option<Decimal>,
     pub allocation_shortfall: Option<Decimal>,
     pub input_coverage: Option<MarginInputCoverage>,
@@ -176,43 +186,65 @@ impl StrategyContext<'_> {
             return None;
         }
         let quote_currency = quote(instrument)?;
-        let mut total_allocated_margin = Decimal::ZERO;
+        let mut cross = exact::NonnegativeSum::default();
+        let mut isolated = exact::NonnegativeSum::default();
+        let mut cross_positions = 0usize;
+        let mut isolated_positions = 0usize;
         let mut event_allocated_margin = Decimal::ZERO;
-        let mut scoped_positions = 0usize;
+        let mut event_margin_mode = None;
         let mut other_quote_positions = 0usize;
         for (key, position) in self.positions {
             let Some(scoped) = allocation_instrument(market, key, position)? else {
                 continue;
             };
             if quote(scoped)? == quote_currency {
-                total_allocated_margin =
-                    total_allocated_margin.checked_add(position.allocated_margin)?;
-                scoped_positions += 1;
+                let mode = position.margin_mode?;
+                match mode {
+                    MarginMode::Cross => {
+                        cross.push(position.allocated_margin)?;
+                        cross_positions += 1;
+                    }
+                    MarginMode::Isolated => {
+                        isolated.push(position.allocated_margin)?;
+                        isolated_positions += 1;
+                    }
+                }
                 if key == &instrument.symbol {
                     event_allocated_margin = position.allocated_margin;
+                    event_margin_mode = Some(mode);
                 }
             } else {
                 other_quote_positions += 1;
             }
         }
+        let cross_allocated_margin = cross.finish()?;
+        let isolated_allocated_margin = isolated.finish()?;
+        let total_allocated_margin = exact::add(cross_allocated_margin, isolated_allocated_margin)?;
+        let scoped_positions = cross_positions.checked_add(isolated_positions)?;
         let ledger_balance = match self.balances.get(quote_currency).copied() {
             Some(bal) if bal < Decimal::ZERO => return None,
             other => other,
         };
         let (unallocated_quote, allocation_shortfall) = match ledger_balance {
-            Some(bal) => (
-                Some(bal.checked_sub(total_allocated_margin)?.max(Decimal::ZERO)),
-                Some(total_allocated_margin.checked_sub(bal)?.max(Decimal::ZERO)),
-            ),
+            Some(bal) => {
+                let (surplus, deficit) = exact::surplus_deficit(bal, total_allocated_margin)?;
+                (Some(surplus), Some(deficit))
+            }
             None => (None, None),
         };
         Some(MarginCapitalObservation {
             quote_currency: quote_currency.to_owned(),
             ledger_balance,
             total_allocated_margin,
+            cross_allocated_margin,
+            isolated_allocated_margin,
+            cross_positions,
+            isolated_positions,
             scoped_positions,
             other_quote_positions,
             event_allocated_margin,
+            event_margin_mode,
+            venue_wallet: market.usdm_wallet(self.now).cloned(),
             unallocated_quote,
             allocation_shortfall,
             input_coverage: if self
@@ -337,7 +369,19 @@ mod tests {
             &self,
             symbol: &str,
         ) -> (Option<MarginCapitalObservation>, Option<MarginObservation>) {
-            let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+            self.observe_with_wallet(
+                symbol,
+                chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+                None,
+            )
+        }
+
+        fn observe_with_wallet(
+            &self,
+            symbol: &str,
+            now: chrono::DateTime<chrono::Utc>,
+            wallet: Option<&apexes_core::UsdmWalletObservation>,
+        ) -> (Option<MarginCapitalObservation>, Option<MarginObservation>) {
             let event = trade(symbol, now);
             let rules = HashMap::new();
             let open_orders = HashMap::new();
@@ -351,11 +395,13 @@ mod tests {
                 now,
                 market: InstrumentContext::for_event(&event, &self.instruments, &rules).map(
                     |market| {
-                        market.with_margin_input_coverage(Some(MarginInputCoverage {
-                            scoped_positions: 2,
-                            maintenance_requirements_known: 2,
-                            positive_marks_present: 2,
-                        }))
+                        market
+                            .with_usdm_wallet(wallet, now)
+                            .with_margin_input_coverage(Some(MarginInputCoverage {
+                                scoped_positions: 2,
+                                maintenance_requirements_known: 2,
+                                positive_marks_present: 2,
+                            }))
                     },
                 ),
                 book: None,
@@ -665,4 +711,5 @@ mod tests {
                 .is_none()
         );
     }
+    mod exact_capital_tests;
 }
