@@ -448,7 +448,8 @@ class Journal:
                 # For rollback, the target is intentionally derived from the
                 # first attempt and retained in its event, not recomputed from
                 # the newer state during a retry.
-                require(all(previous.get(key) == value for key, value in intent.items()),
+                require(all(key in previous and canonical(previous[key]) == canonical(value)
+                            for key, value in intent.items()),
                         "operation identity conflict")
                 if historical_authorization_check is not None:
                     require(authorization_check is not None, "historical approval requires an authorization gate")

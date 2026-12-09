@@ -914,5 +914,15 @@ class CanaryTests(unittest.TestCase):
             self.j.read()
 
 
+    def test_apply_intent_retry_rejects_bool_int_type_confusion(self):
+        self.j.apply_intent("stage-bool-check", {
+            "kind": "stage", "actor": "operator", "release": B, "basis_points": 1,
+        }, 100)
+        with self.assertRaisesRegex(ValueError, "operation identity conflict"):
+            self.j.apply_intent("stage-bool-check", {
+                "kind": "stage", "actor": "operator", "release": B, "basis_points": True,
+            }, 101)
+
+
 if __name__ == "__main__":
     unittest.main()
