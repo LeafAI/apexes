@@ -41,6 +41,17 @@ struct Health {
     reason: String,
     open_order_queries: Tracker,
     user_streams: crate::user_stream_health::Tracker,
+    promotion_handoff: PromotionHandoff,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum PromotionHandoff {
+    #[default]
+    NotRequired,
+    Pending,
+    Verified(Instant),
+    Consumed,
+    Refused,
 }
 
 #[derive(Debug, Default)]
@@ -78,6 +89,7 @@ impl KillSwitch {
                 reason: "initializing live dependencies".into(),
                 open_order_queries: Tracker::default(),
                 user_streams: Default::default(),
+                promotion_handoff: PromotionHandoff::NotRequired,
             })),
             ..Self::default()
         }
@@ -319,6 +331,61 @@ impl KillSwitch {
         self.notify.notify_waiters();
     }
 
+    /// Install a one-shot startup proof requirement before doing the
+    /// promoted wallet/order reconciliation. It cannot be renewed or
+    /// removed in this process, including after a failure.
+    pub fn begin_promotion_handoff(&self) -> bool {
+        if !self.promotion_authority_required_and_valid() {
+            return false;
+        }
+        let mut health = self.health_lock();
+        let Some(h) = health.as_mut() else {
+            return false;
+        };
+        if h.phase != SessionPhase::Reconciling
+            || self.is_engaged()
+            || !matches!(h.promotion_handoff, PromotionHandoff::NotRequired)
+        {
+            return false;
+        }
+        h.promotion_handoff = PromotionHandoff::Pending;
+        true
+    }
+
+    /// The deadline is anchored at the first independent wallet request,
+    /// not when the final order readback completes.
+    pub fn qualify_promotion_handoff(&self, deadline: Instant) -> bool {
+        if !self.promotion_authority_required_and_valid() {
+            return false;
+        }
+        let mut health = self.health_lock();
+        let Some(h) = health.as_mut() else {
+            return false;
+        };
+        if h.phase != SessionPhase::Reconciling
+            || self.is_engaged()
+            || !matches!(h.promotion_handoff, PromotionHandoff::Pending)
+            || deadline <= Instant::now()
+        {
+            return false;
+        }
+        h.promotion_handoff = PromotionHandoff::Verified(deadline);
+        true
+    }
+
+    /// Flatten/amend paths may bypass ordinary managed phase checks for
+    /// emergency risk reduction, but never bypass a required unconsumed
+    /// startup handoff or a lost promotion lease.
+    pub fn promotion_dispatch_authority_valid(&self) -> bool {
+        self.promotion_authority_valid()
+            && self.health_lock().as_ref().is_none_or(|h| {
+                matches!(
+                    h.promotion_handoff,
+                    PromotionHandoff::NotRequired | PromotionHandoff::Consumed
+                )
+            })
+    }
+
     /// Only the startup path may advance to Running. Never clear a fault.
     pub fn startup_ready(&self) {
         if !self.promotion_authority_valid() {
@@ -330,6 +397,18 @@ impl KillSwitch {
             && h.phase == SessionPhase::Reconciling
             && !self.is_engaged()
         {
+            match h.promotion_handoff {
+                PromotionHandoff::NotRequired => {}
+                PromotionHandoff::Verified(deadline) if deadline > Instant::now() => {
+                    h.promotion_handoff = PromotionHandoff::Consumed;
+                }
+                _ => {
+                    h.promotion_handoff = PromotionHandoff::Refused;
+                    drop(health);
+                    self.fault("promoted startup inventory proof missing or expired; reconcile before restart");
+                    return;
+                }
+            }
             h.phase = SessionPhase::Running;
             h.reason.clear();
             tracing::info!("live session health: Running");
@@ -391,7 +470,7 @@ impl KillSwitch {
     /// cancel-all sweep has finished. Call BEFORE [`Self::engage`] so the
     /// runner sees the request when it wakes. Cleared on release.
     pub fn request_flatten(&self) -> bool {
-        if !self.promotion_authority_valid() {
+        if !self.promotion_dispatch_authority_valid() {
             return false;
         }
         let _health = self.health_lock();
@@ -1135,5 +1214,83 @@ mod promotion_authority_tests {
         assert!(gate.is_engaged());
         assert!(gate.blocks_submissions());
         assert_ne!(gate.phase(), Some(SessionPhase::Running));
+    }
+}
+
+#[cfg(test)]
+mod promotion_handoff_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn startup() -> KillSwitch {
+        let gate = KillSwitch::managed();
+        assert!(gate.require_promotion_authority(Instant::now() + Duration::from_secs(60)));
+        gate.begin_reconciliation();
+        gate
+    }
+
+    #[test]
+    fn pending_proof_blocks_flatten_and_readiness_and_cannot_be_rearmed() {
+        let gate = startup();
+        assert!(gate.begin_promotion_handoff());
+        assert!(!gate.begin_promotion_handoff());
+        assert!(gate.promotion_authority_valid());
+        assert!(!gate.promotion_dispatch_authority_valid());
+        assert!(!gate.request_flatten());
+        gate.startup_ready();
+        assert!(gate.is_engaged());
+        assert!(gate.blocks_submissions());
+        assert!(!gate.qualify_promotion_handoff(Instant::now() + Duration::from_secs(30)));
+        assert!(!gate.begin_promotion_handoff());
+        assert!(gate.try_release().is_err());
+    }
+
+    #[test]
+    fn verified_proof_is_consumed_once_at_readiness_and_lease_remains_required() {
+        let gate = startup();
+        assert!(gate.begin_promotion_handoff());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        assert!(gate.qualify_promotion_handoff(deadline));
+        assert!(!gate.qualify_promotion_handoff(deadline));
+        assert!(!gate.promotion_dispatch_authority_valid());
+        gate.startup_ready();
+        assert_eq!(gate.phase(), Some(SessionPhase::Running));
+        assert!(gate.promotion_dispatch_authority_valid());
+        assert!(!gate.blocks_submissions());
+        assert!(!gate.begin_promotion_handoff());
+        gate.lose_promotion_authority();
+        assert!(!gate.promotion_dispatch_authority_valid());
+        assert!(gate.blocks_submissions());
+    }
+
+    #[test]
+    fn elapsed_verified_deadline_latches_refusal_even_with_fresh_promotion_lease() {
+        let gate = startup();
+        assert!(gate.begin_promotion_handoff());
+        // Deterministically model the deadline elapsed after qualification.
+        gate.health_lock().as_mut().unwrap().promotion_handoff =
+            PromotionHandoff::Verified(Instant::now() - Duration::from_secs(1));
+        assert!(gate.promotion_authority_valid());
+        assert!(!gate.promotion_dispatch_authority_valid());
+        gate.startup_ready();
+        assert!(gate.is_engaged());
+        assert!(gate.blocks_submissions());
+        assert!(!gate.request_flatten());
+        assert!(!gate.qualify_promotion_handoff(Instant::now() + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn unmanaged_unrestricted_and_faulted_sessions_cannot_register_proof() {
+        let gate = KillSwitch::new();
+        assert!(!gate.begin_promotion_handoff());
+        let legacy = KillSwitch::managed();
+        legacy.begin_reconciliation();
+        assert!(!legacy.begin_promotion_handoff());
+        legacy.startup_ready();
+        assert!(legacy.promotion_dispatch_authority_valid());
+        let gate = startup();
+        gate.fault("test fault");
+        assert!(!gate.begin_promotion_handoff());
+        assert!(!gate.qualify_promotion_handoff(Instant::now() + Duration::from_secs(30)));
     }
 }

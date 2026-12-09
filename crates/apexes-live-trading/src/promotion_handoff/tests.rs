@@ -41,6 +41,24 @@ fn wallet() -> HashMap<String, SpotWalletBalance> {
     ])
 }
 
+fn snapshot(balances: HashMap<String, SpotWalletBalance>) -> SpotWalletSnapshot {
+    let at = Utc::now();
+    SpotWalletSnapshot::new(
+        at,
+        at,
+        balances.into_iter().map(|(asset, value)| {
+            (
+                asset,
+                apexes_core::SpotWalletBalance {
+                    free: value.free,
+                    locked: value.locked,
+                },
+            )
+        }),
+    )
+    .unwrap()
+}
+
 fn fill() -> Fill {
     Fill {
         id: FillId(Uuid::new_v4()),
@@ -121,7 +139,7 @@ async fn exact_recovered_owned_position_and_wallet_are_not_double_credited() {
     );
     let observed = Mutex::new(VecDeque::from([wallet(), second]));
     let report = recover_promoted_spot(&mut orders, &instruments(), &gate, || {
-        std::future::ready(Ok(observed.lock().unwrap().pop_front().unwrap()))
+        std::future::ready(Ok(snapshot(observed.lock().unwrap().pop_front().unwrap())))
     })
     .await
     .unwrap();
@@ -152,7 +170,7 @@ async fn nonempty_or_unverified_readback_refuses_before_or_after_wallet() {
         let calls = Mutex::new(0);
         let result = recover_promoted_spot(&mut orders, &instruments(), &gate, || {
             *calls.lock().unwrap() += 1;
-            std::future::ready(Ok(wallet()))
+            std::future::ready(Ok(snapshot(wallet())))
         })
         .await;
         assert!(matches!(result, Err(PromotionHandoffError::WorkingOrders)));
@@ -180,7 +198,7 @@ async fn changed_wallet_missing_asset_and_locked_funds_fail_closed() {
         }
         let source = Mutex::new(VecDeque::from([first, second]));
         let result = recover_promoted_spot(&mut orders, &instruments(), &gate, || {
-            std::future::ready(Ok(source.lock().unwrap().pop_front().unwrap()))
+            std::future::ready(Ok(snapshot(source.lock().unwrap().pop_front().unwrap())))
         })
         .await;
         assert!(result.is_err(), "{mode}");
@@ -195,7 +213,7 @@ async fn changed_durable_prefix_refuses_without_reinitializing() {
     let mut orders = clean();
     orders.baseline = false;
     let result = recover_promoted_spot(&mut orders, &instruments(), &gate, || {
-        std::future::ready(Ok(wallet()))
+        std::future::ready(Ok(snapshot(wallet())))
     })
     .await;
     assert!(matches!(
@@ -214,7 +232,7 @@ async fn absent_or_lost_authority_prevents_handoff_and_new_dispatch() {
     let unrestricted = KillSwitch::managed();
     let mut orders = clean();
     let result = recover_promoted_spot(&mut orders, &instruments(), &unrestricted, || {
-        std::future::ready(Ok(wallet()))
+        std::future::ready(Ok(snapshot(wallet())))
     })
     .await;
     assert!(matches!(result, Err(PromotionHandoffError::Authority)));
@@ -224,7 +242,7 @@ async fn absent_or_lost_authority_prevents_handoff_and_new_dispatch() {
     let mut orders = clean();
     let result = recover_promoted_spot(&mut orders, &instruments(), &gate, || {
         gate.lose_promotion_authority();
-        std::future::ready(Ok(wallet()))
+        std::future::ready(Ok(snapshot(wallet())))
     })
     .await;
     assert!(matches!(result, Err(PromotionHandoffError::Authority)));
@@ -238,7 +256,7 @@ async fn reconcile_and_wallet_failures_are_redacted() {
     let mut orders = clean();
     orders.fail_reconcile = true;
     let result = recover_promoted_spot(&mut orders, &instruments(), &g, || {
-        std::future::ready(Ok(wallet()))
+        std::future::ready(Ok(snapshot(wallet())))
     })
     .await;
     assert!(matches!(result, Err(PromotionHandoffError::Orders(_))));
@@ -251,4 +269,190 @@ async fn reconcile_and_wallet_failures_are_redacted() {
     .await;
     assert!(matches!(result, Err(PromotionHandoffError::Wallet)));
     assert!(g.is_engaged());
+}
+
+fn snapshot_at(
+    requested: DateTime<Utc>,
+    received: DateTime<Utc>,
+    balances: HashMap<String, SpotWalletBalance>,
+) -> SpotWalletSnapshot {
+    SpotWalletSnapshot::new(
+        requested,
+        received,
+        balances.into_iter().map(|(asset, value)| {
+            (
+                asset,
+                apexes_core::SpotWalletBalance {
+                    free: value.free,
+                    locked: value.locked,
+                },
+            )
+        }),
+    )
+    .unwrap()
+}
+
+#[test]
+fn selected_wallet_requires_the_actual_request_interval_and_fresh_exact_rows() {
+    let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let completed = start + chrono::TimeDelta::seconds(2);
+    let instruments = instruments();
+    let exact = snapshot_at(start, completed, wallet());
+    let observed = SelectedWallet::read(&exact, &instruments, start, completed).unwrap();
+    assert!(observed.fresh_at(start + chrono::TimeDelta::seconds(30)));
+    assert!(
+        !observed
+            .fresh_at(start + chrono::TimeDelta::seconds(30) + chrono::TimeDelta::nanoseconds(1))
+    );
+    assert!(!observed.fresh_at(start));
+    for (requested, received) in [
+        (start - chrono::TimeDelta::nanoseconds(1), completed),
+        (start, completed + chrono::TimeDelta::nanoseconds(1)),
+        (
+            start + chrono::TimeDelta::seconds(3),
+            start + chrono::TimeDelta::seconds(4),
+        ),
+    ] {
+        let wrong = snapshot_at(requested, received, wallet());
+        assert!(SelectedWallet::read(&wrong, &instruments, start, completed).is_err());
+    }
+}
+
+#[test]
+fn later_observation_must_be_distinct_nonoverlapping_and_equal() {
+    let t = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let one = chrono::TimeDelta::seconds(1);
+    let instruments = instruments();
+    let read = |a, b, balances| {
+        SelectedWallet::read(&snapshot_at(a, b, balances), &instruments, a, b).unwrap()
+    };
+    let first = read(t, t + one, wallet());
+    assert!(!first.agrees_with(&read(t, t + one, wallet())));
+    assert!(!first.agrees_with(&read(t, t + one * 2, wallet())));
+    assert!(first.agrees_with(&read(t + one, t + one * 2, wallet())));
+    let mut changed = wallet();
+    changed.get_mut("USDT").unwrap().free -= dec!(0.001);
+    assert!(!first.agrees_with(&read(t + one, t + one * 2, changed)));
+}
+
+#[test]
+fn multilateral_scope_requires_every_selected_asset_and_ignores_unrelated_rows() {
+    let mut instruments = instruments();
+    instruments.push(
+        Instrument::new(
+            "ETHUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("ETH".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap(),
+    );
+    let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let mut balances = wallet();
+    assert!(
+        SelectedWallet::read(&snapshot_at(at, at, balances.clone()), &instruments, at, at).is_err()
+    );
+    balances.insert(
+        "ETH".into(),
+        SpotWalletBalance {
+            free: Decimal::ZERO,
+            locked: Decimal::ZERO,
+        },
+    );
+    balances.insert(
+        "EXTRA".into(),
+        SpotWalletBalance {
+            free: dec!(1),
+            locked: dec!(1),
+        },
+    );
+    let selected =
+        SelectedWallet::read(&snapshot_at(at, at, balances), &instruments, at, at).unwrap();
+    assert_eq!(selected.balances.len(), 3);
+    assert_eq!(selected.balances["ETH"].free, Decimal::ZERO);
+    assert!(!selected.balances.contains_key("EXTRA"));
+    assert!(validate_scope(&instruments).is_ok());
+    instruments.push(instruments[0].clone());
+    assert!(validate_scope(&instruments).is_err());
+    assert!(validate_scope(&[]).is_err());
+}
+
+#[tokio::test]
+async fn missing_zero_balance_is_not_empty_predecessor_inventory() {
+    let gate = gate();
+    let mut orders = clean();
+    orders.fills.clear();
+    let mut missing = wallet();
+    missing.remove("BTC");
+    let result = recover_promoted_spot(&mut orders, &instruments(), &gate, || {
+        std::future::ready(Ok(snapshot(missing.clone())))
+    })
+    .await;
+    assert!(matches!(result, Err(PromotionHandoffError::Wallet)));
+    assert_eq!(orders.steps, ["reconcile", "orders"]);
+    assert!(gate.is_engaged());
+    assert!(!gate.promotion_dispatch_authority_valid());
+}
+
+#[tokio::test]
+async fn reused_wallet_snapshot_refuses_after_first_read_and_baseline() {
+    let gate = gate();
+    let mut orders = clean();
+    let cached = Mutex::new(None::<SpotWalletSnapshot>);
+    let result = recover_promoted_spot(&mut orders, &instruments(), &gate, || {
+        let mut cached = cached.lock().unwrap();
+        std::future::ready(Ok(cached.get_or_insert_with(|| snapshot(wallet())).clone()))
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(PromotionHandoffError::Wallet | PromotionHandoffError::WalletChanged)
+    ));
+    assert_eq!(orders.steps, ["reconcile", "orders", "initialize"]);
+    assert!(gate.is_engaged());
+}
+
+#[tokio::test]
+async fn successful_handoff_never_grants_dispatch_until_readiness_consumes_proof() {
+    let gate = gate();
+    let mut orders = clean();
+    recover_promoted_spot(&mut orders, &instruments(), &gate, || {
+        std::future::ready(Ok(snapshot(wallet())))
+    })
+    .await
+    .unwrap();
+    assert!(gate.blocks_submissions());
+    assert!(!gate.promotion_dispatch_authority_valid());
+    assert!(!gate.request_flatten());
+    gate.startup_ready();
+    assert!(!gate.blocks_submissions());
+    assert!(gate.promotion_dispatch_authority_valid());
+    assert!(gate.request_flatten());
+    gate.lose_promotion_authority();
+    assert!(!gate.promotion_dispatch_authority_valid());
+    assert!(!gate.request_flatten());
+}
+
+#[tokio::test]
+async fn repeated_handoff_never_reinitializes_existing_baseline() {
+    let gate = gate();
+    let mut orders = clean();
+    recover_promoted_spot(&mut orders, &instruments(), &gate, || {
+        std::future::ready(Ok(snapshot(wallet())))
+    })
+    .await
+    .unwrap();
+    let previous = orders.steps.clone();
+    let result = recover_promoted_spot(&mut orders, &instruments(), &gate, || {
+        std::future::ready(Ok(snapshot(wallet())))
+    })
+    .await;
+    assert!(matches!(result, Err(PromotionHandoffError::Authority)));
+    assert_eq!(orders.steps, previous);
+    assert!(gate.is_engaged());
 }

@@ -456,18 +456,31 @@ The normal unpromoted Testnet startup path is unchanged.
 2. Require explicit supported Spot known-order and foreign-order readback,
    with no local or persisted working orders. No unknown or foreign order
    is canceled by the handoff.
-3. Read the account wallet; reconstruct strategy-owned Spot inventory
-   from the durable fills using the existing lifecycle baseline. Do not
-   credit the historical fills to the wallet again.
-4. Read the wallet independently a second time, requiring the selected
-   base and quote balances (including missing versus explicit zero) to
-   agree exactly. Refuse locked relevant assets or insufficient owned
-   inventory; ignore changes to unrelated assets.
+3. Read a typed authenticated Spot wallet snapshot; require every
+   selected base and quote row explicitly, including zero balances.
+   The bounded adapter rejects malformed/duplicate rows, invalid exact
+   totals and requests taking more than five seconds. Reconstruct
+   strategy-owned inventory from durable fills using the existing
+   lifecycle baseline; never credit those fills to the wallet again.
+4. Read a fresh typed snapshot in a distinct, nonoverlapping request.
+   Require the selected base and quote amounts to agree exactly.
+   Refuse cached, future, stale, missing, changed or locked selected
+   amounts or insufficient owned inventory; ignore unrelated assets.
 5. Repeat the order readback and verify that the exact persisted fill
    list and fill/terminal sequence checkpoints still match the initialized
    baseline. Do not reset or silently advance the baseline.
-6. Confirm fresh promotion authority again. The handoff does not release
-   the trading gate; the ordinary subsequent startup checks still apply.
+6. Confirm fresh promotion authority and both wallet timestamps again.
+   Install a one-shot monotonic startup proof deadline, measured from
+   the start of the first wallet request (30 seconds). The handoff
+   does not release the trading gate. The existing market-data readiness
+   transition must consume this proof before its deadline. If readiness
+   is late or the proof is missing, the managed session faults and
+   requires restart/reconciliation. Neither a second handoff nor an
+   in-process proof renewal is permitted. Normal submission, flatten,
+   and amend paths cannot bypass this unconsumed proof; cancellation
+   remains available. After readiness the regular promotion lease
+   remains continuously required; this one-shot proof is not a runtime
+   wallet-refresh policy.
 
 The entire handoff has a 30-second deadline; any failure halts startup.
 There is no retry in place after the baseline has been initialized.

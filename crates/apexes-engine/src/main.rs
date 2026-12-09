@@ -1794,22 +1794,7 @@ async fn run_live_mode(
             &mut order_manager,
             &launch_config.instruments,
             &kill_switch,
-            || async {
-                Ok(binance_gateway
-                    .spot_balances()
-                    .await?
-                    .into_iter()
-                    .map(|(asset, balance)| {
-                        (
-                            asset,
-                            apexes_live_trading::SpotWalletBalance {
-                                free: balance.free,
-                                locked: balance.locked,
-                            },
-                        )
-                    })
-                    .collect())
-            },
+            || binance_gateway.spot_wallet_snapshot(),
         )
         .await?;
         tracing::info!("promoted startup: verified bounded inventory handoff");

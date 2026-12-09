@@ -2098,10 +2098,10 @@ impl OrderManager {
         if self
             .kill_switch
             .as_ref()
-            .is_some_and(|gate| !gate.promotion_authority_valid())
+            .is_some_and(|gate| !gate.promotion_dispatch_authority_valid())
         {
             return Err(OmsError::TradingHalted {
-                reason: "runtime promotion lease lost".into(),
+                reason: "runtime promotion lease or startup handoff unavailable".into(),
             });
         }
         if flatten
@@ -2185,7 +2185,7 @@ impl OrderManager {
             self.spot_reservations.insert(order_id, reservation);
         }
         if let Some(ks) = &self.kill_switch
-            && (!ks.promotion_authority_valid() || (!flatten && ks.blocks_submissions()))
+            && (!ks.promotion_dispatch_authority_valid() || (!flatten && ks.blocks_submissions()))
         {
             // No gateway call occurred: persist a definite local refusal.
             order.status = OrderStatus::Rejected;
@@ -2285,10 +2285,10 @@ impl OrderManager {
         if self
             .kill_switch
             .as_ref()
-            .is_some_and(|gate| !gate.promotion_authority_valid())
+            .is_some_and(|gate| !gate.promotion_dispatch_authority_valid())
         {
             return Err(OmsError::TradingHalted {
-                reason: "runtime promotion lease lost".into(),
+                reason: "runtime promotion lease or startup handoff unavailable".into(),
             });
         }
         if self
@@ -2363,10 +2363,10 @@ impl OrderManager {
         if self
             .kill_switch
             .as_ref()
-            .is_some_and(|gate| !gate.promotion_authority_valid())
+            .is_some_and(|gate| !gate.promotion_dispatch_authority_valid())
         {
             return Err(OmsError::TradingHalted {
-                reason: "runtime promotion lease lost".into(),
+                reason: "runtime promotion lease or startup handoff unavailable".into(),
             });
         }
         match self.gateway.amend_order(&order_snapshot, &amend).await {
