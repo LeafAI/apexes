@@ -97,6 +97,11 @@ const SUBMISSION_REFUSAL_STATEMENTS: &[&str] = &[
     "ALTER TABLE orders ADD CONSTRAINT orders_submission_refusal_evidence_check CHECK ((submission_refusal_kind IS NULL AND submission_refusal_sha256 IS NULL AND submission_refused_at IS NULL) OR (submission_refusal_kind IS NOT NULL AND submission_refused_at IS NOT NULL AND status='Rejected' AND submission_state='Rejected' AND exchange_order_id IS NULL AND filled_quantity=0 AND submission_refused_at >= created_at AND submission_refused_at <= updated_at AND ((submission_refusal_kind='local_health_gate' AND submission_refusal_sha256 IS NULL) OR (submission_refusal_kind='gateway_definite_rejection' AND submission_refusal_sha256 IS NOT NULL AND submission_refusal_sha256 ~ '^[0-9a-f]{64}$'))))",
 ];
 
+const SUBMISSION_REFUSAL_REASON_STATEMENTS: &[&str] = &[
+    "ALTER TABLE orders ADD COLUMN submission_refusal_reason TEXT",
+    "ALTER TABLE orders ADD CONSTRAINT orders_submission_refusal_reason_check CHECK (submission_refusal_reason IS NULL OR (submission_refusal_kind = 'gateway_definite_rejection' AND octet_length(submission_refusal_reason) BETWEEN 1 AND 4096))",
+];
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -132,6 +137,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 7,
         name: "oms-submission-refusal-provenance",
         statements: SUBMISSION_REFUSAL_STATEMENTS,
+    },
+    Migration {
+        version: 8,
+        name: "oms-submission-refusal-reason",
+        statements: SUBMISSION_REFUSAL_REASON_STATEMENTS,
     },
 ];
 

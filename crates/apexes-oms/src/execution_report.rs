@@ -220,6 +220,8 @@ struct OrderJournalRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     submission_refusal_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    submission_refusal_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     submission_refused_at: Option<DateTime<Utc>>,
 }
 
@@ -941,20 +943,40 @@ fn valid_submission_refusal(order: &OrderJournalRow) -> bool {
     match (
         order.submission_refusal_kind.as_deref(),
         order.submission_refusal_sha256.as_deref(),
+        order.submission_refusal_reason.as_deref(),
         order.submission_refused_at,
     ) {
-        (None, None, None) => true,
-        (Some(kind), digest, Some(at)) => {
+        (None, None, None, None) => true,
+        (Some(kind), digest, reason, Some(at)) => {
             order.status == "Rejected"
                 && order.submission_state == "Rejected"
                 && order.exchange_order_id.is_none()
                 && order.filled_quantity == Decimal::ZERO
                 && order.created_at <= at
                 && at <= order.updated_at
-                && match (kind, digest) {
-                    ("local_health_gate", None) => true,
-                    ("gateway_definite_rejection", Some(hash)) => {
-                        ConnectedDatabaseIdentity::from_sha256(hash.to_owned()).is_ok()
+                && match (kind, digest, reason) {
+                    ("local_health_gate", None, None) => true,
+                    ("gateway_definite_rejection", Some(hash), reason) => {
+                        if ConnectedDatabaseIdentity::from_sha256(hash.to_owned()).is_err() {
+                            return false;
+                        }
+                        match reason {
+                            None => true,
+                            Some(text) => {
+                                let bytes = text.as_bytes();
+                                if bytes.is_empty() || bytes.len() > 4096 {
+                                    return false;
+                                }
+                                if bytes.len() < 4096 {
+                                    let mut hasher = Sha256::new();
+                                    hasher.update(b"apexes-gateway-submission-refusal-v1\0");
+                                    hasher.update(bytes);
+                                    format!("{:x}", hasher.finalize()) == hash
+                                } else {
+                                    true
+                                }
+                            }
+                        }
                     }
                     _ => false,
                 }
@@ -976,6 +998,8 @@ pub struct SubmissionRefusalEvidence {
     pub refusal_kind: Option<String>,
     pub refused_at: Option<DateTime<Utc>>,
     pub gateway_reason_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_reason: Option<String>,
 }
 
 /// Complete schema-wide projection, never a history of every attempted
@@ -1032,6 +1056,7 @@ fn build_submission_refusal_export(
             refusal_kind: order.submission_refusal_kind.clone(),
             refused_at: order.submission_refused_at,
             gateway_reason_sha256: order.submission_refusal_sha256.clone(),
+            gateway_reason: order.submission_refusal_reason.clone(),
         })
         .collect();
     rejected_orders.sort_unstable_by_key(|row| row.order_id);
@@ -1374,7 +1399,7 @@ async fn read_snapshot(tx: &mut Transaction<'_, Postgres>) -> Result<ExecutionSn
     }
     let text_bytes: i64 = sqlx::query_scalar(
             "SELECT
-                COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(asset_class)+octet_length(side)+octet_length(order_type)+COALESCE(octet_length(exchange_order_id),0)+octet_length(status)+octet_length(submission_state)+COALESCE(octet_length(margin_mode),0)+COALESCE(octet_length(reserved_spend_asset),0)+COALESCE(octet_length(reserved_receipt_asset),0)+COALESCE(octet_length(reserved_discount_asset),0)+COALESCE(octet_length(submission_refusal_kind),0)+COALESCE(octet_length(submission_refusal_sha256),0)) FROM orders),0)
+                COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(asset_class)+octet_length(side)+octet_length(order_type)+COALESCE(octet_length(exchange_order_id),0)+octet_length(status)+octet_length(submission_state)+COALESCE(octet_length(margin_mode),0)+COALESCE(octet_length(reserved_spend_asset),0)+COALESCE(octet_length(reserved_receipt_asset),0)+COALESCE(octet_length(reserved_discount_asset),0)+COALESCE(octet_length(submission_refusal_kind),0)+COALESCE(octet_length(submission_refusal_sha256),0)+COALESCE(octet_length(submission_refusal_reason),0)) FROM orders),0)
               + COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(side)+octet_length(exchange_trade_id)+COALESCE(octet_length(fee_currency),0)) FROM fills),0)
               + COALESCE((SELECT SUM(octet_length(symbol)+octet_length(venue)+octet_length(asset_class)+octet_length(side)+octet_length(order_type)+COALESCE(octet_length(margin_mode),0)+octet_length(violations::text)) FROM oms_pre_trade_risk_refusals),0)",
         )
@@ -1390,7 +1415,8 @@ async fn read_snapshot(tx: &mut Transaction<'_, Postgres>) -> Result<ExecutionSn
                     reserved_commission_rate, reserved_commission_at,
                     reserved_discount_asset, reserved_discount_amount, reserved_discount_price,
                     reserved_discount_at, parent_allocation_id, ems_parent_id, ems_dispatch_id,
-                    submission_refusal_kind, submission_refusal_sha256, submission_refused_at
+                    submission_refusal_kind, submission_refusal_sha256, submission_refusal_reason,
+                    submission_refused_at
              FROM orders ORDER BY id",
     )
     .fetch_all(&mut **tx)
@@ -1467,6 +1493,7 @@ mod tests {
             ems_dispatch_id: None,
             submission_refusal_kind: None,
             submission_refusal_sha256: None,
+            submission_refusal_reason: None,
             submission_refused_at: None,
         }
     }
@@ -1575,9 +1602,15 @@ mod tests {
         );
         snapshot.orders[1].submission_refusal_kind = Some("local_health_gate".into());
         snapshot.orders[1].submission_refused_at = Some(snapshot.orders[1].updated_at);
+        let raw_reason = "Binance API error (-2010): Insufficient balance.";
+        let mut reason_hasher = Sha256::new();
+        reason_hasher.update(b"apexes-gateway-submission-refusal-v1\0");
+        reason_hasher.update(raw_reason.as_bytes());
+        let expected_reason_hash = format!("{:x}", reason_hasher.finalize());
         snapshot.orders[2].submission_refusal_kind = Some("gateway_definite_rejection".into());
         snapshot.orders[2].submission_refused_at = Some(snapshot.orders[2].updated_at);
-        snapshot.orders[2].submission_refusal_sha256 = Some("a".repeat(64));
+        snapshot.orders[2].submission_refusal_sha256 = Some(expected_reason_hash.clone());
+        snapshot.orders[2].submission_refusal_reason = Some(raw_reason.into());
         let current = snapshot.report().unwrap();
         assert!(current.reconciled);
         assert_ne!(original.journal_sha256, current.journal_sha256);
@@ -1595,7 +1628,11 @@ mod tests {
         assert!(selected.rejected_orders[1].gateway_reason_sha256.is_none());
         assert_eq!(
             selected.rejected_orders[2].gateway_reason_sha256,
-            Some("a".repeat(64))
+            Some(expected_reason_hash)
+        );
+        assert_eq!(
+            selected.rejected_orders[2].gateway_reason.as_deref(),
+            Some(raw_reason)
         );
         let roundtrip: SubmissionRefusalExport =
             serde_json::from_slice(&serde_json::to_vec(&selected).unwrap()).unwrap();
@@ -1635,6 +1672,28 @@ mod tests {
             {
                 let mut r = baseline.clone();
                 r.submission_refusal_kind = Some("local_health_gate".into());
+                r
+            },
+            {
+                let mut r = baseline.clone();
+                r.submission_refusal_reason = Some("mismatched raw reason".into());
+                r
+            },
+            {
+                let mut r = baseline.clone();
+                r.submission_refusal_reason = Some(String::new());
+                r
+            },
+            {
+                let mut r = baseline.clone();
+                r.submission_refusal_reason = Some("x".repeat(4097));
+                r
+            },
+            {
+                let mut r = baseline.clone();
+                r.submission_refusal_kind = Some("local_health_gate".into());
+                r.submission_refusal_sha256 = None;
+                r.submission_refusal_reason = Some("unexpected reason".into());
                 r
             },
             {

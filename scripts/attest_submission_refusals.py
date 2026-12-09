@@ -6,6 +6,7 @@ It does not independently replay the journal, prove an exchange refusal,
 or establish that the projection was produced by a trusted database.
 """
 import argparse
+import hashlib
 from contextlib import ExitStack
 from pathlib import Path
 import subprocess
@@ -29,9 +30,17 @@ def order_identity(value):
     return parsed.int
 
 
+BASE_ROW_FIELDS = ("order_id", "instrument", "created_at", "updated_at",
+                   "refusal_kind", "refused_at", "gateway_reason_sha256")
+REASON_DOMAIN = b"apexes-gateway-submission-refusal-v1\0"
+MAX_REASON_BYTES = 4096
+
+
 def validate_row(row):
-    report.exact_fields(row, ("order_id", "instrument", "created_at", "updated_at",
-                              "refusal_kind", "refused_at", "gateway_reason_sha256"))
+    require(type(row) is dict, "invalid row")
+    keys = set(row.keys())
+    require(keys == set(BASE_ROW_FIELDS) or keys == set(BASE_ROW_FIELDS) | {"gateway_reason"},
+            "unexpected fields")
     key = order_identity(row["order_id"])
     instrument = row["instrument"]
     report.exact_fields(instrument, ("venue", "asset_class", "symbol", "side"))
@@ -50,10 +59,20 @@ def validate_row(row):
     else:
         require(type(kind) is str and kind in KINDS[1:], "unsupported refusal kind")
         require(start <= report.timestamp(at) <= end, "noncausal refusal timestamp")
+        reason = row.get("gateway_reason")
         if kind == "local_health_gate":
-            require(digest is None, "local refusal has gateway digest")
+            require(digest is None and reason is None, "local refusal has gateway digest")
         else:
             audit.sha(digest)
+            if reason is not None:
+                require(type(reason) is str, "invalid gateway reason")
+                raw = reason.encode("utf-8")
+                require(1 <= len(raw) <= MAX_REASON_BYTES, "gateway reason out of bounds")
+                if len(raw) < MAX_REASON_BYTES:
+                    require(hashlib.sha256(REASON_DOMAIN + raw).hexdigest() == digest,
+                            "gateway reason digest mismatch")
+    if kind == "unclassified":
+        require(row.get("gateway_reason") is None, "unclassified refusal has gateway reason")
     return key, kind
 
 
