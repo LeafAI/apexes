@@ -911,6 +911,8 @@ fn health_context_drift_distinguishes_unknown_unmanaged_and_managed_phases() {
                 kill_switch_engaged: engaged,
                 blocks_submissions: blocked,
                 open_order_queries: None,
+                order_status_queries: None,
+                client_id_queries: None,
             });
             assert_eq!(
                 strategy.on_market_event(&event, &ctx).len(),

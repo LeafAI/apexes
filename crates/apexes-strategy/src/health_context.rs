@@ -3,12 +3,15 @@
 
 use chrono::{DateTime, Utc};
 
-/// The last observed outcome of the actual OMS gateway open-orders query.
+/// The last observed outcome of an actual OMS gateway order query.
 /// A successful response is not proof of account reconciliation or readiness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenOrderQueryOutcome {
     Pending,
     Succeeded,
+    /// A completed individual lookup returned no order; not a failed transport
+    /// or proof that an uncertain submission never executed.
+    NotFound,
     Failed,
     Cancelled,
 }
@@ -22,7 +25,7 @@ pub struct OpenOrderQueryObservation {
     pub completed_at: Option<DateTime<Utc>>,
     /// Wall-clock time at which the observation was sampled, not callback time.
     pub sampled_at: DateTime<Utc>,
-    /// Maximum of monotonic and wall-clock elapsed time since the latest evidence.
+    /// Sum of conservative elapsed intervals since the latest evidence.
     pub age_ms: u32,
     pub elapsed_ms: u64,
 }
@@ -52,6 +55,11 @@ pub struct HealthObservation {
     /// None for unmanaged gates. Managed readiness is independent of this
     /// bounded transport observation; no exchange health inference is made.
     pub open_order_queries: Option<OpenOrderQueryHealth>,
+    /// Latest individual exchange-ID status query by product, not order identity.
+    pub order_status_queries: Option<OpenOrderQueryHealth>,
+    /// Latest client-ID recovery lookup by product. A negative lookup is not
+    /// authority to release an unresolved submission.
+    pub client_id_queries: Option<OpenOrderQueryHealth>,
 }
 
 impl HealthObservation {
@@ -86,6 +94,8 @@ mod tests {
                         kill_switch_engaged,
                         blocks_submissions,
                         open_order_queries: None,
+                        order_status_queries: None,
+                        client_id_queries: None,
                     };
                     let expected = phase.map(|p| {
                         p == HealthPhase::Running && !kill_switch_engaged && !blocks_submissions

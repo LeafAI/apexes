@@ -188,3 +188,228 @@ fn generation_exhaustion_fails_closed() {
     tracker.finish(Product::Spot, last, Succeeded, now);
     assert_eq!(tracker.snapshot(now), OpenOrderQueryHealth::default());
 }
+
+#[test]
+fn six_slots_have_distinct_generations_and_do_not_overwrite_other_lookup_kinds() {
+    let mut tracker = Tracker::default();
+    let t = base();
+    let kinds = [
+        QueryKind::OpenOrders,
+        QueryKind::ExchangeId,
+        QueryKind::ClientId,
+    ];
+    let products = [Product::Spot, Product::Perpetual];
+    let mut generations = Vec::new();
+    for kind in kinds {
+        for product in products {
+            generations.push((kind, product, tracker.begin_kind(kind, product, t).unwrap()));
+        }
+    }
+    for (index, &(kind, product, id)) in generations.iter().enumerate() {
+        assert_eq!(id, index as u64 + 1);
+        let outcome = match kind {
+            QueryKind::OpenOrders => Succeeded,
+            QueryKind::ExchangeId => NotFound,
+            QueryKind::ClientId => Failed,
+        };
+        tracker.finish_kind(kind, product, id, outcome, offset(t, 1, 1));
+    }
+    for (kind, expected) in [
+        (QueryKind::OpenOrders, Succeeded),
+        (QueryKind::ExchangeId, NotFound),
+        (QueryKind::ClientId, Failed),
+    ] {
+        let view = tracker.snapshot_kind(kind, offset(t, 2, 2));
+        assert_eq!(view.spot.unwrap().outcome, expected);
+        assert_eq!(view.perpetual.unwrap().outcome, expected);
+    }
+    let old = generations[2].2;
+    let fresh = tracker
+        .begin_kind(QueryKind::ExchangeId, Product::Spot, offset(t, 3, 3))
+        .unwrap();
+    tracker.finish_kind(QueryKind::ExchangeId, Product::Spot, old, Cancelled, t);
+    tracker.finish_kind(QueryKind::ClientId, Product::Spot, fresh, Succeeded, t);
+    let view = tracker.snapshot_kind(QueryKind::ExchangeId, offset(t, 4, 4));
+    assert_eq!(view.spot.unwrap().outcome, Pending);
+    assert_eq!(view.perpetual.unwrap().outcome, NotFound);
+    assert_eq!(
+        tracker
+            .snapshot_kind(QueryKind::ClientId, offset(t, 4, 4))
+            .spot
+            .unwrap()
+            .outcome,
+        Failed
+    );
+}
+
+#[test]
+fn shared_clock_expires_other_kind_after_forward_jump_and_stall() {
+    let mut tracker = Tracker::default();
+    let t = base();
+    let id = tracker
+        .begin_kind(QueryKind::ClientId, Product::Spot, t)
+        .unwrap();
+    tracker.finish_kind(QueryKind::ClientId, Product::Spot, id, NotFound, t);
+    let bulk = tracker
+        .begin_kind(
+            QueryKind::OpenOrders,
+            Product::Perpetual,
+            offset(t, 20_000, 1),
+        )
+        .unwrap();
+    let edge = offset(t, 20_000, 10_001);
+    assert_eq!(
+        tracker
+            .snapshot_kind(QueryKind::ClientId, edge)
+            .spot
+            .unwrap()
+            .age_ms,
+        30_000
+    );
+    let expired = Stamp {
+        monotonic: edge.monotonic + Duration::from_nanos(1),
+        ..edge
+    };
+    assert!(
+        tracker
+            .snapshot_kind(QueryKind::ClientId, expired)
+            .spot
+            .is_none()
+    );
+    assert!(
+        tracker
+            .snapshot_kind(QueryKind::ExchangeId, expired)
+            .spot
+            .is_none()
+    );
+    tracker.finish_kind(
+        QueryKind::OpenOrders,
+        Product::Perpetual,
+        bulk,
+        Succeeded,
+        expired,
+    );
+    let view = tracker
+        .snapshot_kind(QueryKind::OpenOrders, expired)
+        .perpetual
+        .unwrap();
+    assert_eq!(view.age_ms, 0);
+    assert_eq!(view.elapsed_ms, 10_000);
+    assert!(
+        tracker
+            .snapshot_kind(QueryKind::ClientId, expired)
+            .spot
+            .is_none()
+    );
+}
+
+#[test]
+fn pending_lookup_elapsed_accumulates_across_independent_observation_calls() {
+    let mut tracker = Tracker::default();
+    let t = base();
+    let id = tracker
+        .begin_kind(QueryKind::ExchangeId, Product::Spot, t)
+        .unwrap();
+    assert!(
+        tracker
+            .snapshot_kind(QueryKind::ClientId, offset(t, 20_000, 1))
+            .spot
+            .is_none()
+    );
+    let edge = offset(t, 20_000, 10_001);
+    let pending = tracker
+        .snapshot_kind(QueryKind::ExchangeId, edge)
+        .spot
+        .unwrap();
+    assert_eq!(pending.elapsed_ms, 30_000);
+    assert_eq!(pending.age_ms, 30_000);
+    let later = offset(t, 20_001, 10_002);
+    assert!(
+        tracker
+            .snapshot_kind(QueryKind::ExchangeId, later)
+            .spot
+            .is_none()
+    );
+    tracker.finish_kind(QueryKind::ExchangeId, Product::Spot, id, Failed, later);
+    let failed = tracker
+        .snapshot_kind(QueryKind::ExchangeId, later)
+        .spot
+        .unwrap();
+    assert_eq!(failed.elapsed_ms, 30_001);
+    assert_eq!(failed.age_ms, 0);
+}
+
+#[test]
+fn regression_in_one_kind_revokes_all_and_recovery_is_strict() {
+    let mut tracker = Tracker::default();
+    let t = base();
+    let kinds = [
+        QueryKind::OpenOrders,
+        QueryKind::ExchangeId,
+        QueryKind::ClientId,
+    ];
+    let mut ids = Vec::new();
+    for kind in kinds {
+        ids.push(
+            tracker
+                .begin_kind(kind, Product::Spot, offset(t, 10, 10))
+                .unwrap(),
+        );
+        tracker
+            .begin_kind(kind, Product::Perpetual, offset(t, 10, 10))
+            .unwrap();
+    }
+    tracker.finish_kind(
+        QueryKind::ClientId,
+        Product::Spot,
+        ids[2],
+        Failed,
+        offset(t, 9, 11),
+    );
+    let equal = offset(t, 10, 12);
+    for (kind, id) in kinds.into_iter().zip(ids) {
+        tracker.finish_kind(kind, Product::Spot, id, Succeeded, equal);
+        assert_eq!(
+            tracker.snapshot_kind(kind, equal),
+            OpenOrderQueryHealth::default()
+        );
+        assert!(tracker.begin_kind(kind, Product::Spot, equal).is_none());
+    }
+    let later = offset(t, 11, 13);
+    let next = tracker
+        .begin_kind(QueryKind::ClientId, Product::Perpetual, later)
+        .unwrap();
+    tracker.finish_kind(
+        QueryKind::ClientId,
+        Product::Perpetual,
+        next,
+        NotFound,
+        later,
+    );
+    let view = tracker.snapshot_kind(QueryKind::ClientId, later);
+    assert!(view.spot.is_none());
+    assert_eq!(view.perpetual.unwrap().outcome, NotFound);
+    assert_eq!(
+        tracker.snapshot_kind(QueryKind::OpenOrders, later),
+        OpenOrderQueryHealth::default()
+    );
+}
+
+#[test]
+fn accumulated_elapsed_overflow_clears_every_kind_without_wrapping() {
+    let mut tracker = Tracker::default();
+    let t = base();
+    tracker
+        .begin_kind(QueryKind::ClientId, Product::Spot, t)
+        .unwrap();
+    tracker.watermark.as_mut().unwrap().elapsed = Duration::MAX;
+    assert_eq!(
+        tracker.snapshot_kind(QueryKind::ClientId, offset(t, 1, 1)),
+        OpenOrderQueryHealth::default()
+    );
+    assert!(
+        tracker
+            .begin_kind(QueryKind::ExchangeId, Product::Spot, offset(t, 2, 2))
+            .is_none()
+    );
+}
