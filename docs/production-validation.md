@@ -665,3 +665,27 @@ the receipt schema and archive size/digest. Its `archive_contents_validated`,
 `deployment_recovery_qualified` fields remain false: the offline review does
 not repeat the restore, and synthetic local recovery is not deployment-specific
 recovery, production RPO/RTO, or authorization evidence.
+
+### Stop, Spot unwind, and stale-data policy alignment (2026-12-10)
+
+PR #1153 (`#1146`) implemented the explicit operator policies tracked by the
+`graceful_stop_policy`, `spot_unwind_policy`, and `stale_data_flatten_policy`
+gates:
+
+- `StopAndCancel` performs fail-closed managed order cancellation and scoped
+  empty-order readback before process exit.
+- `SessionCommand::UnwindSpot { symbol }` provides an explicit, separate Spot
+  unwind path targeting strategy-tracked Spot inventory; `Halt { flatten: true }`
+  never auto-sells Spot holdings.
+- `LiveConfig::stale_data_halt_policy` preserves `StaleDataHaltPolicy::HaltOnly`
+  as the deliberate default (`HaltAndFlatten` requires explicit opt-in).
+
+On `2026-12-10` at commit `4f3fef99`, `physical_metal_operator_chart_render`
+passed on `runner-macos` (`Apple M5 Pro`, `Metal`, `IntegratedGpu`) across
+`1500x1250` Light/Dark and `760x1700` Light layouts, and the 51 Python release-gate/guard
+tests plus 63 backup/recovery unit tests passed. Remaining `F07.03` gates
+(`authorized_testnet_lifecycle_reconnect_restart_halt_and_spot_flatten_policy`
+on an isolated Testnet account/database, stopping stale gateway PID 25060 via
+the Launcher after operator confirmation, live-network fault observation,
+deployment-specific backup/recovery, and signed operator release review) remain
+open until explicitly authorized.
