@@ -77,7 +77,7 @@ pub fn show_at(ui: &mut egui::Ui, sessions: &[WallSession], now: std::time::Inst
     }
     let columns = ((ui.available_width() / 360.0).floor() as usize).clamp(1, 4);
     egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             egui::Grid::new("apexes-monitoring-wall")
                 .num_columns(columns)
@@ -155,15 +155,21 @@ fn session_card(
     let palette = theme::palette_of(ui.ctx());
     ui.group(|ui| {
         ui.set_min_width(320.0);
+        ui.set_max_width(420.0);
         ui.horizontal(|ui| {
             ui.strong(&session.id);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                status_label(
-                    ui,
-                    freshness_label(freshness),
-                    freshness_color(ui, &palette, freshness),
-                );
-            });
+            let row_height = ui.spacing().interact_size.y;
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), row_height),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    status_label(
+                        ui,
+                        freshness_label(freshness),
+                        freshness_color(ui, &palette, freshness),
+                    );
+                },
+            );
         });
         ui.label(format!(
             "{} · {}",
@@ -608,35 +614,37 @@ mod tests {
     fn wall_renders_light_and_dark_themes_and_disconnected_stream_warning() {
         let now = Instant::now();
         for choice in [theme::ThemeChoice::Light, theme::ThemeChoice::Dark] {
-            let mut harness = egui_kittest::Harness::builder().build_ui(|ui| {
-                theme::apply(ui.ctx(), choice);
-                let mut alert_overview = overview("flagged");
-                alert_overview.active_alerts = 2;
-                alert_overview.unacknowledged_alerts = 1;
-                let sessions = [WallSession {
-                    id: "flagged".into(),
-                    overview: alert_overview,
-                    metrics: MetricsState {
-                        last_success: Some(MetricsSnapshot {
-                            scraped_at: now,
-                            orders_per_second: Some(4.0),
-                            fills_per_second: Some(2.0),
-                            order_error_rate_percent: Some(1.5),
-                            rest_error_rate_percent: Some(0.5),
-                            p95_submit_latency_ms: Some(18.0),
-                            market_data_idle_seconds: Some(7.5),
-                            user_stream_status: Some(UserStreamStatus::Disconnected),
-                            user_stream_reconnects: Some(3.0),
-                            rest_rate_limited: Some(1.0),
-                            open_orders: Some(2.0),
-                            open_positions: Some(1.0),
-                            kill_switch_engaged: Some(true),
-                        }),
-                        last_error: None,
-                    },
-                }];
-                show_at(ui, &sessions, now);
-            });
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1200.0, 800.0))
+                .build_ui(|ui| {
+                    theme::apply(ui.ctx(), choice);
+                    let mut alert_overview = overview("flagged");
+                    alert_overview.active_alerts = 2;
+                    alert_overview.unacknowledged_alerts = 1;
+                    let sessions = [WallSession {
+                        id: "flagged".into(),
+                        overview: alert_overview,
+                        metrics: MetricsState {
+                            last_success: Some(MetricsSnapshot {
+                                scraped_at: now,
+                                orders_per_second: Some(4.0),
+                                fills_per_second: Some(2.0),
+                                order_error_rate_percent: Some(1.5),
+                                rest_error_rate_percent: Some(0.5),
+                                p95_submit_latency_ms: Some(18.0),
+                                market_data_idle_seconds: Some(7.5),
+                                user_stream_status: Some(UserStreamStatus::Disconnected),
+                                user_stream_reconnects: Some(3.0),
+                                rest_rate_limited: Some(1.0),
+                                open_orders: Some(2.0),
+                                open_positions: Some(1.0),
+                                kill_switch_engaged: Some(true),
+                            }),
+                            last_error: None,
+                        },
+                    }];
+                    show_at(ui, &sessions, now);
+                });
             harness.step();
             assert!(
                 harness
