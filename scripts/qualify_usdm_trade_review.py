@@ -9,6 +9,7 @@ import attest_execution_export as attest
 import canary_audit as audit
 import review_spot_trade_aggregates as aggregate
 import review_usdm_trade_evidence as review
+import review_usdm_realized_pnl as pnl_review
 
 
 def qualify(directory, code, expected_fill_id, expected_order_id):
@@ -77,7 +78,48 @@ def qualify(directory, code, expected_fill_id, expected_order_id):
                   and receipt["gross_quote_by_pair_side"][0]["oms_modeled_gross_quote"] == "200"
                   and receipt["venue_reported_realized_pnl_by_asset"][0]["signed_net"] == "-0.25"
                   and not receipt["realized_pnl_reconciled"], "native USD-M review mismatch")
+    # Separate independent fixture basis: an opening two-unit short
+    # at 99.875 closed by the native buy of two at 100 loses 0.25.
     receipt_path.unlink()
+    basis_path = directory / "opening-basis.json"
+    basis = {
+        "schema_version": 1, "kind": pnl_review.KIND,
+        "account_scope_sha256": scope,
+        **{key: statement[key] for key in ("database_identity_sha256", "journal_sha256",
+                                           "selection_sha256", "report_sha256", "window")},
+        "trade_evidence_sha256": attest.sha(evidence.read_bytes()),
+        "contracts_sha256": attest.sha(contracts_path.read_bytes()),
+        "positions": [{"symbol": "BTCUSDT", "quote_asset": "USDT",
+                       "basis_at": statement["window"]["start_inclusive"],
+                       "signed_quantity": "-2", "average_entry_price": "99.875",
+                       "trade_ids_in_replay_order": ["456"]}],
+    }
+    basis_path.write_bytes(audit.canonical(basis))
+
+    def pnl_command():
+        cmd = command()
+        cmd[2] = str(Path(pnl_review.__file__).resolve())
+        cmd.extend(["--opening-basis", str(basis_path),
+                    "--opening-basis-sha256", attest.sha(basis_path.read_bytes())])
+        return cmd
+
+    pnl = run(pnl_command(), code)
+    audit.require(pnl["all_selected_realized_pnl_values_match"]
+                  and pnl["modeled_fills"][0]["modeled_gross_realized_pnl"]["exact_decimal"] == "-0.25"
+                  and pnl["positions"][0]["modeled_closing_signed_quantity"]["exact_decimal"] == "0"
+                  and not pnl["actual_realized_pnl_reconciled"], "native modeled P&L mismatch")
+    receipt_path.unlink()
+    trade["realizedPnl"] = "-0.24"
+    pnl = run(pnl_command(), 2)
+    audit.require(not pnl["all_selected_realized_pnl_values_match"]
+                  and pnl["comparison_counts"]["pnl_disagreement"] == 1,
+                  "native modeled P&L discrepancy missed")
+    receipt_path.unlink()
+    trade["realizedPnl"] = "-0.25"
+    cmd = pnl_command()
+    basis_path.write_bytes(b"{}")
+    run(cmd, 1)
+    audit.require(not receipt_path.exists(), "tampered opening basis published receipt")
     trade["quoteQty"] = "199.99"
     receipt = run(command(), 2)
     audit.require(not receipt["selected_trade_quote_match"]
@@ -87,7 +129,8 @@ def qualify(directory, code, expected_fill_id, expected_order_id):
     capture.write_bytes(b"[]")
     run(cmd, 1)
     audit.require(not receipt_path.exists(), "invalid capture published receipt")
-    return {"native_usdm_trade_review_verified": True, "fixture": "synthetic_private_postgresql"}
+    return {"native_usdm_trade_review_verified": True, "native_usdm_pnl_replay_verified": True,
+            "fixture": "synthetic_private_postgresql"}
 
 
 def main():

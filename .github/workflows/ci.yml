@@ -280,6 +280,8 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_spot_trade_quote.py -v
       - name: Review retained USD-M trade evidence
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_usdm_trade_evidence.py -v
+      - name: Replay selected USD-M realized P&L
+        run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_review_usdm_realized_pnl.py -v
       - name: Test replay-bound Spot trade review signatures
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_attest_spot_trade_review.py -v
       - name: Verify native Spot trade review replay
