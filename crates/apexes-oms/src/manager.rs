@@ -2462,14 +2462,7 @@ impl OrderManager {
 
         let mut all_exchange_orders: Vec<(OrderId, Option<String>, OrderStatus)> = Vec::new();
         for asset_class in &asset_classes {
-            let attempt = self
-                .kill_switch
-                .as_ref()
-                .and_then(|gate| gate.begin_open_order_query(*asset_class));
-            let result = self.gateway.query_all_open_orders(*asset_class).await;
-            if let Some(attempt) = attempt {
-                attempt.complete(result.is_ok());
-            }
+            let result = self.query_open_orders(*asset_class).await;
             let exchange_orders = result.map_err(|reason| OmsError::QueryFailed { reason })?;
             all_exchange_orders.extend(exchange_orders);
         }
@@ -2627,6 +2620,28 @@ impl OrderManager {
         Ok(total)
     }
 
+    async fn query_open_orders(
+        &self,
+        asset_class: AssetClass,
+    ) -> Result<Vec<(OrderId, Option<String>, OrderStatus)>, String> {
+        use crate::open_order_query_health::QueryKind;
+        let attempt = self.kill_switch.as_ref().and_then(|gate| {
+            if self.gateway.supports_open_order_query(asset_class) {
+                gate.begin_open_order_query(asset_class)
+            } else {
+                gate.clear_order_query(QueryKind::OpenOrders, asset_class);
+                None
+            }
+        });
+        // Keep the legacy gateway result, including fallback lists, for
+        // reconciliation. Capability only qualifies the health observation.
+        let result = self.gateway.query_all_open_orders(asset_class).await;
+        if let Some(attempt) = attempt {
+            attempt.complete(result.is_ok());
+        }
+        result
+    }
+
     async fn query_foreign_open_orders(&self, asset_class: AssetClass) -> Result<usize, String> {
         use crate::open_order_query_health::QueryKind;
         let attempt = self.kill_switch.as_ref().and_then(|gate| {
@@ -2734,14 +2749,7 @@ impl OrderManager {
     ) -> Result<Vec<OrderId>, OmsError> {
         let mut unknown = Vec::new();
         for asset_class in asset_classes {
-            let attempt = self
-                .kill_switch
-                .as_ref()
-                .and_then(|gate| gate.begin_open_order_query(*asset_class));
-            let result = self.gateway.query_all_open_orders(*asset_class).await;
-            if let Some(attempt) = attempt {
-                attempt.complete(result.is_ok());
-            }
+            let result = self.query_open_orders(*asset_class).await;
             let exchange_orders = result.map_err(|reason| OmsError::QueryFailed { reason })?;
             unknown.extend(
                 exchange_orders
@@ -2823,6 +2831,14 @@ mod tests {
                 _ => self.exchange.query_order_by_client_id(order).await,
             }
         }
+        fn supports_open_order_query(&self, asset: AssetClass) -> bool {
+            use std::sync::atomic::Ordering;
+            let mode = self.mode.load(Ordering::SeqCst);
+            matches!(asset, AssetClass::Spot | AssetClass::Perpetual)
+                && mode != 18
+                && !(mode == 19 && asset == AssetClass::Perpetual)
+        }
+
         async fn query_all_open_orders(
             &self,
             asset: AssetClass,
@@ -2833,7 +2849,8 @@ mod tests {
                     self.entered.notify_one();
                     std::future::pending().await
                 }
-                3..=8 => Ok(Vec::new()),
+                3..=8 | 18..=19 => Ok(Vec::new()),
+                20 => Err("controlled bulk failure".into()),
                 _ => self.exchange.query_all_open_orders(asset).await,
             }
         }
@@ -3221,6 +3238,8 @@ mod tests {
             .unwrap();
         admin.close().await;
     }
+
+    mod bulk_query_capability_tests;
 
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL"]

@@ -256,6 +256,15 @@ pub trait ExecutionGateway: Send + Sync {
         asset_class: AssetClass,
     ) -> Result<Vec<(OrderId, Option<String>, OrderStatus)>, String>;
 
+    /// Whether the bulk open-order method queries an actual endpoint for
+    /// this exact product. Disabled products and simulated fallback lists
+    /// must not be presented as exchange transport evidence. Opt in only
+    /// for qualified product routes; this does not alter reconciliation.
+    /// Success describes the method result, not completeness of its rows.
+    fn supports_open_order_query(&self, _asset_class: AssetClass) -> bool {
+        false
+    }
+
     /// Whether the foreign-order classification method queries an actual
     /// endpoint for this exact product. This describes transport capability,
     /// not account ownership or a guarantee that a response is complete.

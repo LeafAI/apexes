@@ -715,3 +715,102 @@ fn foreign_query_expiry_and_clock_rollback_share_the_existing_evidence_clock() {
         Succeeded
     );
 }
+
+#[test]
+fn bulk_capability_clear_does_not_touch_other_product_or_query_kinds() {
+    let t = base();
+    let mut tracker = Tracker::default();
+    let kinds = [
+        QueryKind::OpenOrders,
+        QueryKind::ExchangeId,
+        QueryKind::ClientId,
+        QueryKind::ProtectiveIdentity,
+        QueryKind::ExecutionSnapshot,
+        QueryKind::FillHistory,
+        QueryKind::ForeignOpenOrders,
+    ];
+    for kind in kinds {
+        for product in [Product::Spot, Product::Perpetual] {
+            let generation = tracker.begin_kind(kind, product, t).unwrap();
+            tracker.finish_kind(kind, product, generation, Succeeded, t);
+        }
+    }
+    tracker.clear_kind(QueryKind::OpenOrders, Product::Spot, offset(t, 1, 1));
+    for kind in kinds {
+        let view = tracker.snapshot_kind(kind, offset(t, 2, 2));
+        assert_eq!(view.perpetual.unwrap().outcome, Succeeded);
+        if kind == QueryKind::OpenOrders {
+            assert!(view.spot.is_none());
+        } else {
+            assert_eq!(view.spot.unwrap().outcome, Succeeded);
+        }
+    }
+}
+
+#[test]
+fn revoked_bulk_generation_cannot_overwrite_reenabled_product() {
+    let t = base();
+    let kind = QueryKind::OpenOrders;
+    let product = Product::Perpetual;
+    let mut tracker = Tracker::default();
+    let revoked = tracker.begin_kind(kind, product, t).unwrap();
+    tracker.clear_kind(kind, product, offset(t, 1, 1));
+    let current = tracker.begin_kind(kind, product, offset(t, 2, 2)).unwrap();
+    assert_ne!(revoked, current);
+    for outcome in [Succeeded, Failed, Cancelled] {
+        tracker.finish_kind(kind, product, revoked, outcome, offset(t, 3, 3));
+        let view = tracker
+            .snapshot_kind(kind, offset(t, 4, 4))
+            .perpetual
+            .unwrap();
+        assert_eq!(view.outcome, Pending);
+        assert_eq!(view.started_at, offset(t, 2, 2).wall);
+    }
+    tracker.finish_kind(kind, product, current, Succeeded, offset(t, 5, 5));
+    assert_eq!(
+        tracker
+            .snapshot_kind(kind, offset(t, 6, 6))
+            .perpetual
+            .unwrap()
+            .outcome,
+        Succeeded
+    );
+}
+
+#[test]
+fn bulk_capability_clear_on_clock_regression_revokes_all_old_evidence() {
+    let t = base();
+    let mut tracker = Tracker::default();
+    let kind = QueryKind::OpenOrders;
+    let old = tracker.begin_kind(kind, Product::Perpetual, t).unwrap();
+    let spot = tracker.begin_kind(kind, Product::Spot, t).unwrap();
+    tracker.finish_kind(kind, Product::Spot, spot, Succeeded, offset(t, 20, 20));
+    tracker.clear_kind(kind, Product::Spot, offset(t, 19, 21));
+    assert_eq!(
+        tracker.snapshot_kind(kind, offset(t, 20, 22)),
+        OpenOrderQueryHealth::default()
+    );
+    tracker.finish_kind(kind, Product::Perpetual, old, Succeeded, offset(t, 21, 23));
+    assert_eq!(
+        tracker.snapshot_kind(kind, offset(t, 21, 23)),
+        OpenOrderQueryHealth::default()
+    );
+    let recovered = tracker
+        .begin_kind(kind, Product::Perpetual, offset(t, 22, 24))
+        .unwrap();
+    tracker.finish_kind(
+        kind,
+        Product::Perpetual,
+        recovered,
+        Succeeded,
+        offset(t, 23, 25),
+    );
+    assert_eq!(
+        tracker
+            .snapshot_kind(kind, offset(t, 24, 26))
+            .perpetual
+            .unwrap()
+            .outcome,
+        Succeeded
+    );
+}
