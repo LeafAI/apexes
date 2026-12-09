@@ -3078,7 +3078,10 @@ impl OrderManager {
         if !self.store.verify_promotion_journal_quiescent().await? {
             return Ok(false);
         }
-        if !self.verify_shutdown_orders_empty(&[AssetClass::Spot]).await? {
+        if !self
+            .verify_shutdown_orders_empty(&[AssetClass::Spot])
+            .await?
+        {
             return Ok(false);
         }
         self.store.verify_promotion_journal_quiescent().await
