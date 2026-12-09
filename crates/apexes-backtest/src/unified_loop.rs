@@ -1778,7 +1778,8 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
                 } else {
                 // `open_orders` comes from the executor, fetched fresh --
                 // this loop no longer keeps its own map.
-                let open_orders = executor.open_orders().await;
+                let callback_orders = executor.callback_order_state(&config.instruments, ledger.balances(), !open_parent_orders.is_empty()).await;
+                let open_orders = callback_orders.open_orders;
                 let arrived_margin_status = arrivals.as_ref().map(|_| ledger.margin_status(&mark_prices, &config.margin_tiers));
                 let market = apexes_strategy::InstrumentContext::for_event(&event, &config.instruments, &config.symbol_rules);
                 let simulated_rules = market.filter(|m| m.rules().is_none()).and_then(|m| executor.simulated_ioc_rules(m.instrument()));
@@ -1801,7 +1802,10 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
                 let market = market.map(|m| m.with_modeled_depth_cost(modeled_depth.as_ref(), &event, timestamp));
                 let ctx = StrategyContext {
                     health: executor.health_observation(),
-                    capital: arrivals.as_ref().and_then(|q| q.capital_snapshot(&config.instruments, ledger.positions(), ledger.balances())),
+                    capital: match &arrivals {
+                        Some(q) => q.capital_snapshot(&config.instruments, ledger.positions(), ledger.balances()),
+                        None => callback_orders.local_capital,
+                    },
                     market,
                     costs: market.and_then(|m| executor.cost_observation(m.instrument())).filter(|costs| market.is_some_and(|m| costs.matches_at(&event, m.instrument(), timestamp))).map(|costs| costs.with_frozen_funding_rate(funding_cost_model.funding_rate_bps)),
                     book: market.and_then(|_| executor.book_observation(&event, timestamp)).filter(|book| book.matches_at(&event, timestamp)),

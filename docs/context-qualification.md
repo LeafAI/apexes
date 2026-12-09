@@ -315,3 +315,50 @@ rejection, timestamp bounds at nanosecond precision and paired capture
 retention. These fixtures are synthetic; no source authenticity,
 actual production health, independent historical provenance or local
 ledger reconciliation is established by them.
+
+## Live local Spot reservation projection
+
+The unified live callback now receives a conservative local reservation
+view from the managed OMS alongside its fresh order snapshot. This view
+does not use venue free balance as a local ledger amount, nor does it
+reduce a venue balance by local reservations a second time. The current
+callback ledger is the sole balance input. Shared quote-asset direct
+reservations and explicitly recorded third-asset fee holds are summed
+with exact decimal arithmetic; the full original hold is retained
+until authoritative terminal evidence. Partial fills therefore can
+leave a modeled reservation shortfall. That is visible, not spendable
+negative capital or evidence of an exchange deficit.
+
+The projection is intentionally qualified only for a pure, bound,
+direct-order Spot session with an initialized and fully acknowledged
+execution prefix, a healthy managed gate, matching configured instrument
+scope and complete one-to-one order/reservation evidence. A bounded
+database query at baseline initialization must confirm that the durable
+parent allocation table is empty. A parent reserve, release or child
+dispatch attempt permanently disables this narrow projection for the
+current process. A nonempty parent callback map also refuses it. This
+does not qualify EMS parent budgets, even when individual child orders
+look complete. A restart does not infer parent absence from released
+or historical rows; those rows must still be absent to qualify this
+direct-only view. Do not delete parent records to force qualification.
+
+The callback reads orders and local capital under the same existing
+bounded OMS lock. It does not add a database query to every market
+event. When that lock times out, the legacy cached order map remains
+available but the local capital projection is absent. Unmanaged
+sessions, unbound stores, mixed or ambiguous scopes, dirty or pending
+execution delivery, a faulted gate, malformed holds, negative ledger
+amounts or nonrepresentable arithmetic likewise return unavailable.
+An explicit zero is distinct from a missing ledger row. Historical
+simulated arrival reservations retain their own independent projection.
+USD-M venue margin context and the current read-only source qualifier
+are unchanged; the latter must not infer a reconciled local ledger.
+
+These are local modeled reservations, not actual exchange free funds,
+authoritative production reconciliation or trading admission. Local
+capital remains unavailable for parent-managed sessions pending a
+complete, coherent parent budget projection. The bound-store lease and
+the single managed writer are required; this does not protect against
+an independent database administrator changing rows behind the OMS.
+The PostgreSQL integration exercises the actual managed order and
+executor path with a synthetic venue and the busy-lock fallback.

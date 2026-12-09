@@ -511,3 +511,117 @@ async fn promoted_handoff_reconciles_predecessor_fill_and_refuses_foreign_orders
         .await
         .unwrap();
 }
+
+/// Use the real bound OMS and executor rather than injecting a synthetic
+/// reservation map into the callback. Only the venue is mocked.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn live_callback_direct_capital_uses_owned_oms_holds_and_refuses_unknown_parents() {
+    use apexes_live_trading::order_executor_adapter::OrderManagerExecutor;
+    use apexes_strategy::OrderExecutor;
+    let (admin, database) = recovery_test_database().await;
+    let schema = format!("live_recovery_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let separator = if database.contains('?') { '&' } else { '?' };
+    let url = format!("{database}{separator}options[search_path]={schema}");
+    let gateway = Arc::new(MockExecutionGateway::new());
+    gateway.set_spot_free_quote(dec!(1000));
+    gateway.set_spot_commission(dec!(0.001), None);
+    let registry = registry_with(gateway.clone(), Arc::new(SteadyFeed));
+    let instruments = base_config().instruments;
+    let balances = HashMap::from([
+        ("BTC".to_string(), dec!(0)),
+        ("USDT".to_string(), dec!(1000)),
+    ]);
+    let mut store = OrderStore::new(&url).await.unwrap();
+    store
+        .bind_spot_inventory("direct-capital-qualification")
+        .await
+        .unwrap();
+    let gate = Arc::new(apexes_oms::KillSwitch::managed());
+    let mut manager = OrderManager::new(store, &registry)
+        .await
+        .unwrap()
+        .with_kill_switch(gate.clone())
+        .with_spot_scope(&instruments);
+    assert!(
+        manager
+            .callback_local_capital(&instruments, &balances, false)
+            .is_none()
+    );
+    manager.spot_inventory_fills().await.unwrap();
+    gate.begin_reconciliation();
+    assert!(
+        manager
+            .callback_local_capital(&instruments, &balances, false)
+            .is_none()
+    );
+    gate.startup_ready();
+    let manager = Arc::new(tokio::sync::Mutex::new(manager));
+    let executor = OrderManagerExecutor::new(manager.clone());
+    let empty = executor
+        .callback_order_state(&instruments, &balances, false)
+        .await;
+    assert!(empty.open_orders.is_empty());
+    assert_eq!(empty.local_capital.unwrap()["USDT"].reserved, dec!(0));
+
+    let mut intent = callback_probe_intent(false);
+    intent.order_type = OrderType::Limit;
+    intent.price = Some(dec!(100));
+    let id = manager
+        .lock()
+        .await
+        .submit_order(intent, &HashMap::new(), &balances)
+        .await
+        .unwrap();
+    let held = executor
+        .callback_order_state(&instruments, &balances, false)
+        .await;
+    assert_eq!(held.open_orders.len(), 1);
+    assert!(held.open_orders.contains_key(&id));
+    let capital = held.local_capital.unwrap();
+    assert_eq!(capital["USDT"].reserved, dec!(100.1));
+    assert_eq!(capital["USDT"].unreserved, dec!(899.9));
+    assert_eq!(capital["BTC"].reserved, dec!(0));
+    let parent = executor
+        .callback_order_state(&instruments, &balances, true)
+        .await;
+    assert!(parent.local_capital.is_none());
+    // The lock timeout may serve the cached order, never cached capital.
+    let guard = manager.lock().await;
+    let busy = executor
+        .callback_order_state(&instruments, &balances, false)
+        .await;
+    assert!(busy.open_orders.contains_key(&id));
+    assert!(busy.local_capital.is_none());
+    drop(guard);
+
+    // A parent attempt invalidates direct-only coverage, even if its
+    // admission is refused due to a conflicting direct reservation.
+    let _ = manager
+        .lock()
+        .await
+        .reserve_ems_parent(uuid::Uuid::new_v4(), callback_probe_intent(false))
+        .await;
+    let after = executor
+        .callback_order_state(&instruments, &balances, false)
+        .await;
+    assert!(after.local_capital.is_none());
+    gate.fault("synthetic local capital gate fault");
+    assert!(
+        executor
+            .callback_order_state(&instruments, &balances, false)
+            .await
+            .local_capital
+            .is_none()
+    );
+    drop(executor);
+    drop(manager);
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+}

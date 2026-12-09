@@ -16,6 +16,14 @@ use rust_decimal::Decimal;
 
 use crate::{OrderIntent, ParentOrderId, ParentPhase, Position};
 
+/// Owned order/capital observation from one executor access. A stale
+/// order-cache fallback can never carry local reservation evidence.
+#[derive(Debug, Default)]
+pub struct CallbackOrderState {
+    pub open_orders: HashMap<OrderId, Order>,
+    pub local_capital: Option<HashMap<String, crate::CapitalObservation>>,
+}
+
 /// Parent lifecycle state captured only after its synchronous strategy
 /// callback has returned at the completed live stop boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +340,21 @@ pub trait OrderExecutor: Send + Sync {
     /// synchronously inside the `async fn` body without ever actually
     /// crossing an `.await` point.
     async fn open_orders(&self) -> HashMap<OrderId, Order>;
+
+    /// Read callback orders and, when supported, an exact local reservation
+    /// projection against the same callback ledger. Legacy/simulated
+    /// executors keep their existing order snapshot and no live projection.
+    async fn callback_order_state(
+        &self,
+        _instruments: &[apexes_core::Instrument],
+        _balances: &HashMap<String, Decimal>,
+        _has_open_parents: bool,
+    ) -> CallbackOrderState {
+        CallbackOrderState {
+            open_orders: self.open_orders().await,
+            local_capital: None,
+        }
+    }
 
     /// Acknowledge a supplemental batch only after the ledger processed it.
     /// Simulated executors need no acknowledgement.
