@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the integrated live context fixture against its own private cluster."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -9,9 +10,33 @@ import tempfile
 from urllib.parse import quote
 
 from qualify_postgres_backup import Cluster
+from canary_audit import canonical
+from review_context_qualification import review_one
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST = "context_qualification::tests::context_qualification_integrates_managed_gateway_and_market_callbacks"
+MARKER = "CONTEXT_REVIEW_FIXTURE "
+
+
+def review_fixture_output(stdout):
+    cases = []
+    for line in stdout.splitlines():
+        if MARKER not in line:
+            continue
+        case = json.loads(line.split(MARKER, 1)[1])
+        expected = case["expected"]
+        product = case["receipt"]["receipt"]["asset_class"]
+        reviewed = review_one(product, case["selection_json"].encode("utf-8"),
+                              canonical(case["receipt"]), 0 if expected else 2)
+        if reviewed["selected_source_claim_complete"] is not expected:
+            raise RuntimeError("native fixture review outcome mismatch")
+        cases.append((product, expected))
+    if (len(cases) != 10 or cases.count(("Spot", True)) != 1
+            or cases.count(("Perpetual", True)) != 1
+            or cases.count(("Spot", False)) != 5
+            or cases.count(("Perpetual", False)) != 3):
+        raise RuntimeError("native fixture review inventory incomplete")
+    return len(cases)
 
 
 def qualify(bindir):
@@ -27,7 +52,7 @@ def qualify(bindir):
             result = subprocess.run(
                 ["cargo", "test", "--locked", "-p", "apexes-live-trading",
                  "--lib", TEST, "--", "--ignored",
-                 "--exact", "--test-threads=1"],
+                 "--exact", "--test-threads=1", "--nocapture"],
                 cwd=ROOT, env=environment, text=True, capture_output=True,
                 timeout=240, check=False,
             )
@@ -35,7 +60,9 @@ def qualify(bindir):
                 print(result.stdout, end="")
                 print(result.stderr, end="", file=sys.stderr)
                 raise RuntimeError("integrated live context test did not pass")
-            print(result.stdout, end="")
+            reviewed = review_fixture_output(result.stdout)
+            print("\n".join(line for line in result.stdout.splitlines() if MARKER not in line))
+            print(f"Offline reviewer checked {reviewed} native synthetic receipt cases")
 
 
 def main():
@@ -44,7 +71,7 @@ def main():
     args = parser.parse_args()
     try:
         qualify(args.pg_bindir)
-    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
         print(f"live context qualification failed: {error}", file=sys.stderr)
         return 1
     return 0

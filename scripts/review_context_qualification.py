@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Independently review paired redacted F04.03 receipts without account access.
+
+A receipt is a claim by the selected runtime, not a signed exchange payload.
+This reviewer recomputes joint callback completeness from retained fields,
+checks explicit time/scope/exit bindings, and retains negative qualifications.
+"""
+import argparse
+import calendar
+from contextlib import ExitStack
+from datetime import datetime
+from decimal import Decimal
+import hashlib
+from pathlib import Path
+import re
+import sys
+
+import canary_audit as audit
+
+require = audit.require
+MAX_SELECTION = 8192
+MAX_RECEIPT = 64 * 1024
+SECOND = 1_000_000_000
+PRODUCTS = ("Spot", "Perpetual")
+LIMITS = ("actual_production_session_qualified", "local_ledger_reconciled_to_venue",
+          "historical_archive_authenticated", "trading_authorization")
+SELECTION_FIELDS = {"instrument", "order_quantity", "funding_boundary_quantity"}
+INSTRUMENT_FIELDS = {"symbol", "market_type", "venue", "asset_class", "base_currency",
+                     "quote_currency", "tick_size", "lot_size", "multiplier"}
+REPORT_FIELDS = {"schema_version", "symbol", "asset_class", "started_at", "finished_at",
+                 "fee_refresh", "wallet_refresh", "position_risk_refresh", "market_events",
+                 "valid_top_of_book_seen", "best_joint_callback",
+                 "complete_selected_source_observation", "termination", *LIMITS}
+CALLBACK_FIELDS = {
+    "decision_at", "wallet_transport", "commission_transport", "isolated_managed_gate_running",
+    "wallet_context_available", "position_risk_context_available", "fee_observed_at",
+    "depth_sequence", "depth_observed_at", "depth_integrity", "depth_source",
+    "buy_cost_available", "sell_cost_available", "funding_received_at",
+    "funding_payload_sha256", "funding_boundary", "long_funding_scenario_available",
+    "short_funding_scenario_available",
+}
+TERMINATIONS = {"refresh_timeout", "market_timeout", "market_subscription_unavailable",
+                "market_stream_ended", "invalid_market_event_scope_or_time", "event_capacity",
+                "selected_sources_observed"}
+OUTCOMES = {"pending", "succeeded", "not_found", "failed", "cancelled"}
+DEPTH_SOURCES = {"BinanceBarterSynchronizedL2": {"snapshot_only", "contiguous"},
+                 "BinanceNativeRangeL2": {"snapshot_only", "verified_ranges"}}
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def fields(value, expected):
+    require(type(value) is dict and set(value) == expected, "unexpected evidence fields")
+    return value
+
+
+def boolean(value):
+    require(type(value) is bool, "expected boolean evidence")
+    return value
+
+
+def integer(value, low, high):
+    require(type(value) is int and low <= value <= high, "invalid evidence integer")
+    return value
+
+
+def time_ns(value):
+    """Parse native UTC timestamp with exact nanosecond precision."""
+    require(type(value) is str, "expected UTC timestamp")
+    match = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z", value)
+    require(match is not None, "invalid UTC timestamp")
+    dt = datetime.strptime(match[1], "%Y-%m-%dT%H:%M:%S")
+    return calendar.timegm(dt.utctimetuple()) * SECOND + int((match[2] or "").ljust(9, "0"))
+
+
+def decimal(value):
+    # Match the documented exact positive decimal-string selection, not JSON
+    # floats or approximate scientific notation. Enforce Rust Decimal capacity.
+    require(type(value) is str and re.fullmatch(r"[0-9]+(?:\.[0-9]{1,28})?", value)
+            and len(value) <= 60, "invalid exact decimal selection")
+    whole, _, fraction = value.partition(".")
+    coefficient = int(whole + fraction)
+    require(0 < coefficient <= (1 << 96) - 1, "decimal selection outside capacity")
+    return Decimal(value)
+
+
+def asset(value):
+    require(type(value) is str and re.fullmatch(r"[A-Z0-9]{1,32}", value),
+            "invalid selected asset")
+    return value
+
+
+def selection(raw, product):
+    value = fields(audit.parse(raw, MAX_SELECTION), SELECTION_FIELDS)
+    i = fields(value["instrument"], INSTRUMENT_FIELDS)
+    require(product in PRODUCTS and i["asset_class"] == product and i["venue"] == "Binance"
+            and i["market_type"] == "Crypto", "incorrect selected product/venue")
+    base, quote = asset(i["base_currency"]), asset(i["quote_currency"])
+    require(base != quote and i["symbol"] == base + quote and len(i["symbol"]) <= 32,
+            "incorrect native symbol identity")
+    require(decimal(i["multiplier"]) == 1, "unsupported instrument multiplier")
+    decimal(i["tick_size"])
+    lot, qty = decimal(i["lot_size"]), decimal(value["order_quantity"])
+    # Integer rational arithmetic avoids ambient Decimal context rounding.
+    qn, qd = qty.as_integer_ratio()
+    ln, ld = lot.as_integer_ratio()
+    require((qn * ld) % (qd * ln) == 0, "quantity is not on selected lot grid")
+    if product == "Spot":
+        require(value["funding_boundary_quantity"] is None, "Spot funding selection forbidden")
+    else:
+        require(quote in ("USDT", "USDC"), "unsupported USD-M quote")
+        decimal(value["funding_boundary_quantity"])
+    return i["symbol"]
+
+
+def optional_time(value):
+    return None if value is None else time_ns(value)
+
+
+def age_ok(value, decision, maximum):
+    return value is not None and 0 <= decision - value <= maximum
+
+
+def callback(value, product, started, finished):
+    c = fields(value, CALLBACK_FIELDS)
+    decision = time_ns(c["decision_at"])
+    require(started <= decision <= finished, "callback outside selected run")
+    for key in ("wallet_transport", "commission_transport"):
+        require(c[key] is None or (type(c[key]) is str and c[key] in OUTCOMES),
+                "unknown transport outcome")
+    for key in ("isolated_managed_gate_running", "wallet_context_available",
+                "buy_cost_available", "sell_cost_available"):
+        boolean(c[key])
+    fee = optional_time(c["fee_observed_at"])
+    if fee is not None:
+        require(age_ok(fee, decision, 300 * SECOND), "stale/future fee evidence")
+    depth_keys = ("depth_sequence", "depth_observed_at", "depth_integrity", "depth_source")
+    depth = [c[key] for key in depth_keys]
+    if any(value is not None for value in depth):
+        require(all(value is not None for value in depth), "partial depth identity")
+        integer(c["depth_sequence"], 1, (1 << 64) - 1)
+        source, integrity = c["depth_source"], c["depth_integrity"]
+        require(type(source) is str and source in DEPTH_SOURCES
+                and type(integrity) is str and integrity in DEPTH_SOURCES[source],
+                "unsupported depth source/integrity")
+        require(product == "Spot" or source == "BinanceBarterSynchronizedL2",
+                "cross-product depth source")
+        require(age_ok(time_ns(c["depth_observed_at"]), decision, SECOND),
+                "stale/future depth evidence")
+    if c["buy_cost_available"] or c["sell_cost_available"]:
+        require(fee is not None and c["depth_integrity"] in ("contiguous", "verified_ranges"),
+                "cost claim lacks fee/synchronized depth")
+    funding_keys = ("funding_received_at", "funding_payload_sha256", "funding_boundary")
+    scenario_keys = ("position_risk_context_available", "long_funding_scenario_available",
+                     "short_funding_scenario_available")
+    if product == "Spot":
+        require(all(c[k] is None for k in (*funding_keys, *scenario_keys)),
+                "Spot receipt claims USD-M evidence")
+        funding_complete = True
+    else:
+        for key in scenario_keys:
+            boolean(c[key])
+        funding = [c[k] for k in funding_keys]
+        if any(value is not None for value in funding):
+            require(all(value is not None for value in funding), "partial funding identity")
+            require(age_ok(time_ns(c["funding_received_at"]), decision, 5 * SECOND)
+                    and decision < time_ns(c["funding_boundary"]),
+                    "stale/future funding or elapsed boundary")
+            audit.sha(c["funding_payload_sha256"])
+        if c["long_funding_scenario_available"] or c["short_funding_scenario_available"]:
+            require(all(value is not None for value in funding)
+                    and c["buy_cost_available"] and c["sell_cost_available"],
+                    "funding scenario lacks source evidence")
+        funding_complete = (c["position_risk_context_available"]
+                            and all(value is not None for value in funding)
+                            and c["long_funding_scenario_available"]
+                            and c["short_funding_scenario_available"])
+    return (c["isolated_managed_gate_running"] and c["wallet_context_available"]
+            and c["wallet_transport"] == "succeeded"
+            and c["commission_transport"] == "succeeded"
+            and fee is not None and c["depth_integrity"] in ("contiguous", "verified_ranges")
+            and c["buy_cost_available"] and c["sell_cost_available"] and funding_complete)
+
+
+def review_one(product, selection_raw, receipt_raw, exit_code):
+    symbol = selection(selection_raw, product)
+    selection_pin = digest(selection_raw)
+    envelope = fields(audit.parse(receipt_raw, MAX_RECEIPT),
+                      {"kind", "selection_sha256", "network", "receipt"})
+    require(envelope["kind"] == "binance_mainnet_read_only_context_qualification"
+            and envelope["network"] == "mainnet" and envelope["selection_sha256"] == selection_pin,
+            "receipt does not bind independent mainnet selection")
+    r = fields(envelope["receipt"], REPORT_FIELDS)
+    require(type(r["schema_version"]) is int and r["schema_version"] == 1
+            and r["symbol"] == symbol and r["asset_class"] == product,
+            "receipt scope or schema mismatch")
+    require(all(r[k] is False for k in LIMITS), "receipt overclaims authority")
+    started, finished = time_ns(r["started_at"]), time_ns(r["finished_at"])
+    require(started <= finished, "reversed observation interval")
+    events = integer(r["market_events"], 0, 50000)
+    for key in ("fee_refresh", "wallet_refresh", "valid_top_of_book_seen",
+                "complete_selected_source_observation"):
+        boolean(r[key])
+    risk = r["position_risk_refresh"]
+    if product == "Spot":
+        require(risk is None, "unexpected Spot position refresh")
+    else:
+        boolean(risk)
+    term = r["termination"]
+    require(type(term) is str and term in TERMINATIONS, "unknown termination")
+    c = r["best_joint_callback"]
+    if c is not None:
+        require(events > 0, "callback without market events")
+        joint = callback(c, product, started, finished)
+    else:
+        joint = False
+    if not events:
+        require(c is None and not r["valid_top_of_book_seen"], "eventless callback evidence")
+    if term in ("refresh_timeout", "market_subscription_unavailable"):
+        require(events == 0, "events before subscription")
+    if term == "refresh_timeout":
+        require(not r["fee_refresh"] and not r["wallet_refresh"] and risk is not True,
+                "refresh timeout claims completed refresh")
+    if term == "event_capacity":
+        require(events == 50000, "incorrect event-capacity termination")
+    if term == "invalid_market_event_scope_or_time":
+        require(events > 0, "invalid event termination without event")
+    complete = (joint and r["fee_refresh"] and r["wallet_refresh"]
+                and risk is not False and r["valid_top_of_book_seen"]
+                and term != "invalid_market_event_scope_or_time")
+    require(r["complete_selected_source_observation"] is complete
+            and (term == "selected_sources_observed") is complete,
+            "receipt completeness contradicts retained evidence")
+    require(type(exit_code) is int and exit_code == (0 if complete else 2),
+            "reported process exit contradicts receipt")
+    return {
+        "product": product, "symbol": symbol, "selection_sha256": selection_pin,
+        "receipt_sha256": digest(receipt_raw), "reported_exit_code": exit_code,
+        "started_at": r["started_at"], "finished_at": r["finished_at"],
+        "market_events": events, "termination": term,
+        "joint_callback_fields_complete": joint, "selected_source_claim_complete": complete,
+    }
+
+
+def review_pair(args):
+    results = []
+    with ExitStack() as stack:
+        for product, prefix in (("Spot", "spot"), ("Perpetual", "usdm")):
+            def read(name, maximum):
+                attr = prefix + "_" + name
+                return stack.enter_context(audit.pinned_regular(
+                    getattr(args, attr), maximum, getattr(args, attr + "_sha256")))[0]
+            results.append(review_one(product, read("selection", MAX_SELECTION),
+                                      read("receipt", MAX_RECEIPT),
+                                      getattr(args, prefix + "_exit")))
+    require(results[0]["selection_sha256"] != results[1]["selection_sha256"]
+            and results[0]["receipt_sha256"] != results[1]["receipt_sha256"],
+            "product evidence must be independently selected")
+    return {
+        "schema_version": 1, "kind": "selected_live_context_pair_review",
+        "selected_revision": revision(args.revision),
+        "spot": results[0], "usdm": results[1],
+        "both_selected_source_claims_complete": all(r["selected_source_claim_complete"]
+                                                    for r in results),
+        "retained_receipt_consistency_verified": True,
+        "reported_process_exit_independently_verified": False,
+        "runtime_revision_independently_verified": False,
+        "authorized_service_execution_independently_verified": False,
+        "exchange_source_authenticity_verified": False,
+        "private_account_identity_verified": False,
+        "source_arithmetic_replayed": False,
+        **dict.fromkeys(LIMITS, False),
+    }
+
+
+def revision(value):
+    require(type(value) is str and re.fullmatch(r"[0-9a-f]{40}", value),
+            "expected exact selected Git revision")
+    return value
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--revision", required=True)
+    for product in ("spot", "usdm"):
+        for kind in ("selection", "receipt"):
+            p.add_argument(f"--{product}-{kind}", type=Path, required=True)
+            p.add_argument(f"--{product}-{kind}-sha256", required=True)
+        p.add_argument(f"--{product}-exit", type=int, choices=(0, 2), required=True)
+    p.add_argument("--output", type=Path)
+    return p
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        result = review_pair(args)
+        raw = audit.canonical(result)
+        if args.output is not None:
+            audit.write_exclusive(args.output, raw)
+    except (ValueError, OSError, OverflowError, UnicodeError, RecursionError):
+        print("Selected live context pair review refused", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(raw)
+    return 0 if result["both_selected_source_claims_complete"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
