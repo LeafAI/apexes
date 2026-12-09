@@ -2073,6 +2073,15 @@ impl OrderManager {
         link: Option<crate::IntentLink>,
         child: Option<crate::ChildLink>,
     ) -> Result<OrderId, OmsError> {
+        if self
+            .kill_switch
+            .as_ref()
+            .is_some_and(|gate| !gate.promotion_authority_valid())
+        {
+            return Err(OmsError::TradingHalted {
+                reason: "runtime promotion lease lost".into(),
+            });
+        }
         if flatten
             && self
                 .kill_switch
@@ -2153,9 +2162,8 @@ impl OrderManager {
             tracing::debug!(asset = %reservation.spend_asset, amount = %reservation.amount, "managed spot spend reserved");
             self.spot_reservations.insert(order_id, reservation);
         }
-        if !flatten
-            && let Some(ks) = &self.kill_switch
-            && ks.blocks_submissions()
+        if let Some(ks) = &self.kill_switch
+            && (!ks.promotion_authority_valid() || (!flatten && ks.blocks_submissions()))
         {
             // No gateway call occurred: persist a definite local refusal.
             order.status = OrderStatus::Rejected;
@@ -2255,6 +2263,15 @@ impl OrderManager {
         if self
             .kill_switch
             .as_ref()
+            .is_some_and(|gate| !gate.promotion_authority_valid())
+        {
+            return Err(OmsError::TradingHalted {
+                reason: "runtime promotion lease lost".into(),
+            });
+        }
+        if self
+            .kill_switch
+            .as_ref()
             .is_some_and(|gate| gate.shutdown_cancel_requested())
         {
             return Err(OmsError::TradingHalted {
@@ -2321,6 +2338,15 @@ impl OrderManager {
         }
 
         let order_snapshot = order.clone();
+        if self
+            .kill_switch
+            .as_ref()
+            .is_some_and(|gate| !gate.promotion_authority_valid())
+        {
+            return Err(OmsError::TradingHalted {
+                reason: "runtime promotion lease lost".into(),
+            });
+        }
         match self.gateway.amend_order(&order_snapshot, &amend).await {
             GatewayOutcome::Accepted { exchange_order_id } => {
                 let mut updated = order_snapshot;
@@ -4102,6 +4128,55 @@ mod tests {
         let (mut intent, _) = closing_fixture();
         intent.reduce_only = false;
         assert!(manager.submit_flatten_order(intent).await.is_err());
+        assert!(manager.open_orders().is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn lost_promotion_authority_blocks_new_flatten_and_amend_but_allows_cancel() {
+        let gateway = Arc::new(MockExecutionGateway::new());
+        let gate = Arc::new(KillSwitch::managed());
+        assert!(gate.require_promotion_authority(
+            std::time::Instant::now() + std::time::Duration::from_secs(60)
+        ));
+        gate.begin_reconciliation();
+        gate.startup_ready();
+        let mut manager = fresh_manager(gateway.clone())
+            .await
+            .with_kill_switch(gate.clone());
+        let mut resting = sample_intent();
+        resting.order_type = OrderType::Limit;
+        resting.price = Some(dec!(100));
+        let id = manager
+            .submit_order(resting, &HashMap::new(), &HashMap::new())
+            .await
+            .unwrap();
+        gate.lose_promotion_authority();
+        assert!(matches!(
+            manager
+                .submit_order(sample_intent(), &HashMap::new(), &HashMap::new())
+                .await,
+            Err(OmsError::TradingHalted { .. })
+        ));
+        assert!(matches!(
+            manager.submit_flatten_order(closing_fixture().0).await,
+            Err(OmsError::TradingHalted { .. })
+        ));
+        assert!(matches!(
+            manager
+                .amend_order(
+                    id,
+                    crate::gateway::OrderAmend {
+                        new_quantity: Some(dec!(2)),
+                        new_price: None,
+                    }
+                )
+                .await,
+            Err(OmsError::TradingHalted { .. })
+        ));
+        assert_eq!(manager.open_orders().len(), 1);
+        assert_eq!(manager.open_orders().get(&id).unwrap().quantity, dec!(1));
+        manager.cancel_order(id).await.unwrap();
         assert!(manager.open_orders().is_empty());
     }
 
