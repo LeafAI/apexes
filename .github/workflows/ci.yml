@@ -67,6 +67,11 @@ jobs:
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_fleet_receipt_archive.py -v
       - name: Test selected-session fleet mutual TLS
         run: python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_fleet_mtls.py -v
+      - name: Qualify end-to-end mTLS fleet monitoring, checkpoint and ack drill
+        run: |
+          python3 -B -W error::ResourceWarning -m unittest discover -s scripts -p test_qualify_fleet_multihost_drill.py -v
+          mkdir -p qualification-evidence
+          python3 -B scripts/qualify_fleet_multihost_drill.py --output qualification-evidence/fleet-multihost-drill.json
       - name: Qualify isolated Grafana wall provisioning
         timeout-minutes: 5
         run: |

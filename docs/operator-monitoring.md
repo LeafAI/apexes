@@ -997,3 +997,21 @@ Independent head publication and authenticated application acceptance
 are still deployment responsibilities. The local HTTPS test now checks
 a signed checkpoint after an uncertain response and a second extending
 checkpoint after an exact retry and new accepted event.
+
+#### Mutual-TLS webhook delivery and end-to-end qualification drill
+
+`scripts/deliver_fleet_incidents.py` also supports `schema_version: 2`
+delivery configurations with an explicit `tls` selection validated by
+`scripts/fleet_mtls.py` (`server_ca`, `client_cert`, `client_key`). When
+present, `scripts/fleet_delivery_worker.py` admits the pinned private CA
+and client certificate inside the isolated one-shot delivery worker and
+passes the resulting `ssl.SSLContext` to `WebhookTransport`.
+
+`scripts/qualify_fleet_multihost_drill.py` exercises the full operator
+monitoring pipeline end to end over mutual TLS: `schema_version: 2`
+session observation collection with currency-bounded subtotals (`USDT` and
+`USDC`), durable sweep recording, `schema_version: 2` mTLS webhook delivery
+with slow-response retry, independent receiver ledger retention, Ed25519
+signed receiver inventory and checkpoint continuity verification, and
+Ed25519 signed shared operator acknowledgement with portable offline
+verification.
