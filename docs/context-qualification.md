@@ -381,3 +381,54 @@ child dispatch, release and cancellation. Unit tests cover settled
 spend, discount-asset budgets, exact parent identity and stale child
 evidence. Actual authorized source observations and production capital
 reconciliation still need independent qualification.
+
+### Local capital provenance and quiescent wallet comparison
+
+The native callback now carries a typed CapitalSnapshot: the source
+and the local reservation map travel together. Historical simulated
+arrivals use SimulatedSpotReservations; only the managed live OMS
+adapter supplies ManagedOmsSpotReservations. The existing native
+local_capital(asset) and spot_capital(event) lookups still check every
+row against the current ledger and exact reservation arithmetic.
+An explicitly empty snapshot preserves its source; absence is unknown.
+
+In Drift, ctx.capital.source and ctx.spot_capital.local_source now
+report "managed_oms_spot_reservations" for actual managed OMS
+snapshots. Simulated arrival callbacks continue to report
+"simulated_spot_reservations". A venue-only pair has null local_source.
+Strategies that previously tested the simulated label in live mode
+must explicitly handle the managed source. Rust callers constructing
+StrategyContext or CallbackOrderState with a capital map must now wrap
+it in CapitalSnapshot::simulated or CapitalSnapshot::managed_oms as
+appropriate; the wrapper does not itself confer authority.
+
+The native spot_capital_comparison(event) and Drift
+ctx.spot_capital_comparison expose an additional diagnostic only when:
+
+- the managed submission gate is running and not engaged or blocked;
+- the current callback contains the managed OMS capital source;
+- both selected local asset rows match the callback ledger;
+- there are no tracked working orders or EMS parents;
+- neither selected asset has a local reservation or venue lock; and
+- the exact event-scoped authenticated wallet remains fresh.
+
+Each asset reports its independent local ledger balance and venue total,
+an exact comparison direction (equal, local_excess or venue_excess),
+and the absolute difference. No cross-asset netting or tolerance can
+turn a discrepancy into equality. Missing rows, simulated sources,
+stale or future observations and nonrepresentable arithmetic return
+null rather than a false match. In Drift, absolute_difference is a
+decimal string so the exact result survives the language's floating-point
+numeric representation; existing numeric amount fields keep their
+normal representation. The wallet request/receipt times and actual
+decision time are separately exposed.
+
+amounts_match is deliberately not a reconciliation verdict: the
+wallet can precede the callback, foreign orders and external cash flows
+can exist, and matching numbers alone establish neither a coherent
+execution prefix nor account ownership. The Drift diagnostic always
+reports reconciliation_verified=false. It never changes ledger,
+reservations, risk admission or session readiness. The existing
+read-only qualification receipts remain venue-only and do not claim
+a managed local comparison. The PostgreSQL test exercises actual
+managed OMS projection and separate synthetic wallet inputs.

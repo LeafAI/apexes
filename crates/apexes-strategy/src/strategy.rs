@@ -279,7 +279,7 @@ pub struct StrategyContext<'a> {
     /// Frozen simulated or fresh authenticated live fee evidence for the event instrument.
     pub costs: Option<crate::CostObservation>,
     /// Tracked local Spot reservations; absent when unsupported. Missing asset entries are unknown.
-    pub capital: Option<HashMap<String, crate::CapitalObservation>>,
+    pub capital: Option<crate::CapitalSnapshot>,
     /// Snapshot of the actual OMS submission gate when available.
     pub health: Option<crate::HealthObservation>,
 }

@@ -80,7 +80,11 @@ pub mod demo_account_context;
 pub use demo_account_context::{DemoAccountAmounts, DemoAccountObservation, DemoAccountSource};
 
 pub mod capital_context;
-pub use capital_context::{CapitalObservation, SpotCapitalObservation};
+pub use capital_context::{
+    CapitalObservation, CapitalSnapshot, CapitalSource, SpotCapitalObservation,
+};
+mod capital_comparison;
+pub use capital_comparison::{CapitalAmountComparison, CapitalDifference, SpotCapitalComparison};
 
 pub mod health_context;
 pub use health_context::{

@@ -1803,7 +1803,7 @@ pub(crate) async fn run_unified_event_loop_with_attribution_and_initial_ledger(
                 let ctx = StrategyContext {
                     health: executor.health_observation(),
                     capital: match &arrivals {
-                        Some(q) => q.capital_snapshot(&config.instruments, ledger.positions(), ledger.balances()),
+                        Some(q) => q.capital_snapshot(&config.instruments, ledger.positions(), ledger.balances()).map(apexes_strategy::CapitalSnapshot::simulated),
                         None => callback_orders.local_capital,
                     },
                     market,
