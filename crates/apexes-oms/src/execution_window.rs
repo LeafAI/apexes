@@ -109,8 +109,8 @@ pub(super) fn build_window_report(
     created_order_ids.sort_unstable();
     let mut fill_ids = Vec::new();
     let mut filled_order_ids = std::collections::BTreeSet::new();
-    let mut quantities = BTreeMap::<WindowInstrumentSide, (u64, Decimal)>::new();
-    let mut fees_by_asset = BTreeMap::<String, Decimal>::new();
+    let mut quantities = BTreeMap::<WindowInstrumentSide, (u64, ExactReportAmount)>::new();
+    let mut fees_by_asset = BTreeMap::<String, ExactReportAmount>::new();
     for fill in fills.iter().filter(|fill| window.contains(fill.filled_at)) {
         fill_ids.push(fill.id);
         filled_order_ids.insert(fill.order_id);
@@ -128,14 +128,17 @@ pub(super) fn build_window_report(
         };
         let (count, quantity) = quantities.entry(key).or_default();
         *count += 1;
-        checked_add(quantity, fill.quantity)?;
+        quantity.add(fill.quantity)?;
         if fill.fee > Decimal::ZERO {
             let asset = fill
                 .fee_currency
                 .as_ref()
                 .filter(|asset| !asset.is_empty())
                 .ok_or_else(|| invalid("window fill fee has no native asset"))?;
-            checked_add(fees_by_asset.entry(asset.clone()).or_default(), fill.fee)?;
+            fees_by_asset
+                .entry(asset.clone())
+                .or_default()
+                .add(fill.fee)?;
         }
     }
     fill_ids.sort_unstable();
@@ -155,19 +158,14 @@ pub(super) fn build_window_report(
             add_count(&mut risk_refusal_counts_by_code, code);
         }
     }
-    let amounts = amounts_available.then(|| WindowExecutionAmounts {
-        quantities: quantities
-            .into_iter()
-            .map(
-                |(instrument, (fill_count, quantity))| WindowExecutionQuantity {
-                    instrument,
-                    fill_count,
-                    quantity,
-                },
-            )
-            .collect(),
-        fees_by_asset,
-    });
+    let amounts = if amounts_available {
+        Some(WindowExecutionAmounts {
+            quantities: exact_amount::finish_quantities(quantities)?,
+            fees_by_asset: finish_amounts(fees_by_asset)?,
+        })
+    } else {
+        None
+    };
     Ok(PostTradeExecutionWindowReport {
         schema_version: 1,
         scope: "recorded_oms_activity_in_connected_schema_window".into(),

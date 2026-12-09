@@ -1128,3 +1128,19 @@ replays clean and reservation-warning partitions against disposable
 PostgreSQL and refuses the aggregate replay under each existing wrong
 principal, grant, row-level security, revoked SELECT and journal drift
 drill. No production account or service is used by these tests.
+
+### Exact native report amount reconciliation
+
+Complete reports, UTC-window projections and retained trade-evidence
+validation sum recorded decimal quantities and native fees without dropping
+nonzero fractional digits. The accumulator uses bounded scaled integers
+(28 fractional digits and at most 50,000 fills per group) and converts only
+the final group total back to Decimal. If the exact total is not representable,
+the requested report or retained projection is refused; a rounded amount is
+never reported as reconciled. A representable final total remains valid even
+if an intermediate partial sum would not fit. Existing exact report decimal
+serialization, journal hashes, identity keys, warning/exception policies,
+and UTC half-open window semantics remain unchanged. Distinct currencies
+are never added or converted, and no new account or venue identity is
+inferred. This is read-only reporting, not a change to order accounting,
+settlement, external custody or regulatory approval.
