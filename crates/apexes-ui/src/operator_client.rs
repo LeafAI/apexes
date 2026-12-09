@@ -352,11 +352,36 @@ mod tests {
         })
         .await
         .expect("the first closed socket should enter reconnect backoff");
-        commands_tx
-            .try_send(LinkCommand::new(0, SessionCommand::ResumeTrading))
-            .expect("client command channel is open");
+        // Every risk-sensitive command queued while disconnected is stale,
+        // not only ResumeTrading. None may cross the reconnect boundary.
+        for command in [
+            SessionCommand::SetParam {
+                name: "quantity".into(),
+                value: rust_decimal::Decimal::new(2, 2),
+            },
+            SessionCommand::Halt {
+                reason: "stale halt".into(),
+                flatten: false,
+            },
+            SessionCommand::ResumeTrading,
+            SessionCommand::ManualOrder {
+                symbol: "BTCUSDT".into(),
+                side: apexes_core::Side::Buy,
+                order_type: apexes_core::OrderType::Market,
+                quantity: rust_decimal::Decimal::new(1, 3),
+                price: None,
+            },
+            SessionCommand::CancelOrder {
+                order_id: "stale-order-id".into(),
+            },
+            SessionCommand::Stop,
+        ] {
+            commands_tx
+                .try_send(LinkCommand::new(0, command))
+                .expect("client command channel is open");
+        }
 
-        assert!(server.await.unwrap(), "stale ResumeTrading must not replay");
+        assert!(server.await.unwrap(), "no stale control command may replay");
         client.abort();
         drop(events_rx);
     }

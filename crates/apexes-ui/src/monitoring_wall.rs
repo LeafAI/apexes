@@ -477,6 +477,156 @@ mod tests {
     }
 
     #[test]
+    fn wall_keeps_alert_counts_and_halt_states_isolated_per_session() {
+        let now = Instant::now();
+        let mut alpha = overview("alpha");
+        alpha.heartbeat = crate::operator_monitoring::Heartbeat::Stale;
+        alpha.freshness = crate::operator_monitoring::SnapshotFreshness::Stale;
+        alpha.halted = Some(true);
+        alpha.active_alerts = 2;
+        alpha.unacknowledged_alerts = 1;
+
+        let mut beta = overview("beta");
+        beta.halted = Some(false);
+        beta.active_alerts = 1;
+        beta.unacknowledged_alerts = 0;
+
+        let sessions = vec![
+            WallSession {
+                id: "alpha".into(),
+                overview: alpha,
+                metrics: MetricsState::default(),
+            },
+            WallSession {
+                id: "beta".into(),
+                overview: beta,
+                metrics: MetricsState::default(),
+            },
+        ];
+        let mut harness = egui_kittest::Harness::builder().build_ui(|ui| {
+            show_at(ui, &sessions, now);
+        });
+        harness.step();
+        assert!(
+            harness
+                .query_all_by_label_contains("alpha")
+                .next()
+                .is_some()
+        );
+        assert!(harness.query_all_by_label_contains("beta").next().is_some());
+        assert!(
+            harness
+                .query_all_by_label_contains("2 active operator alert(s), 1 unacknowledged")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("1 active operator alert(s), 0 unacknowledged")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("Heartbeat stale · snapshot stale")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("Heartbeat fresh · snapshot fresh")
+                .next()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn attention_filter_keeps_stale_halted_sessions_separate_from_healthy_sessions() {
+        let now = Instant::now();
+        let mut attention = overview("needs-attention");
+        attention.heartbeat = crate::operator_monitoring::Heartbeat::Stale;
+        attention.freshness = crate::operator_monitoring::SnapshotFreshness::Stale;
+        attention.halted = Some(true);
+        attention.active_alerts = 1;
+        let healthy = overview("healthy-session");
+        let sessions = vec![
+            WallSession {
+                id: "needs-attention".into(),
+                overview: attention,
+                metrics: MetricsState::default(),
+            },
+            WallSession {
+                id: "healthy-session".into(),
+                overview: healthy,
+                metrics: MetricsState {
+                    last_success: Some(MetricsSnapshot {
+                        scraped_at: now,
+                        orders_per_second: Some(1.0),
+                        fills_per_second: Some(1.0),
+                        order_error_rate_percent: Some(0.0),
+                        rest_error_rate_percent: Some(0.0),
+                        p95_submit_latency_ms: Some(1.0),
+                        market_data_idle_seconds: Some(0.1),
+                        user_stream_status: Some(UserStreamStatus::Connected),
+                        user_stream_reconnects: Some(0.0),
+                        rest_rate_limited: Some(0.0),
+                        open_orders: Some(0.0),
+                        open_positions: Some(0.0),
+                        kill_switch_engaged: Some(false),
+                    }),
+                    last_error: None,
+                },
+            },
+        ];
+        let mut harness = egui_kittest::Harness::builder().build_ui(|ui| {
+            show_at(ui, &sessions, now);
+        });
+        harness.step();
+        assert!(
+            harness
+                .query_all_by_label_contains("needs-attention")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("healthy-session")
+                .next()
+                .is_some()
+        );
+
+        harness.get_by_label("Needs attention").click();
+        harness.step();
+        assert!(
+            harness
+                .query_all_by_label_contains("needs-attention")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("healthy-session")
+                .next()
+                .is_none()
+        );
+
+        harness.get_by_label("All sessions").click();
+        harness.step();
+        assert!(
+            harness
+                .query_all_by_label_contains("needs-attention")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("healthy-session")
+                .next()
+                .is_some()
+        );
+    }
+
+    #[test]
     fn stale_values_are_not_displayed_as_current() {
         let now = Instant::now();
         let mut harness = egui_kittest::Harness::builder().build_ui(|ui| {

@@ -35,6 +35,22 @@ to `0.02` during the first callback and asserts the first and second filled
 orders preserve those respective quantities. This is stronger than checking
 that a WebSocket frame merely reached an `mpsc` receiver.
 
+An additional ignored real-binary drill,
+`authorized_testnet_live_set_param_changes_the_next_spot_order_quantity`, now
+qualifies the same contract against Binance Spot Testnet. It uses a dedicated
+Drift Script that emits small Spot market orders, waits until the initial
+`0.0001 BTC` order is admitted, sends authenticated `SetParam(quantity=0.0002)`,
+and requires a later snapshot to contain both the exact new parameter and a
+non-rejected order at `0.0002 BTC`. The launch caps order quantity at `0.0002`,
+per-symbol exposure at `0.0003`, and daily accepted trades at two; it halts
+without flattening and gracefully stops the session on completion or failure.
+The test requires both the existing lifecycle acknowledgement and the separate
+`APEXES_TESTNET_SET_PARAM_ACK=I_AUTHORIZE_TESTNET_SPOT_SET_PARAM_ORDERS`,
+dedicated Spot Testnet credentials, the isolated local `apexes_testnet_drill`
+database and built binaries. It was not run in this environment: the explicit
+acknowledgement, credentials and drill database URL are absent. A WebSocket
+write or parameter snapshot alone is not treated as live order qualification.
+
 ## Feed-staleness halt
 
 Live stale-data protection is independent of the UI connection and does not
@@ -95,7 +111,12 @@ The process may remain down until a human resolves the cause and launches it.
 
 The launcher overview and monitoring wall project the independently pumped
 state of currently open console tabs. Each session retains its own connection,
-status, snapshot freshness, halt state, alerts and metrics. Closing a tab drops
+status, snapshot freshness, halt state, alerts and metrics. Headless regressions
+verify multiple sessions render independently, alert/unacknowledged counts
+remain attached to their own cards, stale and fresh heartbeat labels do not
+bleed across sessions, and fresh-only financial subtotals remain grouped by
+engine-declared currency. The aggregate reports counts rather than combining
+health into a synthetic score. Closing a tab drops
 only that UI connection; it does not stop the engine. The overview's financial
 subtotals are read-only, fresh-only and grouped by the engine-declared quote
 currency. It does not convert currencies, combine unrelated accounts into a
@@ -171,7 +192,20 @@ cargo test --locked -p apexes-live-trading halt::tests
 cargo test --locked -p apexes-ui operator_client::tests
 cargo test --locked -p apexes-ui shell::tests
 cargo test --locked -p apexes-ui session_overview::aggregate_tests
+cargo test --locked -p apexes-ui monitoring_wall::tests
+cargo test --locked -p apexes-supervisor --test real_binaries live_set_param_order_drill_requires_a_separate_order_placement_acknowledgement
+cargo test --locked -p apexes-supervisor --test real_binaries --no-run
 cargo test --locked -p apexes-supervisor --test launch
+```
+
+Opt-in real Testnet live SetParam order drill (places at most two small Spot market orders):
+
+```sh
+APEXES_TESTNET_DRILL_ACK=I_AUTHORIZE_TESTNET_LIFECYCLE_AND_SPOT_FLATTEN_TEST \
+APEXES_TESTNET_SET_PARAM_ACK=I_AUTHORIZE_TESTNET_SPOT_SET_PARAM_ORDERS \
+APEXES_TESTNET_DRILL_POSTGRES_URL=postgres://...@127.0.0.1:5432/apexes_testnet_drill \
+cargo test --locked -p apexes-supervisor --test real_binaries \
+  authorized_testnet_live_set_param_changes_the_next_spot_order_quantity -- --ignored
 ```
 
 Opt-in real Testnet lifecycle drill (dedicated account/database only):
@@ -185,9 +219,12 @@ cargo test --locked -p apexes-supervisor --test real_binaries \
 
 Never place API keys, API secrets, bearer tokens or private account identifiers
 in this document or retained evidence. The feature remains In Progress until
-an operator records a live SetParam order observation, a genuine stale-feed
-halt, a successful post-reset reconciliation, and a human-reviewed multi-
-session desktop session. Automatic respawn and Ed25519 command signing remain
+an operator runs the live SetParam order drill and retains its output, records
+a genuine stale-feed halt, performs a successful post-reset reconciliation,
+and human-reviews the multi-session desktop session on a real display. The
+current environment did not contain the explicit order acknowledgement,
+Testnet credentials or dedicated drill database; no live orders or reset were
+attempted. Automatic respawn and Ed25519 command signing remain
 explicitly out of scope rather than implicit acceptance criteria.
 
 The [parameter observation fence](superpowers/specs/2026-12-08-apexes-parameter-observation-fence.md)
