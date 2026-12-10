@@ -126,6 +126,35 @@ mod tests {
     }
 
     #[test]
+    fn live_inventory_with_unicode_assets_preserves_selected_pair() {
+        let raw = r#"{"balances":[{"asset":"BTC","free":"0","locked":"0.25"},
+            {"asset":"USDT","free":"12","locked":"0"},
+            {"asset":"币安人生","free":"0","locked":"0"},
+            {"asset":"牛来","free":"1","locked":"0"}]}"#;
+        let snapshot = parse(raw).unwrap();
+        let i = Instrument::new(
+            "BTCUSDT",
+            MarketType::Crypto,
+            Venue::Binance,
+            AssetClass::Spot,
+            Some("BTC".into()),
+            Some("USDT".into()),
+            dec!(0.01),
+            dec!(0.001),
+            Decimal::ONE,
+        )
+        .unwrap();
+        let view = snapshot.observation(&i, at()).unwrap();
+        assert_eq!(view.base().locked, dec!(0.25));
+        assert_eq!(view.quote().free, dec!(12));
+        // Other assets cannot hide malformed rows or authorize another pair.
+        assert!(parse(&raw.replace(r#""牛来""#, r#""币安人生""#)).is_none());
+        assert!(parse(&raw.replace(r#""牛来""#, r#""牛 来""#)).is_none());
+        assert!(parse(&raw.replace(r#""牛来""#, r#""牛来\u0000""#)).is_none());
+        assert!(parse(&raw.replace(r#""free":"1""#, r#""free":"-1""#)).is_none());
+    }
+
+    #[test]
     fn refuses_positional_records_duplicate_fields_and_duplicate_assets() {
         for raw in [
             r#"[[{"asset":"BTC","free":"0","locked":"0"}]]"#,

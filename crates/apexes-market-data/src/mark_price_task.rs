@@ -19,7 +19,17 @@ use std::str::FromStr;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_tungstenite::tungstenite::Message;
 
-const WS_BASE_URL: &str = "wss://fstream.binance.com/stream";
+// Binance split high-frequency public data from regular market streams.
+// Legacy unrouted sockets no longer deliver mark-price events.
+const WS_BASE_URL: &str = "wss://fstream.binance.com/market/stream";
+
+fn stream_url(symbols: &[String]) -> String {
+    let names: Vec<String> = symbols
+        .iter()
+        .map(|s| format!("{}@markPrice@1s", s.to_lowercase()))
+        .collect();
+    format!("{WS_BASE_URL}?streams={}", names.join("/"))
+}
 
 /// Runs until `symbols` is empty (returns immediately, matching the
 /// other tasks' "empty subscription list -> warn and return" behavior)
@@ -32,12 +42,7 @@ pub fn run(symbols: Vec<String>, tx: UnboundedSender<MarketEvent>) {
         tracing::warn!("mark_price_task: no symbols provided, nothing to subscribe to");
         return;
     }
-    let stream_names: Vec<String> = symbols
-        .iter()
-        .map(|s| format!("{}@markPrice@1s", s.to_lowercase()))
-        .collect();
-    let url = format!("{WS_BASE_URL}?streams={}", stream_names.join("/"));
-    run_at(url, Timings::default(), tx);
+    run_at(stream_url(&symbols), Timings::default(), tx);
 }
 
 /// [`run`] against an explicit URL and timings (tests point it at a local
@@ -156,6 +161,18 @@ fn parse_funding_rate_observation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_mark_price_subscriptions_use_the_market_route() {
+        assert_eq!(
+            stream_url(&["BTCUSDT".into()]),
+            "wss://fstream.binance.com/market/stream?streams=btcusdt@markPrice@1s"
+        );
+        assert_eq!(
+            stream_url(&["BTCUSDT".into(), "ETHUSDC".into()]),
+            "wss://fstream.binance.com/market/stream?streams=btcusdt@markPrice@1s/ethusdc@markPrice@1s"
+        );
+    }
 
     fn sample_message() -> String {
         r#"{"stream":"btcusdt@markPrice@1s","data":{"e":"markPriceUpdate","E":1234567890000,"s":"BTCUSDT","p":"65012.34000000","P":"65010.00000000","r":"0.00010000","T":1234598400000}}"#.to_string()

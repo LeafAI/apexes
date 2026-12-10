@@ -384,6 +384,32 @@ def review_current_rules(product, selection_raw, raw, evidence, started, finishe
     return e["payload_sha256"]
 
 
+# Optional redacted observation diagnostics in newly captured envelopes.
+# A transport can succeed while the executor refuses the cache publication,
+# so a successful code is not itself evidence of a valid callback.
+COMMON_SOURCE_CODES = {"not_attempted", "pending", "succeeded", "timeout",
+                       "transport_failed", "http_unavailable", "other_refusal"}
+SPOT_SOURCE_CODES = COMMON_SOURCE_CODES | {"invalid_inventory", "selected_assets_unavailable"}
+RISK_SOURCE_CODES = COMMON_SOURCE_CODES | {
+    "capacity_exceeded", "invalid_wire_shape", "selected_row_absent", "symbol_mismatch",
+    "duplicate_rows", "hedge_mode_unsupported", "position_mode_unsupported",
+    "invalid_wire_fields", "invalid_or_stale_values",
+}
+
+
+def validate_source_diagnostics(product, diagnostics, report):
+    d = fields(diagnostics, {"spot_wallet", "usdm_position_risk"})
+    key, absent, accepted, refresh = (
+        ("spot_wallet", "usdm_position_risk", SPOT_SOURCE_CODES, "wallet_refresh")
+        if product == "Spot" else
+        ("usdm_position_risk", "spot_wallet", RISK_SOURCE_CODES, "position_risk_refresh")
+    )
+    require(d[absent] is None and type(d[key]) is str and d[key] in accepted,
+            "invalid redacted source diagnostic")
+    require(report[refresh] is not True or d[key] == "succeeded",
+            "source diagnostic contradicts completed refresh")
+
+
 def review_one(product, selection_raw, receipt_raw, exit_code, rule_raw=None):
     symbol = selection(selection_raw, product)
     selection_pin = digest(selection_raw)
@@ -391,7 +417,8 @@ def review_one(product, selection_raw, receipt_raw, exit_code, rule_raw=None):
     envelope_keys = {"kind", "selection_sha256", "network", "receipt"}
     require(type(envelope) is dict, "invalid qualification envelope")
     current = "current_rules" in envelope
-    fields(envelope, envelope_keys | ({"current_rules"} if current else set()))
+    optional = {key for key in ("current_rules", "source_diagnostics") if key in envelope}
+    fields(envelope, envelope_keys | optional)
     require(current == (rule_raw is not None), "current rule receipt requires retained raw bytes")
     require(envelope["kind"] == "binance_mainnet_read_only_context_qualification"
             and envelope["network"] == "mainnet" and envelope["selection_sha256"] == selection_pin,
@@ -415,6 +442,8 @@ def review_one(product, selection_raw, receipt_raw, exit_code, rule_raw=None):
         require(risk is None, "unexpected Spot position refresh")
     else:
         boolean(risk)
+    if "source_diagnostics" in envelope:
+        validate_source_diagnostics(product, envelope["source_diagnostics"], r)
     term = r["termination"]
     require(type(term) is str and term in TERMINATIONS, "unknown termination")
     c = r["best_joint_callback"]

@@ -1337,7 +1337,7 @@ impl ExecutionGateway for BinanceExecutionGateway {
             return Err("USD-M position risk response unavailable".into());
         }
         usdm_position_risk::parse_observation(&body, instrument, requested_at, received_at)
-            .ok_or_else(|| "invalid or stale authenticated USD-M position risk observation".into())
+            .map_err(str::to_owned)
     }
 
     async fn usdm_wallet_snapshot(&self) -> Result<apexes_core::UsdmWalletSnapshot, String> {

@@ -73,6 +73,42 @@ class SingleTests(unittest.TestCase):
                 self.assertTrue(result["joint_callback_fields_complete"])
                 self.assertEqual(result["product"], product)
 
+    def test_redacted_source_diagnostics_compatible_with_retained_evidence(self):
+        for product in review.PRODUCTS:
+            selected, envelope = fixture(product)
+            key = "spot_wallet" if product == "Spot" else "usdm_position_risk"
+            other = "usdm_position_risk" if product == "Spot" else "spot_wallet"
+            envelope["source_diagnostics"] = {key: "succeeded", other: None}
+            self.assertTrue(evaluate(selected, envelope, product)["selected_source_claim_complete"])
+            for bad in ("private arbitrary response", "timeout", [], {}, None):
+                envelope["source_diagnostics"][key] = bad
+                with self.assertRaises(ValueError):
+                    evaluate(selected, envelope, product)
+            envelope["source_diagnostics"][key] = "succeeded"
+            envelope["source_diagnostics"][other] = "succeeded"
+            with self.assertRaises(ValueError):
+                evaluate(selected, envelope, product)
+            envelope["source_diagnostics"][other] = None
+            envelope["source_diagnostics"]["private_payload"] = "anything"
+            with self.assertRaises(ValueError):
+                evaluate(selected, envelope, product)
+
+    def test_partial_receipt_may_report_unsupported_position_mode_without_authorizing_it(self):
+        selected, envelope = fixture("Perpetual")
+        report = envelope["receipt"]
+        report.update(position_risk_refresh=False, complete_selected_source_observation=False,
+                      termination="market_timeout")
+        report["best_joint_callback"]["position_risk_context_available"] = False
+        envelope["source_diagnostics"] = {
+            "spot_wallet": None, "usdm_position_risk": "hedge_mode_unsupported"
+        }
+        result = evaluate(selected, envelope, "Perpetual", 2)
+        self.assertFalse(result["selected_source_claim_complete"])
+        self.assertFalse(report["trading_authorization"])
+        envelope["source_diagnostics"]["usdm_position_risk"] = "invalid_inventory"
+        with self.assertRaises(ValueError):
+            evaluate(selected, envelope, "Perpetual", 2)
+
     def test_refuse_wrong_scope_and_independent_pin(self):
         for key, value in [("network", "testnet"), ("selection_sha256", "f" * 64),
                            ("kind", "other")]:

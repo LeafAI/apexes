@@ -59,19 +59,46 @@ impl WirePosition {
     }
 }
 
+// These bounded messages intentionally contain no response bytes, account
+// identifiers or amounts. A caller can safely distinguish shape, scope,
+// position mode and value failures without printing an authenticated payload.
 pub(super) fn parse_observation(
     raw: &str,
     instrument: &Instrument,
     requested_at: DateTime<Utc>,
     received_at: DateTime<Utc>,
-) -> Option<UsdmPositionRiskObservation> {
+) -> Result<UsdmPositionRiskObservation, &'static str> {
     if raw.len() > MAX_RESPONSE_BYTES {
-        return None;
+        return Err("USD-M position risk payload capacity exceeded");
     }
-    let rows: Vec<Object<WirePosition>> = serde_json::from_str(raw).ok()?;
-    // Exact symbol query: no extra, missing, hedge, or duplicate rows.
-    let [row]: [Object<WirePosition>; 1] = rows.try_into().ok()?;
-    UsdmPositionRiskObservation::new(instrument, requested_at, received_at, row.0.into_row()?)
+    let rows: Vec<Object<WirePosition>> =
+        serde_json::from_str(raw).map_err(|_| "invalid USD-M position risk wire shape")?;
+    if rows.is_empty() {
+        return Err("USD-M position risk selected row absent");
+    }
+    if rows.iter().any(|row| row.0.symbol != instrument.symbol) {
+        return Err("USD-M position risk symbol mismatch");
+    }
+    if rows
+        .iter()
+        .any(|row| matches!(row.0.position_side.as_str(), "LONG" | "SHORT"))
+    {
+        return Err("USD-M position risk hedge mode unsupported");
+    }
+    // Never collapse multiple or missing rows into a synthetic flat or net
+    // position. Even equal duplicate BOTH rows are ambiguous evidence.
+    let [row]: [Object<WirePosition>; 1] = rows
+        .try_into()
+        .map_err(|_| "USD-M position risk duplicate rows")?;
+    if row.0.position_side != "BOTH" {
+        return Err("USD-M position risk position mode unsupported");
+    }
+    let row = row
+        .0
+        .into_row()
+        .ok_or("invalid USD-M position risk wire fields")?;
+    UsdmPositionRiskObservation::new(instrument, requested_at, received_at, row)
+        .ok_or("invalid or stale authenticated USD-M position risk observation")
 }
 
 #[cfg(test)]
