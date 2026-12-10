@@ -665,3 +665,38 @@ Both original receipts explicitly deny trading authorization. The
 qualification database remains disposable and isolated; no production
 ledger reconciliation is claimed. The retained partial evidence cannot
 be promoted to a passing receipt by changing the result flags.
+
+### Second actual mainnet observation and public pipeline repair (2026-12-10)
+
+The second native pair at revision `a85d4defefbccb13896573fdbb804c93abf1dfe8`
+qualified both strategy capital views, both commissions and both current
+rule comparisons. It still exited 2 on both products. Spot wallet source
+code was `succeeded`; USD-M reported `hedge_mode_unsupported`. Both best
+joint callbacks had snapshot-only depth. Original redacted receipt SHA-256:
+
+- Spot: `5f644d7bc8064764aa09c84f51b8dd1dbe81cf39b4d447eacb4bb14afbf3f60f`.
+- USD-M: `01cb38f92bd635b6fba96713bc92790d65d814a916ec1b072864684f872d48b8`.
+
+Public depth probes confirmed a 1,000-level snapshot can grow past that
+level count on ordinary advancing updates. The strategy cache now retains
+up to 20,000 levels per side without discarding deeper known prices; the
+callback exposes only the nearest 1,000 retained levels. Capacity overflow
+still invalidates the chain. Barter 0.11 emits sequence-checked *deltas*,
+not a full materialized order book. The provider now explicitly applies
+absolute quantities and deletions before publishing the full-book source,
+and invalidates/reconnects on invalid, stale, or crossed books.
+
+USD-M read-only position risk now preserves explicit LONG and SHORT rows
+from the same scoped response. Missing or duplicate legs, mixed position
+modes, invalid signs and stale rows are refused; scalar one-way fields
+are unavailable in hedge mode. The Drift context exposes `position_mode`,
+`long` and `short` without inferring net exposure or reconciliation. This
+is observation support only, not hedge-mode order execution authority.
+
+A credential-free native public smoke at revision
+`62aca90415d38fa2e0cd5f1042674fbf8a71da55` on macOS passed both products:
+Spot delivered an advancing verified-range callback; USD-M delivered a
+synchronized callback jointly with retained funding evidence. The smoke
+uses the production provider and strategy caches, not account endpoints.
+Run `cargo run --locked --release -p apexes-engine --example qualify_public_context`
+on an eligible host. This does not substitute for a new authenticated pair.
