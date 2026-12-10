@@ -7,6 +7,33 @@ use apexes_strategy::{
     OpenOrderQueryOutcome,
 };
 use chrono::{DateTime, TimeDelta, Utc};
+use serde::Serialize;
+
+/// Redacted timestamps and elapsed counters only. No identity or payload.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct TransportInterval {
+    pub outcome: &'static str,
+    pub started_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub sampled_at: DateTime<Utc>,
+    pub age_ms: u32,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ResponseInterval {
+    pub requested_at: DateTime<Utc>,
+    pub received_at: DateTime<Utc>,
+}
+
+impl From<(DateTime<Utc>, DateTime<Utc>)> for ResponseInterval {
+    fn from((requested_at, received_at): (DateTime<Utc>, DateTime<Utc>)) -> Self {
+        Self {
+            requested_at,
+            received_at,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct SourceWindow {
@@ -83,14 +110,14 @@ impl SourceWindow {
     /// actually acquired during that same completed transport attempt.
     /// Failed/pending/cancelled outcomes remain useful diagnostic labels,
     /// but cannot promote an unrelated cached response to a success.
-    pub(super) fn transport(
+    pub(super) fn transport_interval(
         self,
         group: Option<OpenOrderQueryHealth>,
         product: AssetClass,
         data: Option<(DateTime<Utc>, DateTime<Utc>)>,
-    ) -> Option<&'static str> {
+    ) -> Option<TransportInterval> {
         let row = self.query(group, product)?;
-        Some(match row.outcome {
+        let outcome = match row.outcome {
             OpenOrderQueryOutcome::Succeeded => {
                 let (requested, received) = data?;
                 if !self.contains_interval(requested, received)
@@ -105,7 +132,26 @@ impl SourceWindow {
             OpenOrderQueryOutcome::NotFound => "not_found",
             OpenOrderQueryOutcome::Failed => "failed",
             OpenOrderQueryOutcome::Cancelled => "cancelled",
+        };
+        Some(TransportInterval {
+            outcome,
+            started_at: row.started_at,
+            completed_at: row.completed_at,
+            sampled_at: row.sampled_at,
+            age_ms: row.age_ms,
+            elapsed_ms: row.elapsed_ms,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn transport(
+        self,
+        group: Option<OpenOrderQueryHealth>,
+        product: AssetClass,
+        data: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    ) -> Option<&'static str> {
+        self.transport_interval(group, product, data)
+            .map(|r| r.outcome)
     }
 }
 

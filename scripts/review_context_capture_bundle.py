@@ -114,6 +114,9 @@ def review_bundle(args):
         audit.require(manifest["both_selected_source_claims_complete"] is both_complete
                       and manifest["both_strategy_capital_view_claims_complete"] is both_capital,
                       "paired capture summary contradicts receipts")
+        audit.require(not getattr(args, "require_source_windows", False)
+                      or all(r["receipt_schema_version"] == 3 for r in (spot, usdm)),
+                      "both products require schema-3 acquisition windows")
         audit.require(not args.require_capital_views or both_capital,
                       "both products require strategy capital claims")
         audit.require(before == directory_identity(root)
@@ -150,6 +153,7 @@ def parser():
     for prefix, _ in capture.PRODUCTS:
         p.add_argument(f"--{prefix}-selection-sha256", required=True)
     p.add_argument("--require-capital-views", action="store_true")
+    p.add_argument("--require-source-windows", action="store_true")
     p.add_argument("--output", type=Path)
     return p
 

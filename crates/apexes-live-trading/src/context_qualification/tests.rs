@@ -63,10 +63,26 @@ fn selection_requires_explicit_product_pair_increment_and_boundary() {
 fn complete_evidence(product: AssetClass) -> CallbackEvidence {
     let now = Utc::now();
     let usdm = product == AssetClass::Perpetual;
+    let transport = TransportInterval {
+        outcome: "succeeded",
+        started_at: now,
+        completed_at: Some(now),
+        sampled_at: now,
+        age_ms: 0,
+        elapsed_ms: 0,
+    };
+    let response = ResponseInterval {
+        requested_at: now,
+        received_at: now,
+    };
     CallbackEvidence {
         decision_at: Some(now),
         wallet_transport: Some("succeeded"),
         commission_transport: Some("succeeded"),
+        wallet_transport_interval: Some(transport),
+        commission_transport_interval: Some(transport),
+        wallet_response_interval: Some(response),
+        position_risk_response_interval: usdm.then_some(response),
         isolated_managed_gate_running: true,
         wallet_context_available: true,
         capital_view: Some(CapitalViewEvidence {
@@ -657,7 +673,7 @@ async fn context_qualification_integrates_managed_gateway_and_market_callbacks()
             "{}",
             serde_json::to_string(&report).unwrap()
         );
-        assert_eq!(report.schema_version, 2);
+        assert_eq!(report.schema_version, 3);
         if expected {
             let callback = report.best_joint_callback.as_ref().unwrap();
             let capital = callback.capital_view.as_ref().unwrap();

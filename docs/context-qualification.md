@@ -562,3 +562,32 @@ predicates; they do not expose private transport intervals for an
 independent reconstruction. The independent reviewer still checks the
 retained receipt's visible fields and selected evidence. Real authorized
 source acquisition and external authenticity remain separate.
+
+## Independently reviewable acquisition windows (schema 3)
+
+New native receipts retain four additional nullable callback fields:
+`wallet_transport_interval`, `commission_transport_interval`,
+`wallet_response_interval`, and `position_risk_response_interval`.
+Transport rows retain the selected outcome, start/completion/sample
+timestamps and conservative age/elapsed millisecond counters. Response
+rows retain request and receipt timestamps only. No account identifier,
+balance, position quantity, commission rate or raw private response is
+added. An unavailable or rejected observation remains null.
+
+The offline reviewer now independently validates the recorded causal
+intervals, including nanosecond wall-time bounds, outcome/completion
+consistency, elapsed counter lower bounds and the remaining conservative
+transport lifetime. Successful transport must enclose its corresponding
+wallet request and receipt or fee observation. The capital-view timestamps
+must agree with the wallet response interval. USD-M position-risk
+availability must have a fresh scoped response interval; Spot must not
+have one. All retained source times must belong to the selected run.
+
+Schema 1 and 2 receipts remain reviewable using their original limited
+claims. For new campaigns, pass `--require-source-windows` to the paired
+receipt reviewer, capture-bundle reviewer, combined custody reviewer or
+combined native observation reviewer to refuse either older receipt
+version. The retained result exposes the receipt schema per product.
+Even schema 3 is not authenticated exchange evidence or proof that
+runtime-reported monotonic counters are genuine. Source arithmetic,
+account identity and production reconciliation remain separate.
