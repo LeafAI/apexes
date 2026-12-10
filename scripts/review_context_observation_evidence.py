@@ -236,7 +236,8 @@ def verify(args):
             args.events, MAX_EVENTS, spec["events_sha256"]))[0]
         custody = evidence.verify(argparse.Namespace(
             selection=args.evidence_selection, selection_sha256=base_pin,
-            capture=args.capture, archives=args.archives, verifier=args.archive_verifier))
+            capture=args.capture, archives=args.archives, verifier=args.archive_verifier,
+            require_source_windows=getattr(args, "require_source_windows", False)))
         receipt = validate_receipt(
             native_coverage(args, spec, base, chosen, manifest, events), chosen, summary, custody)
         # Keep the legacy broad claim false: selected export coverage is a
@@ -266,6 +267,7 @@ def parser():
                  "archive-verifier", "coverage-verifier", "manifest", "events"):
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--selection-sha256", required=True)
+    p.add_argument("--require-source-windows", action="store_true")
     p.add_argument("--output", type=Path)
     return p
 

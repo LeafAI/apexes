@@ -150,7 +150,8 @@ def verify(args):
         spot_scope = scope_from_selection(spot_raw)
         current_report = bundle.review_bundle(argparse.Namespace(
             capture=current_root, revision=spec["revision"], **current,
-            require_capital_views=True))
+            require_capital_views=True,
+            require_source_windows=getattr(args, "require_source_windows", False)))
         require(current_report["both_selected_source_claims_complete"] is True
                 and current_report["both_strategy_capital_view_claims_complete"] is True,
                 "current service pair must be complete")
@@ -177,7 +178,8 @@ def verify(args):
         # combine a changed current bundle with earlier review results.
         reread = bundle.review_bundle(argparse.Namespace(
             capture=current_root, revision=spec["revision"], **current,
-            require_capital_views=True))
+            require_capital_views=True,
+            require_source_windows=getattr(args, "require_source_windows", False)))
         require(reread == current_report, "current evidence changed during archive review")
         report = {
             "schema_version": 1,
@@ -205,6 +207,7 @@ def parser():
     for name in ("selection", "capture", "archives", "verifier"):
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--selection-sha256", required=True)
+    p.add_argument("--require-source-windows", action="store_true")
     p.add_argument("--output", type=Path)
     return p
 

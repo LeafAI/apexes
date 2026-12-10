@@ -151,8 +151,79 @@ def capital_view(value, product, decision, wallet_available, started):
     return True
 
 
+# Schema 3 retains redacted evidence for independent interval consistency.
+# These are runtime-reported timestamps/counters, not authenticated traffic.
+INTERVAL_FIELDS = {"requested_at", "received_at"}
+TRANSPORT_FIELDS = {"outcome", "started_at", "completed_at", "sampled_at",
+                    "age_ms", "elapsed_ms"}
+WINDOW_FIELDS = {"wallet_transport_interval", "commission_transport_interval",
+                 "wallet_response_interval", "position_risk_response_interval"}
+TRANSPORT_MAX_AGE = 30 * SECOND
+MILLISECOND = 1_000_000
+
+
+def response_interval(value, available, started, decision):
+    require((value is not None) is available, "response interval availability mismatch")
+    if value is None:
+        return None
+    value = fields(value, INTERVAL_FIELDS)
+    requested, received = (time_ns(value[k]) for k in ("requested_at", "received_at"))
+    require(started <= requested <= received <= decision
+            and received - requested <= 5 * SECOND
+            and decision - requested <= 30 * SECOND,
+            "response interval outside selected acquisition window")
+    return requested, received
+
+
+def transport_interval(value, outcome, source, started, decision):
+    require((value is None) == (outcome is None), "transport interval availability mismatch")
+    if value is None:
+        return
+    row = fields(value, TRANSPORT_FIELDS)
+    require(row["outcome"] == outcome, "transport interval outcome mismatch")
+    begin, sample = (time_ns(row[k]) for k in ("started_at", "sampled_at"))
+    end = optional_time(row["completed_at"])
+    require(started <= begin <= sample <= decision, "transport sample outside selected run")
+    require((end is None) == (outcome == "pending"), "transport completion mismatch")
+    if end is not None:
+        require(begin <= end <= sample, "reversed transport completion")
+    anchor = begin if end is None else end
+    elapsed_anchor = sample if end is None else end
+    age = integer(row["age_ms"], 0, 30_000)
+    elapsed = integer(row["elapsed_ms"], 0, (1 << 64) - 1)
+    require(age >= (sample - anchor) // MILLISECOND
+            and elapsed >= (elapsed_anchor - begin) // MILLISECOND
+            and age * MILLISECOND + decision - sample <= TRANSPORT_MAX_AGE
+            and decision - anchor <= TRANSPORT_MAX_AGE,
+            "inconsistent or stale transport timing")
+    if outcome == "succeeded":
+        require(source is not None and begin <= source[0] <= source[1] <= end,
+                "successful transport lacks matching source interval")
+
+
+def acquisition_windows(c, product, started, decision, fee):
+    wallet = response_interval(c["wallet_response_interval"],
+                               c["wallet_context_available"], started, decision)
+    if c["capital_view"] is not None:
+        view = c["capital_view"]
+        require(wallet == (time_ns(view["wallet_requested_at"]), time_ns(view["wallet_received_at"])),
+                "wallet interval contradicts capital view")
+    risk = c["position_risk_context_available"]
+    response_interval(c["position_risk_response_interval"], risk is True, started, decision)
+    require(product != "Spot" or c["position_risk_response_interval"] is None,
+            "Spot position-risk interval forbidden")
+    transport_interval(c["wallet_transport_interval"], c["wallet_transport"],
+                       wallet, started, decision)
+    transport_interval(c["commission_transport_interval"], c["commission_transport"],
+                       None if fee is None else (fee, fee), started, decision)
+    for key in ("fee_observed_at", "depth_observed_at", "funding_received_at"):
+        value = optional_time(c[key])
+        require(value is None or started <= value <= decision,
+                "source predates selected run or follows decision")
+
 def callback(value, product, started, finished, schema=1):
-    c = fields(value, CALLBACK_FIELDS | ({"capital_view"} if schema == 2 else set()))
+    c = fields(value, CALLBACK_FIELDS | ({"capital_view"} if schema >= 2 else set())
+               | (WINDOW_FIELDS if schema == 3 else set()))
     decision = time_ns(c["decision_at"])
     require(started <= decision <= finished, "callback outside selected run")
     for key in ("wallet_transport", "commission_transport"):
@@ -163,7 +234,7 @@ def callback(value, product, started, finished, schema=1):
         boolean(c[key])
     capital_complete = (capital_view(c["capital_view"], product, decision,
                                      c["wallet_context_available"], started)
-                        if schema == 2 else True)
+                        if schema >= 2 else True)
     fee = optional_time(c["fee_observed_at"])
     if fee is not None:
         require(age_ok(fee, decision, 300 * SECOND), "stale/future fee evidence")
@@ -210,6 +281,8 @@ def callback(value, product, started, finished, schema=1):
                             and all(value is not None for value in funding)
                             and c["long_funding_scenario_available"]
                             and c["short_funding_scenario_available"])
+    if schema == 3:
+        acquisition_windows(c, product, started, decision, fee)
     return (c["isolated_managed_gate_running"] and c["wallet_context_available"]
             and capital_complete
             and c["wallet_transport"] == "succeeded"
@@ -324,7 +397,7 @@ def review_one(product, selection_raw, receipt_raw, exit_code, rule_raw=None):
             and envelope["network"] == "mainnet" and envelope["selection_sha256"] == selection_pin,
             "receipt does not bind independent mainnet selection")
     r = fields(envelope["receipt"], REPORT_FIELDS)
-    require(type(r["schema_version"]) is int and r["schema_version"] in (1, 2)
+    require(type(r["schema_version"]) is int and r["schema_version"] in (1, 2, 3)
             and r["symbol"] == symbol and r["asset_class"] == product,
             "receipt scope or schema mismatch")
     require(all(r[k] is False for k in LIMITS), "receipt overclaims authority")
@@ -377,7 +450,7 @@ def review_one(product, selection_raw, receipt_raw, exit_code, rule_raw=None):
         "joint_callback_fields_complete": joint, "selected_source_claim_complete": complete,
         "receipt_schema_version": r["schema_version"],
         "strategy_capital_view_claim_complete": bool(
-            r["schema_version"] == 2 and c is not None and c["capital_view"] is not None),
+            r["schema_version"] >= 2 and c is not None and c["capital_view"] is not None),
         "local_capital_reconciliation_verified": False,
         "current_rule_response_sha256": current_digest,
         "current_modeled_rule_comparison_verified": current,
@@ -404,6 +477,9 @@ def review_pair(args):
     require(not getattr(args, "require_current_rules", False) or both_current,
             "both products require current rule response evidence")
     both_capital = all(r["strategy_capital_view_claim_complete"] for r in results)
+    require(not getattr(args, "require_source_windows", False)
+            or all(r["receipt_schema_version"] == 3 for r in results),
+            "both products require schema-3 acquisition windows")
     require(not getattr(args, "require_capital_views", False) or both_capital,
             "both products require strategy capital view claims")
     require(results[0]["selection_sha256"] != results[1]["selection_sha256"]
@@ -448,6 +524,7 @@ def parser():
         p.add_argument(f"--{product}-rule-response-sha256")
     p.add_argument("--require-current-rules", action="store_true")
     p.add_argument("--require-capital-views", action="store_true")
+    p.add_argument("--require-source-windows", action="store_true")
     p.add_argument("--output", type=Path)
     return p
 

@@ -13,6 +13,7 @@ use futures::StreamExt;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use source_window::SourceWindow;
+pub use source_window::{ResponseInterval, TransportInterval};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -69,6 +70,10 @@ pub struct CallbackEvidence {
     pub decision_at: Option<DateTime<Utc>>,
     pub wallet_transport: Option<&'static str>,
     pub commission_transport: Option<&'static str>,
+    pub wallet_transport_interval: Option<TransportInterval>,
+    pub commission_transport_interval: Option<TransportInterval>,
+    pub wallet_response_interval: Option<ResponseInterval>,
+    pub position_risk_response_interval: Option<ResponseInterval>,
     pub isolated_managed_gate_running: bool,
     pub wallet_context_available: bool,
     pub capital_view: Option<CapitalViewEvidence>,
@@ -96,6 +101,13 @@ impl CallbackEvidence {
             && self.wallet_transport == Some("succeeded")
             && self.commission_transport == Some("succeeded")
             && self.wallet_context_available
+            && self
+                .wallet_transport_interval
+                .is_some_and(|r| r.outcome == "succeeded")
+            && self
+                .commission_transport_interval
+                .is_some_and(|r| r.outcome == "succeeded")
+            && self.wallet_response_interval.is_some()
             && self.capital_view.as_ref().is_some_and(|view| {
                 view.kind
                     == match product {
@@ -135,6 +147,7 @@ impl CallbackEvidence {
             && match product {
                 AssetClass::Spot => {
                     self.position_risk_context_available.is_none()
+                        && self.position_risk_response_interval.is_none()
                         && self.funding_received_at.is_none()
                         && self.funding_payload_sha256.is_none()
                         && self.funding_boundary.is_none()
@@ -143,6 +156,7 @@ impl CallbackEvidence {
                 }
                 AssetClass::Perpetual => {
                     self.position_risk_context_available == Some(true)
+                        && self.position_risk_response_interval.is_some()
                         && self.funding_received_at.is_some_and(|at| {
                             at <= decision && decision - at <= TimeDelta::seconds(5)
                         })
@@ -311,9 +325,11 @@ fn evaluate(
         })
         .filter(|(requested, received)| window.contains_interval(*requested, *received));
     let wallet = wallet_interval.is_some();
-    let position = market
+    let position_interval = market
         .and_then(|m| m.usdm_position_risk(ctx.now))
-        .is_some_and(|r| window.contains_interval(r.requested_at(), r.received_at()));
+        .map(|r| (r.requested_at(), r.received_at()))
+        .filter(|(requested, received)| window.contains_interval(*requested, *received));
+    let position = position_interval.is_some();
     let capital = capital_view(selected, event, ctx).filter(|view| {
         wallet_interval == Some((view.wallet_requested_at, view.wallet_received_at))
     });
@@ -350,18 +366,24 @@ fn evaluate(
             .and_then(|s| s.estimate(side, selected.order_quantity, exposure))
             .is_some()
     };
+    let wallet_transport_interval = window.transport_interval(
+        health.and_then(|h| h.account_wallet_queries),
+        product,
+        wallet_interval,
+    );
+    let commission_transport_interval = window.transport_interval(
+        health.and_then(|h| h.account_commission_queries),
+        product,
+        fee_at.map(|at| (at, at)),
+    );
     CallbackEvidence {
         decision_at: Some(ctx.now),
-        wallet_transport: window.transport(
-            health.and_then(|h| h.account_wallet_queries),
-            product,
-            wallet_interval,
-        ),
-        commission_transport: window.transport(
-            health.and_then(|h| h.account_commission_queries),
-            product,
-            fee_at.map(|at| (at, at)),
-        ),
+        wallet_transport: wallet_transport_interval.map(|r| r.outcome),
+        commission_transport: commission_transport_interval.map(|r| r.outcome),
+        wallet_transport_interval,
+        commission_transport_interval,
+        wallet_response_interval: wallet_interval.map(ResponseInterval::from),
+        position_risk_response_interval: position_interval.map(ResponseInterval::from),
         isolated_managed_gate_running: health.is_some_and(|h| {
             h.phase == Some(HealthPhase::Running) && !h.kill_switch_engaged && !h.blocks_submissions
         }),
@@ -476,7 +498,7 @@ pub async fn qualify_read_only_context(
     .with_usdm_wallet_scope(scope)
     .with_usdm_position_risk_scope(scope);
     let mut report = ContextQualification {
-        schema_version: 2,
+        schema_version: 3,
         symbol: i.symbol.clone(),
         asset_class: i.asset_class,
         started_at: Utc::now(),
