@@ -591,3 +591,27 @@ version. The retained result exposes the receipt schema per product.
 Even schema 3 is not authenticated exchange evidence or proof that
 runtime-reported monotonic counters are genuine. Source arithmetic,
 account identity and production reconciliation remain separate.
+
+## Actual historical point-in-time rule evidence
+
+The [2023-01-29 BTCUSDT archival capture](evidence/f0403-wayback-btcusdt-20230129/README.md)
+retains an original independently dated Binance Spot exchangeInfo response,
+the matching Internet Archive CDX record, fixed SHA-256 pins, the selected
+modeled rules, and the native comparison output. The capture is a real
+historical observation: the original archived SHA-1/Base32 digest also
+matches the raw response. It was acquired without credentials.
+
+The new native `verify-historical-spot-snapshot` command verifies the
+exact point-in-time evidence without requiring invented publication or
+effective interval timestamps. It reuses the existing strict archived
+symbol/filter comparison, requires a single matching symbol-specific CDX
+record and independently selected byte pins, and emits only a descriptive
+receipt. The native tests reproduce the real capture and refuse changed
+bytes, mismatched archive identity, stale or wrong rules, duplicate fields,
+truncated content and overclaiming interval-policy selections.
+
+No current response is relabeled as historical. This evidence is not an
+archive-bound historical replay certificate, a complete rule change log,
+or a claim of effective continuity; that distinction remains explicit in
+the result. Real authorized live qualification and any selected historical
+replay's interval-bound evidence still require their own acceptance.

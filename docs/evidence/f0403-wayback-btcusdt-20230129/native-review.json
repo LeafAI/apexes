@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "kind": "selected_binance_spot_wayback_rule_snapshot_review",
+  "selection_sha256": "8f16508fc37b70a3cacf2c72528b7761ccfea9bd90bef8676025cc71ff6e9dac",
+  "cdx_sha256": "fd2a263a5386a8e8d75ad28835c0fe0cc725bb0ec24db21298c572f5c31271cd",
+  "response_sha256": "723a94d5bfea7e4e85ebf976be1dd9b80a68c26d44cd030b0049266bb4fd2616",
+  "archive_capture_at": "2023-01-29T11:56:48Z",
+  "archive_original_url": "https://api.binance.com/api/v3/exchangeInfo?symbol=BTCUSDT",
+  "archive_replay_url": "https://web.archive.org/web/20230129115648id_/https://api.binance.com/api/v3/exchangeInfo?symbol=BTCUSDT",
+  "archive_payload_sha1_base32": "EZMZ62WCFBYILLACBJZUTD6H23P5BJOC",
+  "selected_rule": {
+    "symbol": "BTCUSDT",
+    "base_asset": "BTC",
+    "quote_asset": "USDT",
+    "rules": {
+      "quantity_step": "0.00001000",
+      "min_quantity": "0.00001000",
+      "max_quantity": "9000.00000000",
+      "price_tick": "0.01000000",
+      "min_notional": "10.00000000"
+    },
+    "minimum_notional_filter": "MIN_NOTIONAL"
+  },
+  "archive_record_matches_payload": true,
+  "selected_modeled_rules_match": true,
+  "archive_origin_independently_authenticated": false,
+  "publication_time_authenticated": false,
+  "effective_interval_continuity_verified": false,
+  "full_venue_rules_verified": false,
+  "event_coverage_verified": false,
+  "replay_authorized": false,
+  "trading_authorization": false
+}
