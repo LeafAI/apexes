@@ -115,10 +115,12 @@ impl SpotWalletObservation {
 
 fn asset(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 24
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && value.len() <= 32
+        && value.chars().all(|c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && (c.is_ascii_uppercase() || c.is_ascii_digit() || !c.is_ascii())
+        })
 }
 
 pub fn wallet_pair(instrument: &Instrument) -> Option<(&str, &str)> {
@@ -303,6 +305,17 @@ mod tests {
         ] {
             assert!(SpotWalletSnapshot::new(now, now, entries).is_none());
         }
+        // Binance Spot (Testnet/Mainnet) includes non-ASCII asset symbols alongside BTC/USDT.
+        let unicode_ok = SpotWalletSnapshot::new(
+            now,
+            now,
+            [
+                ("BTC".into(), good),
+                ("USDT".into(), good),
+                ("币安人生".into(), good),
+            ],
+        );
+        assert!(unicode_ok.is_some());
         assert!(
             SpotWalletSnapshot::new(now, now - TimeDelta::nanoseconds(1), [("BTC".into(), good)])
                 .is_none()
