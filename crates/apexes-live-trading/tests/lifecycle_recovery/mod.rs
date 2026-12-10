@@ -1056,3 +1056,98 @@ async fn promoted_handoff_refuses_unsettled_ems_journal_and_accepts_clean_histor
         .await
         .unwrap();
 }
+
+/// The old prefix comparison would miss this terminal-only modification:
+/// identical fills, empty venue and local orders, identical maxima.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn promoted_handoff_refuses_terminal_metadata_change_between_wallets() {
+    let (admin, database) = recovery_test_database().await;
+    let schema = format!("live_recovery_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let separator = if database.contains('?') { '&' } else { '?' };
+    let url = format!("{database}{separator}options[search_path]={schema}");
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let gateway = Arc::new(MockExecutionGateway::new());
+    gateway.set_shutdown_query_fixture(vec![AssetClass::Spot], false, 0);
+    let registry = registry_with(gateway.clone(), Arc::new(SteadyFeed));
+    let mut store = OrderStore::new(&url).await.unwrap();
+    store
+        .bind_spot_inventory("promotion-witness-handoff")
+        .await
+        .unwrap();
+    let id = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO orders(id,exchange_order_id,symbol,venue,asset_class,side,order_type,
+        quantity,price,filled_quantity,status,created_at,updated_at,submission_state,terminal_delivery_seq)
+        VALUES($1,'old-terminal','BTCUSDT','Binance','Spot','Buy','Limit',1,100,0,'Cancelled',NOW(),NOW(),'Accepted',10)")
+        .bind(id).execute(&pool).await.unwrap();
+    let gate = Arc::new(apexes_oms::KillSwitch::managed());
+    assert!(gate.require_promotion_authority(std::time::Instant::now() + Duration::from_secs(60)));
+    gate.begin_reconciliation();
+    let mut manager = OrderManager::new(store, &registry)
+        .await
+        .unwrap()
+        .with_kill_switch(gate.clone());
+    let instruments = base_config().instruments;
+    let mut calls = 0;
+    let result =
+        apexes_live_trading::recover_promoted_spot(&mut manager, &instruments, &gate, || {
+            calls += 1;
+            let change = calls == 2;
+            let pool = pool.clone();
+            async move {
+                if change {
+                    sqlx::query("UPDATE orders SET price=101 WHERE id=$1")
+                        .bind(id)
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+                let at = Utc::now();
+                Ok(apexes_core::SpotWalletSnapshot::new(
+                    at,
+                    at,
+                    [
+                        (
+                            "BTC".into(),
+                            apexes_core::SpotWalletBalance {
+                                free: dec!(0),
+                                locked: dec!(0),
+                            },
+                        ),
+                        (
+                            "USDT".into(),
+                            apexes_core::SpotWalletBalance {
+                                free: dec!(1000),
+                                locked: dec!(0),
+                            },
+                        ),
+                    ],
+                )
+                .unwrap())
+            }
+        })
+        .await;
+    assert_eq!(calls, 2);
+    assert!(matches!(
+        result,
+        Err(apexes_live_trading::PromotionHandoffError::BaselineChanged)
+    ));
+    assert!(gate.is_engaged() && gate.blocks_submissions());
+    assert_eq!(
+        manager
+            .terminal_delivery_progress()
+            .unwrap()
+            .recovered_through,
+        10
+    );
+    drop(manager);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
