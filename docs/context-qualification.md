@@ -10,8 +10,11 @@ isolated test gate, not a claim that the production account is ready to trade.
 ## Real-service qualification
 
 Use an authorized, eligible host and a dedicated read-only HMAC key for
-the selected account/product. Do not bypass venue eligibility restrictions
-or reuse a production trading credential. Use a fresh disposable PostgreSQL
+the selected account/product by default. Do not bypass venue eligibility
+restrictions. A specific account-owner-authorized exception for a bounded
+read-only qualification run must be documented as such; it does not establish
+read-only key permissions or authorize account mutations. The December 10
+qualification below used that narrow exception. Use a fresh disposable PostgreSQL
 cluster for each invocation; its socket must be private, with no TCP
 listener, database `postgres`, role `qualification`, schema `public`
 and no pre-existing user relations. The command refuses other databases
@@ -700,3 +703,81 @@ synchronized callback jointly with retained funding evidence. The smoke
 uses the production provider and strategy caches, not account endpoints.
 Run `cargo run --locked --release -p apexes-engine --example qualify_public_context`
 on an eligible host. This does not substitute for a new authenticated pair.
+
+
+## Final actual mainnet qualification (2026-12-10)
+
+The account operator explicitly authorized the existing mainnet credential
+for the restricted read-only test, and personally entered it into the local
+macOS qualification process. No credential values or private account
+amounts were retained in the evidence, committed to Git, or included in
+issue comments. The dedicated read-only credential remains the recommended
+procedure; permission independence is not claimed for this exception.
+No order or account mutation was authorized or performed.
+
+The native qualification pair passed against BTCUSDT Spot and linear USD-M
+at executable source revision `62aca90415d38fa2e0cd5f1042674fbf8a71da55`
+(binary SHA-256 `3b1fa53734311d76fe7882b3ed2d135396e58276a42748ffd377538f14d33fc0`).
+The code and scripts are identical to the merged #1190 tree
+(`a2e9bdaab1b08018dcc01065e93cbe0506a011b4`); the later PR commit adds only
+documentation. All applicable CI checks passed on the exact #1190 head
+`b77cfbc97111fae5633963bda2ee6b047729666a` (lint, test, Docker,
+native-selection, CI Checks; native macOS matrix skipped by selection).
+The native binary itself was built and run on the operator's Mac.
+
+| Selected evidence | Spot | USD-M |
+| --- | --- | --- |
+| Native interval (UTC) | 04:46:31.755942–04:46:33.370360 | 04:47:03.263953–04:47:05.318940 |
+| Exit / termination | 0 / selected_sources_observed | 0 / selected_sources_observed |
+| Market events | 638 | 35 |
+| Managed transport health, wallet and capital view | Passed | Passed |
+| Current modeled rules / commission | Passed | Passed |
+| Synchronized depth | verified_ranges | contiguous |
+| Buy and sell depth cost estimates | Passed | Passed |
+| Position risk | Not applicable | Passed |
+| Long and short indicative funding scenarios | Not applicable | Passed |
+
+The offline pair reviewer was rerun on the original retained files using
+`--require-current-rules --require-capital-views --require-source-windows`,
+with the independently recorded SHA-256 pins below and both reported exits
+set to zero. It verified receipt consistency, complete selected-source
+claims, capital views, current modeled rule comparisons and schema-3
+acquisition windows on both products. It did not authenticate an exchange
+signature or replay private account arithmetic. The original capture,
+selections, public exchangeInfo bytes, redacted native receipts and independent
+review remain in the operator's private directory
+`~/.apexes/context-qualification/f0403-public-62aca904/capture/`
+(directory mode 0700, review mode 0600). Reproduction uses the
+[offline pair reviewer](../scripts/review_context_qualification.py) on those
+exact files; no fresh account access is needed.
+
+| Retained file | SHA-256 |
+| --- | --- |
+| capture.json | `a4fc0cb12293bdec3efd87438de0158160bd68d6c1b580645ca68c69707e9f17` |
+| independent-review.json | `e9ca3733a0f62f3c89812099c3261755295714fa15fda5219783c79df12c741e` |
+| spot-selection.json | `6beef197bd906bf214a6ed389d2401392d7776ce35531c4b3b4fb1fea889687b` |
+| spot-receipt.json | `bcbdb9e9d44067db549c748b970a5d341a658a32cc6bcaa4a6932afddaf8397b` |
+| spot-current-exchange-info.json | `ebcda281e2238553a86951f1efda78bdd7578cea67a720e878f8a4f4a0c8154c` |
+| usdm-selection.json | `7c3ebcd3800b254f288ad9680f0c9d1db87b325116af31cf40b8d264af296d55` |
+| usdm-receipt.json | `670c9126a744dd2ba855482f99517a5f28b993b79a97ceded4c07ab1e78839cd` |
+| usdm-current-exchange-info.json | `b1ab4707a57e2f13649c673cae4f5f213f307201a5251f492b6229dd4ebdc1cd` |
+
+The actual [historical BTCUSDT Spot observation](evidence/f0403-wayback-btcusdt-20230129/README.md)
+from January 29, 2023 was independently sourced from the Internet Archive.
+The native historical verifier was rerun on the retained original response
+and CDX record and matched `native-review.json` byte-for-byte (SHA-256
+`adbb3a85fb64cecb110633455a5cd163233b218250dc006c472825a343508df4`).
+This establishes the selected point-in-time trading-rule provenance and
+exercises the historical source verification path. Continuous effective
+interval provenance for any specific historical replay remains a separate
+selection-time requirement, not an inferred claim about every historical
+period.
+
+Together these retained actual observations and green implementation CI
+qualify the selected F04.03 Context API scope of #253. Unavailable/unmanaged
+values remain distinct; venue capital is not a claim of reconciled local
+allocations. Production-session qualification, operator eligibility,
+independent key permissions, exchange-origin authentication, complete
+historical interval coverage, realized funding, local ledger reconciliation
+and trading authorization remain outside this acceptance. Production
+rollout and recovery drills remain governed by their own requirements.
