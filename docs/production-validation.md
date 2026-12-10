@@ -689,3 +689,24 @@ on an isolated Testnet account/database, stopping stale gateway PID 25060 via
 the Launcher after operator confirmation, live-network fault observation,
 deployment-specific backup/recovery, and signed operator release review) remain
 open until explicitly authorized.
+
+### Authorized Spot Testnet preflight and lifecycle drill (2026-12-10)
+
+On `2026-12-10` at commit `559a27a2`, after operator confirmation to stop the
+pre-existing stale `apexes-market-data-gateway` process (`PID 25060`), both
+operator-authorized Spot Testnet checks passed on `runner-macos`:
+
+- `./scripts/run-testnet.sh --check` passed (`ok` private Testnet HMAC
+  credential file format, Binance Testnet clock offset `-137 ms`, default
+  `apexes_live` database/role verified, release binaries built, no stale
+  managed process).
+- `authorized_testnet_lifecycle_reconnect_restart_halt_and_spot_flatten_policy`
+  passed (`45.39s`) against the isolated `apexes_testnet_drill` PostgreSQL
+  database with explicit `APEXES_TESTNET_DRILL_ACK`, verifying real-binary
+  startup, authenticated WebSocket reconnect, operator halt, graceful stop,
+  same-session-ID restart/reconciliation, Spot-preserving `Halt(flatten=true)`,
+  and read-only exchange-side open-order/balance reconciliation.
+
+Deployment-specific PostgreSQL/ClickHouse backup/restore with RPO/RTO sign-off,
+live-network fault observation, and final signed operator release dossier
+review (`scripts/production_release_gate.py`) remain separate acceptance gates.
