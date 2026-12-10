@@ -754,3 +754,12 @@ This detects differences between the two locked local observations.
 It does not prove that there was no transient mutation between them,
 the venue's history is complete, or a successor is safe to start
 without independent reconciliation of the stopped predecessor.
+
+## Live Spot Testnet Promotion, Rollback & Reconciliation Qualification
+
+The full promotion lifecycle was exercised end-to-end against live Binance Spot Testnet (`wss://testnet.binance.vision`, `https://testnet.binance.vision`), ClickHouse `VersionStore`, local `ResearchStore`, and least-privilege PostgreSQL (`apexes_runtime`, `APEXES_POSTGRES_RUNTIME_ROLE_REQUIRED=1`):
+
+1. **Dual-Version Validation & Registration**: Walk-forward `ValidationPlan::run` produced accepted `ValidationReceipt`s for `spot_drill_264` `v1` and `v2`, bound to the release `apexes-engine` binary SHA-256 and canonical `LaunchConfig::promotion_configuration_bytes()`, and `VerifiedRelease::load` succeeded for both.
+2. **Forward Promotion (`v1` -> `v2`)**: Disjoint authenticated operators (`alice` approver, `bob` activator) drove `apexes-promotion-control` (`GET /promotion/selection`, `POST /promotion/approve`, `POST /promotion/activate`) through `v1` and `v2`. Each `apexes-engine` launch acquired its `PromotionLease`, completed `recover_promoted_spot` (`promoted startup: verified bounded inventory handoff`) against live Spot Testnet `/api/v3/account` and `PostgresEms`, connected to `apexes-market-data-gateway`, and reached `live session health: Running`.
+3. **Live Rollback (`v2` -> `v1`) & Refusal Check**: Operators approved and activated `action: "rollback"` (`v2 -> v1`, journal sequences 1–6). Re-launching `v2` was refused (`exit_code=1`), while re-launching `v1` re-acquired `PromotionLease`, completed `recover_promoted_spot`, and reached `live session health: Running`.
+4. **Live Exchange Compatibility Fix**: Live Spot Testnet qualification uncovered that `/api/v3/account` includes non-ASCII asset symbols (such as `这是测试币`, `币安人生`, `牛来`). `SpotWalletSnapshot::new` in `crates/apexes-core/src/spot_wallet.rs` was updated to accept valid non-ASCII asset identifiers while continuing to reject ASCII lowercase, whitespace, control characters, empty names, and duplicates.
