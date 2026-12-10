@@ -27,6 +27,8 @@ fn convert_book(symbol: &str, venue: Venue, book: &OrderBook, is_snapshot: bool)
 
 /// Converts a `barter-data` `OrderBookEvent` (already synchronized and
 /// gap-checked by `barter-data` itself) into an Apexes `DepthUpdate`.
+/// Update levels are raw absolute-quantity deltas, not full books; the
+/// provider must materialize them before assigning a full-book source.
 pub fn convert(symbol: &str, venue: Venue, event: &OrderBookEvent) -> DepthUpdate {
     match event {
         OrderBookEvent::Snapshot(book) => convert_book(symbol, venue, book, true),

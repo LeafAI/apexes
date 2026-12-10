@@ -49,7 +49,7 @@ fn signed_venue_observation_preserves_native_amounts_and_distinct_update_clock()
     assert_eq!(obs.instrument(), &i);
     assert_eq!(obs.requested_at(), requested);
     assert_eq!(obs.received_at(), received);
-    assert_eq!(obs.row(), &r);
+    assert_eq!(obs.row().unwrap(), &r);
     assert!(obs.matches_at(&i, requested + USDM_POSITION_RISK_MAX_AGE));
     assert!(!obs.matches_at(
         &i,
@@ -112,7 +112,7 @@ fn explicit_flat_is_not_a_missing_row_and_keeps_independent_mark_and_wallet() {
     r.unrealized_pnl = Decimal::ZERO;
     r.updated_at = None;
     let obs = UsdmPositionRiskObservation::new(&i, at(), at(), r.clone()).unwrap();
-    assert_eq!(obs.row(), &r);
+    assert_eq!(obs.row().unwrap(), &r);
     for change in [
         (|r: &mut UsdmPositionRiskRow| r.signed_notional = dec!(1)) as fn(&mut UsdmPositionRiskRow),
         |r| r.entry_price = dec!(1),
@@ -163,5 +163,51 @@ fn signed_fields_are_not_recomputed_from_local_arithmetic() {
     r.margin_mode = MarginMode::Cross;
     r.liquidation_price = Decimal::ZERO;
     let obs = UsdmPositionRiskObservation::new(&i, at(), at(), r.clone()).unwrap();
-    assert_eq!(obs.row(), &r);
+    assert_eq!(obs.row().unwrap(), &r);
+}
+
+#[test]
+fn hedge_constructor_requires_both_causal_exact_symbol_and_signs() {
+    let selected = instrument();
+    let now = at();
+    let short = row();
+    let mut long = short.clone();
+    long.signed_quantity = short.signed_quantity.abs();
+    long.signed_notional = short.signed_notional.abs();
+    long.liquidation_price = dec!(40000);
+    let observation =
+        UsdmPositionRiskObservation::new_hedge(&selected, now, now, long.clone(), short.clone())
+            .unwrap();
+    assert!(observation.row().is_none());
+    assert_eq!(observation.hedge_rows(), Some((&long, &short)));
+    assert!(observation.matches_at(&selected, now + USDM_POSITION_RISK_MAX_AGE));
+    assert!(!observation.matches_at(
+        &selected,
+        now + USDM_POSITION_RISK_MAX_AGE + TimeDelta::nanoseconds(1)
+    ));
+    assert!(!observation.matches_at(&selected, now - TimeDelta::nanoseconds(1)));
+    let mut wrong = long.clone();
+    wrong.symbol = "ETHUSDT".into();
+    assert!(
+        UsdmPositionRiskObservation::new_hedge(&selected, now, now, wrong, short.clone()).is_none()
+    );
+    assert!(
+        UsdmPositionRiskObservation::new_hedge(&selected, now, now, short.clone(), long.clone())
+            .is_none()
+    );
+    let mut wrong = short.clone();
+    wrong.updated_at = Some(now + TimeDelta::seconds(1));
+    assert!(
+        UsdmPositionRiskObservation::new_hedge(&selected, now, now, long.clone(), wrong).is_none()
+    );
+    assert!(
+        UsdmPositionRiskObservation::new_hedge(
+            &selected,
+            now,
+            now + USDM_POSITION_RISK_MAX_REQUEST + TimeDelta::nanoseconds(1),
+            long,
+            short
+        )
+        .is_none()
+    );
 }

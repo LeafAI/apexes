@@ -230,6 +230,7 @@ async fn selected_observations_pass_through_production_parsers_without_order_io(
                     .await
                     .unwrap()
                     .row()
+                    .unwrap()
                     .signed_quantity,
                 dec!(-2)
             );

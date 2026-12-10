@@ -40,6 +40,8 @@ fn source_code<T>(result: &Result<T, String>) -> &'static str {
             "USD-M position risk symbol mismatch" => "symbol_mismatch",
             "USD-M position risk duplicate rows" => "duplicate_rows",
             "USD-M position risk hedge mode unsupported" => "hedge_mode_unsupported",
+            "USD-M position risk incomplete hedge pair" => "incomplete_hedge_pair",
+            "USD-M position risk mixed position modes" => "mixed_position_modes",
             "USD-M position risk position mode unsupported" => "position_mode_unsupported",
             "invalid USD-M position risk wire fields" => "invalid_wire_fields",
             "invalid or stale authenticated USD-M position risk observation" => {

@@ -38,7 +38,7 @@ fn parse(raw: &str) -> Option<UsdmPositionRiskObservation> {
 #[test]
 fn exact_named_response_and_update_time() {
     let result = parse(&json!([row()]).to_string()).unwrap();
-    let v = result.row();
+    let v = result.row().unwrap();
     assert_eq!(v.signed_quantity, dec!(-0.2));
     assert_eq!(v.signed_notional, dec!(-10100));
     assert_eq!(v.unrealized_pnl, dec!(-100));
@@ -61,9 +61,9 @@ fn exact_named_response_and_update_time() {
     flat["marginType"] = json!("cross");
     flat["updateTime"] = json!(0);
     let result = parse(&json!([flat]).to_string()).unwrap();
-    assert!(result.row().signed_quantity.is_zero());
-    assert_eq!(result.row().margin_mode, MarginMode::Cross);
-    assert_eq!(result.row().updated_at, None);
+    assert!(result.row().unwrap().signed_quantity.is_zero());
+    assert_eq!(result.row().unwrap().margin_mode, MarginMode::Cross);
+    assert_eq!(result.row().unwrap().updated_at, None);
 }
 
 #[test]
@@ -168,8 +168,20 @@ fn redacted_refusal_distinguishes_absent_hedge_duplicate_shape_and_values() {
     let mut short = row();
     short["positionSide"] = json!("SHORT");
     assert_eq!(
-        reason(&json!([long, short]).to_string()),
-        "USD-M position risk hedge mode unsupported"
+        reason(&json!([long.clone()]).to_string()),
+        "USD-M position risk incomplete hedge pair"
+    );
+    assert_eq!(
+        reason(&json!([short.clone(), row()]).to_string()),
+        "USD-M position risk mixed position modes"
+    );
+    assert_eq!(
+        reason(&json!([short.clone(), short]).to_string()),
+        "USD-M position risk duplicate rows"
+    );
+    assert_eq!(
+        reason(&json!([long, row()]).to_string()),
+        "USD-M position risk mixed position modes"
     );
     assert_eq!(
         reason(&json!([row(), row()]).to_string()),
@@ -204,4 +216,87 @@ fn redacted_refusal_distinguishes_absent_hedge_duplicate_shape_and_values() {
         reason(&oversized),
         "USD-M position risk payload capacity exceeded"
     );
+}
+
+fn hedge_pair() -> (Value, Value) {
+    let mut short = row();
+    short["positionSide"] = json!("SHORT");
+    let mut long = row();
+    long["positionSide"] = json!("LONG");
+    long["positionAmt"] = json!("0.2");
+    long["notional"] = json!("10100");
+    long["unRealizedProfit"] = json!("100");
+    long["liquidationPrice"] = json!("40000");
+    (long, short)
+}
+
+#[test]
+fn hedge_wire_pair_preserves_each_side_and_never_nets_equal_exposure() {
+    let (long, short) = hedge_pair();
+    for rows in [
+        json!([long.clone(), short.clone()]),
+        json!([short.clone(), long.clone()]),
+    ] {
+        let result = parse(&rows.to_string()).unwrap();
+        assert!(result.row().is_none());
+        let (long, short) = result.hedge_rows().unwrap();
+        assert_eq!(long.signed_quantity, dec!(0.2));
+        assert_eq!(short.signed_quantity, dec!(-0.2));
+        assert_eq!(long.signed_notional, dec!(10100));
+        assert_eq!(short.signed_notional, dec!(-10100));
+        assert_eq!(long.liquidation_price, dec!(40000));
+        assert_eq!(short.liquidation_price, dec!(60000));
+    }
+}
+
+#[test]
+fn flat_hedge_rows_are_explicit_not_inferred_and_scope_checks_are_strict() {
+    let (mut long, mut short) = hedge_pair();
+    for row in [&mut long, &mut short] {
+        for key in [
+            "positionAmt",
+            "entryPrice",
+            "breakEvenPrice",
+            "notional",
+            "unRealizedProfit",
+        ] {
+            row[key] = json!("0");
+        }
+        row["updateTime"] = json!(0);
+    }
+    let result = parse(&json!([long.clone(), short.clone()]).to_string()).unwrap();
+    assert!(result.row().is_none());
+    let (l, s) = result.hedge_rows().unwrap();
+    assert!(l.signed_quantity.is_zero() && s.signed_quantity.is_zero());
+    assert!(l.updated_at.is_none() && s.updated_at.is_none());
+    for invalid in [
+        json!([long.clone()]),
+        json!([short.clone()]),
+        json!([long.clone(), long.clone()]),
+        json!([short.clone(), short.clone()]),
+        json!([row(), long.clone(), short.clone()]),
+    ] {
+        assert!(parse(&invalid.to_string()).is_none());
+    }
+    let (long, short) = hedge_pair();
+    for (key, value) in [
+        ("symbol", json!("ETHUSDT")),
+        ("positionAmt", json!("0.2")),
+        ("notional", json!("10100")),
+        ("positionSide", json!("BOTH")),
+        ("updateTime", json!(at().timestamp_millis() + 1)),
+        ("leverage", json!("0")),
+    ] {
+        let mut wrong = short.clone();
+        wrong[key] = value;
+        assert!(
+            parse(&json!([long.clone(), wrong]).to_string()).is_none(),
+            "{key}"
+        );
+    }
+    let duplicate_field = json!([long, short]).to_string().replace(
+        r#""positionSide":"LONG""#,
+        r#""positionSide":"LONG","positionSide":"LONG""#,
+    );
+    assert!(parse(&duplicate_field).is_none());
 }

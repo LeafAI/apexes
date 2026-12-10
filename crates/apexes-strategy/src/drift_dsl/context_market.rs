@@ -974,29 +974,8 @@ fn usdm_wallet_value(wallet: &apexes_core::UsdmWalletObservation) -> DriftValue 
     ])
 }
 
-fn usdm_position_risk_value(observation: &apexes_core::UsdmPositionRiskObservation) -> DriftValue {
-    let row = observation.row();
+fn usdm_position_row_fields(row: &apexes_core::UsdmPositionRiskRow) -> DriftValue {
     object([
-        ("source", string("scoped_usdm_position_risk")),
-        ("symbol", string(&row.symbol)),
-        (
-            "quote_currency",
-            string(
-                observation
-                    .instrument()
-                    .quote_currency
-                    .as_deref()
-                    .unwrap_or_default(),
-            ),
-        ),
-        (
-            "requested_at",
-            string(&observation.requested_at().to_rfc3339()),
-        ),
-        (
-            "received_at",
-            string(&observation.received_at().to_rfc3339()),
-        ),
         (
             "updated_at",
             row.updated_at
@@ -1019,13 +998,60 @@ fn usdm_position_risk_value(observation: &apexes_core::UsdmPositionRiskObservati
         ),
         ("isolated_margin", number(row.isolated_margin)),
         ("isolated_wallet", number(row.isolated_wallet)),
+    ])
+}
+
+fn usdm_position_risk_value(observation: &apexes_core::UsdmPositionRiskObservation) -> DriftValue {
+    let DriftValue::Object(mut value) = object([
+        ("source", string("scoped_usdm_position_risk")),
+        ("symbol", string(&observation.instrument().symbol)),
+        (
+            "quote_currency",
+            string(
+                observation
+                    .instrument()
+                    .quote_currency
+                    .as_deref()
+                    .unwrap_or_default(),
+            ),
+        ),
+        (
+            "requested_at",
+            string(&observation.requested_at().to_rfc3339()),
+        ),
+        (
+            "received_at",
+            string(&observation.received_at().to_rfc3339()),
+        ),
         (
             "account_position_coverage_verified",
             DriftValue::Bool(false),
         ),
         ("local_ledger_reconciled", DriftValue::Bool(false)),
         ("trading_authorization", DriftValue::Bool(false)),
-    ])
+    ]) else {
+        unreachable!()
+    };
+    if let Some(row) = observation.row() {
+        let DriftValue::Object(row) = usdm_position_row_fields(row) else {
+            unreachable!()
+        };
+        value.extend(row);
+        value.insert("position_mode".into(), string("one_way"));
+        value.insert("long".into(), DriftValue::Null);
+        value.insert("short".into(), DriftValue::Null);
+    } else if let Some((long, short)) = observation.hedge_rows() {
+        // Preserve legacy one-way keys as explicit nulls: an old strategy
+        // must not accidentally consume one side as account net exposure.
+        let DriftValue::Object(row) = usdm_position_row_fields(long) else {
+            unreachable!()
+        };
+        value.extend(row.into_keys().map(|key| (key, DriftValue::Null)));
+        value.insert("position_mode".into(), string("hedge"));
+        value.insert("long".into(), usdm_position_row_fields(long));
+        value.insert("short".into(), usdm_position_row_fields(short));
+    }
+    DriftValue::Object(value)
 }
 
 fn demo_account_value(account: &crate::DemoAccountObservation) -> DriftValue {
@@ -1982,6 +2008,76 @@ mod tests {
         assert_eq!(
             project(&fixture, true).get("usdm_position_risk"),
             Some(&DriftValue::Null)
+        );
+    }
+
+    #[test]
+    fn hedge_position_risk_projection_preserves_legs_without_scalar_net() {
+        use crate::usdm_working_exposure::tests::Fixture;
+        use apexes_core::{MarginMode, UsdmPositionRiskObservation, UsdmPositionRiskRow};
+        let fixture = Fixture::new(Some(dec!(2)));
+        let mut short = UsdmPositionRiskRow {
+            symbol: fixture.instrument.symbol.clone(),
+            signed_quantity: dec!(-3),
+            entry_price: dec!(100),
+            break_even_price: dec!(99),
+            mark_price: dec!(110),
+            signed_notional: dec!(-330),
+            unrealized_pnl: dec!(-30),
+            liquidation_price: dec!(150),
+            leverage: dec!(5),
+            margin_mode: MarginMode::Cross,
+            isolated_margin: Decimal::ZERO,
+            isolated_wallet: Decimal::ZERO,
+            updated_at: None,
+        };
+        let mut long = short.clone();
+        long.signed_quantity = dec!(3);
+        long.signed_notional = dec!(330);
+        long.unrealized_pnl = dec!(30);
+        long.liquidation_price = dec!(50);
+        short.liquidation_price = dec!(150);
+        let observation = UsdmPositionRiskObservation::new_hedge(
+            &fixture.instrument,
+            fixture.now,
+            fixture.now,
+            long,
+            short,
+        )
+        .unwrap();
+        let DriftValue::Object(fields) = usdm_position_risk_value(&observation) else {
+            panic!("position view")
+        };
+        assert_eq!(fields.get("position_mode"), Some(&string("hedge")));
+        assert_eq!(fields.get("signed_quantity"), Some(&DriftValue::Null));
+        assert_eq!(fields.get("signed_notional"), Some(&DriftValue::Null));
+        assert_eq!(fields.get("liquidation_price"), Some(&DriftValue::Null));
+        assert_eq!(
+            fields.get("trading_authorization"),
+            Some(&DriftValue::Bool(false))
+        );
+        assert_eq!(
+            fields.get("local_ledger_reconciled"),
+            Some(&DriftValue::Bool(false))
+        );
+        let Some(DriftValue::Object(long)) = fields.get("long") else {
+            panic!("long leg")
+        };
+        let Some(DriftValue::Object(short)) = fields.get("short") else {
+            panic!("short leg")
+        };
+        assert_eq!(long.get("signed_quantity"), Some(&DriftValue::Number(3.0)));
+        assert_eq!(
+            short.get("signed_quantity"),
+            Some(&DriftValue::Number(-3.0))
+        );
+        assert_eq!(
+            long.get("liquidation_price"),
+            Some(&DriftValue::Number(50.0))
+        );
+        assert_eq!(
+            short.get("liquidation_price"),
+            Some(&DriftValue::Number(150.0))
         );
     }
 

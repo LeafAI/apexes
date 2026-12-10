@@ -490,9 +490,9 @@ async fn scoped_usdm_position_risk_uses_signed_read_only_route_and_refuses_bad_s
     assert!(gateway.supports_usdm_position_risk(&instrument));
     let observation = gateway.usdm_position_risk(&instrument).await.unwrap();
     assert!(observation.matches_at(&instrument, chrono::Utc::now()));
-    assert_eq!(observation.row().signed_quantity, dec!(-0.2));
-    assert_eq!(observation.row().margin_mode, MarginMode::Isolated);
-    assert_eq!(observation.row().updated_at, None);
+    assert_eq!(observation.row().unwrap().signed_quantity, dec!(-0.2));
+    assert_eq!(observation.row().unwrap().margin_mode, MarginMode::Isolated);
+    assert_eq!(observation.row().unwrap().updated_at, None);
     let mut spot = instrument.clone();
     spot.asset_class = AssetClass::Spot;
     assert!(!gateway.supports_usdm_position_risk(&spot));

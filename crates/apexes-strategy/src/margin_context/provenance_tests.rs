@@ -156,7 +156,11 @@ fn wallet_and_risk_are_separate_from_absent_local_rows_and_from_each_other() {
     assert_eq!(view.venue_position_risk.as_ref(), Some(&r));
     assert_eq!(view.venue_wallet.unwrap().balance().available, dec!(-10));
     assert_eq!(
-        view.venue_position_risk.unwrap().row().signed_quantity,
+        view.venue_position_risk
+            .unwrap()
+            .row()
+            .unwrap()
+            .signed_quantity,
         dec!(-2)
     );
     assert!(view.demo_account.is_none());
