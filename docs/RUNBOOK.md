@@ -197,6 +197,7 @@ account is flat.
 | `Stop` (legacy console/launcher/supervisor) | Engine exits | May remain at venue | Unchanged by Stop |
 | `StopAndCancel` (managed live console/API) | Immediately blocked | Cancel managed orders, require scoped empty readback before exit | Unchanged |
 | `Halt { flatten: true }` | Blocked | Cancel managed orders | Explicit futures closing attempt; never sells Spot holdings |
+| `UnwindSpot { symbol }` | Blocked | Cancel managed orders | Explicit Spot unwind of tracked strategy inventory (`symbol: null` unwinds all) |
 
 `Stop` remains the process lifecycle operation for backwards compatibility
 and for deliberate interrupted/recovery checkpoint workflows. It is not a
@@ -223,6 +224,14 @@ inventory lease keeps the engine halted, not successfully stopped.
 Foreign orders are never cancelled by the worker. The operator may
 inspect the account and resolve them independently. The engine status
 reason indicates pending scoped cancellation readback.
+
+For stale-market-data halts, `LiveConfig.stale_data_halt_policy` defaults to
+`StaleDataHaltPolicy::HaltOnly` (latch halt and cancel working orders without
+flattening). `StaleDataHaltPolicy::HaltAndFlatten` must be explicitly configured
+to trigger derivative flattening on a stale-data halt. Spot positions are never
+sold by `Halt { flatten: true }` or `HaltAndFlatten`; use an explicit
+`{"type":"Command","UnwindSpot":{"symbol":null}}` command when an operator
+intends to unwind strategy-tracked Spot inventory.
 
 When the readback completes, the existing out-of-band stop path exits
 even with no market events. A natural stream end or explicit legacy Stop
