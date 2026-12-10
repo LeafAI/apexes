@@ -322,6 +322,16 @@ fn manual_order_entry(ui: &mut egui::Ui, state: &mut OperatorState, out: &mut Ve
     });
 }
 
+fn risk_limit_editor_pairs_per_row(available_width: f32) -> usize {
+    if available_width >= 960.0 {
+        3
+    } else if available_width >= 600.0 {
+        2
+    } else {
+        1
+    }
+}
+
 fn risk_limits_editor(ui: &mut egui::Ui, state: &mut OperatorState) {
     if !state.can_command() {
         ui.heading("Live risk limits");
@@ -384,21 +394,34 @@ fn risk_limits_editor(ui: &mut egui::Ui, state: &mut OperatorState) {
     for (key, value) in defaults {
         state.risk_limit_edits.entry(key.into()).or_insert(value);
     }
-    ui.heading("Edit live risk limits");
-    ui.weak("Core limits must stay positive. Updates take effect in the running engine only after confirmation and validation.");
-    egui::Grid::new("live_risk_limit_editor")
-        .num_columns(2)
+    ui.horizontal_wrapped(|ui| {
+        ui.heading("Edit live risk limits");
+        ui.weak("Core limits must stay positive. Updates take effect in the running engine only after confirmation and validation.");
+    });
+    let fields = [
+        ("max_order_quantity", "Max order quantity"),
+        ("max_order_notional", "Max order notional"),
+        ("max_position_per_symbol", "Max position / symbol"),
+        ("max_daily_trade_count", "Max accepted orders / UTC day"),
+        ("min_account_equity", "Minimum balance floor (optional)"),
+        ("max_daily_volume", "Max daily volume (optional)"),
+    ];
+    let pairs_per_row = risk_limit_editor_pairs_per_row(ui.available_width());
+    let input_width = if pairs_per_row > 1 { 110.0 } else { 160.0 };
+    egui::Grid::new(("live_risk_limit_editor", pairs_per_row))
+        .num_columns(pairs_per_row * 2)
+        .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            for (key, label) in [
-                ("max_order_quantity", "Max order quantity"),
-                ("max_order_notional", "Max order notional"),
-                ("max_position_per_symbol", "Max position / symbol"),
-                ("max_daily_trade_count", "Max accepted orders / UTC day"),
-                ("min_account_equity", "Minimum balance floor (optional)"),
-                ("max_daily_volume", "Max daily volume (optional)"),
-            ] {
-                ui.label(label);
-                ui.text_edit_singleline(state.risk_limit_edits.entry(key.into()).or_default());
+            for row in fields.chunks(pairs_per_row) {
+                for (key, label) in row {
+                    ui.label(*label);
+                    ui.add(
+                        egui::TextEdit::singleline(
+                            state.risk_limit_edits.entry((*key).into()).or_default(),
+                        )
+                        .desired_width(input_width),
+                    );
+                }
                 ui.end_row();
             }
         });
@@ -1560,5 +1583,101 @@ mod metrics_epoch_tests {
         drop(epoch);
         assert_eq!(app.metrics_epoch(), 0);
         drop(events_tx);
+    }
+}
+
+#[cfg(test)]
+mod risk_limit_editor_layout_tests {
+    use super::*;
+
+    #[test]
+    fn pairs_per_row_scales_with_available_width() {
+        assert_eq!(risk_limit_editor_pairs_per_row(480.0), 1);
+        assert_eq!(risk_limit_editor_pairs_per_row(600.0), 2);
+        assert_eq!(risk_limit_editor_pairs_per_row(760.0), 2);
+        assert_eq!(risk_limit_editor_pairs_per_row(960.0), 3);
+        assert_eq!(risk_limit_editor_pairs_per_row(1400.0), 3);
+    }
+
+    #[test]
+    fn wide_layout_renders_fewer_rows_than_single_column() {
+        let ctx = egui::Context::default();
+        let mut state = OperatorState::default();
+        state
+            .risk_limit_edits
+            .insert("max_order_quantity".into(), "1.0".into());
+        state
+            .risk_limit_edits
+            .insert("max_order_notional".into(), "1000.0".into());
+        state
+            .risk_limit_edits
+            .insert("max_position_per_symbol".into(), "2.0".into());
+        state
+            .risk_limit_edits
+            .insert("max_daily_trade_count".into(), "50".into());
+        state
+            .risk_limit_edits
+            .insert("min_account_equity".into(), "500.0".into());
+        state
+            .risk_limit_edits
+            .insert("max_daily_volume".into(), "10000.0".into());
+
+        let fields = [
+            ("max_order_quantity", "Max order quantity"),
+            ("max_order_notional", "Max order notional"),
+            ("max_position_per_symbol", "Max position / symbol"),
+            ("max_daily_trade_count", "Max accepted orders / UTC day"),
+            ("min_account_equity", "Minimum balance floor (optional)"),
+            ("max_daily_volume", "Max daily volume (optional)"),
+        ];
+
+        let mut measure = |width: f32| -> f32 {
+            let mut measured = 0.0;
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width, 1000.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(raw_input, |ui| {
+                ui.allocate_ui(egui::vec2(width, 1000.0), |ui| {
+                    let pairs_per_row = risk_limit_editor_pairs_per_row(ui.available_width());
+                    let input_width = if pairs_per_row > 1 { 110.0 } else { 160.0 };
+                    let resp = ui.vertical(|ui| {
+                        egui::Grid::new(("test_live_risk_limit_editor", pairs_per_row))
+                            .num_columns(pairs_per_row * 2)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                for row in fields.chunks(pairs_per_row) {
+                                    for (key, label) in row {
+                                        ui.label(*label);
+                                        ui.add(
+                                            egui::TextEdit::singleline(
+                                                state
+                                                    .risk_limit_edits
+                                                    .entry((*key).into())
+                                                    .or_default(),
+                                            )
+                                            .desired_width(input_width),
+                                        );
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                    measured = resp.response.rect.height();
+                });
+            });
+            measured
+        };
+
+        let narrow_height = measure(480.0);
+        let medium_height = measure(760.0);
+        let wide_height = measure(1200.0);
+        assert!(
+            wide_height < medium_height && medium_height < narrow_height,
+            "expected wide ({wide_height}) < medium ({medium_height}) < narrow ({narrow_height})"
+        );
     }
 }
