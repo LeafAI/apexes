@@ -1524,8 +1524,26 @@ PostgreSQL login role (`apexes_report_reader`, `SELECT`-only on `orders`,
   container (`cgr.dev/chainguard/minio:latest`, Object Lock enabled) with
   exact-version readback and Ed25519 signature verification.
 
-This qualifies interoperability against real USD-M Demo wire responses, a
-restricted PostgreSQL principal, Linux `memfd_create` replay, and local MinIO
-S3 Object Lock `COMPLIANCE` retention; external multi-account AWS S3 custody,
-live-engine USD-M session execution, and regulatory certification remain
-separate.
+- **Live-engine USD-M Demo session execution + end-to-end MinIO retention**:
+  Ran `futures-demo-operator` (`plan` -> `provision` -> `prepare-execute` ->
+  `check-runtime` -> `execute`) with `deploy/strategy.futures-demo.example.drift`
+  against `demo-fapi.binance.com` and an ephemeral PostgreSQL instance,
+  producing a real live-engine `BTCUSDT` fill (`orderId` `28721985092`,
+  `tradeId` `567555505`, `BUY` `0.0020` @ `50208.00`, fee `0.0401664000`
+  `USDT`), then ran `export-execution-report` (`complete`, `window`,
+  `--trade-evidence`, `--submission-refusals`), `capture_usdm_history.py`,
+  `review_usdm_{trade_evidence,income,realized_pnl,mark_to_market}.py`
+  (`1/1` matched, `0` mismatches, `markPriceKlines` `50200.45461137`,
+  ending marked notional `100.40090922274` `USDT`, unrealized P&L
+  `-0.01509077726` `USDT`), `attest_usdm_income_review.py` (dual-key Ed25519
+  `distinct_key_pins_verified=true`), `format_compliance_report.py`
+  (canonical JSON + CSV-injection-safe CSV), and `retain_execution_export.py`
+  (`archive` + `retrieve` against `apexes-minio` `COMPLIANCE` Object Lock,
+  `exact_version_readback_verified=true`). The demo position was closed
+  afterwards so the demo account remains flat.
+
+This qualifies interoperability against a live-engine USD-M Demo session,
+real USD-M Demo wire responses, a restricted PostgreSQL principal, Linux
+`memfd_create` replay, and local MinIO S3 Object Lock `COMPLIANCE` retention;
+external multi-account AWS S3 custody (deferred for a future feature) and
+organizational regulatory certification remain separate.
