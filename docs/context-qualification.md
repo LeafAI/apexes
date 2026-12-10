@@ -615,3 +615,53 @@ archive-bound historical replay certificate, a complete rule change log,
 or a claim of effective continuity; that distinction remains explicit in
 the result. Real authorized live qualification and any selected historical
 replay's interval-bound evidence still require their own acceptance.
+
+### Actual mainnet partial qualification (2026-12-10)
+
+The operator ran the native selected-source workflow on macOS against both
+BTCUSDT products at revision `34d1dfbbdf5f1a79cea391a3ecef8646d1de0baf`.
+Both redacted receipts were retained; both native processes exited 2.
+Current modeled rules, commission, depth and buy/sell estimates were
+available on both products (4,134 Spot and 13,752 USD-M market events).
+USD-M wallet context was present. Spot wallet refresh, USD-M position-risk
+refresh and next-boundary funding scenarios were not qualified.
+
+A subsequent public-only comparison from the same host observed mark-price
+messages on Binance's routed `/market/stream` endpoint but no events on the
+legacy `/stream` endpoint in eight seconds. The
+[venue migration notice](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/Important-WebSocket-Change-Notice)
+confirms the required market route. The public Spot exchangeInfo inventory
+also contained the actual non-ASCII asset identifiers 币安人生 and 牛来:
+rejecting any such unrelated wallet row could invalidate the entire ASCII
+BTCUSDT wallet observation. The selected instrument restriction remains
+unchanged; this is an inventory compatibility correction, not authorization
+to trade Unicode instruments.
+
+New receipts additionally include an optional `source_diagnostics` object
+with only fixed, reviewed refusal codes for the selected Spot wallet or
+USD-M position-risk observation. Codes distinguish missing selected rows,
+unsupported hedge mode, wire shape, stale/invalid values, and transport
+failures. No response bodies, amounts or arbitrary error text are retained.
+A successful gateway code does not prove cache publication or a complete
+joint callback. Missing or ambiguous position rows are never synthesized
+into a flat position. The two fixes require a fresh native run against
+the actual venue before claiming completion.
+
+The private retained evidence is independently identifiable by these
+original SHA-256 commitments (not reconstructed receipts):
+
+| Evidence | SHA-256 |
+| --- | --- |
+| Spot receipt | `56242cc0dac3b2e064f3e4ee8230755e18a66520ee5ec5fa3d4a598a7907d05a` |
+| Spot current exchangeInfo | `ada9f48dc4604b55209077549fa168c7664185dca8e5ba58bad1acc63e0ceb8b` |
+| USD-M receipt | `fee089486df0acee7c486d276c55b59bea0059fd7cfe2d076917faac8c60f90d` |
+| USD-M current exchangeInfo | `2a5961d99e030432c5bef574d5abb452cde65674fe11b5166a87da9673cd2c6b` |
+
+The account operator explicitly authorized the existing mainnet HMAC key
+for this read-only qualification run; that specific exception does not
+establish independently verified read-only key permissions or authorize
+any order, cancellation, transfer, change of position mode or leverage.
+Both original receipts explicitly deny trading authorization. The
+qualification database remains disposable and isolated; no production
+ledger reconciliation is claimed. The retained partial evidence cannot
+be promoted to a passing receipt by changing the result flags.

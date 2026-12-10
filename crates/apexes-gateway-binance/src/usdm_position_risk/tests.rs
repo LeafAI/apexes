@@ -32,7 +32,7 @@ fn row() -> Value {
 }
 
 fn parse(raw: &str) -> Option<UsdmPositionRiskObservation> {
-    parse_observation(raw, &instrument(), at(), at())
+    parse_observation(raw, &instrument(), at(), at()).ok()
 }
 
 #[test]
@@ -152,6 +152,56 @@ fn bounded_response_and_request_latency() {
             at(),
             at() + chrono::TimeDelta::seconds(6)
         )
-        .is_none()
+        .is_err()
+    );
+}
+
+#[test]
+fn redacted_refusal_distinguishes_absent_hedge_duplicate_shape_and_values() {
+    fn reason(raw: &str) -> &'static str {
+        parse_observation(raw, &instrument(), at(), at()).unwrap_err()
+    }
+    assert_eq!(reason("[]"), "USD-M position risk selected row absent");
+    assert_eq!(reason("null"), "invalid USD-M position risk wire shape");
+    let mut long = row();
+    long["positionSide"] = json!("LONG");
+    let mut short = row();
+    short["positionSide"] = json!("SHORT");
+    assert_eq!(
+        reason(&json!([long, short]).to_string()),
+        "USD-M position risk hedge mode unsupported"
+    );
+    assert_eq!(
+        reason(&json!([row(), row()]).to_string()),
+        "USD-M position risk duplicate rows"
+    );
+    let mut wrong = row();
+    wrong["symbol"] = json!("ETHUSDT");
+    assert_eq!(
+        reason(&json!([wrong]).to_string()),
+        "USD-M position risk symbol mismatch"
+    );
+    let mut bad = row();
+    bad["entryPrice"] = json!("not an amount");
+    assert_eq!(
+        reason(&json!([bad]).to_string()),
+        "invalid USD-M position risk wire fields"
+    );
+    let mut bad = row();
+    bad["entryPrice"] = json!("0");
+    assert_eq!(
+        reason(&json!([bad]).to_string()),
+        "invalid or stale authenticated USD-M position risk observation"
+    );
+    let mut bad = row();
+    bad["positionSide"] = json!("UNKNOWN");
+    assert_eq!(
+        reason(&json!([bad]).to_string()),
+        "USD-M position risk position mode unsupported"
+    );
+    let oversized = " ".repeat(MAX_RESPONSE_BYTES + 1);
+    assert_eq!(
+        reason(&oversized),
+        "USD-M position risk payload capacity exceeded"
     );
 }

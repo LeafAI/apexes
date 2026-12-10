@@ -130,7 +130,7 @@ async fn run(args: Args) -> Result<bool, &'static str> {
     let db = explicit_env(DB_URL_ENV)?;
     let api_key = explicit_env(API_KEY_ENV)?;
     let api_secret = explicit_env(API_SECRET_ENV)?;
-    let manager = tokio::time::timeout(Duration::from_secs(20), async {
+    let (manager, gateway) = tokio::time::timeout(Duration::from_secs(20), async {
         private_empty_database(&db).await?;
         let identity = OrderStore::inspect_connected_database(&db)
             .await
@@ -155,22 +155,25 @@ async fn run(args: Args) -> Result<bool, &'static str> {
         }
         // Mainnet only. No arbitrary endpoint override, no credential reuse
         // from a production launch configuration, and no user-data listener.
-        let gateway: Arc<dyn ExecutionGateway> = Arc::new(
+        let gateway = Arc::new(
             ContextReadOnlyGateway::new(selected.instrument.clone(), api_key, api_secret)
                 .map_err(|_| "qualification gateway initialization failed")?,
         );
         let registry = Registry::new();
         registry
-            .register::<Arc<dyn ExecutionGateway>, ()>((), gateway)
+            .register::<Arc<dyn ExecutionGateway>, ()>((), gateway.clone())
             .map_err(|_| "qualification gateway registration failed")?;
         let manager = OrderManager::new(store, &registry)
             .await
             .map_err(|_| "qualification manager initialization failed")?;
-        Ok::<_, &'static str>(if spot {
-            manager.with_spot_scope(std::slice::from_ref(&selected.instrument))
-        } else {
-            manager
-        })
+        Ok::<_, &'static str>((
+            if spot {
+                manager.with_spot_scope(std::slice::from_ref(&selected.instrument))
+            } else {
+                manager
+            },
+            gateway,
+        ))
     })
     .await
     .map_err(|_| "qualification setup timed out")??;
@@ -190,6 +193,7 @@ async fn run(args: Args) -> Result<bool, &'static str> {
         "selection_sha256": args.selection_sha256,
         "network": "mainnet",
         "current_rules": current_rules,
+        "source_diagnostics": gateway.source_diagnostics(),
         "receipt": result,
     });
     let raw = serde_json::to_vec_pretty(&output).map_err(|_| "receipt encoding failed")?;

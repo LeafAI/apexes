@@ -115,11 +115,22 @@ impl SpotWalletObservation {
 
 fn asset(value: &str) -> bool {
     !value.is_empty()
+        && value.len() <= 24
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+// A full Binance Spot wallet can include assets with non-ASCII names.
+// Those rows are opaque, exact-match balance identifiers, not authorization
+// to trade a Unicode symbol. Keep wallet_pair's ASCII restriction unchanged.
+fn inventory_asset(value: &str) -> bool {
+    !value.is_empty()
         && value.len() <= 32
         && value.chars().all(|c| {
-            !c.is_control()
-                && !c.is_whitespace()
-                && (c.is_ascii_uppercase() || c.is_ascii_digit() || !c.is_ascii())
+            c.is_ascii_uppercase()
+                || c.is_ascii_digit()
+                || (!c.is_ascii() && c.is_alphabetic() && !c.is_lowercase())
         })
 }
 
@@ -151,7 +162,7 @@ impl SpotWalletSnapshot {
         }
         let mut selected = HashMap::new();
         for (name, balance) in balances {
-            if !asset(&name)
+            if !inventory_asset(&name)
                 || !balance.valid()
                 || selected.len() == MAX_ASSETS
                 || selected.insert(name, balance).is_some()
@@ -275,6 +286,81 @@ mod tests {
         pair.symbol = "BTCUSDT".into();
         pair.asset_class = AssetClass::Perpetual;
         assert!(wallet_pair(&pair).is_none());
+    }
+
+    #[test]
+    fn exact_non_ascii_inventory_names_do_not_invalidate_ascii_pair() {
+        let now = Utc::now();
+        let balance = SpotWalletBalance {
+            free: dec!(1),
+            locked: dec!(2),
+        };
+        let snapshot = SpotWalletSnapshot::new(
+            now,
+            now,
+            [
+                ("BTC".into(), balance),
+                ("USDT".into(), balance),
+                ("币安人生".into(), balance),
+                ("牛来".into(), balance),
+            ],
+        )
+        .unwrap();
+        let pair = instrument();
+        assert_eq!(snapshot.observation(&pair, now).unwrap().base(), balance);
+        let mut unicode = pair;
+        unicode.symbol = "币安人生USDT".into();
+        unicode.base_currency = Some("币安人生".into());
+        assert!(wallet_pair(&unicode).is_none());
+        assert!(snapshot.observation(&unicode, now).is_none());
+    }
+
+    #[test]
+    fn non_ascii_inventory_does_not_relax_duplicates_or_invalid_identifiers() {
+        let now = Utc::now();
+        let balance = SpotWalletBalance {
+            free: dec!(0),
+            locked: dec!(0),
+        };
+        for invalid in [
+            "",
+            "btc",
+            "BTC USDT",
+            "牛 来",
+            "牛来-",
+            "币安\u{200b}人生",
+            "🐂",
+            "牛来\n",
+            "牛来\u{0}",
+            "牛来牛来牛来牛来牛来牛来",
+        ] {
+            assert!(
+                SpotWalletSnapshot::new(now, now, [(invalid.into(), balance)]).is_none(),
+                "{invalid:?}"
+            );
+        }
+        assert!(
+            SpotWalletSnapshot::new(
+                now,
+                now,
+                [("牛来".into(), balance), ("牛来".into(), balance)]
+            )
+            .is_none()
+        );
+        assert!(
+            SpotWalletSnapshot::new(
+                now,
+                now,
+                [(
+                    "币安人生".into(),
+                    SpotWalletBalance {
+                        free: dec!(-1),
+                        locked: dec!(0)
+                    }
+                )]
+            )
+            .is_none()
+        );
     }
 
     #[test]

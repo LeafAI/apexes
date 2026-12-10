@@ -9,6 +9,45 @@ use apexes_core::{
 pub struct ContextReadOnlyGateway {
     inner: BinanceExecutionGateway,
     instrument: Instrument,
+    diagnostics: std::sync::Mutex<SourceDiagnostics>,
+}
+
+/// Only fixed codes are retained, never authenticated response data.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SourceDiagnostics {
+    spot_wallet: Option<&'static str>,
+    usdm_position_risk: Option<&'static str>,
+}
+
+fn source_code<T>(result: &Result<T, String>) -> &'static str {
+    match result {
+        Ok(_) => "succeeded",
+        Err(reason) => match reason.as_str() {
+            "Spot wallet request timed out" | "USD-M position risk request timed out" => "timeout",
+            "Spot wallet request failed" | "USD-M position risk request failed" => {
+                "transport_failed"
+            }
+            "Spot wallet response unavailable" | "USD-M position risk response unavailable" => {
+                "http_unavailable"
+            }
+            "invalid, mismatched or stale authenticated Spot wallet observation" => {
+                "invalid_inventory"
+            }
+            "selected Spot wallet assets absent or stale" => "selected_assets_unavailable",
+            "USD-M position risk payload capacity exceeded" => "capacity_exceeded",
+            "invalid USD-M position risk wire shape" => "invalid_wire_shape",
+            "USD-M position risk selected row absent" => "selected_row_absent",
+            "USD-M position risk symbol mismatch" => "symbol_mismatch",
+            "USD-M position risk duplicate rows" => "duplicate_rows",
+            "USD-M position risk hedge mode unsupported" => "hedge_mode_unsupported",
+            "USD-M position risk position mode unsupported" => "position_mode_unsupported",
+            "invalid USD-M position risk wire fields" => "invalid_wire_fields",
+            "invalid or stale authenticated USD-M position risk observation" => {
+                "invalid_or_stale_values"
+            }
+            _ => "other_refusal",
+        },
+    }
 }
 
 const REFUSED: &str = "operation outside read-only context qualification scope";
@@ -50,7 +89,22 @@ impl ContextReadOnlyGateway {
             recv_window_ms: 5000,
             leverage_cache: Mutex::new(HashMap::new()),
         };
-        Ok(Self { inner, instrument })
+        let diagnostics = SourceDiagnostics {
+            spot_wallet: (family == ApiFamily::Spot).then_some("not_attempted"),
+            usdm_position_risk: (family == ApiFamily::Futures).then_some("not_attempted"),
+        };
+        Ok(Self {
+            inner,
+            instrument,
+            diagnostics: std::sync::Mutex::new(diagnostics),
+        })
+    }
+
+    pub fn source_diagnostics(&self) -> SourceDiagnostics {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn selected(&self, instrument: &Instrument, product: AssetClass) -> bool {
@@ -84,7 +138,28 @@ impl ExecutionGateway for ContextReadOnlyGateway {
         if !self.supports_wallet_snapshot(AssetClass::Spot) {
             return Err(REFUSED.into());
         }
-        self.inner.spot_wallet_snapshot().await
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spot_wallet = Some("pending");
+        let result = self
+            .inner
+            .spot_wallet_snapshot()
+            .await
+            .and_then(|snapshot| {
+                if snapshot
+                    .observation(&self.instrument, chrono::Utc::now())
+                    .is_none()
+                {
+                    return Err("selected Spot wallet assets absent or stale".into());
+                }
+                Ok(snapshot)
+            });
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spot_wallet = Some(source_code(&result));
+        result
     }
 
     async fn usdm_wallet_snapshot(&self) -> Result<UsdmWalletSnapshot, String> {
@@ -118,7 +193,16 @@ impl ExecutionGateway for ContextReadOnlyGateway {
         if !self.supports_usdm_position_risk(instrument) {
             return Err(REFUSED.into());
         }
-        self.inner.usdm_position_risk(instrument).await
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .usdm_position_risk = Some("pending");
+        let result = self.inner.usdm_position_risk(instrument).await;
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .usdm_position_risk = Some(source_code(&result));
+        result
     }
 
     async fn submit_order(&self, _order: &Order) -> GatewayOutcome {
@@ -150,6 +234,32 @@ impl ExecutionGateway for ContextReadOnlyGateway {
         Err(REFUSED.into())
     }
     // Every other optional trait method uses its fail-closed default.
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_output_never_contains_arbitrary_error_content() {
+        assert_eq!(source_code(&Ok::<_, String>(())), "succeeded");
+        for error in [
+            "unexpected private account response",
+            "HTTP 401: arbitrary private body",
+            "USD-M position risk hedge mode unsupported: arbitrary payload",
+        ] {
+            assert_eq!(
+                source_code(&Err::<(), _>(error.to_owned())),
+                "other_refusal"
+            );
+        }
+        assert_eq!(
+            source_code(&Err::<(), _>(
+                "USD-M position risk hedge mode unsupported".to_owned()
+            )),
+            "hedge_mode_unsupported"
+        );
+    }
 }
 
 #[cfg(test)]
