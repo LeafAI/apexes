@@ -410,5 +410,9 @@ pub fn verify_archived_spot_rules(
     })
 }
 
+/// Independently archived point-in-time observations, deliberately distinct
+/// from interval-bound replay authorization.
+pub mod snapshot;
+
 #[cfg(test)]
 mod tests;

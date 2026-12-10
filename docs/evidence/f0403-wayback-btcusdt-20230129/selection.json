@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "kind": "binance_spot_wayback_rule_snapshot",
+  "capture_timestamp": "20230129115648",
+  "cdx_sha256": "fd2a263a5386a8e8d75ad28835c0fe0cc725bb0ec24db21298c572f5c31271cd",
+  "response_sha256": "723a94d5bfea7e4e85ebf976be1dd9b80a68c26d44cd030b0049266bb4fd2616",
+  "instrument": {
+    "symbol": "BTCUSDT",
+    "market_type": "Crypto",
+    "venue": "Binance",
+    "asset_class": "Spot",
+    "base_currency": "BTC",
+    "quote_currency": "USDT",
+    "tick_size": "0.01",
+    "lot_size": "0.00001",
+    "multiplier": "1"
+  },
+  "rules": {
+    "quantity_step": "0.00001",
+    "min_quantity": "0.00001",
+    "max_quantity": "9000",
+    "price_tick": "0.01",
+    "min_notional": "10"
+  }
+}
