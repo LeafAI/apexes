@@ -1788,7 +1788,7 @@ mod tests {
             let view = executor
                 .usdm_position_risk_observation(&instrument, Utc::now())
                 .unwrap();
-            assert_eq!(view.row().signed_quantity, dec!(-2));
+            assert_eq!(view.row().unwrap().signed_quantity, dec!(-2));
             drop(locked);
         }
         {

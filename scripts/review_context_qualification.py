@@ -393,6 +393,7 @@ SPOT_SOURCE_CODES = COMMON_SOURCE_CODES | {"invalid_inventory", "selected_assets
 RISK_SOURCE_CODES = COMMON_SOURCE_CODES | {
     "capacity_exceeded", "invalid_wire_shape", "selected_row_absent", "symbol_mismatch",
     "duplicate_rows", "hedge_mode_unsupported", "position_mode_unsupported",
+    "incomplete_hedge_pair", "mixed_position_modes",
     "invalid_wire_fields", "invalid_or_stale_values",
 }
 

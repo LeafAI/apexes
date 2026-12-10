@@ -12,7 +12,12 @@ use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 
 pub const LIVE_DEPTH_MAX_AGE_MS: u32 = 1_000;
+// The observation remains bounded to the nearest 1,000 known levels.
+// Retain the entire advancing chain (the raw synchronizer uses the same
+// 20,000-level hard limit), so a full 1,000-level snapshot can grow without
+// losing continuity or silently forgetting deeper prices.
 pub const LIVE_DEPTH_MAX_LEVELS: usize = 1_000;
+pub(crate) const LIVE_DEPTH_MAX_RETAINED_LEVELS: usize = 20_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DepthBookIntegrity {
@@ -330,8 +335,8 @@ impl LiveDepthBook {
             || update.timestamp < self.observed_at.unwrap_or(update.timestamp)
             || next <= current
             || (update.bids.is_empty() && update.asks.is_empty())
-            || !valid_levels(&update.bids, true, true)
-            || !valid_levels(&update.asks, false, true)
+            || !valid_levels_bounded(&update.bids, true, true, LIVE_DEPTH_MAX_RETAINED_LEVELS)
+            || !valid_levels_bounded(&update.asks, false, true, LIVE_DEPTH_MAX_RETAINED_LEVELS)
         {
             return false;
         }
@@ -342,8 +347,18 @@ impl LiveDepthBook {
                 // applying and gap-checking its internal deltas. Replace both
                 // sides so removed levels cannot survive in this cache.
                 if update.source_range.is_some()
-                    || !valid_levels(&update.bids, true, false)
-                    || !valid_levels(&update.asks, false, false)
+                    || !valid_levels_bounded(
+                        &update.bids,
+                        true,
+                        false,
+                        LIVE_DEPTH_MAX_RETAINED_LEVELS,
+                    )
+                    || !valid_levels_bounded(
+                        &update.asks,
+                        false,
+                        false,
+                        LIVE_DEPTH_MAX_RETAINED_LEVELS,
+                    )
                 {
                     return false;
                 }
@@ -374,8 +389,13 @@ impl LiveDepthBook {
                 {
                     return false;
                 }
-                if !valid_levels(&update.bids, true, true)
-                    || !valid_levels(&update.asks, false, true)
+                if !valid_levels_bounded(&update.bids, true, true, LIVE_DEPTH_MAX_RETAINED_LEVELS)
+                    || !valid_levels_bounded(
+                        &update.asks,
+                        false,
+                        true,
+                        LIVE_DEPTH_MAX_RETAINED_LEVELS,
+                    )
                     || (update.bids.is_empty() && update.asks.is_empty())
                 {
                     return false;
@@ -387,7 +407,9 @@ impl LiveDepthBook {
         };
         // Native deltas can grow beyond the retained snapshot size. Dropping
         // distant levels would lose continuity once nearer levels disappear.
-        if self.bids.len() > LIVE_DEPTH_MAX_LEVELS || self.asks.len() > LIVE_DEPTH_MAX_LEVELS {
+        if self.bids.len() > LIVE_DEPTH_MAX_RETAINED_LEVELS
+            || self.asks.len() > LIVE_DEPTH_MAX_RETAINED_LEVELS
+        {
             return false;
         }
         self.sequence = Some(next);
@@ -419,6 +441,7 @@ impl LiveDepthBook {
                 .bids
                 .iter()
                 .rev()
+                .take(LIVE_DEPTH_MAX_LEVELS)
                 .map(|(price, quantity)| PriceLevel {
                     price: *price,
                     quantity: *quantity,
@@ -427,6 +450,7 @@ impl LiveDepthBook {
             asks: self
                 .asks
                 .iter()
+                .take(LIVE_DEPTH_MAX_LEVELS)
                 .map(|(price, quantity)| PriceLevel {
                     price: *price,
                     quantity: *quantity,
@@ -476,8 +500,17 @@ pub(crate) fn valid_symbol(symbol: &str) -> bool {
 }
 
 fn valid_levels(levels: &[PriceLevel], bids: bool, allow_zero: bool) -> bool {
+    valid_levels_bounded(levels, bids, allow_zero, LIVE_DEPTH_MAX_LEVELS)
+}
+
+fn valid_levels_bounded(
+    levels: &[PriceLevel],
+    bids: bool,
+    allow_zero: bool,
+    max_levels: usize,
+) -> bool {
     (allow_zero || !levels.is_empty())
-        && levels.len() <= LIVE_DEPTH_MAX_LEVELS
+        && levels.len() <= max_levels
         && levels.iter().all(|level| {
             level.price > Decimal::ZERO
                 && if allow_zero {
@@ -861,6 +894,57 @@ mod tests {
             book.observe_barter(&tick("BTCUSDT"), at() + TimeDelta::milliseconds(20))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn full_barter_updates_can_grow_and_publish_a_bounded_nearest_prefix() {
+        let mut book = LiveDepthBook::default();
+        let mut first = snapshot();
+        first.asset_class = Some(AssetClass::Perpetual);
+        first.source = Some(DepthSource::BinanceBarterFullBook);
+        first.bids = (0..LIVE_DEPTH_MAX_LEVELS)
+            .map(|i| PriceLevel {
+                price: Decimal::from(30_000 - i),
+                quantity: Decimal::ONE,
+            })
+            .collect();
+        first.asks = vec![PriceLevel {
+            price: dec!(40_000),
+            quantity: Decimal::ONE,
+        }];
+        book.observe_selected(&MarketEvent::Depth(first.clone()), at())
+            .unwrap();
+        let mut next = first;
+        next.is_snapshot = false;
+        next.sequence = Some(11);
+        next.timestamp = at() + TimeDelta::milliseconds(1);
+        next.bids.insert(
+            0,
+            PriceLevel {
+                price: dec!(35_000),
+                quantity: Decimal::ONE,
+            },
+        );
+        let observed = book
+            .observe_selected(&MarketEvent::Depth(next.clone()), next.timestamp)
+            .unwrap();
+        assert_eq!(observed.integrity, DepthBookIntegrity::Contiguous);
+        assert_eq!(observed.bids.len(), LIVE_DEPTH_MAX_LEVELS);
+        assert_eq!(observed.bids[0].price, dec!(35_000));
+        assert_eq!(book.bids.len(), LIVE_DEPTH_MAX_LEVELS + 1);
+        next.bids = (0..=LIVE_DEPTH_MAX_RETAINED_LEVELS)
+            .map(|i| PriceLevel {
+                price: Decimal::from(30_000 - i),
+                quantity: Decimal::ONE,
+            })
+            .collect();
+        next.sequence = Some(12);
+        next.timestamp += TimeDelta::milliseconds(1);
+        assert!(
+            book.observe_selected(&MarketEvent::Depth(next.clone()), next.timestamp)
+                .is_none()
+        );
+        assert!(book.bids.is_empty());
     }
 
     #[test]

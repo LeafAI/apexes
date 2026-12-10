@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    BookObservation, DepthBookIntegrity, DepthBookSource, depth_book_context::LIVE_DEPTH_MAX_LEVELS,
+    BookObservation, DepthBookIntegrity, DepthBookSource,
+    depth_book_context::{LIVE_DEPTH_MAX_LEVELS, LIVE_DEPTH_MAX_RETAINED_LEVELS},
 };
 use apexes_core::{DepthSource, DepthSourceRange, DepthUpdate, PriceLevel, Tick};
 use rust_decimal::Decimal;
@@ -327,29 +328,60 @@ fn bounded_capacity_never_evicts_fresh_books_or_forgets_saturated_boundary() {
 }
 
 #[test]
-fn native_overflow_refuses_rather_than_losing_deeper_levels() {
+fn native_growth_preserves_deeper_levels_until_the_retention_bound() {
     let mut cache = LiveDepthCache::default();
     let mut initial = native(0);
     initial.bids = (0..LIVE_DEPTH_MAX_LEVELS)
         .map(|i| PriceLevel {
-            price: Decimal::from(2000 - i),
+            price: Decimal::from(30_000 - i),
             quantity: Decimal::ONE,
         })
         .collect();
-    initial.asks[0].price = dec!(3000);
+    initial.asks[0].price = dec!(40_000);
     assert_eq!(
         observe(&mut cache, &initial, 0, 0).unwrap().bids.len(),
         LIVE_DEPTH_MAX_LEVELS
     );
     let mut addition = delta(1, 11, 11, 10);
     addition.bids = vec![PriceLevel {
-        price: dec!(2500),
+        price: dec!(35_000),
         quantity: Decimal::ONE,
     }];
     addition.asks.clear();
-    assert!(observe(&mut cache, &addition, 1, 1).is_none());
-    assert!(cache.observe(&tick("BTCUSDT", 2), at(2), at(2)).is_none());
-    assert!(observe(&mut cache, &native(3), 3, 3).is_some());
+    let view = observe(&mut cache, &addition, 1, 1).unwrap();
+    assert_eq!(view.integrity, DepthBookIntegrity::VerifiedRanges);
+    assert_eq!(view.bids.len(), LIVE_DEPTH_MAX_LEVELS);
+    assert_eq!(view.bids[0].price, dec!(35_000));
+    // Delete the new best level: the hidden, still-retained last level
+    // must return without manufacturing a new snapshot or losing the chain.
+    let mut removal = delta(2, 12, 12, 11);
+    removal.bids = vec![PriceLevel {
+        price: dec!(35_000),
+        quantity: Decimal::ZERO,
+    }];
+    removal.asks.clear();
+    let view = observe(&mut cache, &removal, 2, 2).unwrap();
+    assert_eq!(view.bids.last().unwrap().price, dec!(29_001));
+    assert_eq!(view.sequence, 12);
+    // Grow to the actual internal hard bound with nonoverlapping prices.
+    let mut grow = delta(3, 13, 13, 12);
+    grow.bids = (0..(LIVE_DEPTH_MAX_RETAINED_LEVELS - LIVE_DEPTH_MAX_LEVELS))
+        .map(|i| PriceLevel {
+            price: Decimal::from(29_000 - i),
+            quantity: Decimal::ONE,
+        })
+        .collect();
+    grow.asks.clear();
+    assert!(observe(&mut cache, &grow, 3, 3).is_some());
+    let mut overflow = delta(4, 14, 14, 13);
+    overflow.bids = vec![PriceLevel {
+        price: dec!(35_000),
+        quantity: Decimal::ONE,
+    }];
+    overflow.asks.clear();
+    assert!(observe(&mut cache, &overflow, 4, 4).is_none());
+    assert!(cache.observe(&tick("BTCUSDT", 5), at(5), at(5)).is_none());
+    assert!(observe(&mut cache, &native(6), 6, 6).is_some());
 }
 
 #[test]

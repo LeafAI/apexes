@@ -28,9 +28,6 @@ struct WirePosition {
 
 impl WirePosition {
     fn into_row(self) -> Option<UsdmPositionRiskRow> {
-        if self.position_side != "BOTH" {
-            return None;
-        }
         let margin_mode = match self.margin_type.as_str() {
             "cross" => MarginMode::Cross,
             "isolated" => MarginMode::Isolated,
@@ -79,26 +76,42 @@ pub(super) fn parse_observation(
     if rows.iter().any(|row| row.0.symbol != instrument.symbol) {
         return Err("USD-M position risk symbol mismatch");
     }
-    if rows
-        .iter()
-        .any(|row| matches!(row.0.position_side.as_str(), "LONG" | "SHORT"))
-    {
-        return Err("USD-M position risk hedge mode unsupported");
+    // Require a complete explicit mode: one BOTH row or exactly one LONG
+    // and one SHORT row. Unknown, mixed, duplicate and missing sides fail
+    // closed; never sum the sides or manufacture a zero position.
+    let mut both = None;
+    let mut long = None;
+    let mut short = None;
+    for Object(row) in rows {
+        let slot = match row.position_side.as_str() {
+            "BOTH" => &mut both,
+            "LONG" => &mut long,
+            "SHORT" => &mut short,
+            _ => return Err("USD-M position risk position mode unsupported"),
+        };
+        if slot.is_some() {
+            return Err("USD-M position risk duplicate rows");
+        }
+        *slot = Some(
+            row.into_row()
+                .ok_or("invalid USD-M position risk wire fields")?,
+        );
     }
-    // Never collapse multiple or missing rows into a synthetic flat or net
-    // position. Even equal duplicate BOTH rows are ambiguous evidence.
-    let [row]: [Object<WirePosition>; 1] = rows
-        .try_into()
-        .map_err(|_| "USD-M position risk duplicate rows")?;
-    if row.0.position_side != "BOTH" {
-        return Err("USD-M position risk position mode unsupported");
-    }
-    let row = row
-        .0
-        .into_row()
-        .ok_or("invalid USD-M position risk wire fields")?;
-    UsdmPositionRiskObservation::new(instrument, requested_at, received_at, row)
-        .ok_or("invalid or stale authenticated USD-M position risk observation")
+    let result = match (both, long, short) {
+        (Some(row), None, None) => {
+            UsdmPositionRiskObservation::new(instrument, requested_at, received_at, row)
+        }
+        (None, Some(long), Some(short)) => UsdmPositionRiskObservation::new_hedge(
+            instrument,
+            requested_at,
+            received_at,
+            long,
+            short,
+        ),
+        (Some(_), _, _) => return Err("USD-M position risk mixed position modes"),
+        (None, _, _) => return Err("USD-M position risk incomplete hedge pair"),
+    };
+    result.ok_or("invalid or stale authenticated USD-M position risk observation")
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Fresh, exact-instrument one-way USD-M position-risk response evidence.
+//! Fresh, exact-instrument USD-M position-risk response evidence.
 //! Distinct from the local strategy ledger, and never trading authority.
 use crate::{FuturesFeeSchedule, Instrument, MarginMode};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -10,7 +10,7 @@ pub const USDM_POSITION_RISK_MAX_REQUEST: TimeDelta = TimeDelta::seconds(5);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsdmPositionRiskRow {
     pub symbol: String,
-    /// Venue-reported net signed base quantity; no hedge-side projection.
+    /// Venue-reported signed base quantity for this exact row (net or one hedge leg).
     pub signed_quantity: Decimal,
     pub entry_price: Decimal,
     pub break_even_price: Decimal,
@@ -26,12 +26,23 @@ pub struct UsdmPositionRiskRow {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
+/// Position modes are deliberately not interchangeable. Hedge observations
+/// contain two distinct, explicitly returned sides, never an inferred net.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PositionRows {
+    OneWay(Box<UsdmPositionRiskRow>),
+    Hedge {
+        long: Box<UsdmPositionRiskRow>,
+        short: Box<UsdmPositionRiskRow>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsdmPositionRiskObservation {
     instrument: Instrument,
     requested_at: DateTime<Utc>,
     received_at: DateTime<Utc>,
-    row: UsdmPositionRiskRow,
+    rows: PositionRows,
 }
 
 impl UsdmPositionRiskObservation {
@@ -54,7 +65,29 @@ impl UsdmPositionRiskObservation {
             instrument: instrument.clone(),
             requested_at,
             received_at,
-            row,
+            rows: PositionRows::OneWay(Box::new(row)),
+        };
+        value.matches_at(instrument, received_at).then_some(value)
+    }
+
+    /// Both named LONG/SHORT rows must originate from the same exact
+    /// symbol-scoped response and acquisition window. Preserve each side's
+    /// risk fields independently; no net quantity or synthetic flat leg.
+    pub fn new_hedge(
+        instrument: &Instrument,
+        requested_at: DateTime<Utc>,
+        received_at: DateTime<Utc>,
+        long: UsdmPositionRiskRow,
+        short: UsdmPositionRiskRow,
+    ) -> Option<Self> {
+        let value = Self {
+            instrument: instrument.clone(),
+            requested_at,
+            received_at,
+            rows: PositionRows::Hedge {
+                long: Box::new(long),
+                short: Box::new(short),
+            },
         };
         value.matches_at(instrument, received_at).then_some(value)
     }
@@ -68,14 +101,25 @@ impl UsdmPositionRiskObservation {
     pub fn received_at(&self) -> DateTime<Utc> {
         self.received_at
     }
-    pub fn row(&self) -> &UsdmPositionRiskRow {
-        &self.row
+    /// The one-way projection is unavailable in hedge mode.
+    pub fn row(&self) -> Option<&UsdmPositionRiskRow> {
+        match &self.rows {
+            PositionRows::OneWay(row) => Some(row),
+            PositionRows::Hedge { .. } => None,
+        }
+    }
+
+    /// Venue-reported long and short rows, in that order.
+    pub fn hedge_rows(&self) -> Option<(&UsdmPositionRiskRow, &UsdmPositionRiskRow)> {
+        match &self.rows {
+            PositionRows::OneWay(_) => None,
+            PositionRows::Hedge { long, short } => Some((long, short)),
+        }
     }
 
     pub fn matches_at(&self, instrument: &Instrument, now: DateTime<Utc>) -> bool {
         if &self.instrument != instrument
             || !Self::supports(instrument)
-            || self.row.symbol != instrument.symbol
             || self.requested_at > self.received_at
             || self.received_at > now
             || self.received_at - self.requested_at > USDM_POSITION_RISK_MAX_REQUEST
@@ -83,10 +127,22 @@ impl UsdmPositionRiskObservation {
         {
             return false;
         }
-        let row = &self.row;
-        if row
-            .updated_at
-            .is_some_and(|at| at.timestamp_millis() <= 0 || at > self.received_at)
+        match &self.rows {
+            PositionRows::OneWay(row) => self.valid_row(row, instrument),
+            PositionRows::Hedge { long, short } => {
+                long.signed_quantity >= Decimal::ZERO
+                    && short.signed_quantity <= Decimal::ZERO
+                    && self.valid_row(long, instrument)
+                    && self.valid_row(short, instrument)
+            }
+        }
+    }
+
+    fn valid_row(&self, row: &UsdmPositionRiskRow, instrument: &Instrument) -> bool {
+        if row.symbol != instrument.symbol
+            || row
+                .updated_at
+                .is_some_and(|at| at.timestamp_millis() <= 0 || at > self.received_at)
             || row.leverage <= Decimal::ZERO
             || row.leverage.fract() != Decimal::ZERO
             || [
