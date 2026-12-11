@@ -53,6 +53,8 @@ pub(crate) struct SettledLedger {
     last_closed_net: Option<Decimal>,
     cooldown_until_ms: Option<i64>,
     fill_count: u64,
+    signed_position: Decimal,
+    last_fill_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -76,13 +78,24 @@ impl SettledLedger {
             last_closed_net: None,
             cooldown_until_ms: None,
             fill_count: 0,
+            signed_position: Decimal::ZERO,
+            last_fill_ms: None,
         }
     }
 
     pub(crate) fn apply_fill(&mut self, delta: SettledFillDelta) -> Result<(), DemoEquityError> {
-        let SettledFillDelta { previous_quantity, next_quantity, previous_wallet,
-            next_wallet, realized, fee, time_ms } = delta;
+        let SettledFillDelta {
+            previous_quantity,
+            next_quantity,
+            previous_wallet,
+            next_wallet,
+            realized,
+            fee,
+            time_ms,
+        } = delta;
         if time_ms <= 0
+            || self.signed_position != previous_quantity
+            || self.last_fill_ms.is_some_and(|last| time_ms < last)
             || fee < Decimal::ZERO
             || (previous_quantity.is_zero() != self.episode_wallet.is_none())
             || (previous_quantity.is_zero() && next_quantity.is_zero())
@@ -95,7 +108,10 @@ impl SettledLedger {
         let mut next = *self;
         next.realized = add(next.realized, realized)?;
         next.fees = add(next.fees, fee)?;
-        next.fill_count = next.fill_count.checked_add(1).ok_or(DemoEquityError::Accounting)?;
+        next.fill_count = next
+            .fill_count
+            .checked_add(1)
+            .ok_or(DemoEquityError::Accounting)?;
         if next.wallet()? != next_wallet {
             return Err(DemoEquityError::Accounting);
         }
@@ -103,14 +119,22 @@ impl SettledLedger {
             next.episode_wallet = Some(previous_wallet);
         }
         if next_quantity.is_zero() {
-            let entry_wallet = next.episode_wallet.take().ok_or(DemoEquityError::Accounting)?;
+            let entry_wallet = next
+                .episode_wallet
+                .take()
+                .ok_or(DemoEquityError::Accounting)?;
             let net = sub(next_wallet, entry_wallet)?;
             next.last_closed_net = Some(net);
             if net < Decimal::ZERO {
-                let until = time_ms.checked_add(COOLDOWN_MS).ok_or(DemoEquityError::Accounting)?;
-                next.cooldown_until_ms = Some(next.cooldown_until_ms.map_or(until, |p| p.max(until)));
+                let until = time_ms
+                    .checked_add(COOLDOWN_MS)
+                    .ok_or(DemoEquityError::Accounting)?;
+                next.cooldown_until_ms =
+                    Some(next.cooldown_until_ms.map_or(until, |p| p.max(until)));
             }
         }
+        next.signed_position = next_quantity;
+        next.last_fill_ms = Some(time_ms);
         *self = next;
         Ok(())
     }
@@ -238,10 +262,14 @@ impl V7EquityTracker {
             return Err(FutureFill);
         }
         if ledger.wallet()? != input.wallet
+            || ledger.signed_position != input.position
+            || ledger.last_fill_ms != input.last_fill_ms
             || (input.position.is_zero() != input.average_entry.is_none())
             || (input.position.is_zero() != ledger.episode_wallet.is_none())
             || (ledger.fill_count == 0) != input.last_fill_ms.is_none()
-            || input.last_fill_ms.is_some_and(|t| t > input.account_received_ms)
+            || input
+                .last_fill_ms
+                .is_some_and(|t| t > input.account_received_ms)
         {
             return Err(Account);
         }
@@ -260,9 +288,9 @@ impl V7EquityTracker {
         let equity = add(input.wallet, unrealized)?;
         let peak = self.peak.unwrap_or(ledger.startup_wallet).max(equity);
         let drawdown = sub(peak, equity)?;
-        let locked_at = self.locked_at.or_else(|| {
-            (drawdown >= DRAWDOWN_LIMIT).then_some(input.boundary_ms)
-        });
+        let locked_at = self
+            .locked_at
+            .or_else(|| (drawdown >= DRAWDOWN_LIMIT).then_some(input.boundary_ms));
         let fill_net = sub(ledger.realized, ledger.fees)?;
         let report = V7EquityDiagnostic {
             product: "binance-usdm-demo",
@@ -286,7 +314,9 @@ impl V7EquityTracker {
             risk_locked_at_boundary_ms: locked_at,
             last_closed_episode_net_usdt: ledger.last_closed_net,
             loss_cooldown_until_ms: ledger.cooldown_until_ms,
-            loss_cooldown_active: ledger.cooldown_until_ms.is_some_and(|t| input.evaluated_at_ms < t),
+            loss_cooldown_active: ledger
+                .cooldown_until_ms
+                .is_some_and(|t| input.evaluated_at_ms < t),
             committed_fill_count: ledger.fill_count,
             authenticated_funding_usdt: None,
             funding_reconciliation_supported: false,
@@ -323,15 +353,17 @@ mod tests {
 
     fn opened(side: i8) -> SettledLedger {
         let mut ledger = SettledLedger::new(dec!(100));
-        ledger.apply_fill(SettledFillDelta {
-            previous_quantity: Decimal::ZERO,
-            next_quantity: Decimal::from(side) * dec!(0.001),
-            previous_wallet: dec!(100),
-            next_wallet: dec!(99.9),
-            realized: Decimal::ZERO,
-            fee: dec!(0.1),
-            time_ms: BOUNDARY + 10_000,
-        }).unwrap();
+        ledger
+            .apply_fill(SettledFillDelta {
+                previous_quantity: Decimal::ZERO,
+                next_quantity: Decimal::from(side) * dec!(0.001),
+                previous_wallet: dec!(100),
+                next_wallet: dec!(99.9),
+                realized: Decimal::ZERO,
+                fee: dec!(0.1),
+                time_ms: BOUNDARY + 10_000,
+            })
+            .unwrap();
         ledger
     }
 
@@ -348,7 +380,9 @@ mod tests {
     #[test]
     fn flat_bootstrap_never_claims_funding_equity_or_execution_verification() {
         let mut tracker = V7EquityTracker::default();
-        let r = tracker.observe(SettledLedger::new(dec!(100)), flat(BOUNDARY, dec!(100))).unwrap();
+        let r = tracker
+            .observe(SettledLedger::new(dec!(100)), flat(BOUNDARY, dec!(100)))
+            .unwrap();
         assert_eq!(r.modeled_close_equity_usdt, dec!(100));
         assert_eq!(r.modeled_drawdown_usdt, Decimal::ZERO);
         assert_eq!(r.authenticated_funding_usdt, None);
@@ -361,43 +395,72 @@ mod tests {
     fn long_and_short_mark_equity_and_sticky_drawdown_lock() {
         for side in [1_i8, -1_i8] {
             let mut tracker = V7EquityTracker::default();
-            tracker.observe(SettledLedger::new(dec!(100)), flat(BOUNDARY, dec!(100))).unwrap();
+            tracker
+                .observe(SettledLedger::new(dec!(100)), flat(BOUNDARY, dec!(100)))
+                .unwrap();
             let ledger = opened(side);
             let favorable = dec!(50000) + Decimal::from(side) * dec!(1000);
             let adverse = dec!(50000) - Decimal::from(side) * dec!(9000);
-            let first = tracker.observe(ledger, position(side, BOUNDARY + BAR_MS, favorable)).unwrap();
+            let first = tracker
+                .observe(ledger, position(side, BOUNDARY + BAR_MS, favorable))
+                .unwrap();
             assert_eq!(first.modeled_unrealized_pnl_usdt, dec!(1));
             assert_eq!(first.modeled_close_equity_usdt, dec!(100.9));
             assert_eq!(first.modeled_peak_equity_usdt, dec!(100.9));
-            let second = tracker.observe(ledger, position(side, BOUNDARY + 2 * BAR_MS, adverse)).unwrap();
+            let second = tracker
+                .observe(ledger, position(side, BOUNDARY + 2 * BAR_MS, adverse))
+                .unwrap();
             assert_eq!(second.modeled_drawdown_usdt, dec!(10));
-            assert_eq!(second.risk_locked_at_boundary_ms, Some(BOUNDARY + 2 * BAR_MS));
-            let recovered = tracker.observe(ledger, position(side, BOUNDARY + 3 * BAR_MS, favorable)).unwrap();
+            assert_eq!(
+                second.risk_locked_at_boundary_ms,
+                Some(BOUNDARY + 2 * BAR_MS)
+            );
+            let recovered = tracker
+                .observe(ledger, position(side, BOUNDARY + 3 * BAR_MS, favorable))
+                .unwrap();
             assert_eq!(recovered.modeled_drawdown_usdt, Decimal::ZERO);
-            assert_eq!(recovered.risk_locked_at_boundary_ms, second.risk_locked_at_boundary_ms);
+            assert_eq!(
+                recovered.risk_locked_at_boundary_ms,
+                second.risk_locked_at_boundary_ms
+            );
         }
     }
 
     #[test]
     fn partial_reduction_retains_episode_and_full_close_uses_actual_net() {
         let mut ledger = opened(1);
-        ledger.apply_fill(SettledFillDelta {
-            previous_quantity: dec!(0.001), next_quantity: dec!(0.0004),
-            previous_wallet: dec!(99.9), next_wallet: dec!(100.4),
-            realized: dec!(0.6), fee: dec!(0.1), time_ms: BOUNDARY + 20_000,
-        }).unwrap();
+        ledger
+            .apply_fill(SettledFillDelta {
+                previous_quantity: dec!(0.001),
+                next_quantity: dec!(0.0004),
+                previous_wallet: dec!(99.9),
+                next_wallet: dec!(100.4),
+                realized: dec!(0.6),
+                fee: dec!(0.1),
+                time_ms: BOUNDARY + 20_000,
+            })
+            .unwrap();
         assert_eq!(ledger.episode_wallet, Some(dec!(100)));
         assert_eq!(ledger.last_closed_net, None);
         assert_eq!(ledger.cooldown_until_ms, None);
-        ledger.apply_fill(SettledFillDelta {
-            previous_quantity: dec!(0.0004), next_quantity: Decimal::ZERO,
-            previous_wallet: dec!(100.4), next_wallet: dec!(99.95),
-            realized: dec!(-0.4), fee: dec!(0.05), time_ms: BOUNDARY + 30_000,
-        }).unwrap();
+        ledger
+            .apply_fill(SettledFillDelta {
+                previous_quantity: dec!(0.0004),
+                next_quantity: Decimal::ZERO,
+                previous_wallet: dec!(100.4),
+                next_wallet: dec!(99.95),
+                realized: dec!(-0.4),
+                fee: dec!(0.05),
+                time_ms: BOUNDARY + 30_000,
+            })
+            .unwrap();
         assert_eq!(ledger.realized, dec!(0.2));
         assert_eq!(ledger.fees, dec!(0.25));
         assert_eq!(ledger.last_closed_net, Some(dec!(-0.05)));
-        assert_eq!(ledger.cooldown_until_ms, Some(BOUNDARY + 30_000 + COOLDOWN_MS));
+        assert_eq!(
+            ledger.cooldown_until_ms,
+            Some(BOUNDARY + 30_000 + COOLDOWN_MS)
+        );
         assert_eq!(ledger.episode_wallet, None);
         assert_eq!(ledger.fill_count, 3);
     }
@@ -405,19 +468,33 @@ mod tests {
     #[test]
     fn losing_close_cooldown_includes_entry_fee_and_expires_at_exact_time() {
         let mut tracker = V7EquityTracker::default();
-        tracker.observe(SettledLedger::new(dec!(100)), flat(BOUNDARY, dec!(100))).unwrap();
+        tracker
+            .observe(SettledLedger::new(dec!(100)), flat(BOUNDARY, dec!(100)))
+            .unwrap();
         let mut ledger = opened(-1);
-        ledger.apply_fill(SettledFillDelta {
-            previous_quantity: dec!(-0.001), next_quantity: Decimal::ZERO,
-            previous_wallet: dec!(99.9), next_wallet: dec!(99.85),
-            realized: dec!(0.05), fee: dec!(0.1), time_ms: BOUNDARY + 15_000,
-        }).unwrap();
+        ledger
+            .apply_fill(SettledFillDelta {
+                previous_quantity: dec!(-0.001),
+                next_quantity: Decimal::ZERO,
+                previous_wallet: dec!(99.9),
+                next_wallet: dec!(99.85),
+                realized: dec!(0.05),
+                fee: dec!(0.1),
+                time_ms: BOUNDARY + 15_000,
+            })
+            .unwrap();
         let expiry = BOUNDARY + 15_000 + COOLDOWN_MS;
         for i in 1..=49 {
-            let r = tracker.observe(ledger, CloseInputs {
-                last_fill_ms: Some(BOUNDARY + 15_000),
-                ..flat(BOUNDARY + i * BAR_MS, dec!(99.85))
-            }).unwrap();
+            let r = tracker
+                .observe(
+                    ledger,
+                    CloseInputs {
+                        last_fill_ms: Some(BOUNDARY + 15_000),
+                        evaluated_at_ms: BOUNDARY + i * BAR_MS + 15_000,
+                        ..flat(BOUNDARY + i * BAR_MS, dec!(99.85))
+                    },
+                )
+                .unwrap();
             assert_eq!(r.loss_cooldown_active, r.evaluated_at_ms < expiry);
             assert_eq!(r.last_closed_episode_net_usdt, Some(dec!(-0.15)));
             assert_eq!(r.loss_cooldown_until_ms, Some(expiry));
@@ -428,17 +505,38 @@ mod tests {
     fn rejected_fill_does_not_change_cumulative_ledger() {
         let ledger = opened(1);
         let base = SettledFillDelta {
-            previous_quantity: dec!(0.001), next_quantity: Decimal::ZERO,
-            previous_wallet: dec!(99.9), next_wallet: dec!(98.8),
-            realized: dec!(-1), fee: dec!(0.1), time_ms: BOUNDARY + 20_000,
+            previous_quantity: dec!(0.001),
+            next_quantity: Decimal::ZERO,
+            previous_wallet: dec!(99.9),
+            next_wallet: dec!(98.8),
+            realized: dec!(-1),
+            fee: dec!(0.1),
+            time_ms: BOUNDARY + 20_000,
         };
         for bad in [
-            SettledFillDelta { previous_quantity: Decimal::ZERO, ..base },
-            SettledFillDelta { next_quantity: dec!(-0.001), ..base },
-            SettledFillDelta { fee: dec!(-0.1), ..base },
-            SettledFillDelta { next_wallet: dec!(99), ..base },
-            SettledFillDelta { previous_wallet: dec!(100), ..base },
+            SettledFillDelta {
+                previous_quantity: Decimal::ZERO,
+                ..base
+            },
+            SettledFillDelta {
+                next_quantity: dec!(-0.001),
+                ..base
+            },
+            SettledFillDelta {
+                fee: dec!(-0.1),
+                ..base
+            },
+            SettledFillDelta {
+                next_wallet: dec!(99),
+                ..base
+            },
+            SettledFillDelta {
+                previous_wallet: dec!(100),
+                ..base
+            },
             SettledFillDelta { time_ms: 0, ..base },
+            SettledFillDelta { time_ms: BOUNDARY + 9_999, ..base },
+            SettledFillDelta { previous_quantity: dec!(0.002), ..base },
         ] {
             let mut trial = ledger;
             assert_eq!(trial.apply_fill(bad), Err(DemoEquityError::Accounting));
@@ -452,37 +550,82 @@ mod tests {
         let ledger = SettledLedger::new(dec!(100));
         tracker.observe(ledger, flat(BOUNDARY, dec!(100))).unwrap();
         for boundary in [BOUNDARY, BOUNDARY - BAR_MS] {
-            assert_eq!(tracker.observe(ledger, flat(boundary, dec!(100))), Err(DemoEquityError::Duplicate));
+            assert_eq!(
+                tracker.observe(ledger, flat(boundary, dec!(100))),
+                Err(DemoEquityError::Duplicate)
+            );
         }
         assert_eq!(tracker.last_boundary, Some(BOUNDARY));
-        assert_eq!(tracker.observe(ledger, flat(BOUNDARY + 2 * BAR_MS, dec!(100))), Err(DemoEquityError::Continuity));
-        assert_eq!(tracker.observe(ledger, flat(BOUNDARY + BAR_MS, dec!(100))), Err(DemoEquityError::Continuity));
+        assert_eq!(
+            tracker.observe(ledger, flat(BOUNDARY + 2 * BAR_MS, dec!(100))),
+            Err(DemoEquityError::Continuity)
+        );
+        assert_eq!(
+            tracker.observe(ledger, flat(BOUNDARY + BAR_MS, dec!(100))),
+            Err(DemoEquityError::Continuity)
+        );
     }
 
     #[test]
     fn bootstrap_and_future_fill_and_bad_timing_refuse_without_publishing() {
         let mut tracker = V7EquityTracker::default();
         let ledger = opened(1);
-        assert_eq!(tracker.observe(ledger, position(1, BOUNDARY + BAR_MS, dec!(50000))), Err(DemoEquityError::Bootstrap));
+        assert_eq!(
+            tracker.observe(ledger, position(1, BOUNDARY + BAR_MS, dec!(50000))),
+            Err(DemoEquityError::Bootstrap)
+        );
         let flat_ledger = SettledLedger::new(dec!(100));
         for input in [
-            CloseInputs { history_observed_ms: BOUNDARY - 1, ..flat(BOUNDARY, dec!(100)) },
-            CloseInputs { evaluated_at_ms: BOUNDARY + 30001, ..flat(BOUNDARY, dec!(100)) },
-            CloseInputs { account_received_ms: BOUNDARY + 5001, ..flat(BOUNDARY, dec!(100)) },
-            CloseInputs { mark_close: Decimal::ZERO, ..flat(BOUNDARY, dec!(100)) },
+            CloseInputs {
+                history_observed_ms: BOUNDARY - 1,
+                ..flat(BOUNDARY, dec!(100))
+            },
+            CloseInputs {
+                evaluated_at_ms: BOUNDARY + 30001,
+                ..flat(BOUNDARY, dec!(100))
+            },
+            CloseInputs {
+                account_received_ms: BOUNDARY + 5001,
+                ..flat(BOUNDARY, dec!(100))
+            },
+            CloseInputs {
+                mark_close: Decimal::ZERO,
+                ..flat(BOUNDARY, dec!(100))
+            },
         ] {
-            assert_eq!(tracker.observe(flat_ledger, input), Err(DemoEquityError::History));
+            assert_eq!(
+                tracker.observe(flat_ledger, input),
+                Err(DemoEquityError::History)
+            );
         }
         assert_eq!(tracker.last_boundary, None);
-        tracker.observe(flat_ledger, flat(BOUNDARY, dec!(100))).unwrap();
+        tracker
+            .observe(flat_ledger, flat(BOUNDARY, dec!(100)))
+            .unwrap();
         let next = BOUNDARY + BAR_MS;
-        let bad = CloseInputs { last_fill_ms: Some(next), ..position(1, next, dec!(50000)) };
-        assert_eq!(tracker.observe(ledger, bad), Err(DemoEquityError::FutureFill));
-        let bad = CloseInputs { wallet: dec!(100), ..position(1, next, dec!(50000)) };
+        let bad = CloseInputs {
+            last_fill_ms: Some(next),
+            ..position(1, next, dec!(50000))
+        };
+        assert_eq!(
+            tracker.observe(ledger, bad),
+            Err(DemoEquityError::FutureFill)
+        );
+        let bad = CloseInputs {
+            wallet: dec!(100),
+            ..position(1, next, dec!(50000))
+        };
         assert_eq!(tracker.observe(ledger, bad), Err(DemoEquityError::Account));
-        let bad = CloseInputs { average_entry: None, ..position(1, next, dec!(50000)) };
+        let bad = CloseInputs {
+            average_entry: None,
+            ..position(1, next, dec!(50000))
+        };
         assert_eq!(tracker.observe(ledger, bad), Err(DemoEquityError::Account));
         assert_eq!(tracker.last_boundary, Some(BOUNDARY));
-        assert!(tracker.observe(ledger, position(1, next, dec!(50000))).is_ok());
+        assert!(
+            tracker
+                .observe(ledger, position(1, next, dec!(50000)))
+                .is_ok()
+        );
     }
 }

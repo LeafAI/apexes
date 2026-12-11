@@ -27,8 +27,10 @@ use rust_decimal::Decimal;
 use uuid::Uuid;
 
 use crate::{
-    futures_demo_equity::{CloseInputs, DemoEquityError, SettledFillDelta, SettledLedger, V7EquityDiagnostic,
-        V7EquityTracker, completed_close},
+    futures_demo_equity::{
+        CloseInputs, DemoEquityError, SettledFillDelta, SettledLedger, V7EquityDiagnostic,
+        V7EquityTracker, completed_close,
+    },
     futures_demo_market::DemoMarketObservation,
     futures_demo_position::PositionBasis,
 };
@@ -317,10 +319,17 @@ impl State {
             if wallet < Decimal::ZERO {
                 return Err(Account);
             }
-            ledger.apply_fill(SettledFillDelta {
-                previous_quantity: previous_position, next_quantity: position, previous_wallet,
-                next_wallet: wallet, realized: pnl, fee: fill.fee, time_ms: at,
-            }).map_err(|_| Account)?;
+            ledger
+                .apply_fill(SettledFillDelta {
+                    previous_quantity: previous_position,
+                    next_quantity: position,
+                    previous_wallet,
+                    next_wallet: wallet,
+                    realized: pnl,
+                    fee: fill.fee,
+                    time_ms: at,
+                })
+                .map_err(|_| Account)?;
             last = Some((at, item.exchange_trade_id));
         }
         if quantity != order.filled_quantity {
@@ -780,30 +789,38 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
             || self.binding.margin_mode() != MarginMode::Isolated
             || self.state.pending.is_some()
             || session.pending_order().is_some()
-            || self.state.market_phase(&session.operator_snapshot()).ok() != Some(MarketPhase::Quiescent)
+            || self.state.market_phase(&session.operator_snapshot()).ok()
+                != Some(MarketPhase::Quiescent)
         {
             return Err(DemoEquityError::Scope);
         }
         let now = Utc::now();
-        let account = session.strategy_quiescent_account(now)
+        let account = session
+            .strategy_quiescent_account(now)
             .map_err(|_| DemoEquityError::Account)?
             .ok_or(DemoEquityError::Account)?;
         if !account.matches_projection(self.state.wallet, self.state.position) {
             return Err(DemoEquityError::Account);
         }
         let (boundary, mark, observed) = completed_close(history, now.timestamp_millis())?;
-        let basis = self.state.sdk_position().map_err(|_| DemoEquityError::Accounting)?;
-        self.v7_equity.observe(self.state.ledger, CloseInputs {
-            wallet: self.state.wallet,
-            position: self.state.position,
-            average_entry: basis.map(|p| p.average_entry_price),
-            last_fill_ms: self.state.last_trade.map(|(ms, _)| ms),
-            boundary_ms: boundary,
-            mark_close: mark,
-            history_observed_ms: observed,
-            account_received_ms: account.received_at().timestamp_millis(),
-            evaluated_at_ms: now.timestamp_millis(),
-        })
+        let basis = self
+            .state
+            .sdk_position()
+            .map_err(|_| DemoEquityError::Accounting)?;
+        self.v7_equity.observe(
+            self.state.ledger,
+            CloseInputs {
+                wallet: self.state.wallet,
+                position: self.state.position,
+                average_entry: basis.map(|p| p.average_entry_price),
+                last_fill_ms: self.state.last_trade.map(|(ms, _)| ms),
+                boundary_ms: boundary,
+                mark_close: mark,
+                history_observed_ms: observed,
+                account_received_ms: account.received_at().timestamp_millis(),
+                evaluated_at_ms: now.timestamp_millis(),
+            },
+        )
     }
 
     /// Deliver only a positive terminal receipt from the same actual lease.
@@ -988,8 +1005,15 @@ mod tests {
         ack(&mut state, i, &o);
         let f = fill(&o, 1, dec!(2), dec!(0.1), Decimal::ZERO);
         let prior = state.ledger;
-        assert!(matches!(validate(&state, &o, std::slice::from_ref(&f), &account(dec!(100), dec!(2))),
-            Err(DemoLifecycleError::Account)));
+        assert!(matches!(
+            validate(
+                &state,
+                &o,
+                std::slice::from_ref(&f),
+                &account(dec!(100), dec!(2))
+            ),
+            Err(DemoLifecycleError::Account)
+        ));
         assert_eq!(state.ledger, prior);
         let candidate = validate(&state, &o, &[f], &account(dec!(99.9), dec!(2))).unwrap();
         assert_eq!(state.ledger, prior);
