@@ -262,6 +262,19 @@ impl BinanceFuturesDemoAccount {
         configuration_sha256: &str,
         guard: &mut RecoveryAuditLock,
     ) -> Result<AuthenticatedRecoveryReport, RecoveryAuditError> {
+        self.audit_recovery_projection(policy, configuration_sha256, guard, false).await
+    }
+
+    // Only the sibling funding audit may inspect a mismatched wallet.
+    // Its result must be reconciled with complete bounded income before
+    // returning anything. Existing finalization gates keep strict behavior.
+    pub(super) async fn audit_recovery_projection(
+        &self,
+        policy: &DemoStartupPolicy,
+        configuration_sha256: &str,
+        guard: &mut RecoveryAuditLock,
+        funding_candidate: bool,
+    ) -> Result<AuthenticatedRecoveryReport, RecoveryAuditError> {
         let expected = self
             .ownership_identity(policy, configuration_sha256)
             .map_err(RecoveryAuditError::Account)?;
@@ -303,8 +316,11 @@ impl BinanceFuturesDemoAccount {
             {
                 return Err(RecoveryAuditError::Changed);
             }
-            let wallet_baseline_verified =
-                compare_wallet(expected_wallet_usdt, second.wallet_usdt)?;
+            let wallet_baseline_verified = if funding_candidate {
+                expected_wallet_usdt == Some(second.wallet_usdt)
+            } else {
+                compare_wallet(expected_wallet_usdt, second.wallet_usdt)?
+            };
             guard
                 .verify_unchanged()
                 .await

@@ -6,7 +6,7 @@ use apexes_gateway_binance::futures_demo_account::{
     recovery_audit::AuthenticatedRecoveryReport,
     recovery_flat::{FlatRecoveryReport, admit_flat_journal},
     recovery_history::RecoveryHistoryReport,
-    recovery_income::AuthenticatedIncomeReport,
+    recovery_income::{AuthenticatedIncomeReport, FundingRecoveryReport},
 };
 use apexes_oms::futures_demo_ownership::recovery::{
     RecoveryAuditLock, RecoveryEvidence, RecoveryPhase,
@@ -158,6 +158,42 @@ fn income_report(local: Value, remote: &AuthenticatedIncomeReport) -> Result<Val
     }))
 }
 
+fn v7_funding_report(local: Value, remote: &FundingRecoveryReport) -> Result<Value, String> {
+    let known = report(local, &remote.known)?;
+    let account = &remote.reconciled_account;
+    if account.wallet_usdt != remote.wallet_after_funding_usdt
+        || account.position_quantity != remote.known.projection.signed_quantity
+        || remote.known.expected_wallet_usdt.and_then(|w| w.checked_add(remote.funding_net_usdt))
+            != Some(account.wallet_usdt)
+        || remote.income.commission_usdt != remote.known.projection.fees_usdt
+        || remote.income.realized_pnl_usdt != remote.known.projection.realized_pnl_usdt
+    {
+        return Err("V7 funding account or projection mismatch".into());
+    }
+    Ok(json!({
+        "report_version": "apexes-v7-funding-recovery-v1",
+        "action": "audit-v7-funding",
+        "known_order_audit": known,
+        "income_start_ms": remote.income.start_ms,
+        "first_end_ms": remote.income.first_end_ms,
+        "second_end_ms": remote.income.second_end_ms,
+        "funding_payments": remote.funding,
+        "funding_net_usdt": remote.funding_net_usdt.to_string(),
+        "wallet_after_funding_usdt": account.wallet_usdt.to_string(),
+        "signed_position": account.position_quantity.to_string(),
+        "available_usdt": account.available_usdt.to_string(),
+        "isolated_wallet_usdt": account.isolated_wallet.to_string(),
+        "bounded_funding_wallet_reconciled": true,
+        "complete_exchange_history_verified": false,
+        "exchange_equity_verified": false,
+        "uncommitted_suffix_written": false,
+        "owner_marker_changed": false,
+        "resume_authorized": false,
+        "strategy_execution_enabled": false,
+        "automatic_restart_allowed": false,
+    }))
+}
+
 pub(super) fn history_report(
     local: Value,
     remote: &RecoveryHistoryReport,
@@ -269,6 +305,7 @@ pub(super) fn flat_report(local: Value, remote: &FlatRecoveryReport) -> Result<V
 pub(super) enum Scope {
     Known,
     Income,
+    V7Funding,
     History,
     Flat,
 }
@@ -320,6 +357,14 @@ pub(super) async fn run(args: AuditArgs, scope: Scope) -> Result<u8, String> {
                 .await
                 .map_err(|e| e.to_string())?;
             history_report(local, &remote)?
+        }
+        Scope::V7Funding => {
+            let remote = account.audit_unresolved_v7_funding(
+                &selected.policy,
+                &selected.summary.configuration_sha256,
+                &mut guard,
+            ).await.map_err(|e| e.to_string())?;
+            v7_funding_report(local, &remote)?
         }
         Scope::Income => {
             let remote = account
