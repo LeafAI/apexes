@@ -293,30 +293,45 @@ struct ExposureChange {
     quantity: Decimal,
 }
 
-fn exposure_changes(local: &RecoveryEvidence, known: &AuthenticatedRecoveryReport)
-    -> Result<Vec<ExposureChange>, RecoveryIncomeError>
-{
+fn exposure_changes(
+    local: &RecoveryEvidence,
+    known: &AuthenticatedRecoveryReport,
+) -> Result<Vec<ExposureChange>, RecoveryIncomeError> {
     use apexes_core::Side;
     let mut changes = Vec::new();
     for (order, remote) in local.orders.iter().zip(&known.orders) {
         if order.order.id != remote.order_id {
             return Err(RecoveryIncomeError::History);
         }
-        let sign = if order.order.side == Side::Buy { Decimal::ONE } else { -Decimal::ONE };
-        for (time, quantity) in order.fills.iter().map(|f| (f.fill.filled_at.timestamp_millis(), f.fill.quantity))
+        let sign = if order.order.side == Side::Buy {
+            Decimal::ONE
+        } else {
+            -Decimal::ONE
+        };
+        for (time, quantity) in order
+            .fills
+            .iter()
+            .map(|f| (f.fill.filled_at.timestamp_millis(), f.fill.quantity))
             .chain(remote.new_trades.iter().map(|f| (f.time_ms, f.quantity)))
         {
-            if changes.last().is_some_and(|p: &ExposureChange| time < p.time) {
+            if changes
+                .last()
+                .is_some_and(|p: &ExposureChange| time < p.time)
+            {
                 return Err(RecoveryIncomeError::History);
             }
-            changes.push(ExposureChange { time, quantity: sign * quantity });
+            changes.push(ExposureChange {
+                time,
+                quantity: sign * quantity,
+            });
         }
     }
     Ok(changes)
 }
 
 fn exact_sum(a: Decimal, b: Decimal) -> Result<Decimal, RecoveryIncomeError> {
-    a.checked_add(b).filter(|v| v.checked_sub(a) == Some(b) && v.checked_sub(b) == Some(a))
+    a.checked_add(b)
+        .filter(|v| v.checked_sub(a) == Some(b) && v.checked_sub(b) == Some(a))
         .ok_or(RecoveryIncomeError::History)
 }
 
@@ -344,20 +359,29 @@ fn validate_funding_rows(
         // timestamp, trade-linked row, duplicate boundary or fill near
         // settlement is a refusal, not a guessed payment attribution.
         const PERIOD: i64 = 28_800_000;
-        if row.symbol != "BTCUSDT" || row.asset != "USDT" || !row.trade_id.is_empty()
-            || row.tran_id <= 0 || row.time < start || row.time > end
+        if row.symbol != "BTCUSDT"
+            || row.asset != "USDT"
+            || !row.trade_id.is_empty()
+            || row.tran_id <= 0
+            || row.time < start
+            || row.time > end
             || row.time > i64::MAX - PERIOD
             || !ids.insert(row.tran_id)
         {
             return Err(RecoveryIncomeError::Flow);
         }
         let boundary = ((row.time + PERIOD / 2) / PERIOD) * PERIOD;
-        if boundary.abs_diff(row.time) > 2000 || !boundaries.insert(boundary) || boundary < start || boundary > end
+        if boundary.abs_diff(row.time) > 2000
+            || !boundaries.insert(boundary)
+            || boundary < start
+            || boundary > end
             || changes.iter().any(|c| c.time.abs_diff(boundary) <= 2000)
         {
             return Err(RecoveryIncomeError::History);
         }
-        let position = changes.iter().filter(|c| c.time < boundary)
+        let position = changes
+            .iter()
+            .filter(|c| c.time < boundary)
             .try_fold(Decimal::ZERO, |q, c| exact_sum(q, c.quantity))?;
         if position.is_zero() {
             return Err(RecoveryIncomeError::History);
@@ -370,25 +394,38 @@ fn validate_funding_rows(
         });
     }
     const PERIOD: i64 = 28_800_000;
-    let first = start.checked_add(PERIOD - 1).ok_or(RecoveryIncomeError::Bound)? / PERIOD * PERIOD;
+    let first = start
+        .checked_add(PERIOD - 1)
+        .ok_or(RecoveryIncomeError::Bound)?
+        / PERIOD
+        * PERIOD;
     for boundary in (first..=end).step_by(PERIOD as usize) {
         if changes.iter().any(|c| c.time.abs_diff(boundary) <= 2000) {
             return Err(RecoveryIncomeError::History);
         }
-        let position = changes.iter().filter(|c| c.time < boundary)
+        let position = changes
+            .iter()
+            .filter(|c| c.time < boundary)
             .try_fold(Decimal::ZERO, |q, c| exact_sum(q, c.quantity))?;
         if !position.is_zero() && !boundaries.contains(&boundary) {
             return Err(RecoveryIncomeError::History);
         }
     }
     funding.sort_by_key(|f| (f.time_ms, f.transaction_id));
-    Ok((validate_rows(trade_rows, expected, "BTCUSDT", start, end)?, funding))
+    Ok((
+        validate_rows(trade_rows, expected, "BTCUSDT", start, end)?,
+        funding,
+    ))
 }
 
-fn funding_wallet(trade_only: Decimal, funding: &[FundingPayment], observed: Decimal)
-    -> Result<(Decimal, Decimal), RecoveryIncomeError>
-{
-    let net = funding.iter().try_fold(Decimal::ZERO, |sum, f| exact_sum(sum, f.amount_usdt))?;
+fn funding_wallet(
+    trade_only: Decimal,
+    funding: &[FundingPayment],
+    observed: Decimal,
+) -> Result<(Decimal, Decimal), RecoveryIncomeError> {
+    let net = funding
+        .iter()
+        .try_fold(Decimal::ZERO, |sum, f| exact_sum(sum, f.amount_usdt))?;
     let wallet = exact_sum(trade_only, net)?;
     if wallet < Decimal::ZERO || wallet != observed {
         return Err(RecoveryIncomeError::Changed);
@@ -453,15 +490,22 @@ impl BinanceFuturesDemoAccount {
         configuration_sha256: &str,
         guard: &mut RecoveryAuditLock,
     ) -> Result<FundingRecoveryReport, RecoveryIncomeError> {
-        if policy.symbol != "BTCUSDT" || policy.leverage != 2 || policy.margin_mode != super::MarginMode::Isolated {
+        if policy.symbol != "BTCUSDT"
+            || policy.leverage != 2
+            || policy.margin_mode != super::MarginMode::Isolated
+        {
             return Err(RecoveryIncomeError::Baseline);
         }
         let start = baseline_start(guard.evidence())?;
         window(start, Utc::now().timestamp_millis())?;
         tokio::time::timeout(DEADLINE, async {
-            let known = self.audit_recovery_projection(policy, configuration_sha256, guard, true)
-                .await.map_err(RecoveryIncomeError::Known)?;
-            let baseline = known.expected_wallet_usdt.ok_or(RecoveryIncomeError::Baseline)?;
+            let known = self
+                .audit_recovery_projection(policy, configuration_sha256, guard, true)
+                .await
+                .map_err(RecoveryIncomeError::Known)?;
+            let baseline = known
+                .expected_wallet_usdt
+                .ok_or(RecoveryIncomeError::Baseline)?;
             let first_end = self.income_clock().await?;
             let expected = expected_trades(guard.evidence(), &known, start, first_end)?;
             let changes = exposure_changes(guard.evidence(), &known)?;
@@ -469,23 +513,31 @@ impl BinanceFuturesDemoAccount {
                 let expected = &expected;
                 let changes = &changes;
                 async move {
-                window(start, end)?;
-                let rows: Vec<WireIncome> = self.read_signed_query(PATH, |timestamp| query(start, end, timestamp))
-                    .await.map_err(RecoveryIncomeError::Account)?;
-                validate_funding_rows(rows, expected, changes, start, end)
+                    window(start, end)?;
+                    let rows: Vec<WireIncome> = self
+                        .read_signed_query(PATH, |timestamp| query(start, end, timestamp))
+                        .await
+                        .map_err(RecoveryIncomeError::Account)?;
+                    validate_funding_rows(rows, expected, changes, start, end)
                 }
             };
             let first = read(first_end).await?;
-            let (sample, max, rules) = self.recovery_sample(policy, known.projection.signed_quantity)
-                .await.map_err(RecoveryIncomeError::Known)?;
+            let (sample, max, rules) = self
+                .recovery_sample(policy, known.projection.signed_quantity)
+                .await
+                .map_err(RecoveryIncomeError::Known)?;
             let second_end = self.income_clock().await?;
             if second_end < first_end {
                 return Err(RecoveryIncomeError::Changed);
             }
             let second = read(second_end).await?;
-            let (last, max2, rules2) = self.recovery_sample(policy, known.projection.signed_quantity)
-                .await.map_err(RecoveryIncomeError::Known)?;
-            if first != second || max != max2 || rules != rules2
+            let (last, max2, rules2) = self
+                .recovery_sample(policy, known.projection.signed_quantity)
+                .await
+                .map_err(RecoveryIncomeError::Known)?;
+            if first != second
+                || max != max2
+                || rules != rules2
                 || sample.wallet_usdt != last.wallet_usdt
                 || sample.position_quantity != last.position_quantity
                 || sample.isolated_wallet != last.isolated_wallet
@@ -499,11 +551,20 @@ impl BinanceFuturesDemoAccount {
                 return Err(RecoveryIncomeError::History);
             }
             let (net, wallet) = funding_wallet(baseline, &second.1, last.wallet_usdt)?;
-            guard.verify_unchanged().await.map_err(|_| RecoveryIncomeError::Durable)?;
+            guard
+                .verify_unchanged()
+                .await
+                .map_err(|_| RecoveryIncomeError::Durable)?;
             Ok(FundingRecoveryReport {
                 known,
-                income: RecoveryIncomeEvidence { start_ms: start, first_end_ms: first_end,
-                    second_end_ms: second_end, rows: second.0, commission_usdt: fees, realized_pnl_usdt: pnl },
+                income: RecoveryIncomeEvidence {
+                    start_ms: start,
+                    first_end_ms: first_end,
+                    second_end_ms: second_end,
+                    rows: second.0,
+                    commission_usdt: fees,
+                    realized_pnl_usdt: pnl,
+                },
                 funding: second.1,
                 funding_net_usdt: net,
                 wallet_after_funding_usdt: wallet,
@@ -512,7 +573,9 @@ impl BinanceFuturesDemoAccount {
                     ..last
                 },
             })
-        }).await.map_err(|_| RecoveryIncomeError::Timeout)?
+        })
+        .await
+        .map_err(|_| RecoveryIncomeError::Timeout)?
     }
 
     /// Reconcile two unfiltered, bounded income observations with every
@@ -753,27 +816,53 @@ mod v7_funding_tests {
 
     fn wire(id: i64, time: i64, amount: &str) -> WireIncome {
         WireIncome {
-            symbol: "BTCUSDT".into(), income_type: "FUNDING_FEE".into(),
-            income: amount.into(), asset: "USDT".into(), time, tran_id: id, trade_id: String::new(),
+            symbol: "BTCUSDT".into(),
+            income_type: "FUNDING_FEE".into(),
+            income: amount.into(),
+            asset: "USDT".into(),
+            time,
+            tran_id: id,
+            trade_id: String::new(),
         }
     }
 
     fn changes() -> Vec<ExposureChange> {
         vec![
-            ExposureChange { time: B - 5000, quantity: dec!(0.0013) },
-            ExposureChange { time: B + 5000, quantity: dec!(-0.0013) },
+            ExposureChange {
+                time: B - 5000,
+                quantity: dec!(0.0013),
+            },
+            ExposureChange {
+                time: B + 5000,
+                quantity: dec!(-0.0013),
+            },
         ]
     }
 
     #[test]
     fn actual_funding_credit_or_debit_is_added_to_trade_only_wallet() {
-        for (text, net, wallet) in [("-0.03", dec!(-0.03), dec!(99.77)), ("0.04", dec!(0.04), dec!(99.84))] {
-            let (trades, funding) = validate_funding_rows(vec![wire(1,B,text)], &Expected::new(),
-                &changes(), B-10_000, B+10_000).unwrap();
+        for (text, net, wallet) in [
+            ("-0.03", dec!(-0.03), dec!(99.77)),
+            ("0.04", dec!(0.04), dec!(99.84)),
+        ] {
+            let (trades, funding) = validate_funding_rows(
+                vec![wire(1, B, text)],
+                &Expected::new(),
+                &changes(),
+                B - 10_000,
+                B + 10_000,
+            )
+            .unwrap();
             assert!(trades.is_empty());
             assert_eq!(funding[0].signed_position, dec!(0.0013));
-            assert_eq!(funding_wallet(dec!(99.8), &funding, wallet), Ok((net,wallet)));
-            assert_eq!(funding_wallet(dec!(99.8), &funding, wallet+dec!(0.01)), Err(RecoveryIncomeError::Changed));
+            assert_eq!(
+                funding_wallet(dec!(99.8), &funding, wallet),
+                Ok((net, wallet))
+            );
+            assert_eq!(
+                funding_wallet(dec!(99.8), &funding, wallet + dec!(0.01)),
+                Err(RecoveryIncomeError::Changed)
+            );
         }
     }
 
@@ -781,41 +870,105 @@ mod v7_funding_tests {
     fn missing_duplicate_or_ambiguous_funding_refuses() {
         for rows in [
             vec![],
-            vec![wire(1,B,"-0.01"),wire(1,B+1,"-0.01")],
-            vec![wire(1,B,"-0.01"),wire(2,B+1,"-0.01")],
-            vec![wire(1,B+2001,"-0.01")],
+            vec![wire(1, B, "-0.01"), wire(1, B + 1, "-0.01")],
+            vec![wire(1, B, "-0.01"), wire(2, B + 1, "-0.01")],
+            vec![wire(1, B + 2001, "-0.01")],
         ] {
-            assert!(validate_funding_rows(rows, &Expected::new(), &changes(), B-10_000,B+10_000).is_err());
+            assert!(
+                validate_funding_rows(rows, &Expected::new(), &changes(), B - 10_000, B + 10_000)
+                    .is_err()
+            );
         }
-        assert!(validate_funding_rows(vec![wire(1,B,"-0.01")], &Expected::new(), &[], B-10_000,B+10_000).is_err());
-        let ambiguous = [ExposureChange { time:B-1000, quantity:dec!(0.001) }];
-        assert!(validate_funding_rows(vec![wire(1,B,"-0.01")], &Expected::new(), &ambiguous, B-10_000,B+10_000).is_err());
+        assert!(
+            validate_funding_rows(
+                vec![wire(1, B, "-0.01")],
+                &Expected::new(),
+                &[],
+                B - 10_000,
+                B + 10_000
+            )
+            .is_err()
+        );
+        let ambiguous = [ExposureChange {
+            time: B - 1000,
+            quantity: dec!(0.001),
+        }];
+        assert!(
+            validate_funding_rows(
+                vec![wire(1, B, "-0.01")],
+                &Expected::new(),
+                &ambiguous,
+                B - 10_000,
+                B + 10_000
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn rejects_unknown_cash_flow_foreign_asset_or_trade_link() {
-        let mut transfer = wire(1,B,"1");
+        let mut transfer = wire(1, B, "1");
         transfer.income_type = "TRANSFER".into();
-        let mut foreign = wire(1,B,"1"); foreign.symbol = "ETHUSDT".into();
-        let mut asset = wire(1,B,"1"); asset.asset = "USDC".into();
-        let mut linked = wire(1,B,"1"); linked.trade_id = "123".into();
-        for row in [transfer,foreign,asset,linked] {
-            assert!(validate_funding_rows(vec![row], &Expected::new(), &changes(), B-10_000,B+10_000).is_err());
+        let mut foreign = wire(1, B, "1");
+        foreign.symbol = "ETHUSDT".into();
+        let mut asset = wire(1, B, "1");
+        asset.asset = "USDC".into();
+        let mut linked = wire(1, B, "1");
+        linked.trade_id = "123".into();
+        for row in [transfer, foreign, asset, linked] {
+            assert!(
+                validate_funding_rows(
+                    vec![row],
+                    &Expected::new(),
+                    &changes(),
+                    B - 10_000,
+                    B + 10_000
+                )
+                .is_err()
+            );
         }
-        assert!(validate_funding_rows((1..=1000).map(|i| wire(i,B,"0")).collect(),
-            &Expected::new(), &changes(), B-10_000,B+10_000).is_err());
+        assert!(
+            validate_funding_rows(
+                (1..=1000).map(|i| wire(i, B, "0")).collect(),
+                &Expected::new(),
+                &changes(),
+                B - 10_000,
+                B + 10_000
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn funding_requires_trade_income_match_and_supports_short_exposure() {
-        let changes = [ExposureChange { time: B-5000, quantity:dec!(-0.0013) }];
-        let mut expected=Expected::new();
-        expected.insert((9,IncomeKind::Commission),dec!(-0.1));
-        let mut fee=wire(3,B-5000,"-0.1");
-        fee.income_type="COMMISSION".into(); fee.trade_id="9".into();
-        assert!(validate_funding_rows(vec![wire(1,B,"0.03")], &expected,&changes,B-10_000,B+10_000).is_err());
-        let (trade,funding)=validate_funding_rows(vec![wire(1,B,"0.03"),fee],&expected,&changes,B-10_000,B+10_000).unwrap();
-        assert_eq!(trade.len(),1);
-        assert_eq!(funding[0].signed_position,dec!(-0.0013));
+        let changes = [ExposureChange {
+            time: B - 5000,
+            quantity: dec!(-0.0013),
+        }];
+        let mut expected = Expected::new();
+        expected.insert((9, IncomeKind::Commission), dec!(-0.1));
+        let mut fee = wire(3, B - 5000, "-0.1");
+        fee.income_type = "COMMISSION".into();
+        fee.trade_id = "9".into();
+        assert!(
+            validate_funding_rows(
+                vec![wire(1, B, "0.03")],
+                &expected,
+                &changes,
+                B - 10_000,
+                B + 10_000
+            )
+            .is_err()
+        );
+        let (trade, funding) = validate_funding_rows(
+            vec![wire(1, B, "0.03"), fee],
+            &expected,
+            &changes,
+            B - 10_000,
+            B + 10_000,
+        )
+        .unwrap();
+        assert_eq!(trade.len(), 1);
+        assert_eq!(funding[0].signed_position, dec!(-0.0013));
     }
 }

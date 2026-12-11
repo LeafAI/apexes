@@ -6,7 +6,10 @@ use crate::{
     futures_demo_momentum::{DecisionReport, DecisionStatus, OpeningDiagnostic},
 };
 use apexes_market_data::futures_demo_history::BAR_MS;
-use rust_decimal::{Decimal, prelude::{FromPrimitive, ToPrimitive}};
+use rust_decimal::{
+    Decimal,
+    prelude::{FromPrimitive, ToPrimitive},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -45,17 +48,31 @@ pub struct CheckpointIdentity {
 }
 
 fn digest_ok(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl CheckpointIdentity {
-    pub fn new(owner_sha256: String, epoch: i64, session_id: Uuid, policy_sha256: String)
-        -> Result<Self, CheckpointError>
-    {
-        if !digest_ok(&owner_sha256) || !digest_ok(&policy_sha256) || epoch <= 0 || session_id.is_nil() {
+    pub fn new(
+        owner_sha256: String,
+        epoch: i64,
+        session_id: Uuid,
+        policy_sha256: String,
+    ) -> Result<Self, CheckpointError> {
+        if !digest_ok(&owner_sha256)
+            || !digest_ok(&policy_sha256)
+            || epoch <= 0
+            || session_id.is_nil()
+        {
             return Err(CheckpointError::Identity);
         }
-        Ok(Self { owner_sha256, epoch, session_id, policy_sha256 })
+        Ok(Self {
+            owner_sha256,
+            epoch,
+            session_id,
+            policy_sha256,
+        })
     }
 }
 
@@ -108,31 +125,57 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    pub fn advice(&self) -> Advice { self.advice }
-    pub fn sequence(&self) -> u64 { self.sequence }
-    pub fn boundary_ms(&self) -> i64 { self.boundary_ms }
-    pub fn locked_at(&self) -> Option<i64> { self.locked_at }
+    pub fn advice(&self) -> Advice {
+        self.advice
+    }
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    pub fn boundary_ms(&self) -> i64 {
+        self.boundary_ms
+    }
+    pub fn locked_at(&self) -> Option<i64> {
+        self.locked_at
+    }
 
     fn validate(&self) -> Result<(), CheckpointError> {
         let id = &self.identity;
-        if !digest_ok(&id.owner_sha256) || !digest_ok(&id.policy_sha256)
-            || id.epoch <= 0 || id.session_id.is_nil() || self.schema != SCHEMA
-            || self.sequence == 0 || self.sequence > MAX_SEQUENCE
+        if !digest_ok(&id.owner_sha256)
+            || !digest_ok(&id.policy_sha256)
+            || id.epoch <= 0
+            || id.session_id.is_nil()
+            || self.schema != SCHEMA
+            || self.sequence == 0
+            || self.sequence > MAX_SEQUENCE
             || (self.sequence == 1) != self.previous_sha256.is_none()
-            || self.previous_sha256.as_deref().is_some_and(|d| !digest_ok(d))
-            || self.boundary_ms <= 0 || self.boundary_ms % BAR_MS != 0
+            || self
+                .previous_sha256
+                .as_deref()
+                .is_some_and(|d| !digest_ok(d))
+            || self.boundary_ms <= 0
+            || self.boundary_ms % BAR_MS != 0
             || self.evaluated_at_ms < self.boundary_ms
             || self.evaluated_at_ms.saturating_sub(self.boundary_ms) > 30_000
-            || self.settled_wallet < Decimal::ZERO || self.drawdown < Decimal::ZERO
-            || self.locked_at.is_some_and(|t| t <= 0 || t > self.boundary_ms || t % BAR_MS != 0)
-            || self.last_entry_boundary.is_some_and(|t| t <= 0 || t > self.boundary_ms || t % DAY_MS != 0)
+            || self.settled_wallet < Decimal::ZERO
+            || self.drawdown < Decimal::ZERO
+            || self
+                .locked_at
+                .is_some_and(|t| t <= 0 || t > self.boundary_ms || t % BAR_MS != 0)
+            || self
+                .last_entry_boundary
+                .is_some_and(|t| t <= 0 || t > self.boundary_ms || t % DAY_MS != 0)
             || (self.advice == Advice::EntryCandidate) != self.proposed_direction.is_some()
             || self.proposed_direction.is_some() != self.proposed_quantity.is_some()
-            || self.proposed_direction.is_some_and(|v| !matches!(v, -1 | 1))
+            || self
+                .proposed_direction
+                .is_some_and(|v| !matches!(v, -1 | 1))
             || self.proposed_quantity.is_some_and(|q| q <= Decimal::ZERO)
             || self.reference.is_some_and(|r| {
-                !matches!(r.direction, -1 | 1) || r.quantity <= Decimal::ZERO
-                    || r.close <= Decimal::ZERO || r.atr < Decimal::ZERO || r.trail <= Decimal::ZERO
+                !matches!(r.direction, -1 | 1)
+                    || r.quantity <= Decimal::ZERO
+                    || r.close <= Decimal::ZERO
+                    || r.atr < Decimal::ZERO
+                    || r.trail <= Decimal::ZERO
             })
             || self.live_execution_authorized
             || self.funding_reconciliation_supported
@@ -140,11 +183,16 @@ impl Checkpoint {
             return Err(CheckpointError::State);
         }
         if self.advice == Advice::EntryCandidate
-            && (!self.signed_position.is_zero() || self.locked_at.is_some()
-                || self.cooldown_until.is_some_and(|t| self.evaluated_at_ms < t)
+            && (!self.signed_position.is_zero()
+                || self.locked_at.is_some()
+                || self
+                    .cooldown_until
+                    .is_some_and(|t| self.evaluated_at_ms < t)
                 || self.last_entry_boundary != Some(self.boundary_ms)
-                || self.reference.is_none_or(|r| Some(r.direction) != self.proposed_direction
-                    || Some(r.quantity) != self.proposed_quantity))
+                || self.reference.is_none_or(|r| {
+                    Some(r.direction) != self.proposed_direction
+                        || Some(r.quantity) != self.proposed_quantity
+                }))
         {
             return Err(CheckpointError::State);
         }
@@ -159,18 +207,38 @@ pub struct SelectedCheckpoint {
 }
 
 impl SelectedCheckpoint {
-    pub fn record(&self) -> &Checkpoint { &self.record }
-    pub fn sha256(&self) -> &str { &self.sha256 }
+    pub fn record(&self) -> &Checkpoint {
+        &self.record
+    }
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
 }
 
-fn reference_from_candidate(d: &DecisionReport, quantity: Decimal, close: Decimal) -> Option<EntryReference> {
+fn reference_from_candidate(
+    d: &DecisionReport,
+    quantity: Decimal,
+    close: Decimal,
+) -> Option<EntryReference> {
     let m = d.momentum?;
     let atr = Decimal::from_f64(m.atr14).filter(|v| *v >= Decimal::ZERO)?;
-    Some(EntryReference { direction: d.candidate_direction?, quantity, close, atr, trail: close })
+    Some(EntryReference {
+        direction: d.candidate_direction?,
+        quantity,
+        close,
+        atr,
+        trail: close,
+    })
 }
 
 fn sign(q: Decimal) -> i8 {
-    if q > Decimal::ZERO { 1 } else if q < Decimal::ZERO { -1 } else { 0 }
+    if q > Decimal::ZERO {
+        1
+    } else if q < Decimal::ZERO {
+        -1
+    } else {
+        0
+    }
 }
 
 fn nonflat_advice(
@@ -186,12 +254,23 @@ fn nonflat_advice(
     };
     let close = e.completed_mark_close;
     let direction = reference.direction;
-    reference.trail = if direction > 0 { reference.trail.max(close) } else { reference.trail.min(close) };
-    let threshold = reference.close.checked_mul(Decimal::new(25, 3))
-        .zip(reference.atr.checked_mul(Decimal::from(12))).map(|(a,b)| a.max(b))
+    reference.trail = if direction > 0 {
+        reference.trail.max(close)
+    } else {
+        reference.trail.min(close)
+    };
+    let threshold = reference
+        .close
+        .checked_mul(Decimal::new(25, 3))
+        .zip(reference.atr.checked_mul(Decimal::from(12)))
+        .map(|(a, b)| a.max(b))
         .ok_or(CheckpointError::State)?;
-    let adverse = if direction > 0 { reference.trail.checked_sub(close) } else { close.checked_sub(reference.trail) }
-        .ok_or(CheckpointError::State)?;
+    let adverse = if direction > 0 {
+        reference.trail.checked_sub(close)
+    } else {
+        close.checked_sub(reference.trail)
+    }
+    .ok_or(CheckpointError::State)?;
     if adverse >= threshold {
         return Ok(Advice::ReduceTrailing);
     }
@@ -216,41 +295,59 @@ pub fn next_checkpoint(
     use CheckpointError::*;
     let d = &opening.decision;
     let e = equity;
-    if d.product != "binance-usdm-demo" || e.product != d.product
-        || d.symbol != "BTCUSDT" || e.symbol != d.symbol
+    if d.product != "binance-usdm-demo"
+        || e.product != d.product
+        || d.symbol != "BTCUSDT"
+        || e.symbol != d.symbol
         || d.boundary_ms != e.boundary_ms
         || d.history_observed_ms != e.history_observed_ms
         || d.decision_ms > e.evaluated_at_ms
         || e.evaluated_at_ms.saturating_sub(d.decision_ms) > 2_000
         || e.completed_mark_close <= Decimal::ZERO
-        || d.live_execution_authorized || opening.live_execution_authorized
-        || e.live_execution_authorized || e.exchange_equity_verified
-        || e.funding_reconciliation_supported || e.authenticated_funding_usdt.is_some()
-        || e.modeled_peak_equity_usdt.checked_sub(e.modeled_close_equity_usdt) != Some(e.modeled_drawdown_usdt)
+        || d.live_execution_authorized
+        || opening.live_execution_authorized
+        || e.live_execution_authorized
+        || e.exchange_equity_verified
+        || e.funding_reconciliation_supported
+        || e.authenticated_funding_usdt.is_some()
+        || e.modeled_peak_equity_usdt
+            .checked_sub(e.modeled_close_equity_usdt)
+            != Some(e.modeled_drawdown_usdt)
         || e.risk_locked_at_boundary_ms.is_none() && e.modeled_drawdown_usdt >= Decimal::from(10)
-        || e.loss_cooldown_active != e.loss_cooldown_until_ms.is_some_and(|t| e.evaluated_at_ms < t)
+        || e.loss_cooldown_active
+            != e.loss_cooldown_until_ms
+                .is_some_and(|t| e.evaluated_at_ms < t)
     {
         return Err(State);
     }
-    if d.momentum.is_some_and(|m| m.boundary_ms != e.boundary_ms
-        || e.completed_mark_close.to_f64() != Some(m.reference_close))
-    {
+    if d.momentum.is_some_and(|m| {
+        m.boundary_ms != e.boundary_ms || e.completed_mark_close.to_f64() != Some(m.reference_close)
+    }) {
         return Err(State);
     }
     let (sequence, parent, mut last_entry_boundary, mut reference) = if let Some(p) = previous {
         let old = &p.record;
         old.validate()?;
-        if &old.identity != identity { return Err(Identity); }
+        if &old.identity != identity {
+            return Err(Identity);
+        }
         if old.boundary_ms.checked_add(BAR_MS) != Some(e.boundary_ms)
             || old.evaluated_at_ms >= e.evaluated_at_ms
             || e.committed_fill_count < old.committed_fill_count
             || e.modeled_peak_equity_usdt < old.peak_equity
             || old.locked_at.is_some() && old.locked_at != e.risk_locked_at_boundary_ms
-            || old.cooldown_until.is_some_and(|t| e.loss_cooldown_until_ms.is_none_or(|n| n < t))
+            || old
+                .cooldown_until
+                .is_some_and(|t| e.loss_cooldown_until_ms.is_none_or(|n| n < t))
         {
             return Err(Continuity);
         }
-        (old.sequence.checked_add(1).ok_or(Continuity)?, Some(p.sha256.clone()), old.last_entry_boundary, old.reference)
+        (
+            old.sequence.checked_add(1).ok_or(Continuity)?,
+            Some(p.sha256.clone()),
+            old.last_entry_boundary,
+            old.reference,
+        )
     } else {
         if !e.signed_position.is_zero() || e.committed_fill_count != 0 {
             return Err(State);
@@ -265,18 +362,20 @@ pub fn next_checkpoint(
         let previous_pos = old.signed_position;
         let quantity_changed = previous_pos != e.signed_position;
         let count_changed = old.committed_fill_count != e.committed_fill_count;
-        let consistent = old.advice != Advice::ReconciliationRequired && reference.is_some_and(|r| {
-            let new_sign = sign(e.signed_position);
-            r.direction == new_sign
-                && if previous_pos.is_zero() {
-                    old.advice == Advice::EntryCandidate && count_changed
-                        && e.signed_position.abs() <= r.quantity
-                } else {
-                    sign(previous_pos) == new_sign
-                        && e.signed_position.abs() <= previous_pos.abs()
-                        && quantity_changed == count_changed
-                }
-        });
+        let consistent = old.advice != Advice::ReconciliationRequired
+            && reference.is_some_and(|r| {
+                let new_sign = sign(e.signed_position);
+                r.direction == new_sign
+                    && if previous_pos.is_zero() {
+                        old.advice == Advice::EntryCandidate
+                            && count_changed
+                            && e.signed_position.abs() <= r.quantity
+                    } else {
+                        sign(previous_pos) == new_sign
+                            && e.signed_position.abs() <= previous_pos.abs()
+                            && quantity_changed == count_changed
+                    }
+            });
         if !consistent {
             Advice::ReconciliationRequired
         } else {
@@ -285,19 +384,22 @@ pub fn next_checkpoint(
     } else {
         reference = None;
         if let Some(old) = previous.map(SelectedCheckpoint::record)
-            && old.signed_position.is_zero() && old.committed_fill_count != e.committed_fill_count
+            && old.signed_position.is_zero()
+            && old.committed_fill_count != e.committed_fill_count
         {
             // A complete unseen round trip is not representable by this
             // diagnostic boundary. No implicit reopening.
             return Err(State);
         }
-        if e.risk_locked_at_boundary_ms.is_some() || e.loss_cooldown_active
+        if e.risk_locked_at_boundary_ms.is_some()
+            || e.loss_cooldown_active
             || d.status != DecisionStatus::DirectionalCandidate
             || last_entry_boundary == Some(e.boundary_ms)
         {
             Advice::Skip
         } else if let Some(sizing) = &opening.sizing {
-            if sizing.live_execution_authorized || opening.refusal.is_some()
+            if sizing.live_execution_authorized
+                || opening.refusal.is_some()
                 || sizing.evaluated_at_ms > e.evaluated_at_ms
                 || e.evaluated_at_ms.saturating_sub(sizing.evaluated_at_ms) > 2_000
                 || e.boundary_ms % DAY_MS != 0
@@ -305,7 +407,8 @@ pub fn next_checkpoint(
             {
                 return Err(State);
             }
-            let r = reference_from_candidate(d, sizing.sizing.quantity, e.completed_mark_close).ok_or(State)?;
+            let r = reference_from_candidate(d, sizing.sizing.quantity, e.completed_mark_close)
+                .ok_or(State)?;
             proposed_direction = Some(r.direction);
             proposed_quantity = Some(r.quantity);
             last_entry_boundary = Some(e.boundary_ms);
@@ -316,28 +419,46 @@ pub fn next_checkpoint(
         }
     };
     let record = Checkpoint {
-        schema: SCHEMA, identity: identity.clone(), sequence, previous_sha256: parent,
-        boundary_ms: e.boundary_ms, evaluated_at_ms: e.evaluated_at_ms,
-        settled_wallet: e.settled_wallet_usdt, signed_position: e.signed_position,
-        committed_fill_count: e.committed_fill_count, peak_equity: e.modeled_peak_equity_usdt,
-        drawdown: e.modeled_drawdown_usdt, locked_at: e.risk_locked_at_boundary_ms,
-        cooldown_until: e.loss_cooldown_until_ms, last_entry_boundary, reference, advice,
-        proposed_direction, proposed_quantity, funding_reconciliation_supported: false,
+        schema: SCHEMA,
+        identity: identity.clone(),
+        sequence,
+        previous_sha256: parent,
+        boundary_ms: e.boundary_ms,
+        evaluated_at_ms: e.evaluated_at_ms,
+        settled_wallet: e.settled_wallet_usdt,
+        signed_position: e.signed_position,
+        committed_fill_count: e.committed_fill_count,
+        peak_equity: e.modeled_peak_equity_usdt,
+        drawdown: e.modeled_drawdown_usdt,
+        locked_at: e.risk_locked_at_boundary_ms,
+        cooldown_until: e.loss_cooldown_until_ms,
+        last_entry_boundary,
+        reference,
+        advice,
+        proposed_direction,
+        proposed_quantity,
+        funding_reconciliation_supported: false,
         live_execution_authorized: false,
     };
     record.validate()?;
     Ok(record)
 }
 
-fn hash(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 fn private_directory(dir: &Path) -> Result<(), CheckpointError> {
     let m = fs::symlink_metadata(dir)?;
-    if !m.is_dir() { return Err(CheckpointError::Identity); }
+    if !m.is_dir() {
+        return Err(CheckpointError::Identity);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if m.permissions().mode() & 0o077 != 0 { return Err(CheckpointError::Identity); }
+        if m.permissions().mode() & 0o077 != 0 {
+            return Err(CheckpointError::Identity);
+        }
     }
     #[cfg(not(unix))]
     return Err(CheckpointError::Identity);
@@ -360,13 +481,23 @@ pub fn persist(dir: &Path, record: Checkpoint) -> Result<SelectedCheckpoint, Che
         return Err(CheckpointError::Continuity);
     }
     if record.sequence > 1 {
-        let previous = load(dir, record.sequence - 1, record.previous_sha256.as_deref().ok_or(CheckpointError::Identity)?, &record.identity)?;
+        let previous = load(
+            dir,
+            record.sequence - 1,
+            record
+                .previous_sha256
+                .as_deref()
+                .ok_or(CheckpointError::Identity)?,
+            &record.identity,
+        )?;
         if previous.record.boundary_ms.checked_add(BAR_MS) != Some(record.boundary_ms) {
             return Err(CheckpointError::Continuity);
         }
     }
     let bytes = serde_json::to_vec(&record)?;
-    if bytes.len() > MAX_BYTES { return Err(CheckpointError::State); }
+    if bytes.len() > MAX_BYTES {
+        return Err(CheckpointError::State);
+    }
     let temp = dir.join(format!(".v7-{}.tmp", Uuid::new_v4()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -383,14 +514,20 @@ pub fn persist(dir: &Path, record: Checkpoint) -> Result<SelectedCheckpoint, Che
     fs::hard_link(&temp, record_path(dir, record.sequence))?;
     fs::remove_file(temp)?;
     File::open(dir)?.sync_all()?;
-    Ok(SelectedCheckpoint { record, sha256: hash(&bytes) })
+    Ok(SelectedCheckpoint {
+        record,
+        sha256: hash(&bytes),
+    })
 }
 
 /// Read-only recovery selection: verify exact bytes and identity. This
 /// never changes the OMS owner, restores callbacks, or authorizes a restart.
-pub fn load(dir: &Path, sequence: u64, expected_sha256: &str, identity: &CheckpointIdentity)
-    -> Result<SelectedCheckpoint, CheckpointError>
-{
+pub fn load(
+    dir: &Path,
+    sequence: u64,
+    expected_sha256: &str,
+    identity: &CheckpointIdentity,
+) -> Result<SelectedCheckpoint, CheckpointError> {
     private_directory(dir)?;
     if sequence == 0 || sequence > MAX_SEQUENCE || !digest_ok(expected_sha256) {
         return Err(CheckpointError::Identity);
@@ -401,7 +538,9 @@ pub fn load(dir: &Path, sequence: u64, expected_sha256: &str, identity: &Checkpo
         return Err(CheckpointError::Identity);
     }
     let mut bytes = Vec::new();
-    File::open(path)?.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    File::open(path)?
+        .take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 != meta.len() || hash(&bytes) != expected_sha256 {
         return Err(CheckpointError::Identity);
     }
@@ -410,20 +549,35 @@ pub fn load(dir: &Path, sequence: u64, expected_sha256: &str, identity: &Checkpo
     if record.sequence != sequence || &record.identity != identity {
         return Err(CheckpointError::Identity);
     }
-    Ok(SelectedCheckpoint { record, sha256: expected_sha256.into() })
+    Ok(SelectedCheckpoint {
+        record,
+        sha256: expected_sha256.into(),
+    })
 }
 
 /// Verify the full selected chain, not just a mutable head pointer. This
 /// is local tamper evidence subject to the independently retained digest.
 pub fn verify_chain(dir: &Path, mut head: SelectedCheckpoint) -> Result<(), CheckpointError> {
     while head.record.sequence > 1 {
-        let previous = load(dir, head.record.sequence - 1, head.record.previous_sha256.as_deref().ok_or(CheckpointError::Identity)?, &head.record.identity)?;
+        let previous = load(
+            dir,
+            head.record.sequence - 1,
+            head.record
+                .previous_sha256
+                .as_deref()
+                .ok_or(CheckpointError::Identity)?,
+            &head.record.identity,
+        )?;
         if previous.record.boundary_ms.checked_add(BAR_MS) != Some(head.record.boundary_ms)
             || previous.record.evaluated_at_ms >= head.record.evaluated_at_ms
             || previous.record.committed_fill_count > head.record.committed_fill_count
             || previous.record.peak_equity > head.record.peak_equity
-            || previous.record.locked_at.is_some() && previous.record.locked_at != head.record.locked_at
-            || previous.record.cooldown_until.is_some_and(|t| head.record.cooldown_until.is_none_or(|n| n < t))
+            || previous.record.locked_at.is_some()
+                && previous.record.locked_at != head.record.locked_at
+            || previous
+                .record
+                .cooldown_until
+                .is_some_and(|t| head.record.cooldown_until.is_none_or(|n| n < t))
         {
             return Err(CheckpointError::Continuity);
         }
@@ -437,8 +591,7 @@ mod tests {
     use super::*;
     use crate::futures_demo_momentum::{PricePoint, PublicPriceFrame};
     use apexes_gateway_binance::{
-        futures_demo_account::dispatch::DemoV7OpeningPreview,
-        futures_demo_rules::DemoMarketSizing,
+        futures_demo_account::dispatch::DemoV7OpeningPreview, futures_demo_rules::DemoMarketSizing,
     };
     use apexes_strategy::demo_momentum::MarkMomentum;
     use rust_decimal_macros::dec;
@@ -449,121 +602,269 @@ mod tests {
         CheckpointIdentity::new("a".repeat(64), 1, Uuid::new_v4(), "b".repeat(64)).unwrap()
     }
     fn opening(boundary: i64, candidate: bool) -> OpeningDiagnostic {
-        let point = |price| PricePoint { price, event_ms: boundary+4000, observed_ms: boundary+4500 };
-        let d = DecisionReport {
-            product:"binance-usdm-demo",symbol:"BTCUSDT",boundary_ms:boundary,
-            history_observed_ms:boundary+3000,decision_ms:boundary+5000,missing_bars:0,
-            momentum:Some(MarkMomentum{boundary_ms:boundary,contiguous_bars:2784,reference_close:50000.0,
-                atr14:100.0,ema192:49000.0,return_3d:Some(0.01),return_7d:Some(0.02),return_28d:Some(0.03)}),
-            funding:None,
-            prices:PublicPriceFrame{trade:point(dec!(50000)),mark:point(dec!(50000)),
-                bid:point(dec!(49999)),ask:point(dec!(50001)),decision_ms:boundary+5000},
-            status:if candidate{DecisionStatus::DirectionalCandidate}else{DecisionStatus::OutsideDailyWindow},
-            candidate_direction:candidate.then_some(1),live_execution_authorized:false,
+        let point = |price| PricePoint {
+            price,
+            event_ms: boundary + 4000,
+            observed_ms: boundary + 4500,
         };
-        OpeningDiagnostic { decision:d, sizing:candidate.then_some(DemoV7OpeningPreview{
-            sizing:DemoMarketSizing{quantity:dec!(0.0013),reference_notional:dec!(65),
-                mark_notional:dec!(65),minimum_observed_notional:dec!(64.99),conservative_notional:dec!(84.51)},
-            effective_cap_usdt:dec!(120),margin_estimate_usdt:dec!(42.255),fee_reserve_usdt:dec!(0.8451),
-            required_usdt:dec!(43.1001),minimum_remaining_usdt:dec!(100),available_after_estimate_usdt:dec!(156.8999),
-            account_requested_at_ms:boundary+2000,account_received_at_ms:boundary+5000,
-            evaluated_at_ms:boundary+5100,live_execution_authorized:false,
-        }),refusal:None,live_execution_authorized:false }
+        let d = DecisionReport {
+            product: "binance-usdm-demo",
+            symbol: "BTCUSDT",
+            boundary_ms: boundary,
+            history_observed_ms: boundary + 3000,
+            decision_ms: boundary + 5000,
+            missing_bars: 0,
+            momentum: Some(MarkMomentum {
+                boundary_ms: boundary,
+                contiguous_bars: 2784,
+                reference_close: 50000.0,
+                atr14: 100.0,
+                ema192: 49000.0,
+                return_3d: Some(0.01),
+                return_7d: Some(0.02),
+                return_28d: Some(0.03),
+            }),
+            funding: None,
+            prices: PublicPriceFrame {
+                trade: point(dec!(50000)),
+                mark: point(dec!(50000)),
+                bid: point(dec!(49999)),
+                ask: point(dec!(50001)),
+                decision_ms: boundary + 5000,
+            },
+            status: if candidate {
+                DecisionStatus::DirectionalCandidate
+            } else {
+                DecisionStatus::OutsideDailyWindow
+            },
+            candidate_direction: candidate.then_some(1),
+            live_execution_authorized: false,
+        };
+        OpeningDiagnostic {
+            decision: d,
+            sizing: candidate.then_some(DemoV7OpeningPreview {
+                sizing: DemoMarketSizing {
+                    quantity: dec!(0.0013),
+                    reference_notional: dec!(65),
+                    mark_notional: dec!(65),
+                    minimum_observed_notional: dec!(64.99),
+                    conservative_notional: dec!(84.51),
+                },
+                effective_cap_usdt: dec!(120),
+                margin_estimate_usdt: dec!(42.255),
+                fee_reserve_usdt: dec!(0.8451),
+                required_usdt: dec!(43.1001),
+                minimum_remaining_usdt: dec!(100),
+                available_after_estimate_usdt: dec!(156.8999),
+                account_requested_at_ms: boundary + 2000,
+                account_received_at_ms: boundary + 5000,
+                evaluated_at_ms: boundary + 5100,
+                live_execution_authorized: false,
+            }),
+            refusal: None,
+            live_execution_authorized: false,
+        }
     }
-    fn equity(boundary:i64, pos:Decimal, fills:u64)->V7EquityDiagnostic {
+    fn equity(boundary: i64, pos: Decimal, fills: u64) -> V7EquityDiagnostic {
         V7EquityDiagnostic {
-            product:"binance-usdm-demo",symbol:"BTCUSDT",boundary_ms:boundary,evaluated_at_ms:boundary+5200,
-            history_observed_ms:boundary+3000,account_received_ms:boundary+5000,startup_wallet_usdt:dec!(200),
-            settled_wallet_usdt:dec!(200),cumulative_realized_pnl_usdt:Decimal::ZERO,cumulative_fees_usdt:Decimal::ZERO,
-            cumulative_fill_net_usdt:Decimal::ZERO,signed_position:pos,local_average_entry:(!pos.is_zero()).then_some(dec!(50000)),
-            completed_mark_close:dec!(50000),modeled_unrealized_pnl_usdt:Decimal::ZERO,
-            modeled_close_equity_usdt:dec!(200),modeled_peak_equity_usdt:dec!(200),modeled_drawdown_usdt:Decimal::ZERO,
-            risk_locked_at_boundary_ms:None,last_closed_episode_net_usdt:None,loss_cooldown_until_ms:None,loss_cooldown_active:false,
-            committed_fill_count:fills,authenticated_funding_usdt:None,funding_reconciliation_supported:false,
-            exchange_equity_verified:false,live_execution_authorized:false,
+            product: "binance-usdm-demo",
+            symbol: "BTCUSDT",
+            boundary_ms: boundary,
+            evaluated_at_ms: boundary + 5200,
+            history_observed_ms: boundary + 3000,
+            account_received_ms: boundary + 5000,
+            startup_wallet_usdt: dec!(200),
+            settled_wallet_usdt: dec!(200),
+            cumulative_realized_pnl_usdt: Decimal::ZERO,
+            cumulative_fees_usdt: Decimal::ZERO,
+            cumulative_fill_net_usdt: Decimal::ZERO,
+            signed_position: pos,
+            local_average_entry: (!pos.is_zero()).then_some(dec!(50000)),
+            completed_mark_close: dec!(50000),
+            modeled_unrealized_pnl_usdt: Decimal::ZERO,
+            modeled_close_equity_usdt: dec!(200),
+            modeled_peak_equity_usdt: dec!(200),
+            modeled_drawdown_usdt: Decimal::ZERO,
+            risk_locked_at_boundary_ms: None,
+            last_closed_episode_net_usdt: None,
+            loss_cooldown_until_ms: None,
+            loss_cooldown_active: false,
+            committed_fill_count: fills,
+            authenticated_funding_usdt: None,
+            funding_reconciliation_supported: false,
+            exchange_equity_verified: false,
+            live_execution_authorized: false,
         }
     }
 
-    fn selected(record:Checkpoint)->SelectedCheckpoint{
-        let bytes=serde_json::to_vec(&record).unwrap();
-        SelectedCheckpoint{record,sha256:hash(&bytes)}
+    fn selected(record: Checkpoint) -> SelectedCheckpoint {
+        let bytes = serde_json::to_vec(&record).unwrap();
+        SelectedCheckpoint {
+            record,
+            sha256: hash(&bytes),
+        }
     }
 
     #[test]
     fn candidate_never_creates_position_and_next_boundary_requires_confirmed_fills() {
-        let id=identity();
-        let first=selected(next_checkpoint(&id,None,&opening(B,true),&equity(B,Decimal::ZERO,0)).unwrap());
-        assert_eq!(first.record.advice,Advice::EntryCandidate);
-        assert_eq!(first.record.signed_position,Decimal::ZERO);
-        let b=B+BAR_MS;
-        let next=next_checkpoint(&id,Some(&first),&opening(b,false),&equity(b,dec!(0.001),1)).unwrap();
-        assert_eq!(next.advice,Advice::Hold);
-        let bad=next_checkpoint(&id,Some(&first),&opening(b,false),&equity(b,dec!(0.002),1)).unwrap();
-        assert_eq!(bad.advice,Advice::ReconciliationRequired);
-        let bad=selected(bad);
-        let c=b+BAR_MS;
-        assert_eq!(next_checkpoint(&id,Some(&bad),&opening(c,false),&equity(c,dec!(0.001),2)).unwrap().advice,
-            Advice::ReconciliationRequired);
-        assert!(next_checkpoint(&id,Some(&first),&opening(B,true),&equity(B,Decimal::ZERO,0)).is_err());
+        let id = identity();
+        let first = selected(
+            next_checkpoint(&id, None, &opening(B, true), &equity(B, Decimal::ZERO, 0)).unwrap(),
+        );
+        assert_eq!(first.record.advice, Advice::EntryCandidate);
+        assert_eq!(first.record.signed_position, Decimal::ZERO);
+        let b = B + BAR_MS;
+        let next = next_checkpoint(
+            &id,
+            Some(&first),
+            &opening(b, false),
+            &equity(b, dec!(0.001), 1),
+        )
+        .unwrap();
+        assert_eq!(next.advice, Advice::Hold);
+        let bad = next_checkpoint(
+            &id,
+            Some(&first),
+            &opening(b, false),
+            &equity(b, dec!(0.002), 1),
+        )
+        .unwrap();
+        assert_eq!(bad.advice, Advice::ReconciliationRequired);
+        let bad = selected(bad);
+        let c = b + BAR_MS;
+        assert_eq!(
+            next_checkpoint(
+                &id,
+                Some(&bad),
+                &opening(c, false),
+                &equity(c, dec!(0.001), 2)
+            )
+            .unwrap()
+            .advice,
+            Advice::ReconciliationRequired
+        );
+        assert!(
+            next_checkpoint(
+                &id,
+                Some(&first),
+                &opening(B, true),
+                &equity(B, Decimal::ZERO, 0)
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn all_reduction_reasons_and_sticky_lock_survive_next_checkpoint() {
-        let id=identity();
-        let first=selected(next_checkpoint(&id,None,&opening(B,true),&equity(B,Decimal::ZERO,0)).unwrap());
-        let b=B+BAR_MS;
-        let mut e=equity(b,dec!(0.001),1);
-        let mut d=opening(b,false);
-        e.modeled_close_equity_usdt=dec!(190);e.modeled_drawdown_usdt=dec!(10);
-        e.risk_locked_at_boundary_ms=Some(b);
-        let locked=selected(next_checkpoint(&id,Some(&first),&d,&e).unwrap());
-        assert_eq!(locked.record.advice,Advice::ReduceRiskLock);
-        let c=b+BAR_MS;
-        assert!(next_checkpoint(&id,Some(&locked),&opening(c,false),&equity(c,dec!(0.001),1)).is_err());
-        e=equity(b,dec!(0.001),1);
-        d.decision.momentum=None;
-        assert_eq!(next_checkpoint(&id,Some(&first),&d,&e).unwrap().advice,Advice::ReduceStaleHistory);
-        d=opening(b,false);
-        e.completed_mark_close=dec!(48750);
-        d.decision.momentum.as_mut().unwrap().reference_close=48750.0;
-        assert_eq!(next_checkpoint(&id,Some(&first),&d,&e).unwrap().advice,Advice::ReduceTrailing);
-        let mut r=first.record.reference.unwrap();
-        d=opening(B+DAY_MS,false);
-        d.decision.momentum.as_mut().unwrap().return_3d=Some(-0.01);
-        assert_eq!(nonflat_advice(&mut r,&d.decision,&equity(B+DAY_MS,dec!(0.001),1)).unwrap(),Advice::ReduceMomentumReversal);
+        let id = identity();
+        let first = selected(
+            next_checkpoint(&id, None, &opening(B, true), &equity(B, Decimal::ZERO, 0)).unwrap(),
+        );
+        let b = B + BAR_MS;
+        let mut e = equity(b, dec!(0.001), 1);
+        let mut d = opening(b, false);
+        e.modeled_close_equity_usdt = dec!(190);
+        e.modeled_drawdown_usdt = dec!(10);
+        e.risk_locked_at_boundary_ms = Some(b);
+        let locked = selected(next_checkpoint(&id, Some(&first), &d, &e).unwrap());
+        assert_eq!(locked.record.advice, Advice::ReduceRiskLock);
+        let c = b + BAR_MS;
+        assert!(
+            next_checkpoint(
+                &id,
+                Some(&locked),
+                &opening(c, false),
+                &equity(c, dec!(0.001), 1)
+            )
+            .is_err()
+        );
+        e = equity(b, dec!(0.001), 1);
+        d.decision.momentum = None;
+        assert_eq!(
+            next_checkpoint(&id, Some(&first), &d, &e).unwrap().advice,
+            Advice::ReduceStaleHistory
+        );
+        d = opening(b, false);
+        e.completed_mark_close = dec!(48750);
+        d.decision.momentum.as_mut().unwrap().reference_close = 48750.0;
+        assert_eq!(
+            next_checkpoint(&id, Some(&first), &d, &e).unwrap().advice,
+            Advice::ReduceTrailing
+        );
+        let mut r = first.record.reference.unwrap();
+        d = opening(B + DAY_MS, false);
+        d.decision.momentum.as_mut().unwrap().return_3d = Some(-0.01);
+        assert_eq!(
+            nonflat_advice(&mut r, &d.decision, &equity(B + DAY_MS, dec!(0.001), 1)).unwrap(),
+            Advice::ReduceMomentumReversal
+        );
     }
 
     #[test]
     fn flat_cooldown_and_unseen_round_trip_refuse_entry() {
-        let id=identity();
-        let mut e=equity(B,Decimal::ZERO,0);
-        e.loss_cooldown_until_ms=Some(B+6000);e.loss_cooldown_active=true;
-        let first=selected(next_checkpoint(&id,None,&opening(B,true),&e).unwrap());
-        assert_eq!(first.record.advice,Advice::Skip);
-        let b=B+BAR_MS;
-        assert!(next_checkpoint(&id,Some(&first),&opening(b,false),&equity(b,Decimal::ZERO,2)).is_err());
-        let other=identity();
-        assert!(next_checkpoint(&other,Some(&first),&opening(b,false),&equity(b,Decimal::ZERO,0)).is_err());
+        let id = identity();
+        let mut e = equity(B, Decimal::ZERO, 0);
+        e.loss_cooldown_until_ms = Some(B + 6000);
+        e.loss_cooldown_active = true;
+        let first = selected(next_checkpoint(&id, None, &opening(B, true), &e).unwrap());
+        assert_eq!(first.record.advice, Advice::Skip);
+        let b = B + BAR_MS;
+        assert!(
+            next_checkpoint(
+                &id,
+                Some(&first),
+                &opening(b, false),
+                &equity(b, Decimal::ZERO, 2)
+            )
+            .is_err()
+        );
+        let other = identity();
+        assert!(
+            next_checkpoint(
+                &other,
+                Some(&first),
+                &opening(b, false),
+                &equity(b, Decimal::ZERO, 0)
+            )
+            .is_err()
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn append_only_checkpoint_reopen_and_tamper_detection() {
         use std::os::unix::fs::PermissionsExt;
-        let dir=tempfile::tempdir().unwrap();
-        fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700)).unwrap();
-        let id=identity();
-        let record=next_checkpoint(&id,None,&opening(B,true),&equity(B,Decimal::ZERO,0)).unwrap();
-        let first=persist(dir.path(),record.clone()).unwrap();
-        assert!(persist(dir.path(),record).is_err());
-        let reopened=load(dir.path(),1,first.sha256(),&id).unwrap();
-        let b=B+BAR_MS;
-        let next=next_checkpoint(&id,Some(&reopened),&opening(b,false),&equity(b,dec!(0.001),1)).unwrap();
-        let second=persist(dir.path(),next).unwrap();
-        verify_chain(dir.path(),load(dir.path(),2,second.sha256(),&id).unwrap()).unwrap();
-        assert!(load(dir.path(),2,&"0".repeat(64),&id).is_err());
-        assert!(load(dir.path(),2,second.sha256(),&identity()).is_err());
-        fs::write(record_path(dir.path(),1),b"tampered").unwrap();
-        assert!(verify_chain(dir.path(),load(dir.path(),2,second.sha256(),&id).unwrap()).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let id = identity();
+        let record =
+            next_checkpoint(&id, None, &opening(B, true), &equity(B, Decimal::ZERO, 0)).unwrap();
+        let first = persist(dir.path(), record.clone()).unwrap();
+        assert!(persist(dir.path(), record).is_err());
+        let reopened = load(dir.path(), 1, first.sha256(), &id).unwrap();
+        let b = B + BAR_MS;
+        let next = next_checkpoint(
+            &id,
+            Some(&reopened),
+            &opening(b, false),
+            &equity(b, dec!(0.001), 1),
+        )
+        .unwrap();
+        let second = persist(dir.path(), next).unwrap();
+        verify_chain(
+            dir.path(),
+            load(dir.path(), 2, second.sha256(), &id).unwrap(),
+        )
+        .unwrap();
+        assert!(load(dir.path(), 2, &"0".repeat(64), &id).is_err());
+        assert!(load(dir.path(), 2, second.sha256(), &identity()).is_err());
+        fs::write(record_path(dir.path(), 1), b"tampered").unwrap();
+        assert!(
+            verify_chain(
+                dir.path(),
+                load(dir.path(), 2, second.sha256(), &id).unwrap()
+            )
+            .is_err()
+        );
     }
 }

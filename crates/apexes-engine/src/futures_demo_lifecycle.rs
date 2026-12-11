@@ -834,18 +834,29 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
         frame: crate::futures_demo_momentum::PublicPriceFrame,
         directory: &std::path::Path,
         previous: Option<&crate::futures_demo_v7_checkpoint::SelectedCheckpoint>,
-    ) -> Result<crate::futures_demo_v7_checkpoint::SelectedCheckpoint, crate::futures_demo_v7_checkpoint::CheckpointError> {
-        use crate::futures_demo_v7_checkpoint::{CheckpointError, CheckpointIdentity, next_checkpoint, persist};
+    ) -> Result<
+        crate::futures_demo_v7_checkpoint::SelectedCheckpoint,
+        crate::futures_demo_v7_checkpoint::CheckpointError,
+    > {
+        use crate::futures_demo_v7_checkpoint::{
+            CheckpointError, CheckpointIdentity, next_checkpoint, persist,
+        };
         use sha2::{Digest, Sha256};
         // Domain-separated fixed policy identity, pinned to the actual
         // leased owner (which already binds configuration and source).
         let policy_sha = format!("{:x}", Sha256::digest(b"apexes-v7-diagnostic-policy-v1"));
         let identity = CheckpointIdentity::new(
-            self.binding.owner_sha256().into(), self.binding.epoch(), self.binding.session_id(), policy_sha,
+            self.binding.owner_sha256().into(),
+            self.binding.epoch(),
+            self.binding.session_id(),
+            policy_sha,
         )?;
-        let opening = crate::futures_demo_momentum::evaluate_opening_diagnostic(history, frame, session)
+        let opening =
+            crate::futures_demo_momentum::evaluate_opening_diagnostic(history, frame, session)
+                .map_err(|_| CheckpointError::State)?;
+        let equity = self
+            .observe_v7_equity(session, history)
             .map_err(|_| CheckpointError::State)?;
-        let equity = self.observe_v7_equity(session, history).map_err(|_| CheckpointError::State)?;
         let record = next_checkpoint(&identity, previous, &opening, &equity)?;
         persist(directory, record)
     }

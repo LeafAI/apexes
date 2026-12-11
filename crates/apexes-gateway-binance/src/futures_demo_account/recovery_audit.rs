@@ -262,7 +262,8 @@ impl BinanceFuturesDemoAccount {
         configuration_sha256: &str,
         guard: &mut RecoveryAuditLock,
     ) -> Result<AuthenticatedRecoveryReport, RecoveryAuditError> {
-        self.audit_recovery_projection(policy, configuration_sha256, guard, false).await
+        self.audit_recovery_projection(policy, configuration_sha256, guard, false)
+            .await
     }
 
     // Only the sibling funding audit may inspect a mismatched wallet.

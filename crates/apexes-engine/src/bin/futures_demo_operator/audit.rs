@@ -163,7 +163,10 @@ fn v7_funding_report(local: Value, remote: &FundingRecoveryReport) -> Result<Val
     let account = &remote.reconciled_account;
     if account.wallet_usdt != remote.wallet_after_funding_usdt
         || account.position_quantity != remote.known.projection.signed_quantity
-        || remote.known.expected_wallet_usdt.and_then(|w| w.checked_add(remote.funding_net_usdt))
+        || remote
+            .known
+            .expected_wallet_usdt
+            .and_then(|w| w.checked_add(remote.funding_net_usdt))
             != Some(account.wallet_usdt)
         || remote.income.commission_usdt != remote.known.projection.fees_usdt
         || remote.income.realized_pnl_usdt != remote.known.projection.realized_pnl_usdt
@@ -359,11 +362,14 @@ pub(super) async fn run(args: AuditArgs, scope: Scope) -> Result<u8, String> {
             history_report(local, &remote)?
         }
         Scope::V7Funding => {
-            let remote = account.audit_unresolved_v7_funding(
-                &selected.policy,
-                &selected.summary.configuration_sha256,
-                &mut guard,
-            ).await.map_err(|e| e.to_string())?;
+            let remote = account
+                .audit_unresolved_v7_funding(
+                    &selected.policy,
+                    &selected.summary.configuration_sha256,
+                    &mut guard,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
             v7_funding_report(local, &remote)?
         }
         Scope::Income => {

@@ -828,29 +828,55 @@ impl DemoDispatchSession {
         // The session owns its lease, policy and projection. Verify the
         // original owner before and after the two fixed read-only samples.
         let result = async {
-            let expected = self.account.ownership_identity(&self.policy, &self.configuration_sha256)
+            let expected = self
+                .account
+                .ownership_identity(&self.policy, &self.configuration_sha256)
                 .map_err(DemoDispatchError::Account)?;
             if self.lease.owner() != &expected || !self.lease.is_oms_writer() {
                 return Err(DemoDispatchError::Durable);
             }
-            self.lease.verify().await.map_err(|_| DemoDispatchError::Durable)?;
-            let observed = self.account.observe_settled_account(&self.policy, &self.projection)
-                .await.map_err(DemoDispatchError::Settled)?;
-            self.lease.verify().await.map_err(|_| DemoDispatchError::Durable)?;
+            self.lease
+                .verify()
+                .await
+                .map_err(|_| DemoDispatchError::Durable)?;
+            let observed = self
+                .account
+                .observe_settled_account(&self.policy, &self.projection)
+                .await
+                .map_err(DemoDispatchError::Settled)?;
+            self.lease
+                .verify()
+                .await
+                .map_err(|_| DemoDispatchError::Durable)?;
             if self.strategy_quiescent_projection()? != before
                 || (observed.wallet_usdt, observed.position_quantity) != before
             {
                 return Err(DemoDispatchError::Risk);
             }
-            DemoAccountObservation::new(self.policy.symbol.clone(), DemoAccountSource::QuiescentReconciliation,
-                requested_at, Utc::now(), DemoAccountAmounts {
-                    wallet_usdt: observed.wallet_usdt, available_usdt: observed.available_usdt,
-                    isolated_wallet_usdt: observed.isolated_wallet, position_quantity: observed.position_quantity,
-                }).ok_or(DemoDispatchError::Risk)
-        }.await;
+            DemoAccountObservation::new(
+                self.policy.symbol.clone(),
+                DemoAccountSource::QuiescentReconciliation,
+                requested_at,
+                Utc::now(),
+                DemoAccountAmounts {
+                    wallet_usdt: observed.wallet_usdt,
+                    available_usdt: observed.available_usdt,
+                    isolated_wallet_usdt: observed.isolated_wallet,
+                    position_quantity: observed.position_quantity,
+                },
+            )
+            .ok_or(DemoDispatchError::Risk)
+        }
+        .await;
         match result {
-            Ok(observed) => { self.last_account_observation = Some(observed); Ok(()) }
-            Err(error) => { self.ended = true; Err(error) }
+            Ok(observed) => {
+                self.last_account_observation = Some(observed);
+                Ok(())
+            }
+            Err(error) => {
+                self.ended = true;
+                Err(error)
+            }
         }
     }
 
