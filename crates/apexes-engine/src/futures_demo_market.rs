@@ -13,11 +13,17 @@ use apexes_market_data::{
     futures_demo_relay::{BinanceFuturesDemoRelayProvider, DemoRelayCoverage, DemoRelayScope},
 };
 use chrono::{DateTime, Utc};
-use futures::{StreamExt, stream::BoxStream};
+use futures::{FutureExt, StreamExt, stream::BoxStream};
 use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
 const REORDER_MS: i64 = 250;
+// The provider is polled by the owner, not an independently scheduled
+// ingestion task. A dispatch can leave multiple socket reads ready.
+// Hold a newly received event for a bounded monotonic interval as well
+// as the exchange-time horizon; do not treat elapsed dispatch time as
+// an opportunity to ingest/reorder events we have not actually read.
+const RECEIVE_HOLD: Duration = Duration::from_millis(250);
 const MAX_AGE_MS: i64 = 30_000;
 const MAX_CLOCK_DRIFT_MS: i64 = 2_000;
 const MAX_BUFFER: usize = 256;
@@ -33,7 +39,13 @@ pub enum DemoMarketError {
     Observation,
     #[error("Futures demo market wall clock is discontinuous")]
     Clock,
-    #[error("Futures demo market ordering or buffer bound exceeded")]
+    #[error("Futures demo market event behind delivered watermark by {lag_ms} ms")]
+    LateEvent { lag_ms: u64 },
+    #[error("Futures demo market reorder buffer capacity exceeded")]
+    BufferFull,
+    #[error("Futures demo market ready ingress burst exceeded")]
+    IngressBurst,
+    #[error("Futures demo market ordering counter or invariant failed")]
     Ordering,
     #[error("Futures demo market admission ended; no reconnect or replay")]
     Ended,
@@ -56,15 +68,21 @@ fn event_time(event: &MarketEvent) -> Option<DateTime<Utc>> {
 
 /// Ingestion gate shared by the fixed direct and relay sources. The
 /// cross-feed reorder window is bounded, not a promise of global exchange
-/// ordering. A late event beyond the delivered watermark fails closed.
+/// ordering. Both exchange-time and receive-time horizons must mature.
+/// A late event beyond the delivered watermark fails closed.
 struct Gate {
     coverage: DemoRelayCoverage,
-    buffer: BTreeMap<(i64, u64), MarketEvent>,
+    buffer: BTreeMap<(i64, u64), Buffered>,
     last_delivered_ms: Option<i64>,
     ingress: u64,
     sequence: u64,
     warmup_count: u64,
     last_clock: Option<(Instant, i64)>,
+}
+
+struct Buffered {
+    event: MarketEvent,
+    received_at: Instant,
 }
 
 struct Released {
@@ -131,15 +149,32 @@ impl Gate {
                 .ok_or(DemoMarketError::Ordering)?;
             return Ok(());
         }
-        if self.last_delivered_ms.is_some_and(|last| time < last) || self.buffer.len() >= MAX_BUFFER
-        {
-            return Err(DemoMarketError::Ordering);
+        self.check_watermark(time)?;
+        if self.buffer.len() >= MAX_BUFFER {
+            return Err(DemoMarketError::BufferFull);
         }
         self.ingress = self
             .ingress
             .checked_add(1)
             .ok_or(DemoMarketError::Ordering)?;
-        self.buffer.insert((time, self.ingress), event);
+        self.buffer.insert(
+            (time, self.ingress),
+            Buffered {
+                event,
+                received_at: now,
+            },
+        );
+        Ok(())
+    }
+
+    fn check_watermark(&self, time: i64) -> Result<(), DemoMarketError> {
+        if let Some(last) = self.last_delivered_ms {
+            if time < last {
+                return Err(DemoMarketError::LateEvent {
+                    lag_ms: last.abs_diff(time),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -151,19 +186,19 @@ impl Gate {
         if !self.coverage.ready(now) {
             return Ok(None);
         }
-        let Some((&(time, _), _)) = self.buffer.first_key_value() else {
+        let Some((&(time, _), buffered)) = self.buffer.first_key_value() else {
             return Ok(None);
         };
         if time < wall_ms.saturating_sub(MAX_AGE_MS) {
             return Err(DemoMarketError::Observation);
         }
-        if wall_ms < time.saturating_add(REORDER_MS) {
+        if wall_ms < time.saturating_add(REORDER_MS)
+            || now < buffered.received_at + RECEIVE_HOLD
+        {
             return Ok(None);
         }
-        let (_, event) = self.buffer.pop_first().ok_or(DemoMarketError::Ordering)?;
-        if self.last_delivered_ms.is_some_and(|last| time < last) {
-            return Err(DemoMarketError::Ordering);
-        }
+        self.check_watermark(time)?;
+        let (_, buffered) = self.buffer.pop_first().ok_or(DemoMarketError::Ordering)?;
         self.last_delivered_ms = Some(time);
         self.sequence = self
             .sequence
@@ -171,7 +206,7 @@ impl Gate {
             .ok_or(DemoMarketError::Ordering)?;
         Ok(Some(Released {
             sequence: self.sequence,
-            event,
+            event: buffered.event,
             warmup_count: self.warmup_count,
             observed_ms: wall_ms,
             expires: (now + OBSERVATION_LIFETIME).min(self.coverage.deadline()),
@@ -185,16 +220,42 @@ impl Gate {
         }
         self.buffer
             .first_key_value()
-            .map_or(deadline, |(&(time, _), _)| {
+            .map_or(deadline, |(&(time, _), buffered)| {
                 let ms = time
                     .saturating_add(REORDER_MS)
                     .saturating_sub(wall_ms)
                     .max(0) as u64;
                 // Valid admitted events are at most 2 seconds ahead. Cap
                 // this timer independently of an unexpected wall clock jump.
-                (now + Duration::from_millis(ms.min(3_000))).min(deadline)
+                (now + Duration::from_millis(ms.min(3_000)))
+                    .max(buffered.received_at + RECEIVE_HOLD)
+                    .min(deadline)
             })
     }
+}
+
+/// Poll only input that is already ready; no detached ingestion task and
+/// no waiting here. A caller returning from order dispatch must ingest
+/// queued observations before a timer can publish a newer buffered event.
+/// An endlessly ready stream is an explicit bounded continuity failure,
+/// including during warmup when the reorder buffer is not yet populated.
+fn drain_ready(
+    stream: &mut BoxStream<'static, MarketEvent>,
+    mut accept: impl FnMut(MarketEvent) -> Result<(), DemoMarketError>,
+) -> Result<(), DemoMarketError> {
+    for count in 0..=MAX_BUFFER {
+        match stream.next().now_or_never() {
+            None => return Ok(()),
+            Some(None) => return Err(DemoMarketError::Transport),
+            Some(Some(event)) => {
+                if count == MAX_BUFFER {
+                    return Err(DemoMarketError::IngressBurst);
+                }
+                accept(event)?;
+            }
+        }
+    }
+    unreachable!("bounded ready drain returns on its final poll");
 }
 
 /// A move-only observation from one concrete product-scoped feed. Not a
@@ -333,6 +394,12 @@ impl DemoMarketFeed {
     async fn next_inner(&mut self) -> Result<DemoMarketObservation, DemoMarketError> {
         let stream = self.stream.as_mut().ok_or(DemoMarketError::Ended)?;
         loop {
+            // A due timer is not evidence that socket input is empty.
+            // In particular, the owner may have awaited an order dispatch
+            // since the last poll. Drain bounded ready input first.
+            drain_ready(stream, |event| {
+                self.gate.accept(event, Instant::now(), Utc::now().timestamp_millis())
+            })?;
             let now = Instant::now();
             let wall_ms = Utc::now().timestamp_millis();
             if let Some(released) = self.gate.release(now, wall_ms)? {
@@ -346,8 +413,8 @@ impl DemoMarketFeed {
             }
             let wakeup = self.gate.wakeup(now, wall_ms);
             tokio::select! {
-                // Prefer the timer when due so a busy feed cannot starve
-                // the bounded causal reorder buffer's release watermark.
+                // Return to the bounded ready drain even when the timer
+                // wins against a ready socket. Never publish on timer alone.
                 biased;
                 _ = sleep_until(wakeup) => {},
                 event = stream.next() => {
@@ -453,7 +520,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let released = gate.release(mono(base, 350), WALL + 350).unwrap().unwrap();
+            let released = gate.release(mono(base, 353), WALL + 353).unwrap().unwrap();
             assert_eq!(released.event, event);
             assert_eq!(released.sequence, n as u64 + 1);
         }
@@ -485,9 +552,60 @@ mod tests {
         assert!(gate.release(mono(base, 350), WALL + 350).unwrap().is_some());
         assert_eq!(
             gate.accept(trade(2, 50), mono(base, 351), WALL + 351),
-            Err(DemoMarketError::Ordering)
+            Err(DemoMarketError::LateEvent { lag_ms: 50 })
         );
     }
+    #[test]
+    fn received_backlog_does_not_mature_using_dispatch_elapsed_time() {
+        let base = Instant::now();
+        let mut gate = warm(base, 100);
+        // A dispatch prevented polling for two seconds. Both messages
+        // already satisfy the exchange horizon, but were just ingested.
+        gate.accept(tick(400), mono(base, 2000), WALL + 2000).unwrap();
+        let first = gate.release(mono(base, 2000), WALL + 2000).unwrap().unwrap();
+        assert_eq!(first.event, mark(100));
+        assert!(gate.release(mono(base, 2000), WALL + 2000).unwrap().is_none());
+        gate.accept(trade(2, 300), mono(base, 2001), WALL + 2001).unwrap();
+        assert_eq!(gate.wakeup(mono(base, 2001), WALL + 2001), mono(base, 2251));
+        assert!(gate.release(mono(base, 2250), WALL + 2250).unwrap().is_none());
+        for event in [trade(2, 300), tick(400)] {
+            let released = gate.release(mono(base, 2251), WALL + 2251).unwrap().unwrap();
+            assert_eq!(released.event, event);
+        }
+    }
+
+    #[test]
+    fn ready_backlog_is_drained_before_releasing_due_buffer() {
+        let base = Instant::now();
+        let mut gate = warm(base, 100);
+        // Timer is overdue but an earlier trade is already readable.
+        let mut stream = futures::stream::iter([trade(2, 50)])
+            .chain(futures::stream::pending())
+            .boxed();
+        drain_ready(&mut stream, |event| {
+            gate.accept(event, mono(base, 900), WALL + 900)
+        }).unwrap();
+        assert!(gate.release(mono(base, 900), WALL + 900).unwrap().is_none());
+        let first = gate.release(mono(base, 1150), WALL + 1150).unwrap().unwrap();
+        assert_eq!(first.event, trade(2, 50));
+        assert_eq!(first.sequence, 1);
+        let second = gate.release(mono(base, 1150), WALL + 1150).unwrap().unwrap();
+        assert_eq!(second.event, mark(100));
+    }
+
+    #[test]
+    fn bounded_ready_drain_refuses_endless_stream_and_transport_end() {
+        let mut stream = futures::stream::repeat(tick(0)).boxed();
+        let mut accepted = 0;
+        assert_eq!(drain_ready(&mut stream, |_| {
+            accepted += 1;
+            Ok(())
+        }), Err(DemoMarketError::IngressBurst));
+        assert_eq!(accepted, MAX_BUFFER);
+        let mut ended = futures::stream::empty().boxed();
+        assert_eq!(drain_ready(&mut ended, |_| Ok(())), Err(DemoMarketError::Transport));
+    }
+
     #[test]
     fn duplicate_and_foreign_or_invalid_feeds_fail_closed() {
         let base = Instant::now();
@@ -528,7 +646,7 @@ mod tests {
         assert_eq!(gate.buffer.len(), MAX_BUFFER);
         assert_eq!(
             gate.accept(tick(0), base, WALL),
-            Err(DemoMarketError::Ordering)
+            Err(DemoMarketError::BufferFull)
         );
     }
     #[test]
