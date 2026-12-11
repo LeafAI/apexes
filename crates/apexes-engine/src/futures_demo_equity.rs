@@ -421,6 +421,29 @@ mod tests {
     }
 
     #[test]
+    fn funding_receipt_is_included_in_episode_loss_and_duplicate_refused() {
+        use apexes_oms::futures_demo_ownership::v7_funding::FundingRecord;
+        let mut ledger=SettledLedger::new(dec!(100));
+        ledger.enable_funding().unwrap();
+        ledger.apply_fill(SettledFillDelta {
+            previous_quantity:Decimal::ZERO,next_quantity:dec!(0.001),previous_wallet:dec!(100),
+            next_wallet:dec!(99.9),realized:Decimal::ZERO,fee:dec!(0.1),time_ms:BOUNDARY+1000,
+        }).unwrap();
+        let record=FundingRecord{sequence:1,owner_sha256:"a".repeat(64),epoch:1,session_id:uuid::Uuid::new_v4(),
+            transaction_id:1,settlement_ms:BOUNDARY+10_000,observed_at_ms:BOUNDARY+11_000,fill_count:1,
+            signed_position:dec!(0.001),amount_usdt:dec!(-0.3),wallet_before_usdt:dec!(99.9),wallet_after_usdt:dec!(99.6)};
+        ledger.apply_funding(&record).unwrap();
+        assert_eq!(ledger.wallet().unwrap(),dec!(99.6));
+        assert!(ledger.apply_funding(&record).is_err());
+        ledger.apply_fill(SettledFillDelta{previous_quantity:dec!(0.001),next_quantity:Decimal::ZERO,
+            previous_wallet:dec!(99.6),next_wallet:dec!(99.75),realized:dec!(0.2),fee:dec!(0.05),
+            time_ms:BOUNDARY+15_000}).unwrap();
+        assert_eq!(ledger.last_closed_net,Some(dec!(-0.25)));
+        assert_eq!(ledger.funding_count,1);
+        assert_eq!(ledger.cooldown_until_ms,Some(BOUNDARY+15_000+COOLDOWN_MS));
+    }
+
+    #[test]
     fn flat_bootstrap_never_claims_funding_equity_or_execution_verification() {
         let mut tracker = V7EquityTracker::default();
         let r = tracker

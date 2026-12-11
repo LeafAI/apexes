@@ -715,6 +715,13 @@ pub fn verify_chain(dir: &Path, mut head: SelectedCheckpoint) -> Result<(), Chec
         if previous.record.boundary_ms.checked_add(BAR_MS) != Some(head.record.boundary_ms)
             || previous.record.evaluated_at_ms >= head.record.evaluated_at_ms
             || previous.record.committed_fill_count > head.record.committed_fill_count
+            || previous.record.funding_reconciliation_supported != head.record.funding_reconciliation_supported
+            || previous.record.committed_funding_count > head.record.committed_funding_count
+            || (previous.record.committed_funding_count == head.record.committed_funding_count
+                && previous.record.funding_net_usdt != head.record.funding_net_usdt)
+            || previous.record.oms_prefix.is_some() != head.record.oms_prefix.is_some()
+            || previous.record.oms_prefix.as_ref().zip(head.record.oms_prefix.as_ref()).is_some_and(|(a,b)|
+                a.order_count>b.order_count || (a.armed && !b.armed))
             || previous.record.peak_equity > head.record.peak_equity
             || previous.record.locked_at.is_some()
                 && previous.record.locked_at != head.record.locked_at
@@ -848,6 +855,33 @@ mod tests {
             record,
             sha256: hash(&bytes),
         }
+    }
+
+    #[test]
+    fn runtime_intent_requires_owned_oms_prefix_and_recovery_rejects_wrong_owner() {
+        use apexes_oms::futures_demo_ownership::{baseline::StartupBaseline,recovery::{RecoveryEvidence,RecoveryPhase}};
+        let id=identity();
+        let mut e=equity(B,Decimal::ZERO,0);
+        e.funding_reconciliation_supported=true;
+        e.authenticated_funding_usdt=Some(Decimal::ZERO);
+        let mut record=next_checkpoint(&id,None,&opening(B,true),&e).unwrap();
+        assert!(record.runtime_intent(Decimal::ZERO).is_err());
+        let mut evidence=RecoveryEvidence{phase:RecoveryPhase::Observing,startup_baseline:None,epoch:id.epoch,
+            session_id:Some(id.session_id),orders:vec![],signed_quantity:Decimal::ZERO,realized_pnl_usdt:Decimal::ZERO,
+            fees_usdt:Decimal::ZERO,v7_funding:vec![],pending_order:None};
+        record.bind_oms(&evidence).unwrap();
+        let intent=record.runtime_intent(Decimal::ZERO).unwrap().unwrap();
+        assert_eq!(intent.quantity,dec!(0.0013));
+        assert!(!intent.reduce_only);
+        assert!(record.runtime_intent(dec!(0.001)).is_err());
+        evidence.phase=RecoveryPhase::ExecutionUnresolved;
+        evidence.startup_baseline=Some(StartupBaseline{owner_sha256:id.owner_sha256.clone(),epoch:id.epoch,
+            session_id:id.session_id,wallet_usdt:dec!(200),available_usdt:dec!(200),observed_at_ms:B-10000});
+        let recovered=record.verify_oms_recovery(&evidence).unwrap();
+        assert!(recovered.checkpoint_prefix_verified);
+        assert!(!recovered.resume_authorized);
+        evidence.startup_baseline.as_mut().unwrap().wallet_usdt=dec!(201);
+        assert!(record.verify_oms_recovery(&evidence).is_err());
     }
 
     #[test]

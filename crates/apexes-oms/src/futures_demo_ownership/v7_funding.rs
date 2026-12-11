@@ -300,3 +300,49 @@ impl FuturesDemoOwnershipLease {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    const B:i64=1_700_000_000_000/PERIOD_MS*PERIOD_MS;
+    fn base()->baseline::StartupBaseline {
+        baseline::StartupBaseline {owner_sha256:"a".repeat(64),epoch:1,session_id:Uuid::new_v4(),
+            wallet_usdt:dec!(200),available_usdt:dec!(200),observed_at_ms:B-20_000}
+    }
+    fn payment(b:&baseline::StartupBaseline)->FundingRecord {
+        FundingRecord {sequence:1,owner_sha256:b.owner_sha256.clone(),epoch:b.epoch,session_id:b.session_id,
+            transaction_id:1,settlement_ms:B,observed_at_ms:B+5000,fill_count:1,
+            signed_position:dec!(0.001),amount_usdt:dec!(-0.03),wallet_before_usdt:dec!(199.9),wallet_after_usdt:dec!(199.87)}
+    }
+    fn fills()->Vec<FillPoint> {
+        vec![FillPoint{time:B-10_000,signed:dec!(0.001),pnl:Decimal::ZERO,fee:dec!(0.1)},
+            FillPoint{time:B+10_000,signed:dec!(-0.001),pnl:dec!(0.5),fee:dec!(0.1)}]
+    }
+    #[test]
+    fn funding_reconstructs_exact_wallet_and_position_across_later_close() {
+        let b=base();
+        let p=payment(&b);
+        let result=project(&b,&fills(),&[p]).unwrap();
+        assert_eq!(result.signed_position,Decimal::ZERO);
+        assert_eq!(result.funding_net_usdt,dec!(-0.03));
+        assert_eq!(result.wallet_usdt,dec!(200.27));
+    }
+    #[test]
+    fn refuses_wrong_owner_replay_wallet_and_ambiguous_fill_order() {
+        let b=base();let p=payment(&b);
+        for bad in [
+            FundingRecord{epoch:2,..p.clone()},
+            FundingRecord{session_id:Uuid::new_v4(),..p.clone()},
+            FundingRecord{sequence:2,..p.clone()},
+            FundingRecord{signed_position:dec!(-0.001),..p.clone()},
+            FundingRecord{wallet_after_usdt:dec!(199.88),..p.clone()},
+            FundingRecord{fill_count:2,..p.clone()},
+        ] {assert_eq!(project(&b,&fills(),&[bad]),Err(Error::Recovery));}
+        assert_eq!(project(&b,&fills(),&[p.clone(),p.clone()]),Err(Error::Recovery));
+        let mut f=fills();f[0].time=B-1000;
+        assert_eq!(project(&b,&f,&[p.clone()]),Err(Error::Recovery));
+        let mut f=fills();f[1].time=B+3000;
+        assert_eq!(project(&b,&f,&[p]),Err(Error::Recovery));
+    }
+}
