@@ -9,7 +9,7 @@ use apexes_core::{
 };
 use apexes_gateway_binance::futures_demo_account::{
     dispatch::{
-        DemoDispatchOutcome, DemoDispatchSession, DemoOperatorSnapshot, DemoOperatorState,
+        DemoDispatchOutcome, DemoDispatchSession, DemoFundingReceipt, DemoOperatorSnapshot, DemoOperatorState,
         DemoSessionBinding, DemoTerminalReceipt,
     },
     settled::DemoSettledAccount,
@@ -771,6 +771,33 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
     }
     pub fn stopped(&self) -> bool {
         self.strategy.is_none()
+    }
+
+    /// Apply only a positive funding receipt from the same actual lease.
+    /// The gateway has already authenticated and committed the payment.
+    pub fn settle_v7_funding(&mut self, receipt:&DemoFundingReceipt) -> Result<(),DemoLifecycleError> {
+        if self.stopped() || self.state.pending.is_some() || receipt.binding()!=&self.binding
+            || receipt.record().wallet_before_usdt!=self.state.wallet
+            || receipt.record().signed_position!=self.state.position
+        {
+            self.stop();
+            return Err(DemoLifecycleError::Account);
+        }
+        let mut ledger=self.state.ledger;
+        if ledger.apply_funding(receipt.record()).is_err() {
+            self.stop();
+            return Err(DemoLifecycleError::Account);
+        }
+        self.state.ledger=ledger;
+        self.state.wallet=receipt.record().wallet_after_usdt;
+        Ok(())
+    }
+
+    pub fn enable_v7_funding(&mut self,session:&DemoDispatchSession)->Result<(),DemoLifecycleError> {
+        if self.stopped() || !session.v7_enabled() || session.strategy_binding()!=self.binding
+            || session.strategy_startup_wallet()!=Some(self.state.wallet) || self.state.pending.is_some()
+        {return Err(DemoLifecycleError::Account);}
+        self.state.ledger.enable_funding().map_err(|_|DemoLifecycleError::Account)
     }
 
     /// Read-only diagnostic from the SAME owned, quiet, original session.

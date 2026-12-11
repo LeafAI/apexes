@@ -121,6 +121,10 @@ pub struct Checkpoint {
     proposed_direction: Option<i8>,
     proposed_quantity: Option<Decimal>,
     funding_reconciliation_supported: bool,
+    #[serde(default)]
+    funding_net_usdt: Option<Decimal>,
+    #[serde(default)]
+    committed_funding_count: i64,
     live_execution_authorized: bool,
 }
 
@@ -178,7 +182,10 @@ impl Checkpoint {
                     || r.trail <= Decimal::ZERO
             })
             || self.live_execution_authorized
-            || self.funding_reconciliation_supported
+            || self.funding_reconciliation_supported != self.funding_net_usdt.is_some()
+            || self.committed_funding_count < 0
+            || (!self.funding_reconciliation_supported && self.committed_funding_count != 0)
+            || (self.committed_funding_count == 0 && self.funding_net_usdt.is_some_and(|v| !v.is_zero()))
         {
             return Err(CheckpointError::State);
         }
@@ -308,8 +315,8 @@ pub fn next_checkpoint(
         || opening.live_execution_authorized
         || e.live_execution_authorized
         || e.exchange_equity_verified
-        || e.funding_reconciliation_supported
-        || e.authenticated_funding_usdt.is_some()
+        || e.funding_reconciliation_supported != e.authenticated_funding_usdt.is_some()
+        || e.committed_funding_count < 0
         || e.modeled_peak_equity_usdt
             .checked_sub(e.modeled_close_equity_usdt)
             != Some(e.modeled_drawdown_usdt)
@@ -334,6 +341,9 @@ pub fn next_checkpoint(
         if old.boundary_ms.checked_add(BAR_MS) != Some(e.boundary_ms)
             || old.evaluated_at_ms >= e.evaluated_at_ms
             || e.committed_fill_count < old.committed_fill_count
+            || e.funding_reconciliation_supported != old.funding_reconciliation_supported
+            || e.committed_funding_count < old.committed_funding_count
+            || (e.committed_funding_count == old.committed_funding_count && e.authenticated_funding_usdt != old.funding_net_usdt)
             || e.modeled_peak_equity_usdt < old.peak_equity
             || old.locked_at.is_some() && old.locked_at != e.risk_locked_at_boundary_ms
             || old
@@ -437,7 +447,9 @@ pub fn next_checkpoint(
         advice,
         proposed_direction,
         proposed_quantity,
-        funding_reconciliation_supported: false,
+        funding_reconciliation_supported: e.funding_reconciliation_supported,
+        funding_net_usdt: e.authenticated_funding_usdt,
+        committed_funding_count: e.committed_funding_count,
         live_execution_authorized: false,
     };
     record.validate()?;
@@ -690,6 +702,7 @@ mod tests {
             loss_cooldown_until_ms: None,
             loss_cooldown_active: false,
             committed_fill_count: fills,
+            committed_funding_count: 0,
             authenticated_funding_usdt: None,
             funding_reconciliation_supported: false,
             exchange_equity_verified: false,

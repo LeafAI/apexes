@@ -55,6 +55,10 @@ pub(crate) struct SettledLedger {
     fill_count: u64,
     signed_position: Decimal,
     last_fill_ms: Option<i64>,
+    funding_enabled: bool,
+    funding_net: Decimal,
+    funding_count: i64,
+    last_funding_observed: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -80,7 +84,42 @@ impl SettledLedger {
             fill_count: 0,
             signed_position: Decimal::ZERO,
             last_fill_ms: None,
+            funding_enabled: false,
+            funding_net: Decimal::ZERO,
+            funding_count: 0,
+            last_funding_observed: None,
         }
+    }
+
+    pub(crate) fn enable_funding(&mut self) -> Result<(), DemoEquityError> {
+        if self.funding_enabled || self.fill_count != 0 || !self.signed_position.is_zero() {
+            return Err(DemoEquityError::Bootstrap);
+        }
+        self.funding_enabled = true;
+        Ok(())
+    }
+
+    pub(crate) fn apply_funding(
+        &mut self, record: &apexes_oms::futures_demo_ownership::v7_funding::FundingRecord,
+    ) -> Result<(), DemoEquityError> {
+        if !self.funding_enabled || self.signed_position.is_zero()
+            || record.signed_position != self.signed_position
+            || self.funding_count.checked_add(1) != Some(record.sequence)
+            || i64::try_from(self.fill_count).ok() != Some(record.fill_count)
+            || self.wallet()? != record.wallet_before_usdt
+            || self.last_fill_ms.is_none_or(|t| t >= record.settlement_ms)
+            || self.last_funding_observed.is_some_and(|t| t >= record.settlement_ms)
+            || record.observed_at_ms < record.settlement_ms
+        {return Err(DemoEquityError::Accounting);}
+        let mut next = *self;
+        next.funding_net = add(next.funding_net,record.amount_usdt)?;
+        next.funding_count = record.sequence;
+        next.last_funding_observed = Some(record.observed_at_ms);
+        if next.wallet()? != record.wallet_after_usdt || record.wallet_after_usdt < Decimal::ZERO {
+            return Err(DemoEquityError::Accounting);
+        }
+        *self=next;
+        Ok(())
     }
 
     pub(crate) fn apply_fill(&mut self, delta: SettledFillDelta) -> Result<(), DemoEquityError> {
@@ -96,6 +135,7 @@ impl SettledLedger {
         if time_ms <= 0
             || self.signed_position != previous_quantity
             || self.last_fill_ms.is_some_and(|last| time_ms < last)
+            || self.last_funding_observed.is_some_and(|last| time_ms <= last)
             || fee < Decimal::ZERO
             || (previous_quantity.is_zero() != self.episode_wallet.is_none())
             || (previous_quantity.is_zero() && next_quantity.is_zero())
@@ -140,7 +180,7 @@ impl SettledLedger {
     }
 
     pub(crate) fn wallet(self) -> Result<Decimal, DemoEquityError> {
-        sub(add(self.startup_wallet, self.realized)?, self.fees)
+        add(sub(add(self.startup_wallet, self.realized)?, self.fees)?, self.funding_net)
     }
 }
 
@@ -184,6 +224,7 @@ pub struct V7EquityDiagnostic {
     pub loss_cooldown_until_ms: Option<i64>,
     pub loss_cooldown_active: bool,
     pub committed_fill_count: u64,
+    pub committed_funding_count: i64,
     // None is intentional: unsupported income must not be represented
     // as zero funding or silently estimated from a public rate.
     pub authenticated_funding_usdt: Option<Decimal>,
@@ -267,6 +308,7 @@ impl V7EquityTracker {
             || (input.position.is_zero() != input.average_entry.is_none())
             || (input.position.is_zero() != ledger.episode_wallet.is_none())
             || (ledger.fill_count == 0) != input.last_fill_ms.is_none()
+            || ledger.last_funding_observed.is_some_and(|t| t > input.account_received_ms)
             || input
                 .last_fill_ms
                 .is_some_and(|t| t > input.account_received_ms)
@@ -318,8 +360,9 @@ impl V7EquityTracker {
                 .cooldown_until_ms
                 .is_some_and(|t| input.evaluated_at_ms < t),
             committed_fill_count: ledger.fill_count,
-            authenticated_funding_usdt: None,
-            funding_reconciliation_supported: false,
+            committed_funding_count: ledger.funding_count,
+            authenticated_funding_usdt: ledger.funding_enabled.then_some(ledger.funding_net),
+            funding_reconciliation_supported: ledger.funding_enabled,
             exchange_equity_verified: false,
             live_execution_authorized: false,
         };
