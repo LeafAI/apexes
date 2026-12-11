@@ -396,6 +396,7 @@ mod tests {
             signed_quantity: Decimal::ZERO,
             realized_pnl_usdt: Decimal::ZERO,
             fees_usdt: Decimal::ZERO,
+            v7_funding: Vec::new(),
         };
         let first = RecoveryHistoryReport {
             income: AuthenticatedIncomeReport {

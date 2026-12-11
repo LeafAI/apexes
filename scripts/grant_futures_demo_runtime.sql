@@ -34,6 +34,10 @@ SELECT 1/0;
 SELECT 1/0;
   \endif
 \endif
+\if :{?v7_funding_journal}
+SELECT set_config('apexes.demo_v7_journal', :'v7_funding_journal', true) AS v7_pin
+\gset
+\endif
 DO $grant$
 DECLARE
     db_name text := current_setting('apexes.demo_database_name');
@@ -62,7 +66,7 @@ DECLARE
     allowed_update boolean;
     after_grant boolean;
     phase_index integer;
-    tables constant text[] := ARRAY[
+    tables text[] := ARRAY[
         'account_capital_journal', 'account_capital_state', 'fills',
         'futures_demo_owner', 'futures_demo_startup_baseline', 'oms_pre_trade_risk_refusals',
         'oms_schema_migrations', 'orders', 'spot_inventory_owner', 'spot_parent_allocations',
@@ -85,10 +89,14 @@ DECLARE
         'id','order_id','exchange_trade_id','symbol','venue','side','price',
         'quantity','fee','fee_currency','filled_at','futures_realized_pnl_usdt'
     ];
+    v7_insert constant text[] := ARRAY['sequence','owner_sha256','epoch','session_id','transaction_id',
+      'settlement_ms','observed_at_ms','fill_count','signed_position','amount_usdt','wallet_before_usdt','wallet_after_usdt'];
+    v7_selected boolean := coalesce(current_setting('apexes.demo_v7_journal',true),'')='true';
     baseline_insert constant text[] := ARRAY[
         'singleton','owner_sha256','epoch','session_id','wallet_usdt','available_usdt','observed_at_ms'
     ];
 BEGIN
+    IF v7_selected THEN tables := tables || ARRAY['futures_demo_v7_funding']; END IF;
     IF credential !~ '^[0-9a-f]{64}$' OR owner_pin !~ '^[0-9a-f]{64}$'
        OR schema_name <> 'apexes_futures_demo_' || left(credential,40)
        OR db_name <> current_database() OR current_user <> session_user THEN
@@ -219,7 +227,8 @@ BEGIN
                        WHERE attrelid=rel.oid AND attnum>0 AND NOT attisdropped LOOP
                 allowed_insert := (rel.name='orders' AND col.name=ANY(order_insert))
                     OR (rel.name='fills' AND col.name=ANY(fill_insert))
-                    OR (rel.name='futures_demo_startup_baseline' AND col.name=ANY(baseline_insert));
+                    OR (rel.name='futures_demo_startup_baseline' AND col.name=ANY(baseline_insert))
+                    OR (v7_selected AND rel.name='futures_demo_v7_funding' AND col.name=ANY(v7_insert));
                 allowed_update := (rel.name='orders' AND col.name=ANY(order_update))
                     OR (rel.name='futures_demo_owner' AND col.name=ANY(owner_update));
                 IF has_column_privilege(runtime_id,rel.oid,col.attnum,'REFERENCES')
@@ -260,6 +269,11 @@ BEGIN
                     (SELECT string_agg(format('%I',name),',') FROM unnest(rel.cols) AS t(name)),
                     schema_name,rel.name,runtime_name);
             END LOOP;
+            IF v7_selected THEN
+                EXECUTE format('GRANT INSERT (%s) ON TABLE %I.futures_demo_v7_funding TO %I',
+                    (SELECT string_agg(format('%I',name),',') FROM unnest(v7_insert) AS t(name)),
+                    schema_name,runtime_name);
+            END IF;
             FOREACH seq IN ARRAY sequences LOOP
                 EXECUTE format('GRANT USAGE ON SEQUENCE %I.%I TO %I',schema_name,seq,runtime_name);
             END LOOP;

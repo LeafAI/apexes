@@ -21,6 +21,7 @@ use crate::store::{
 pub mod baseline;
 pub mod execution;
 pub mod recovery;
+pub mod v7_funding;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 // Same cooperating schema lock namespace as the existing inventory lease.
@@ -311,6 +312,12 @@ async fn verify_relations(conn: &mut PgConnection, mode: SchemaMode) -> Result<(
         expected.sort_unstable();
         recovery::archive::verify_schema(conn).await?;
     }
+    if mode != SchemaMode::OwnerOnly && actual.iter().any(|name| name == v7_funding::TABLE) {
+        if !actual.iter().any(|name| name == baseline::BASELINE_TABLE) { return Err(Error::Schema); }
+        expected.push(v7_funding::TABLE.to_owned());
+        expected.sort_unstable();
+        v7_funding::verify_schema(conn).await?;
+    }
     if actual != expected {
         return Err(Error::Schema);
     }
@@ -337,6 +344,9 @@ async fn verify_oms_role(conn: &mut PgConnection, mode: SchemaMode) -> Result<()
     }
     if recovery::archive::present(conn).await? {
         recovery::archive::verify_runtime(conn).await?;
+    }
+    if v7_funding::present(conn).await? {
+        v7_funding::verify_role(conn, mode == SchemaMode::OwnedOmsWriter).await?;
     }
     if mode == SchemaMode::OwnedOmsWriter {
         return execution::verify_writer_role(conn).await;
@@ -401,6 +411,9 @@ async fn verify_oms_scope(
     .await
     .map_err(|_| Error::Schema)?;
     if !empty_aux {
+        return Err(Error::Recovery);
+    }
+    if require_empty && !v7_funding::read(conn).await?.is_empty() {
         return Err(Error::Recovery);
     }
     let valid: bool = sqlx::query_scalar(
@@ -504,7 +517,7 @@ pub async fn provision_futures_demo_owner(
     expected: &ConnectedDatabaseIdentity,
     owner: &FuturesDemoOwner,
 ) -> Result<(), Error> {
-    provision_with_mode(url, expected, owner, SchemaMode::OwnerOnly).await
+    provision_with_mode(url, expected, owner, SchemaMode::OwnerOnly, false).await
 }
 
 /// Explicit combined provisioning, only into the empty canonical schema.
@@ -515,7 +528,17 @@ pub async fn provision_futures_demo_owner_with_oms(
     expected: &ConnectedDatabaseIdentity,
     owner: &FuturesDemoOwner,
 ) -> Result<(), Error> {
-    provision_with_mode(url, expected, owner, SchemaMode::OwnedOmsReader).await
+    provision_with_mode(url, expected, owner, SchemaMode::OwnedOmsReader, false).await
+}
+
+/// Explicit fresh V7 schema provisioning. No upgrade/adoption of an existing owner.
+pub async fn provision_futures_demo_v7_owner(
+    url: &str, expected: &ConnectedDatabaseIdentity, owner: &FuturesDemoOwner,
+) -> Result<(), Error> {
+    if owner.symbol != "BTCUSDT" || owner.leverage != 2 || owner.margin_mode != MarginMode::Isolated {
+        return Err(Error::Identity);
+    }
+    provision_with_mode(url, expected, owner, SchemaMode::OwnedOmsReader, true).await
 }
 
 async fn provision_with_mode(
@@ -523,6 +546,7 @@ async fn provision_with_mode(
     expected: &ConnectedDatabaseIdentity,
     owner: &FuturesDemoOwner,
     mode: SchemaMode,
+    v7: bool,
 ) -> Result<(), Error> {
     tokio::time::timeout(TIMEOUT,async {
         let mut conn=connected(url,expected,owner).await?;
@@ -536,6 +560,7 @@ async fn provision_with_mode(
         if mode!=SchemaMode::OwnerOnly {
             apply_schema_migrations_on(&mut tx).await.map_err(|_|Error::Schema)?;
             sqlx::query(baseline::BASELINE_DDL).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
+            if v7 { sqlx::query(v7_funding::DDL).execute(&mut *tx).await.map_err(|_|Error::Storage)?; }
         }
         verify_relations(&mut tx,mode).await?;
         tx.commit().await.map_err(|_|Error::Storage)

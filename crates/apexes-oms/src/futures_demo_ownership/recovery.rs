@@ -27,6 +27,7 @@ pub struct RecoveryEvidence {
     pub signed_quantity: Decimal,
     pub realized_pnl_usdt: Decimal,
     pub fees_usdt: Decimal,
+    pub v7_funding: Vec<v7_funding::FundingRecord>,
     /// Even a flat terminal journal is not evidence of a flat exchange.
     pub pending_order: Option<OrderId>,
 }
@@ -136,11 +137,12 @@ fn project(
         signed_quantity: position,
         realized_pnl_usdt: pnl,
         fees_usdt: fees,
+        v7_funding: Vec::new(),
         pending_order: pending,
     })
 }
 
-async fn sample(
+pub(super) async fn sample(
     conn: &mut PgConnection,
     owner: &FuturesDemoOwner,
 ) -> Result<RecoveryEvidence, Error> {
@@ -155,7 +157,7 @@ async fn sample(
 }
 
 /// Reconstruct the entire journal within an existing transaction snapshot.
-async fn sample_in(
+pub(super) async fn sample_in(
     conn: &mut PgConnection,
     owner: &FuturesDemoOwner,
 ) -> Result<RecoveryEvidence, Error> {
@@ -211,6 +213,8 @@ async fn sample_in(
     }
     let mut evidence = project(&row, orders)?;
     evidence.startup_baseline = baseline::read(&mut *conn, owner, &row).await?;
+    evidence.v7_funding = v7_funding::read(conn).await?;
+    if !evidence.v7_funding.is_empty() { v7_funding::project_funding(&evidence)?; }
     Ok(evidence)
 }
 

@@ -6,7 +6,7 @@ use apexes_gateway_binance::futures_demo_account::{
 };
 use apexes_oms::{
     OrderStore,
-    futures_demo_ownership::{FuturesDemoOwnershipLease, provision_futures_demo_owner_with_oms},
+    futures_demo_ownership::{FuturesDemoOwnershipLease, provision_futures_demo_owner_with_oms, provision_futures_demo_v7_owner},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -55,6 +55,8 @@ enum Action {
     InspectDb { database: Database },
     /// Provision a new empty canonical schema using the migration principal.
     Provision(ProvisionArgs),
+    /// Provision an empty selected schema with the V7 funding journal.
+    ProvisionV7(ProvisionArgs),
     /// Claim and verify flat startup, then finish a never-armed read-only session.
     Observe(PlanConfirmation),
     /// Inspect the original durable owner and journal without exchange access or mutation.
@@ -281,6 +283,15 @@ async fn run(action: Action) -> Result<u8, String> {
             .await
             .map_err(|e| e.to_string())?;
             print(provision_report(&selected, &confirmed))
+        }
+        Action::ProvisionV7(args) => {
+            let (selected, confirmed) = args.admit().await?;
+            let url = required(MIGRATION_URL)?;
+            provision_futures_demo_v7_owner(&url, &selected.migration_database, &selected.owner)
+                .await.map_err(|e| e.to_string())?;
+            let mut receipt = provision_report(&selected, &confirmed);
+            receipt["v7_funding_journal_provisioned"] = json!(true);
+            print(receipt)
         }
         Action::Observe(args) => {
             let (selected, confirmed) = args.admit().await?;

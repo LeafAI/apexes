@@ -284,6 +284,9 @@ impl BinanceFuturesDemoAccount {
         {
             return Err(RecoveryAuditError::Scope);
         }
+        if !funding_candidate && !guard.evidence().v7_funding.is_empty() {
+            return Err(RecoveryAuditError::Wallet);
+        }
         if guard.evidence().orders.len() > MAX_REMOTE_ORDERS {
             return Err(RecoveryAuditError::Bound);
         }
@@ -433,6 +436,7 @@ mod tests {
             signed_quantity: Decimal::ZERO,
             realized_pnl_usdt: Decimal::ZERO,
             fees_usdt: Decimal::ZERO,
+            v7_funding: Vec::new(),
         }
     }
     fn terminal(e: &FuturesDemoOrderEvidence) -> DemoReconciledOrder {
