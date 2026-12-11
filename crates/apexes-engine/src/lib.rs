@@ -11,6 +11,7 @@
 pub mod account_catalog;
 pub mod credentials;
 pub mod evidence_input;
+pub mod futures_demo_equity;
 pub mod futures_demo_lifecycle;
 pub mod futures_demo_market;
 pub mod futures_demo_momentum;
