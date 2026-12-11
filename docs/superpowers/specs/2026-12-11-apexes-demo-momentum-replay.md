@@ -41,3 +41,21 @@ Remaining runtime prerequisites include causal mark-bar aggregation and
 Decimal admission, exact OMS position/equity reconciliation, durable
 risk state/checkpoint and restart semantics, and an independently tested
 adapter. A successful historical replay must not enable a demo account.
+
+## Local research parity (2026-12-11)
+
+The eight policy regressions passed on aarch64 macOS. A selected 455-day
+public Demo BTCUSDT research dataset (43,680 trade bars, 41,985 mark
+bars and 1,360 funding records) was replayed against the frozen Python
+V7 primary. Across six independent windows and both costs, all 102
+entries and 98 explicit exits, risk locks, skip reasons and counters
+matched; four modeled terminal valuations account for the remaining
+closed trades. The largest difference across the six numeric aggregate
+metrics was 4.47e-9 USDT (tolerance 1e-7). The normalized public input
+SHA-256 was
+`691df57416503cd923e0bfd255715f9fcf99efa6930a8ac85a8979e0e7ce1828`.
+The reference source SHA-256 was
+`4d047e8f221a3b243a3c30f10ec3b4b215dcb5be5f25eef284658fbeab4d3bc3`.
+The operator retains the raw input, independent reference report and
+comparison receipt locally. This is model parity on previously seen
+history, not independent strategy performance or execution qualification.

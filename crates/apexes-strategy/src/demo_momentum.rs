@@ -238,7 +238,9 @@ fn align(rows: &[Bar], start: i64, end: i64, n: usize) -> Result<Vec<Option<Bar>
             || row.open_ms >= end
             || (row.open_ms - start) % BAR_MS != 0
             || prev.is_some_and(|time| row.open_ms <= time)
-            || ![row.open, row.high, row.low, row.close].into_iter().all(positive)
+            || ![row.open, row.high, row.low, row.close]
+                .into_iter()
+                .all(positive)
             || row.low > row.open.min(row.close)
             || row.high < row.open.max(row.close)
         {
@@ -271,8 +273,14 @@ impl Prepared {
         let n = (duration / BAR_MS) as usize;
         if input.windows.is_empty()
             || input.windows.len() > MAX_WINDOWS
-            || input.windows.iter().any(|w| w.start_index >= w.end_index || w.end_index > n)
-            || input.windows.windows(2).any(|w| w[0].end_index > w[1].start_index)
+            || input
+                .windows
+                .iter()
+                .any(|w| w.start_index >= w.end_index || w.end_index > n)
+            || input
+                .windows
+                .windows(2)
+                .any(|w| w[0].end_index > w[1].start_index)
         {
             return Err(ReplayError::Window);
         }
@@ -354,7 +362,16 @@ impl Prepared {
                 *slot = known;
             }
         }
-        Ok(Self { start, trade, mark, warm, atr, ema, settled, funding })
+        Ok(Self {
+            start,
+            trade,
+            mark,
+            warm,
+            atr,
+            ema,
+            settled,
+            funding,
+        })
     }
 
     fn time(&self, i: usize) -> i64 {
@@ -434,7 +451,11 @@ impl Position {
         let prev = d.mark[j];
         let side = f64::from(self.side);
         if let Some(p) = prev {
-            self.trail = if self.side > 0 { self.trail.max(p.close) } else { self.trail.min(p.close) };
+            self.trail = if self.side > 0 {
+                self.trail.max(p.close)
+            } else {
+                self.trail.min(p.close)
+            };
         }
         if self.pending {
             Some(ExitReason::Pending)
@@ -499,11 +520,26 @@ fn replay_window(
     let mut last = None;
     let mut risk = Risk::default();
     let mut r = ReplayMetrics {
-        net: 0.0, gross: 0.0, cost: 0.0, funding: 0.0, trade_dd: 0.0, mark_dd: 0.0,
-        trades: 0, wins: 0, admission_refusals: 0, missing_trade_exposure: 0,
-        missing_mark_exposure: 0, exposed_bars: 0, cooldown_skips: 0, risk_locked: false,
-        risk_locked_at: None, skips: BTreeMap::new(), entries: Vec::new(), exits: Vec::new(),
-        modeled_terminal_exit: false, modeled_terminal_exit_refused: false,
+        net: 0.0,
+        gross: 0.0,
+        cost: 0.0,
+        funding: 0.0,
+        trade_dd: 0.0,
+        mark_dd: 0.0,
+        trades: 0,
+        wins: 0,
+        admission_refusals: 0,
+        missing_trade_exposure: 0,
+        missing_mark_exposure: 0,
+        exposed_bars: 0,
+        cooldown_skips: 0,
+        risk_locked: false,
+        risk_locked_at: None,
+        skips: BTreeMap::new(),
+        entries: Vec::new(),
+        exits: Vec::new(),
+        modeled_terminal_exit: false,
+        modeled_terminal_exit_refused: false,
     };
     let (a, b) = (window.start_index, window.end_index);
     for i in a..b {
@@ -530,8 +566,12 @@ fn replay_window(
                                 risk.cooldown_until = i + 48;
                             }
                             r.exits.push(ExitRecord {
-                                time: d.time(i), side: p.side, qty: p.qty, price: bar.open,
-                                reason, net: r.net - p.trade_base,
+                                time: d.time(i),
+                                side: p.side,
+                                qty: p.qty,
+                                price: bar.open,
+                                reason,
+                                net: r.net - p.trade_base,
                             });
                             pos = None;
                         } else {
@@ -547,13 +587,23 @@ fn replay_window(
                         Entry::Enter { side, qty } => {
                             let prev = d.mark[i - 1].unwrap();
                             pos = Some(Position {
-                                side, qty, trail: prev.close, entry_ref: prev.close,
-                                atr: d.atr[i - 1], trade_base: r.net, pending: false,
+                                side,
+                                qty,
+                                trail: prev.close,
+                                entry_ref: prev.close,
+                                atr: d.atr[i - 1],
+                                trade_base: r.net,
+                                pending: false,
                             });
                             let fee = qty * bar.open * cost_rate;
                             r.net -= fee;
                             r.cost += fee;
-                            r.entries.push(EntryRecord { time: d.time(i), side, qty, price: bar.open });
+                            r.entries.push(EntryRecord {
+                                time: d.time(i),
+                                side,
+                                qty,
+                                price: bar.open,
+                            });
                         }
                         Entry::Skip(reason) => {
                             if !matches!(reason, EntrySkip::NotReady | EntrySkip::NoSignal) {
@@ -582,7 +632,11 @@ fn replay_window(
                 continue;
             }
             let debit = if let Some(mark) = f.mark {
-                if stress { exposure * f.rate.abs() * mark } else { signed * f.rate * mark }
+                if stress {
+                    exposure * f.rate.abs() * mark
+                } else {
+                    signed * f.rate * mark
+                }
             } else if let Some(px) = mark.map(|m| m.open).or(bar.map(|t| t.open)).or(last) {
                 exposure * 0.003 * px
             } else {
@@ -596,10 +650,14 @@ fn replay_window(
             r.exposed_bars += 1;
             if let Some(bar) = bar {
                 let adverse = if p.side > 0 { bar.low } else { bar.high };
-                r.trade_dd = r.trade_dd.max(risk.peak - (r.net + p.signed() * (adverse - bar.open)));
+                r.trade_dd = r
+                    .trade_dd
+                    .max(risk.peak - (r.net + p.signed() * (adverse - bar.open)));
                 if let Some(mark) = mark {
                     let adverse = if p.side > 0 { mark.low } else { mark.high };
-                    r.mark_dd = r.mark_dd.max(risk.mark_peak - (r.net + p.signed() * (adverse - bar.open)));
+                    r.mark_dd = r
+                        .mark_dd
+                        .max(risk.mark_peak - (r.net + p.signed() * (adverse - bar.open)));
                 } else {
                     r.missing_mark_exposure += 1;
                 }
@@ -619,8 +677,11 @@ fn replay_window(
             if let Some(p) = pos.take() {
                 let last_price = last.ok_or(ReplayError::Arithmetic)?;
                 r.modeled_terminal_exit = true;
-                if bar.is_none() || p.qty * last_price.max(mark.map_or(last_price, |m| m.close))
-                    * rules.market_take_multiplier > CAP + 1e-8
+                if bar.is_none()
+                    || p.qty
+                        * last_price.max(mark.map_or(last_price, |m| m.close))
+                        * rules.market_take_multiplier
+                        > CAP + 1e-8
                 {
                     r.admission_refusals += 1;
                     r.modeled_terminal_exit_refused = true;
@@ -640,8 +701,11 @@ fn replay_window(
         };
         risk.mark_peak = risk.mark_peak.max(markeq);
         r.mark_dd = r.mark_dd.max(risk.mark_peak - markeq);
-        if ![r.net, r.gross, r.cost, r.funding, r.trade_dd, r.mark_dd, markeq]
-            .into_iter().all(f64::is_finite)
+        if ![
+            r.net, r.gross, r.cost, r.funding, r.trade_dd, r.mark_dd, markeq,
+        ]
+        .into_iter()
+        .all(f64::is_finite)
         {
             return Err(ReplayError::Arithmetic);
         }
@@ -663,8 +727,12 @@ pub fn replay(input: &ReplayInput) -> Result<ReplayReport, ReplayError> {
         });
     }
     Ok(ReplayReport {
-        product: PRODUCT, symbol: SYMBOL, historical_only: true, simulated_only: true,
-        live_execution_authorized: false, windows,
+        product: PRODUCT,
+        symbol: SYMBOL,
+        historical_only: true,
+        simulated_only: true,
+        live_execution_authorized: false,
+        windows,
     })
 }
 
@@ -678,20 +746,43 @@ mod tests {
         let bars: Vec<_> = (0..n)
             .map(|i| {
                 let p = 50_000.0 * (1.0 + 0.002 * i as f64 / BARS_PER_DAY as f64);
-                Bar { open_ms: start + i as i64 * BAR_MS, open: p, high: p + 20.0,
-                    low: p - 20.0, close: p }
+                Bar {
+                    open_ms: start + i as i64 * BAR_MS,
+                    open: p,
+                    high: p + 20.0,
+                    low: p - 20.0,
+                    close: p,
+                }
             })
             .collect();
         let end = start + n as i64 * BAR_MS;
-        let funding = (start..end).step_by(FUND_MS as usize).map(|time_ms| Funding {
-            time_ms, rate: 0.0001, mark_price: 50_000.0,
-        }).collect();
+        let funding = (start..end)
+            .step_by(FUND_MS as usize)
+            .map(|time_ms| Funding {
+                time_ms,
+                rate: 0.0001,
+                mark_price: 50_000.0,
+            })
+            .collect();
         ReplayInput {
-            product: PRODUCT.into(), symbol: SYMBOL.into(), start_ms: start, end_ms: end,
-            trade: bars.clone(), mark: bars, funding,
-            rules: Rules { step: 0.0001, min_qty: 0.0001, max_qty: 120.0,
-                min_notional: 50.0, market_take_multiplier: 1.3 },
-            windows: vec![Window { start_index: 29 * BARS_PER_DAY, end_index: n }],
+            product: PRODUCT.into(),
+            symbol: SYMBOL.into(),
+            start_ms: start,
+            end_ms: end,
+            trade: bars.clone(),
+            mark: bars,
+            funding,
+            rules: Rules {
+                step: 0.0001,
+                min_qty: 0.0001,
+                max_qty: 120.0,
+                min_notional: 50.0,
+                market_take_multiplier: 1.3,
+            },
+            windows: vec![Window {
+                start_index: 29 * BARS_PER_DAY,
+                end_index: n,
+            }],
         }
     }
 
@@ -701,8 +792,10 @@ mod tests {
         let i = 30 * BARS_PER_DAY;
         let before = Prepared::new(&input).unwrap().entry(i, input.rules);
         assert!(matches!(before, Entry::Enter { side: 1, .. }));
-        assert_eq!(Prepared::new(&input).unwrap().entry(i + 1, input.rules),
-            Entry::Skip(EntrySkip::NotReady));
+        assert_eq!(
+            Prepared::new(&input).unwrap().entry(i + 1, input.rules),
+            Entry::Skip(EntrySkip::NotReady)
+        );
         for row in [&mut input.trade[i], &mut input.mark[i]] {
             row.high = 100_000.0;
             row.low = 1.0;
@@ -717,8 +810,12 @@ mod tests {
     fn gap_resets_28_day_warmup() {
         let mut input = fixture();
         input.mark.remove(10 * BARS_PER_DAY);
-        assert_eq!(Prepared::new(&input).unwrap().entry(30 * BARS_PER_DAY, input.rules),
-            Entry::Skip(EntrySkip::NotReady));
+        assert_eq!(
+            Prepared::new(&input)
+                .unwrap()
+                .entry(30 * BARS_PER_DAY, input.rules),
+            Entry::Skip(EntrySkip::NotReady)
+        );
     }
 
     #[test]
@@ -726,15 +823,31 @@ mod tests {
         let mut input = fixture();
         let i = 30 * BARS_PER_DAY;
         let t = input.start_ms + i as i64 * BAR_MS;
-        input.funding.iter_mut().find(|f| f.time_ms == t).unwrap().rate = 0.003;
-        assert!(matches!(Prepared::new(&input).unwrap().entry(i, input.rules),
-            Entry::Enter { side: 1, .. }));
-        input.funding.iter_mut().find(|f| f.time_ms == t - FUND_MS).unwrap().rate = 0.0003;
-        assert_eq!(Prepared::new(&input).unwrap().entry(i, input.rules),
-            Entry::Skip(EntrySkip::Funding));
+        input
+            .funding
+            .iter_mut()
+            .find(|f| f.time_ms == t)
+            .unwrap()
+            .rate = 0.003;
+        assert!(matches!(
+            Prepared::new(&input).unwrap().entry(i, input.rules),
+            Entry::Enter { side: 1, .. }
+        ));
+        input
+            .funding
+            .iter_mut()
+            .find(|f| f.time_ms == t - FUND_MS)
+            .unwrap()
+            .rate = 0.0003;
+        assert_eq!(
+            Prepared::new(&input).unwrap().entry(i, input.rules),
+            Entry::Skip(EntrySkip::Funding)
+        );
         input.funding.retain(|f| f.time_ms != t - FUND_MS);
-        assert_eq!(Prepared::new(&input).unwrap().entry(i, input.rules),
-            Entry::Skip(EntrySkip::Funding));
+        assert_eq!(
+            Prepared::new(&input).unwrap().entry(i, input.rules),
+            Entry::Skip(EntrySkip::Funding)
+        );
     }
 
     #[test]
@@ -742,20 +855,32 @@ mod tests {
         let mut input = fixture();
         let i = 30 * BARS_PER_DAY;
         let old = input.trade[i];
-        input.trade[i] = Bar { open: old.open * 1.02, high: old.high * 1.02,
-            low: old.low * 1.02, close: old.close * 1.02, ..old };
-        assert_eq!(Prepared::new(&input).unwrap().entry(i, input.rules),
-            Entry::Skip(EntrySkip::PriceDeviation));
+        input.trade[i] = Bar {
+            open: old.open * 1.02,
+            high: old.high * 1.02,
+            low: old.low * 1.02,
+            close: old.close * 1.02,
+            ..old
+        };
+        assert_eq!(
+            Prepared::new(&input).unwrap().entry(i, input.rules),
+            Entry::Skip(EntrySkip::PriceDeviation)
+        );
         input.trade[i] = old;
         input.rules.min_notional = 70.0;
-        assert_eq!(Prepared::new(&input).unwrap().entry(i, input.rules),
-            Entry::Skip(EntrySkip::Size));
+        assert_eq!(
+            Prepared::new(&input).unwrap().entry(i, input.rules),
+            Entry::Skip(EntrySkip::Size)
+        );
     }
 
     #[test]
     fn risk_lock_is_sticky_and_loss_cooldown_is_bounded() {
         let mut risk = Risk::default();
-        let candidate = Entry::Enter { side: 1, qty: 0.001 };
+        let candidate = Entry::Enter {
+            side: 1,
+            qty: 0.001,
+        };
         risk.cooldown_until = 48;
         assert_eq!(risk.gate(47, candidate), Entry::Skip(EntrySkip::Cooldown));
         assert_eq!(risk.gate(48, candidate), candidate);
@@ -764,28 +889,52 @@ mod tests {
         risk.close_equity(5.0, 3 * BAR_MS);
         assert_eq!(risk.locked_at, Some(2 * BAR_MS));
         assert_eq!(risk.gate(100, candidate), Entry::Skip(EntrySkip::RiskLock));
-        assert_eq!(risk.gate(100, Entry::Skip(EntrySkip::Funding)), Entry::Skip(EntrySkip::Funding));
+        assert_eq!(
+            risk.gate(100, Entry::Skip(EntrySkip::Funding)),
+            Entry::Skip(EntrySkip::Funding)
+        );
     }
 
     #[test]
     fn trailing_and_missing_data_reduction_are_not_entry_gated() {
         let mut input = fixture();
         let i = 30 * BARS_PER_DAY + 1;
-        let mut p = Position { side: 1, qty: 0.001, trail: 60_000.0, entry_ref: 50_000.0,
-            atr: 20.0, trade_base: 0.0, pending: false };
-        assert_eq!(p.exit(&Prepared::new(&input).unwrap(), i, false), Some(ExitReason::Trailing));
+        let mut p = Position {
+            side: 1,
+            qty: 0.001,
+            trail: 60_000.0,
+            entry_ref: 50_000.0,
+            atr: 20.0,
+            trade_base: 0.0,
+            pending: false,
+        };
+        assert_eq!(
+            p.exit(&Prepared::new(&input).unwrap(), i, false),
+            Some(ExitReason::Trailing)
+        );
         input.mark.remove(i);
-        assert_eq!(p.exit(&Prepared::new(&input).unwrap(), i, false), Some(ExitReason::Stale));
-        assert_eq!(p.exit(&Prepared::new(&input).unwrap(), i, true), Some(ExitReason::RiskLock));
+        assert_eq!(
+            p.exit(&Prepared::new(&input).unwrap(), i, false),
+            Some(ExitReason::Stale)
+        );
+        assert_eq!(
+            p.exit(&Prepared::new(&input).unwrap(), i, true),
+            Some(ExitReason::RiskLock)
+        );
         p.pending = true;
-        assert_eq!(p.exit(&Prepared::new(&input).unwrap(), i, true), Some(ExitReason::Pending));
+        assert_eq!(
+            p.exit(&Prepared::new(&input).unwrap(), i, true),
+            Some(ExitReason::Pending)
+        );
     }
 
     #[test]
     fn complete_replay_retains_costs_and_terminal_assumption() {
         let input = fixture();
         let result = replay(&input).unwrap();
-        assert!(result.simulated_only && result.historical_only && !result.live_execution_authorized);
+        assert!(
+            result.simulated_only && result.historical_only && !result.live_execution_authorized
+        );
         let w = &result.windows[0];
         assert_eq!(w.base.entries.len(), 1);
         assert_eq!(w.base.trades, 1);

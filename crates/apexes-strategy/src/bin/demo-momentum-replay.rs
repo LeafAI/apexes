@@ -1,7 +1,12 @@
 //! Offline V7 replay. No environment credentials or network operations.
 use apexes_strategy::demo_momentum::{ReplayInput, replay};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::{Read, Write}, path::Path, process::ExitCode};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+    process::ExitCode,
+};
 
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -16,7 +21,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("invalid replay input file".into());
     }
     let mut bytes = Vec::new();
-    File::open(path)?.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 != metadata.len() || format!("{:x}", Sha256::digest(&bytes)) != selected {
         return Err("selected replay input changed".into());
     }
