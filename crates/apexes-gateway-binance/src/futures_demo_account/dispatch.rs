@@ -594,6 +594,15 @@ pub struct DemoSessionBinding {
 }
 
 impl DemoSessionBinding {
+    pub fn owner_sha256(&self) -> &str {
+        &self.owner_sha256
+    }
+    pub fn epoch(&self) -> i64 {
+        self.epoch
+    }
+    pub fn session_id(&self) -> Uuid {
+        self.session_id
+    }
     pub fn symbol(&self) -> &str {
         &self.symbol
     }
@@ -798,6 +807,77 @@ impl DemoDispatchSession {
             .as_ref()
             .filter(|value| value.fresh_at(at) && value.matches_projection(wallet, quantity))
             .cloned())
+    }
+
+    /// Refresh the bounded account observation at a quiet, already owned
+    /// V7 seam. Both authenticated samples must agree with the committed
+    /// projection, unchanged rules and empty working-order inventory.
+    /// No funding adoption, submission or lease phase transition.
+    /// A canceled/failed refresh leaves no cached observation to reuse.
+    pub async fn refresh_v7_quiescent_account(&mut self) -> Result<(), DemoDispatchError> {
+        if self.policy.symbol != "BTCUSDT"
+            || self.policy.leverage != 2
+            || self.policy.margin_mode != MarginMode::Isolated
+            || self.pending.is_some()
+        {
+            return Err(DemoDispatchError::Configuration);
+        }
+        let before = self.strategy_quiescent_projection()?;
+        let requested_at = Utc::now();
+        self.last_account_observation = None;
+        // The session owns its lease, policy and projection. Verify the
+        // original owner before and after the two fixed read-only samples.
+        let result = async {
+            let expected = self
+                .account
+                .ownership_identity(&self.policy, &self.configuration_sha256)
+                .map_err(DemoDispatchError::Account)?;
+            if self.lease.owner() != &expected || !self.lease.is_oms_writer() {
+                return Err(DemoDispatchError::Durable);
+            }
+            self.lease
+                .verify()
+                .await
+                .map_err(|_| DemoDispatchError::Durable)?;
+            let observed = self
+                .account
+                .observe_settled_account(&self.policy, &self.projection)
+                .await
+                .map_err(DemoDispatchError::Settled)?;
+            self.lease
+                .verify()
+                .await
+                .map_err(|_| DemoDispatchError::Durable)?;
+            if self.strategy_quiescent_projection()? != before
+                || (observed.wallet_usdt, observed.position_quantity) != before
+            {
+                return Err(DemoDispatchError::Risk);
+            }
+            DemoAccountObservation::new(
+                self.policy.symbol.clone(),
+                DemoAccountSource::QuiescentReconciliation,
+                requested_at,
+                Utc::now(),
+                DemoAccountAmounts {
+                    wallet_usdt: observed.wallet_usdt,
+                    available_usdt: observed.available_usdt,
+                    isolated_wallet_usdt: observed.isolated_wallet,
+                    position_quantity: observed.position_quantity,
+                },
+            )
+            .ok_or(DemoDispatchError::Risk)
+        }
+        .await;
+        match result {
+            Ok(observed) => {
+                self.last_account_observation = Some(observed);
+                Ok(())
+            }
+            Err(error) => {
+                self.ended = true;
+                Err(error)
+            }
+        }
     }
 
     /// Read-only V7 sizing preview from the original owned session.

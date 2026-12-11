@@ -8,6 +8,7 @@ use rust_decimal::Decimal;
 pub enum DemoAccountSource {
     FlatStartup,
     TerminalReconciliation,
+    QuiescentReconciliation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

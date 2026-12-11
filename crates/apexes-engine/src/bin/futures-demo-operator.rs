@@ -63,6 +63,8 @@ enum Action {
     AuditRecovery(audit::AuditArgs),
     /// Explicit bounded authenticated account-wide income audit of the original owner.
     AuditRecoveryIncome(audit::AuditArgs),
+    /// Read-only V7 funding-aware account reconciliation of the original owner.
+    AuditV7Funding(audit::AuditArgs),
     /// Explicit bounded authenticated recent order and trade history audit.
     AuditRecoveryHistory(audit::AuditArgs),
     /// Read-only repeated flat history under the original owner lock.
@@ -324,6 +326,7 @@ async fn run(action: Action) -> Result<u8, String> {
         Action::InspectRecovery(args) => return recovery::inspect(args).await,
         Action::AuditRecovery(args) => return audit::run(args, audit::Scope::Known).await,
         Action::AuditRecoveryIncome(args) => return audit::run(args, audit::Scope::Income).await,
+        Action::AuditV7Funding(args) => return audit::run(args, audit::Scope::V7Funding).await,
         Action::AuditRecoveryHistory(args) => return audit::run(args, audit::Scope::History).await,
         Action::AuditRecoveryFlat(args) => return audit::run(args, audit::Scope::Flat).await,
         Action::ReconcileTerminal(args) => return reconcile::run(args).await,

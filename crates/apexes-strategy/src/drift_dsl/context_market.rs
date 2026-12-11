@@ -1059,6 +1059,7 @@ fn demo_account_value(account: &crate::DemoAccountObservation) -> DriftValue {
     let source = match account.source() {
         crate::DemoAccountSource::FlatStartup => "demo_flat_startup",
         crate::DemoAccountSource::TerminalReconciliation => "demo_terminal_reconciliation",
+        crate::DemoAccountSource::QuiescentReconciliation => "demo_quiescent_reconciliation",
     };
     object([
         ("source", string(source)),
