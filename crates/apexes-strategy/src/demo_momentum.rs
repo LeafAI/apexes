@@ -313,10 +313,14 @@ impl MarkMomentum {
     }
 }
 
-fn mark_momentum_at(mark: &[Option<Bar>], indicators: &MarkIndicators, j: usize)
-    -> Result<Option<MarkMomentum>, ReplayError>
-{
-    let Some(previous) = mark[j] else { return Ok(None) };
+fn mark_momentum_at(
+    mark: &[Option<Bar>],
+    indicators: &MarkIndicators,
+    j: usize,
+) -> Result<Option<MarkMomentum>, ReplayError> {
+    let Some(previous) = mark[j] else {
+        return Ok(None);
+    };
     let warm = indicators.warm[j];
     let px = previous.close;
     let ret = |days: usize| -> Result<Option<f64>, ReplayError> {
@@ -331,7 +335,10 @@ fn mark_momentum_at(mark: &[Option<Bar>], indicators: &MarkIndicators, j: usize)
         Ok(Some(value))
     };
     Ok(Some(MarkMomentum {
-        boundary_ms: previous.open_ms.checked_add(BAR_MS).ok_or(ReplayError::Window)?,
+        boundary_ms: previous
+            .open_ms
+            .checked_add(BAR_MS)
+            .ok_or(ReplayError::Window)?,
         contiguous_bars: warm,
         reference_close: px,
         atr14: indicators.atr[j],
@@ -345,12 +352,17 @@ fn mark_momentum_at(mark: &[Option<Bar>], indicators: &MarkIndicators, j: usize)
 /// Analyze only a selected half-open interval of completed marks.
 /// An absent last bar yields no snapshot; absent earlier bars reset warmup.
 /// No synthetic trade candle or future price is required.
-pub fn completed_mark_momentum(start_ms: i64, end_ms: i64, bars: &[Bar])
-    -> Result<Option<MarkMomentum>, ReplayError>
-{
+pub fn completed_mark_momentum(
+    start_ms: i64,
+    end_ms: i64,
+    bars: &[Bar],
+) -> Result<Option<MarkMomentum>, ReplayError> {
     let duration = end_ms.checked_sub(start_ms).ok_or(ReplayError::Window)?;
-    if start_ms <= 0 || start_ms % BAR_MS != 0 || duration <= 0
-        || duration % BAR_MS != 0 || duration / BAR_MS > MAX_BARS as i64
+    if start_ms <= 0
+        || start_ms % BAR_MS != 0
+        || duration <= 0
+        || duration % BAR_MS != 0
+        || duration / BAR_MS > MAX_BARS as i64
         || end_ms > i64::MAX - BAR_MS
     {
         return Err(ReplayError::Window);
@@ -893,18 +905,31 @@ mod tests {
         let i = 30 * BARS_PER_DAY;
         let end = input.start_ms + i as i64 * BAR_MS;
         let snapshot = completed_mark_momentum(input.start_ms, end, &input.mark[..i])
-            .unwrap().unwrap();
+            .unwrap()
+            .unwrap();
         let prepared = Prepared::new(&input).unwrap();
         let replay_snapshot = mark_momentum_at(&prepared.mark, &prepared.indicators, i - 1)
-            .unwrap().unwrap();
+            .unwrap()
+            .unwrap();
         assert_eq!(snapshot, replay_snapshot);
         assert_eq!(snapshot.direction(), Some(1));
-        assert_eq!(completed_mark_momentum(input.start_ms, end, &input.mark[..=i]), Err(ReplayError::Bar));
-        assert!(completed_mark_momentum(input.start_ms, end, &input.mark[..i - 1])
-            .unwrap().is_none());
-        let sparse: Vec<_> = input.mark[..i].iter().copied()
-            .filter(|b| b.open_ms != input.start_ms + 10 * BARS_PER_DAY as i64 * BAR_MS).collect();
-        let reset = completed_mark_momentum(input.start_ms, end, &sparse).unwrap().unwrap();
+        assert_eq!(
+            completed_mark_momentum(input.start_ms, end, &input.mark[..=i]),
+            Err(ReplayError::Bar)
+        );
+        assert!(
+            completed_mark_momentum(input.start_ms, end, &input.mark[..i - 1])
+                .unwrap()
+                .is_none()
+        );
+        let sparse: Vec<_> = input.mark[..i]
+            .iter()
+            .copied()
+            .filter(|b| b.open_ms != input.start_ms + 10 * BARS_PER_DAY as i64 * BAR_MS)
+            .collect();
+        let reset = completed_mark_momentum(input.start_ms, end, &sparse)
+            .unwrap()
+            .unwrap();
         assert!(reset.return_28d.is_none());
         assert_eq!(reset.direction(), None);
     }

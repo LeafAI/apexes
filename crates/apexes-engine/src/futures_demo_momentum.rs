@@ -1,7 +1,7 @@
 //! Public-only causal V7 decision diagnostics. No account or order authority.
 //! A candidate is an observation, not an OrderIntent or fill.
 use apexes_market_data::futures_demo_history::{
-    DemoMarkHistory, FundingObservation, BAR_MS, WARMUP_BARS,
+    BAR_MS, DemoMarkHistory, FundingObservation, WARMUP_BARS,
 };
 use apexes_strategy::demo_momentum::{Bar, MarkMomentum, completed_mark_momentum};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
@@ -152,20 +152,29 @@ pub fn evaluate(
     prices: PublicPriceFrame,
 ) -> Result<DecisionReport, DecisionError> {
     let float = |v: Decimal| v.to_f64().ok_or(DecisionError::Arithmetic);
-    let bars = history.bars().map(|b| {
-        Ok(Bar {
-            open_ms: b.open_ms,
-            open: float(b.open)?,
-            high: float(b.high)?,
-            low: float(b.low)?,
-            close: float(b.close)?,
+    let bars = history
+        .bars()
+        .map(|b| {
+            Ok(Bar {
+                open_ms: b.open_ms,
+                open: float(b.open)?,
+                high: float(b.high)?,
+                low: float(b.low)?,
+                close: float(b.close)?,
+            })
         })
-    }).collect::<Result<Vec<_>, DecisionError>>()?;
+        .collect::<Result<Vec<_>, DecisionError>>()?;
     let boundary = history.end_exclusive_ms();
     let observed = history.observed_at_ms();
     let momentum = completed_mark_momentum(history.start_ms(), boundary, &bars)?;
     let funding = history.settled_before_boundary(boundary, prices.decision_ms);
-    let inputs = DecisionInputs { boundary, observed, momentum, funding, prices };
+    let inputs = DecisionInputs {
+        boundary,
+        observed,
+        momentum,
+        funding,
+        prices,
+    };
     let (status, candidate_direction) = classify(&inputs);
     Ok(DecisionReport {
         product: "binance-usdm-demo",
@@ -191,7 +200,9 @@ mod tests {
     const MIDNIGHT: i64 = 1_800_000_000_000 / DAY_MS * DAY_MS;
     fn input() -> DecisionInputs {
         let point = |price| PricePoint {
-            price, event_ms: MIDNIGHT + 4_500, observed_ms: MIDNIGHT + 4_800,
+            price,
+            event_ms: MIDNIGHT + 4_500,
+            observed_ms: MIDNIGHT + 4_800,
         };
         DecisionInputs {
             boundary: MIDNIGHT,
@@ -207,19 +218,30 @@ mod tests {
                 return_28d: Some(0.02),
             }),
             funding: Some(FundingObservation {
-                settlement: SettledFunding { time_ms: MIDNIGHT - 28_800_000,
-                    rate: dec!(0.0002), mark_price: dec!(50000) },
+                settlement: SettledFunding {
+                    time_ms: MIDNIGHT - 28_800_000,
+                    rate: dec!(0.0002),
+                    mark_price: dec!(50000),
+                },
                 observed_at_ms: MIDNIGHT + 4_000,
             }),
-            prices: PublicPriceFrame { trade: point(dec!(50000)), mark: point(dec!(50000)),
-                bid: point(dec!(49999)), ask: point(dec!(50001)), decision_ms: MIDNIGHT + 5_000 },
+            prices: PublicPriceFrame {
+                trade: point(dec!(50000)),
+                mark: point(dec!(50000)),
+                bid: point(dec!(49999)),
+                ask: point(dec!(50001)),
+                decision_ms: MIDNIGHT + 5_000,
+            },
         }
     }
 
     #[test]
     fn causal_midnight_candidate_is_not_retroactive() {
         let mut x = input();
-        assert_eq!(classify(&x), (DecisionStatus::DirectionalCandidate, Some(1)));
+        assert_eq!(
+            classify(&x),
+            (DecisionStatus::DirectionalCandidate, Some(1))
+        );
         x.prices.decision_ms = MIDNIGHT;
         assert_eq!(classify(&x).0, DecisionStatus::HistoryUnavailable);
         x.prices.decision_ms = MIDNIGHT + ENTRY_WINDOW_MS + 1;
@@ -251,11 +273,26 @@ mod tests {
     #[test]
     fn rejects_stale_cross_boundary_future_and_pre_history_prices() {
         for point in [
-            PricePoint { event_ms: MIDNIGHT - 1, ..input().prices.trade },
-            PricePoint { event_ms: MIDNIGHT + 2_999, ..input().prices.trade },
-            PricePoint { observed_ms: MIDNIGHT + 3_999, ..input().prices.trade },
-            PricePoint { observed_ms: MIDNIGHT + 5_001, ..input().prices.trade },
-            PricePoint { event_ms: MIDNIGHT + 4_801, ..input().prices.trade },
+            PricePoint {
+                event_ms: MIDNIGHT - 1,
+                ..input().prices.trade
+            },
+            PricePoint {
+                event_ms: MIDNIGHT + 2_999,
+                ..input().prices.trade
+            },
+            PricePoint {
+                observed_ms: MIDNIGHT + 3_999,
+                ..input().prices.trade
+            },
+            PricePoint {
+                observed_ms: MIDNIGHT + 5_001,
+                ..input().prices.trade
+            },
+            PricePoint {
+                event_ms: MIDNIGHT + 4_801,
+                ..input().prices.trade
+            },
         ] {
             let mut x = input();
             x.prices.trade = point;
@@ -287,7 +324,10 @@ mod tests {
         x.momentum.as_mut().unwrap().return_7d = Some(-0.01);
         x.momentum.as_mut().unwrap().return_28d = Some(-0.02);
         x.momentum.as_mut().unwrap().ema192 = 51_000.0;
-        assert_eq!(classify(&x), (DecisionStatus::DirectionalCandidate, Some(-1)));
+        assert_eq!(
+            classify(&x),
+            (DecisionStatus::DirectionalCandidate, Some(-1))
+        );
         x.prices.ask.price = dec!(50500.01);
         assert_eq!(classify(&x).0, DecisionStatus::PriceDeviation);
         x.prices.ask.price = dec!(50500);

@@ -246,9 +246,11 @@ impl DemoMarkHistory {
     /// At a delayed decision after a bar boundary, retain the preceding
     /// settlement convention of the research. Do not use a new settlement
     /// at the boundary even if it is already visible at the decision.
-    pub fn settled_before_boundary(&self, boundary_ms: i64, decision_ms: i64)
-        -> Option<FundingObservation>
-    {
+    pub fn settled_before_boundary(
+        &self,
+        boundary_ms: i64,
+        decision_ms: i64,
+    ) -> Option<FundingObservation> {
         if boundary_ms > decision_ms {
             return None;
         }
@@ -792,20 +794,32 @@ mod tests {
         let observed = b.observed_at_ms;
         let prior = FundingObservation {
             settlement: SettledFunding {
-                time_ms: boundary - FUND_MS, rate: dec!(0.0001), mark_price: dec!(50000),
-            }, observed_at_ms: observed,
+                time_ms: boundary - FUND_MS,
+                rate: dec!(0.0001),
+                mark_price: dec!(50000),
+            },
+            observed_at_ms: observed,
         };
         let current = FundingObservation {
             settlement: SettledFunding {
-                time_ms: boundary, rate: dec!(0.0003), mark_price: dec!(50001),
-            }, observed_at_ms: observed,
+                time_ms: boundary,
+                rate: dec!(0.0003),
+                mark_price: dec!(50001),
+            },
+            observed_at_ms: observed,
         };
         b.funding = vec![prior, current];
         let h = DemoMarkHistory::new(b).unwrap();
         assert_eq!(h.settled_before(observed + 1), Some(current));
-        assert_eq!(h.settled_before_boundary(boundary, observed + 1), Some(prior));
+        assert_eq!(
+            h.settled_before_boundary(boundary, observed + 1),
+            Some(prior)
+        );
         assert_eq!(h.settled_before_boundary(boundary, observed), None);
-        assert_eq!(h.settled_before_boundary(boundary + BAR_MS, observed + 1), None);
+        assert_eq!(
+            h.settled_before_boundary(boundary + BAR_MS, observed + 1),
+            None
+        );
     }
 
     #[test]

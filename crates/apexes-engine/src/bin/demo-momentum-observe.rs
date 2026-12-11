@@ -15,7 +15,8 @@ async fn main() -> ExitCode {
         let frame = public_momentum_prices(history.observed_at_ms()).await?;
         let report = evaluate(&history, frame)?;
         Ok::<_, Box<dyn std::error::Error>>(report)
-    }.await;
+    }
+    .await;
     match result {
         Ok(report) => {
             let mut out = std::io::stdout().lock();
