@@ -192,9 +192,7 @@ impl Gate {
         if time < wall_ms.saturating_sub(MAX_AGE_MS) {
             return Err(DemoMarketError::Observation);
         }
-        if wall_ms < time.saturating_add(REORDER_MS)
-            || now < buffered.received_at + RECEIVE_HOLD
-        {
+        if wall_ms < time.saturating_add(REORDER_MS) || now < buffered.received_at + RECEIVE_HOLD {
             return Ok(None);
         }
         self.check_watermark(time)?;
@@ -398,7 +396,8 @@ impl DemoMarketFeed {
             // In particular, the owner may have awaited an order dispatch
             // since the last poll. Drain bounded ready input first.
             drain_ready(stream, |event| {
-                self.gate.accept(event, Instant::now(), Utc::now().timestamp_millis())
+                self.gate
+                    .accept(event, Instant::now(), Utc::now().timestamp_millis())
             })?;
             let now = Instant::now();
             let wall_ms = Utc::now().timestamp_millis();
@@ -561,15 +560,31 @@ mod tests {
         let mut gate = warm(base, 100);
         // A dispatch prevented polling for two seconds. Both messages
         // already satisfy the exchange horizon, but were just ingested.
-        gate.accept(tick(400), mono(base, 2000), WALL + 2000).unwrap();
-        let first = gate.release(mono(base, 2000), WALL + 2000).unwrap().unwrap();
+        gate.accept(tick(400), mono(base, 2000), WALL + 2000)
+            .unwrap();
+        let first = gate
+            .release(mono(base, 2000), WALL + 2000)
+            .unwrap()
+            .unwrap();
         assert_eq!(first.event, mark(100));
-        assert!(gate.release(mono(base, 2000), WALL + 2000).unwrap().is_none());
-        gate.accept(trade(2, 300), mono(base, 2001), WALL + 2001).unwrap();
+        assert!(
+            gate.release(mono(base, 2000), WALL + 2000)
+                .unwrap()
+                .is_none()
+        );
+        gate.accept(trade(2, 300), mono(base, 2001), WALL + 2001)
+            .unwrap();
         assert_eq!(gate.wakeup(mono(base, 2001), WALL + 2001), mono(base, 2251));
-        assert!(gate.release(mono(base, 2250), WALL + 2250).unwrap().is_none());
+        assert!(
+            gate.release(mono(base, 2250), WALL + 2250)
+                .unwrap()
+                .is_none()
+        );
         for event in [trade(2, 300), tick(400)] {
-            let released = gate.release(mono(base, 2251), WALL + 2251).unwrap().unwrap();
+            let released = gate
+                .release(mono(base, 2251), WALL + 2251)
+                .unwrap()
+                .unwrap();
             assert_eq!(released.event, event);
         }
     }
@@ -584,12 +599,19 @@ mod tests {
             .boxed();
         drain_ready(&mut stream, |event| {
             gate.accept(event, mono(base, 900), WALL + 900)
-        }).unwrap();
+        })
+        .unwrap();
         assert!(gate.release(mono(base, 900), WALL + 900).unwrap().is_none());
-        let first = gate.release(mono(base, 1150), WALL + 1150).unwrap().unwrap();
+        let first = gate
+            .release(mono(base, 1150), WALL + 1150)
+            .unwrap()
+            .unwrap();
         assert_eq!(first.event, trade(2, 50));
         assert_eq!(first.sequence, 1);
-        let second = gate.release(mono(base, 1150), WALL + 1150).unwrap().unwrap();
+        let second = gate
+            .release(mono(base, 1150), WALL + 1150)
+            .unwrap()
+            .unwrap();
         assert_eq!(second.event, mark(100));
     }
 
@@ -597,13 +619,19 @@ mod tests {
     fn bounded_ready_drain_refuses_endless_stream_and_transport_end() {
         let mut stream = futures::stream::repeat(tick(0)).boxed();
         let mut accepted = 0;
-        assert_eq!(drain_ready(&mut stream, |_| {
-            accepted += 1;
-            Ok(())
-        }), Err(DemoMarketError::IngressBurst));
+        assert_eq!(
+            drain_ready(&mut stream, |_| {
+                accepted += 1;
+                Ok(())
+            }),
+            Err(DemoMarketError::IngressBurst)
+        );
         assert_eq!(accepted, MAX_BUFFER);
         let mut ended = futures::stream::empty().boxed();
-        assert_eq!(drain_ready(&mut ended, |_| Ok(())), Err(DemoMarketError::Transport));
+        assert_eq!(
+            drain_ready(&mut ended, |_| Ok(())),
+            Err(DemoMarketError::Transport)
+        );
     }
 
     #[test]
