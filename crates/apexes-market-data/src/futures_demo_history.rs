@@ -18,7 +18,7 @@ const SYMBOL: &str = "BTCUSDT";
 pub const BAR_MS: i64 = 900_000;
 const DAY_MS: i64 = 86_400_000;
 const FUND_MS: i64 = 28_800_000;
-const WARMUP_BARS: usize = 28 * 96 + 1;
+pub const WARMUP_BARS: usize = 28 * 96 + 1;
 const BOOTSTRAP_BARS: usize = 29 * 96;
 const MAX_RETAINED_BARS: usize = 90 * 96;
 const MAX_ADVANCE_BARS: usize = 96;
@@ -240,12 +240,26 @@ impl DemoMarkHistory {
     /// Find the latest settlement known strictly BEFORE a decision time.
     /// A funding record fetched later is not backdated to settlement time.
     pub fn settled_before(&self, decision_ms: i64) -> Option<FundingObservation> {
+        self.settled_before_boundary(decision_ms, decision_ms)
+    }
+
+    /// At a delayed decision after a bar boundary, retain the preceding
+    /// settlement convention of the research. Do not use a new settlement
+    /// at the boundary even if it is already visible at the decision.
+    pub fn settled_before_boundary(
+        &self,
+        boundary_ms: i64,
+        decision_ms: i64,
+    ) -> Option<FundingObservation> {
+        if boundary_ms > decision_ms {
+            return None;
+        }
         self.first_funding
             .values()
             .copied()
             .filter(|f| {
                 f.observed_at_ms < decision_ms
-                    && f.settlement.time_ms < decision_ms
+                    && f.settlement.time_ms < boundary_ms
                     && decision_ms.saturating_sub(f.settlement.time_ms) <= FUND_MS + 60_000
             })
             .max_by_key(|f| f.settlement.time_ms)
@@ -771,6 +785,41 @@ mod tests {
         let before = serde_json::to_vec(&h).unwrap();
         assert_eq!(h.append(changed), Err(HistoryError::Funding));
         assert_eq!(serde_json::to_vec(&h).unwrap(), before);
+    }
+
+    #[test]
+    fn delayed_decision_uses_prior_boundary_settlement_not_newly_visible_current_one() {
+        let mut b = batch(START, BOOTSTRAP_BARS, &[]);
+        let boundary = b.end_exclusive_ms;
+        let observed = b.observed_at_ms;
+        let prior = FundingObservation {
+            settlement: SettledFunding {
+                time_ms: boundary - FUND_MS,
+                rate: dec!(0.0001),
+                mark_price: dec!(50000),
+            },
+            observed_at_ms: observed,
+        };
+        let current = FundingObservation {
+            settlement: SettledFunding {
+                time_ms: boundary,
+                rate: dec!(0.0003),
+                mark_price: dec!(50001),
+            },
+            observed_at_ms: observed,
+        };
+        b.funding = vec![prior, current];
+        let h = DemoMarkHistory::new(b).unwrap();
+        assert_eq!(h.settled_before(observed + 1), Some(current));
+        assert_eq!(
+            h.settled_before_boundary(boundary, observed + 1),
+            Some(prior)
+        );
+        assert_eq!(h.settled_before_boundary(boundary, observed), None);
+        assert_eq!(
+            h.settled_before_boundary(boundary + BAR_MS, observed + 1),
+            None
+        );
     }
 
     #[test]
