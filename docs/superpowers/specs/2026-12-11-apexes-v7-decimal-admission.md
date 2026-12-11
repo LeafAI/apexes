@@ -49,3 +49,14 @@ positions (including funding), exact OMS/equity linkage, once-per-day
 state, sticky drawdown/cooldown, and durable checkpoint/recovery.
 The current settled projection deliberately refuses unsupported account
 changes rather than inventing funding or mark-sensitive equity.
+
+## Local qualification (2026-12-11)
+
+On aarch64 macOS, all 43 targeted tests passed: 18 symbol rule,
+17 dispatch and 8 causal decision tests. Strict all-target Clippy for
+apexes-gateway-binance and apexes-engine passed with warnings denied.
+The synthetic BTC fixture floors a 65 USDT reference target to 0.0013
+BTC, checks the 50 USDT minimum and the 120 USDT conservative cap.
+The flat-account fixtures exercise reserve boundaries, owner caps,
+non-flat exposure, stale/future observations and projection mismatch.
+No actual private account preview or order submission was performed.

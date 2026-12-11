@@ -205,9 +205,10 @@ pub struct OpeningDiagnostic {
     pub live_execution_authorized: bool,
 }
 
-fn diagnostic_prices(history: &DemoMarkHistory, frame: PublicPriceFrame)
-    -> Option<DemoMarketPrices>
-{
+fn diagnostic_prices(
+    history: &DemoMarkHistory,
+    frame: PublicPriceFrame,
+) -> Option<DemoMarketPrices> {
     // Use the original Decimal candle, not the f64 indicator reference.
     let last = history.bars().last()?;
     if last.open_ms.checked_add(BAR_MS)? != history.end_exclusive_ms() {
@@ -233,7 +234,11 @@ fn preview_frame_current(
         && boundary % DAY_MS == 0
         && now >= boundary
         && now.saturating_sub(boundary) <= ENTRY_WINDOW_MS
-        && PublicPriceFrame { decision_ms: now, ..frame }.valid_at(boundary, history_observed_ms)
+        && PublicPriceFrame {
+            decision_ms: now,
+            ..frame
+        }
+        .valid_at(boundary, history_observed_ms)
 }
 
 /// Evaluate a causal public frame against an already-owned quiet demo
@@ -273,8 +278,14 @@ pub fn evaluate_opening_diagnostic(
     match session.strategy_v7_opening_preview(prices) {
         Ok(preview) => {
             if preview.evaluated_at_ms < now
-                || !preview_frame_current(frame, boundary, history.observed_at_ms(), preview.evaluated_at_ms)
-                || history.settled_before_boundary(boundary, preview.evaluated_at_ms) != report.decision.funding
+                || !preview_frame_current(
+                    frame,
+                    boundary,
+                    history.observed_at_ms(),
+                    preview.evaluated_at_ms,
+                )
+                || history.settled_before_boundary(boundary, preview.evaluated_at_ms)
+                    != report.decision.funding
             {
                 report.refusal = Some("decision_expired".into());
             } else {
@@ -332,22 +343,60 @@ mod tests {
     #[test]
     fn diagnostic_does_not_revive_expired_candidate_or_move_its_boundary() {
         let x = input();
-        assert!(preview_frame_current(x.prices, MIDNIGHT, x.observed, MIDNIGHT + 6_500));
-        for now in [MIDNIGHT + 4_999, MIDNIGHT + 6_501, MIDNIGHT + ENTRY_WINDOW_MS + 1] {
+        assert!(preview_frame_current(
+            x.prices,
+            MIDNIGHT,
+            x.observed,
+            MIDNIGHT + 6_500
+        ));
+        for now in [
+            MIDNIGHT + 4_999,
+            MIDNIGHT + 6_501,
+            MIDNIGHT + ENTRY_WINDOW_MS + 1,
+        ] {
             assert!(!preview_frame_current(x.prices, MIDNIGHT, x.observed, now));
         }
-        assert!(!preview_frame_current(x.prices, MIDNIGHT - BAR_MS, x.observed, MIDNIGHT + 5_000));
-        assert!(!preview_frame_current(x.prices, MIDNIGHT, MIDNIGHT + 4_801, MIDNIGHT + 5_000));
+        assert!(!preview_frame_current(
+            x.prices,
+            MIDNIGHT - BAR_MS,
+            x.observed,
+            MIDNIGHT + 5_000
+        ));
+        assert!(!preview_frame_current(
+            x.prices,
+            MIDNIGHT,
+            MIDNIGHT + 4_801,
+            MIDNIGHT + 5_000
+        ));
         let mut late = x.prices;
-        let point = PricePoint { event_ms: MIDNIGHT + ENTRY_WINDOW_MS - 500,
-            observed_ms: MIDNIGHT + ENTRY_WINDOW_MS - 200, ..late.trade };
+        let point = PricePoint {
+            event_ms: MIDNIGHT + ENTRY_WINDOW_MS - 500,
+            observed_ms: MIDNIGHT + ENTRY_WINDOW_MS - 200,
+            ..late.trade
+        };
         late.trade = point;
         late.mark = point;
-        late.bid = PricePoint { price: dec!(49999), ..point };
-        late.ask = PricePoint { price: dec!(50001), ..point };
+        late.bid = PricePoint {
+            price: dec!(49999),
+            ..point
+        };
+        late.ask = PricePoint {
+            price: dec!(50001),
+            ..point
+        };
         late.decision_ms = MIDNIGHT + ENTRY_WINDOW_MS;
-        assert!(preview_frame_current(late, MIDNIGHT, x.observed, late.decision_ms));
-        assert!(!preview_frame_current(late, MIDNIGHT, x.observed, late.decision_ms + 1));
+        assert!(preview_frame_current(
+            late,
+            MIDNIGHT,
+            x.observed,
+            late.decision_ms
+        ));
+        assert!(!preview_frame_current(
+            late,
+            MIDNIGHT,
+            x.observed,
+            late.decision_ms + 1
+        ));
     }
 
     #[test]

@@ -319,8 +319,16 @@ impl DemoSymbolRules {
         target: Decimal,
         cap: Decimal,
     ) -> Result<DemoMarketSizing, DemoRuleError> {
-        let DemoMarketPrices { reference_close, mark, trade, bid, ask } = prices;
-        if [reference_close, mark, trade, bid, ask].into_iter().any(|v| v <= Decimal::ZERO)
+        let DemoMarketPrices {
+            reference_close,
+            mark,
+            trade,
+            bid,
+            ask,
+        } = prices;
+        if [reference_close, mark, trade, bid, ask]
+            .into_iter()
+            .any(|v| v <= Decimal::ZERO)
             || bid >= ask
         {
             return Err(DemoRuleError::Price);
@@ -331,7 +339,8 @@ impl DemoSymbolRules {
         let multiply = |a: Decimal, b: Decimal| a.checked_mul(b).ok_or(DemoRuleError::Arithmetic);
         // Division may round at Decimal precision. Check the final product
         // as well as the quantity grid before returning a result.
-        let quantity = target.checked_div(reference_close)
+        let quantity = target
+            .checked_div(reference_close)
             .and_then(|v| v.checked_div(self.market_lot.step))
             .and_then(|v| v.floor().checked_mul(self.market_lot.step))
             .ok_or(DemoRuleError::Arithmetic)?;
@@ -347,15 +356,24 @@ impl DemoSymbolRules {
         if minimum_observed_notional < self.min_notional {
             return Err(DemoRuleError::MinimumNotional);
         }
-        let upper = Decimal::ONE.checked_add(self.market_take_bound).ok_or(DemoRuleError::Arithmetic)?;
+        let upper = Decimal::ONE
+            .checked_add(self.market_take_bound)
+            .ok_or(DemoRuleError::Arithmetic)?;
         // This is at least as conservative as the existing native
         // mark-only market-order upper estimate.
-        let conservative_notional = multiply(multiply(mark.max(trade).max(bid).max(ask), upper)?, quantity)?;
+        let conservative_notional = multiply(
+            multiply(mark.max(trade).max(bid).max(ask), upper)?,
+            quantity,
+        )?;
         if conservative_notional > cap {
             return Err(DemoRuleError::MaximumNotional);
         }
         Ok(DemoMarketSizing {
-            quantity, reference_notional, mark_notional, minimum_observed_notional, conservative_notional,
+            quantity,
+            reference_notional,
+            mark_notional,
+            minimum_observed_notional,
+            conservative_notional,
         })
     }
 
@@ -517,8 +535,13 @@ mod tests {
     #[test]
     fn v7_target_uses_market_lot_and_conservative_price_envelope() {
         let r = rules();
-        let prices = DemoMarketPrices { reference_close: dec!(1003), ..v7_prices() };
-        let sized = r.preview_market_target(prices, dec!(65), dec!(120)).unwrap();
+        let prices = DemoMarketPrices {
+            reference_close: dec!(1003),
+            ..v7_prices()
+        };
+        let sized = r
+            .preview_market_target(prices, dec!(65), dec!(120))
+            .unwrap();
         assert_eq!(sized.quantity, dec!(0.060));
         assert_eq!(sized.reference_notional, dec!(60.180));
         assert_eq!(sized.mark_notional, dec!(60));
@@ -533,18 +556,33 @@ mod tests {
     fn v7_never_rounds_up_or_clamps_to_a_grid_or_cap() {
         let r = rules();
         let mut prices = v7_prices();
-        assert_eq!(r.preview_market_target(prices, dec!(4), dec!(120)), Err(DemoRuleError::Quantity));
-        assert_eq!(r.preview_market_target(prices, dec!(65), dec!(84)), Err(DemoRuleError::MaximumNotional));
+        assert_eq!(
+            r.preview_market_target(prices, dec!(4), dec!(120)),
+            Err(DemoRuleError::Quantity)
+        );
+        assert_eq!(
+            r.preview_market_target(prices, dec!(65), dec!(84)),
+            Err(DemoRuleError::MaximumNotional)
+        );
         prices.bid = dec!(1);
-        assert_eq!(r.preview_market_target(prices, dec!(65), dec!(120)), Err(DemoRuleError::MinimumNotional));
+        assert_eq!(
+            r.preview_market_target(prices, dec!(65), dec!(120)),
+            Err(DemoRuleError::MinimumNotional)
+        );
         let mut raw = exchange();
         raw["symbols"][0]["filters"][2]["minQty"] = json!("0.006");
         let anchored = select(raw).unwrap();
-        assert_eq!(anchored.preview_market_target(v7_prices(), dec!(65), dec!(120)), Err(DemoRuleError::Quantity));
+        assert_eq!(
+            anchored.preview_market_target(v7_prices(), dec!(65), dec!(120)),
+            Err(DemoRuleError::Quantity)
+        );
         let mut raw = exchange();
         raw["symbols"][0]["filters"][2]["maxQty"] = json!("0.060");
         let bounded = select(raw).unwrap();
-        assert_eq!(bounded.preview_market_target(v7_prices(), dec!(65), dec!(120)), Err(DemoRuleError::Quantity));
+        assert_eq!(
+            bounded.preview_market_target(v7_prices(), dec!(65), dec!(120)),
+            Err(DemoRuleError::Quantity)
+        );
     }
 
     #[test]
@@ -558,45 +596,91 @@ mod tests {
         raw["symbols"][0]["filters"][3]["notional"] = json!("50");
         let r = select(raw).unwrap();
         let prices = DemoMarketPrices {
-            reference_close: dec!(46482.8), mark: dec!(46490.29601449),
-            trade: dec!(46486.40), bid: dec!(46483.20), ask: dec!(46486.40),
+            reference_close: dec!(46482.8),
+            mark: dec!(46490.29601449),
+            trade: dec!(46486.40),
+            bid: dec!(46483.20),
+            ask: dec!(46486.40),
         };
-        let result = r.preview_market_target(prices, dec!(65), dec!(120)).unwrap();
+        let result = r
+            .preview_market_target(prices, dec!(65), dec!(120))
+            .unwrap();
         assert_eq!(result.quantity, dec!(0.0013));
         assert_eq!(result.reference_notional, dec!(60.42764));
         assert!(result.minimum_observed_notional >= dec!(50));
         assert!(result.conservative_notional <= dec!(120));
-        let overpriced = DemoMarketPrices { reference_close: dec!(100000), ..prices };
-        assert_eq!(r.preview_market_target(overpriced, dec!(65), dec!(120)),
-            Err(DemoRuleError::MinimumNotional));
+        let overpriced = DemoMarketPrices {
+            reference_close: dec!(100000),
+            ..prices
+        };
+        assert_eq!(
+            r.preview_market_target(overpriced, dec!(65), dec!(120)),
+            Err(DemoRuleError::MinimumNotional)
+        );
     }
 
     #[test]
     fn v7_price_and_arithmetic_fail_closed() {
         let r = rules();
         for prices in [
-            DemoMarketPrices { reference_close: Decimal::ZERO, ..v7_prices() },
-            DemoMarketPrices { mark: dec!(-1), ..v7_prices() },
-            DemoMarketPrices { trade: Decimal::ZERO, ..v7_prices() },
-            DemoMarketPrices { bid: dec!(1001), ..v7_prices() },
-            DemoMarketPrices { ask: dec!(998), ..v7_prices() },
+            DemoMarketPrices {
+                reference_close: Decimal::ZERO,
+                ..v7_prices()
+            },
+            DemoMarketPrices {
+                mark: dec!(-1),
+                ..v7_prices()
+            },
+            DemoMarketPrices {
+                trade: Decimal::ZERO,
+                ..v7_prices()
+            },
+            DemoMarketPrices {
+                bid: dec!(1001),
+                ..v7_prices()
+            },
+            DemoMarketPrices {
+                ask: dec!(998),
+                ..v7_prices()
+            },
         ] {
-            assert_eq!(r.preview_market_target(prices, dec!(65), dec!(120)), Err(DemoRuleError::Price));
+            assert_eq!(
+                r.preview_market_target(prices, dec!(65), dec!(120)),
+                Err(DemoRuleError::Price)
+            );
         }
-        assert_eq!(r.preview_market_target(v7_prices(), Decimal::ZERO, dec!(120)), Err(DemoRuleError::MaximumNotional));
-        assert_eq!(r.preview_market_target(v7_prices(), dec!(65), Decimal::ZERO), Err(DemoRuleError::MaximumNotional));
-        let huge = DemoMarketPrices { ask: Decimal::MAX, ..v7_prices() };
-        assert_eq!(r.preview_market_target(huge, dec!(65), dec!(120)), Err(DemoRuleError::Arithmetic));
+        assert_eq!(
+            r.preview_market_target(v7_prices(), Decimal::ZERO, dec!(120)),
+            Err(DemoRuleError::MaximumNotional)
+        );
+        assert_eq!(
+            r.preview_market_target(v7_prices(), dec!(65), Decimal::ZERO),
+            Err(DemoRuleError::MaximumNotional)
+        );
+        let huge = DemoMarketPrices {
+            ask: Decimal::MAX,
+            ..v7_prices()
+        };
+        assert_eq!(
+            r.preview_market_target(huge, dec!(65), dec!(120)),
+            Err(DemoRuleError::Arithmetic)
+        );
     }
 
     #[test]
     fn v7_sizing_does_not_cross_the_target_at_decimal_rounding_boundary() {
         let r = rules();
-        let p = DemoMarketPrices { reference_close: dec!(1000.000000000000000001), ..v7_prices() };
+        let p = DemoMarketPrices {
+            reference_close: dec!(1000.000000000000000001),
+            ..v7_prices()
+        };
         let s = r.preview_market_target(p, dec!(65), dec!(120)).unwrap();
         assert_eq!(s.quantity, dec!(0.060));
         assert!(s.reference_notional <= dec!(65));
-        let p = DemoMarketPrices { reference_close: dec!(999.999999999999999999), ..v7_prices() };
+        let p = DemoMarketPrices {
+            reference_close: dec!(999.999999999999999999),
+            ..v7_prices()
+        };
         let s = r.preview_market_target(p, dec!(65), dec!(120)).unwrap();
         assert_eq!(s.quantity, dec!(0.065));
         assert!(s.reference_notional <= dec!(65));
