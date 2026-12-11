@@ -352,7 +352,7 @@ fn validate_funding_rows(
             return Err(RecoveryIncomeError::Flow);
         }
         let boundary = ((row.time + PERIOD / 2) / PERIOD) * PERIOD;
-        if boundary.abs_diff(row.time) > 2000 || !boundaries.insert(boundary) || boundary < start
+        if boundary.abs_diff(row.time) > 2000 || !boundaries.insert(boundary) || boundary < start || boundary > end
             || changes.iter().any(|c| c.time.abs_diff(boundary) <= 2000)
         {
             return Err(RecoveryIncomeError::History);
