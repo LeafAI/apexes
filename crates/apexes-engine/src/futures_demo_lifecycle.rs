@@ -26,7 +26,12 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
-use crate::{futures_demo_market::DemoMarketObservation, futures_demo_position::PositionBasis};
+use crate::{
+    futures_demo_equity::{CloseInputs, DemoEquityError, SettledFillDelta, SettledLedger, V7EquityDiagnostic,
+        V7EquityTracker, completed_close},
+    futures_demo_market::DemoMarketObservation,
+    futures_demo_position::PositionBasis,
+};
 
 const MAX_ORDERS: usize = 100_000;
 
@@ -89,6 +94,7 @@ struct State {
     wallet: Decimal,
     position: Decimal,
     basis: PositionBasis,
+    ledger: SettledLedger,
     last_trade: Option<(i64, i64)>,
     next_intent: u64,
     delivered: HashSet<OrderId>,
@@ -106,6 +112,7 @@ struct Candidate {
     wallet: Decimal,
     position: Decimal,
     basis: PositionBasis,
+    ledger: SettledLedger,
     last_trade: Option<(i64, i64)>,
     status: LiveTerminalStatus,
     exchange_id: i64,
@@ -127,6 +134,7 @@ impl State {
             wallet,
             position: Decimal::ZERO,
             basis: PositionBasis::default(),
+            ledger: SettledLedger::new(wallet),
             last_trade: None,
             next_intent: 1,
             delivered: HashSet::new(),
@@ -244,6 +252,7 @@ impl State {
         let mut wallet = self.wallet;
         let mut position = self.position;
         let mut basis = self.basis;
+        let mut ledger = self.ledger;
         if basis.quantity() != position {
             return Err(Account);
         }
@@ -289,6 +298,8 @@ impl State {
                 return Err(Account);
             }
             quantity = add(quantity, fill.quantity)?;
+            let previous_position = position;
+            let previous_wallet = wallet;
             position = add(position, signed)?;
             basis = basis
                 .after_fill(
@@ -306,6 +317,10 @@ impl State {
             if wallet < Decimal::ZERO {
                 return Err(Account);
             }
+            ledger.apply_fill(SettledFillDelta {
+                previous_quantity: previous_position, next_quantity: position, previous_wallet,
+                next_wallet: wallet, realized: pnl, fee: fill.fee, time_ms: at,
+            }).map_err(|_| Account)?;
             last = Some((at, item.exchange_trade_id));
         }
         if quantity != order.filled_quantity {
@@ -324,6 +339,7 @@ impl State {
             wallet,
             position,
             basis,
+            ledger,
             last_trade: last,
             status,
             exchange_id,
@@ -379,6 +395,7 @@ impl State {
         self.wallet = candidate.wallet;
         self.position = candidate.position;
         self.basis = candidate.basis;
+        self.ledger = candidate.ledger;
         self.last_trade = candidate.last_trade;
         self.delivered.insert(id);
         self.delivered_exchange.insert(candidate.exchange_id);
@@ -580,6 +597,7 @@ pub struct DemoStrategyLifecycle<S> {
     state: State,
     strategy: Option<S>,
     market_cursor: MarketCursor,
+    v7_equity: V7EquityTracker,
 }
 
 impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
@@ -601,6 +619,7 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
             state: State::new(scope, wallet)?,
             strategy: Some(strategy),
             market_cursor: MarketCursor::default(),
+            v7_equity: V7EquityTracker::default(),
         })
     }
 
@@ -743,6 +762,48 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
     }
     pub fn stopped(&self) -> bool {
         self.strategy.is_none()
+    }
+
+    /// Read-only diagnostic from the SAME owned, quiet, original session.
+    /// No caller-supplied wallet, basis or equity; no authenticated REST
+    /// refresh. Neither the close-equity lock nor cooldown is connected
+    /// to order execution until the later durable risk adapter is qualified.
+    pub fn observe_v7_equity(
+        &mut self,
+        session: &DemoDispatchSession,
+        history: &apexes_market_data::futures_demo_history::DemoMarkHistory,
+    ) -> Result<V7EquityDiagnostic, DemoEquityError> {
+        if self.stopped()
+            || session.strategy_binding() != self.binding
+            || self.binding.symbol() != "BTCUSDT"
+            || self.binding.leverage() != 2
+            || self.binding.margin_mode() != MarginMode::Isolated
+            || self.state.pending.is_some()
+            || session.pending_order().is_some()
+            || self.state.market_phase(&session.operator_snapshot()).ok() != Some(MarketPhase::Quiescent)
+        {
+            return Err(DemoEquityError::Scope);
+        }
+        let now = Utc::now();
+        let account = session.strategy_quiescent_account(now)
+            .map_err(|_| DemoEquityError::Account)?
+            .ok_or(DemoEquityError::Account)?;
+        if !account.matches_projection(self.state.wallet, self.state.position) {
+            return Err(DemoEquityError::Account);
+        }
+        let (boundary, mark, observed) = completed_close(history, now.timestamp_millis())?;
+        let basis = self.state.sdk_position().map_err(|_| DemoEquityError::Accounting)?;
+        self.v7_equity.observe(self.state.ledger, CloseInputs {
+            wallet: self.state.wallet,
+            position: self.state.position,
+            average_entry: basis.map(|p| p.average_entry_price),
+            last_fill_ms: self.state.last_trade.map(|(ms, _)| ms),
+            boundary_ms: boundary,
+            mark_close: mark,
+            history_observed_ms: observed,
+            account_received_ms: account.received_at().timestamp_millis(),
+            evaluated_at_ms: now.timestamp_millis(),
+        })
     }
 
     /// Deliver only a positive terminal receipt from the same actual lease.
@@ -917,6 +978,34 @@ mod tests {
             fills,
             account,
         })
+    }
+
+    #[test]
+    fn settled_equity_ledger_commits_only_after_verified_terminal_account() {
+        let mut state = state();
+        let i = intent(Side::Buy, dec!(2), false);
+        let o = order(&i, 1, dec!(2), OrderStatus::Filled);
+        ack(&mut state, i, &o);
+        let f = fill(&o, 1, dec!(2), dec!(0.1), Decimal::ZERO);
+        let prior = state.ledger;
+        assert!(matches!(validate(&state, &o, std::slice::from_ref(&f), &account(dec!(100), dec!(2))),
+            Err(DemoLifecycleError::Account)));
+        assert_eq!(state.ledger, prior);
+        let candidate = validate(&state, &o, &[f], &account(dec!(99.9), dec!(2))).unwrap();
+        assert_eq!(state.ledger, prior);
+        state.commit(o.id, candidate);
+        assert_eq!(state.ledger.wallet().unwrap(), dec!(99.9));
+        let i = intent(Side::Sell, dec!(2), true);
+        let o = order(&i, 2, dec!(2), OrderStatus::Filled);
+        ack(&mut state, i, &o);
+        let f = fill(&o, 2, dec!(2), dec!(0.1), dec!(-0.1));
+        let prior = state.ledger;
+        let candidate = validate(&state, &o, &[f], &account(dec!(99.7), Decimal::ZERO)).unwrap();
+        assert_eq!(state.ledger, prior);
+        state.commit(o.id, candidate);
+        assert_eq!(state.ledger.wallet().unwrap(), dec!(99.7));
+        assert_eq!(state.position, Decimal::ZERO);
+        assert!(state.sdk_position().unwrap().is_none());
     }
 
     #[test]
