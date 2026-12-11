@@ -168,12 +168,12 @@ impl Gate {
     }
 
     fn check_watermark(&self, time: i64) -> Result<(), DemoMarketError> {
-        if let Some(last) = self.last_delivered_ms {
-            if time < last {
-                return Err(DemoMarketError::LateEvent {
-                    lag_ms: last.abs_diff(time),
-                });
-            }
+        if let Some(last) = self.last_delivered_ms
+            && time < last
+        {
+            return Err(DemoMarketError::LateEvent {
+                lag_ms: last.abs_diff(time),
+            });
         }
         Ok(())
     }
