@@ -99,6 +99,101 @@ impl DemoDispatchLimits {
     }
 }
 
+/// Diagnostic preview errors; none grants permission to create or
+/// submit an order. A stale account is not refreshed by this API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DemoV7PreviewError {
+    #[error("V7 diagnostic requires the BTCUSDT isolated 2x demo scope")]
+    Scope,
+    #[error("V7 diagnostic account snapshot is absent, stale or not quiet")]
+    Account,
+    #[error("V7 diagnostic requires zero settled position and no pending order")]
+    NonFlat,
+    #[error("V7 diagnostic risk or collateral reserve refused")]
+    Risk,
+    #[error("V7 diagnostic market sizing refused: {0}")]
+    Rules(DemoRuleError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DemoV7OpeningPreview {
+    pub sizing: crate::futures_demo_rules::DemoMarketSizing,
+    pub effective_cap_usdt: Decimal,
+    pub margin_estimate_usdt: Decimal,
+    pub fee_reserve_usdt: Decimal,
+    pub required_usdt: Decimal,
+    pub minimum_remaining_usdt: Decimal,
+    pub available_after_estimate_usdt: Decimal,
+    pub account_requested_at_ms: i64,
+    pub account_received_at_ms: i64,
+    pub evaluated_at_ms: i64,
+    pub live_execution_authorized: bool,
+}
+
+fn preview_v7_flat(
+    inventory: &DemoFlatInventory,
+    projection: &DemoSettledProjection,
+    account: &DemoAccountObservation,
+    limits: DemoDispatchLimits,
+    minimum: Decimal,
+    prices: crate::futures_demo_rules::DemoMarketPrices,
+    now: DateTime<Utc>,
+) -> Result<DemoV7OpeningPreview, DemoV7PreviewError> {
+    use DemoV7PreviewError::*;
+    if inventory.symbol != "BTCUSDT"
+        || inventory.leverage != 2
+        || inventory.margin_mode != MarginMode::Isolated
+        || account.symbol() != inventory.symbol
+    {
+        return Err(Scope);
+    }
+    if !account.fresh_at(now)
+        || !account.matches_projection(projection.wallet_usdt(), projection.position_quantity())
+    {
+        return Err(Account);
+    }
+    let amounts = account.amounts();
+    if !amounts.position_quantity.is_zero() || !amounts.isolated_wallet_usdt.is_zero() {
+        return Err(NonFlat);
+    }
+    // A flat account must not claim collateral exceeding wallet balance.
+    if amounts.available_usdt > amounts.wallet_usdt || minimum <= Decimal::ZERO {
+        return Err(Risk);
+    }
+    let effective_cap_usdt = Decimal::from(120)
+        .min(limits.max_order_notional)
+        .min(limits.max_position_notional)
+        .min(inventory.exchange_max_notional);
+    let sizing = inventory.symbol_rules.preview_market_target(prices, Decimal::from(65), effective_cap_usdt)
+        .map_err(Rules)?;
+    let (margin_estimate_usdt, fee_reserve_usdt, required_usdt) =
+        opening_reserve(sizing.conservative_notional, inventory.leverage, limits.fee_reserve_rate)
+            .ok_or(Risk)?;
+    let available_after_estimate_usdt = amounts.available_usdt.checked_sub(required_usdt).ok_or(Risk)?;
+    if available_after_estimate_usdt < minimum {
+        return Err(Risk);
+    }
+    Ok(DemoV7OpeningPreview {
+        sizing, effective_cap_usdt, margin_estimate_usdt, fee_reserve_usdt, required_usdt,
+        minimum_remaining_usdt: minimum, available_after_estimate_usdt,
+        account_requested_at_ms: account.requested_at().timestamp_millis(),
+        account_received_at_ms: account.received_at().timestamp_millis(),
+        evaluated_at_ms: now.timestamp_millis(),
+        live_execution_authorized: false,
+    })
+}
+
+// Share the native opening reserve calculation rather than allow the
+// diagnostic to independently choose leverage or a cheaper fee reserve.
+fn opening_reserve(upper: Decimal, leverage: u8, fee_rate: Decimal)
+    -> Option<(Decimal, Decimal, Decimal)>
+{
+    let margin = upper.checked_div(Decimal::from(leverage))?;
+    let fees = upper.checked_mul(fee_rate)?;
+    let required = margin.checked_add(fees)?;
+    Some((margin, fees, required))
+}
+
 fn admit(
     inventory: &DemoFlatInventory,
     projection: &DemoSettledProjection,
@@ -136,9 +231,8 @@ fn admit(
         return Err(DemoDispatchError::Risk);
     }
     let mul = |a: Decimal, b: Decimal| a.checked_mul(b).ok_or(DemoDispatchError::Risk);
-    let fees = mul(upper, limits.fee_reserve_rate)?;
     let required = if intent.reduce_only {
-        fees
+        mul(upper, limits.fee_reserve_rate)?
     } else {
         let prior = mul(quantity.abs(), mark.mark_price)?;
         if prior.checked_add(upper).ok_or(DemoDispatchError::Risk)?
@@ -148,10 +242,8 @@ fn admit(
         {
             return Err(DemoDispatchError::Risk);
         }
-        upper
-            .checked_div(Decimal::from(inventory.leverage))
-            .and_then(|n| n.checked_add(fees))
-            .ok_or(DemoDispatchError::Risk)?
+        opening_reserve(upper, inventory.leverage, limits.fee_reserve_rate)
+            .ok_or(DemoDispatchError::Risk)?.2
     };
     // Keep minimum available collateral as a reserve after admission.
     // This is a conservative preflight, not a guarantee of fill price.
@@ -690,6 +782,26 @@ impl DemoDispatchSession {
             .as_ref()
             .filter(|value| value.fresh_at(at) && value.matches_projection(wallet, quantity))
             .cloned())
+    }
+
+    /// Read-only V7 sizing preview from the original owned session.
+    /// No REST refresh, account mutation, lease transition or submission.
+    /// Do not accept a caller-supplied account snapshot or risk limits.
+    pub fn strategy_v7_opening_preview(
+        &self,
+        prices: crate::futures_demo_rules::DemoMarketPrices,
+    ) -> Result<DemoV7OpeningPreview, DemoV7PreviewError> {
+        let now = Utc::now();
+        if self.pending_order().is_some() || !self.position_quantity().is_zero() {
+            return Err(DemoV7PreviewError::NonFlat);
+        }
+        let account = self.strategy_quiescent_account(now)
+            .map_err(|_| DemoV7PreviewError::Account)?
+            .ok_or(DemoV7PreviewError::Account)?;
+        preview_v7_flat(
+            &self.inventory, &self.projection, &account, self.limits,
+            self.policy.minimum_available_usdt, prices, now,
+        )
     }
 
     /// The selected perpetual instrument from startup-verified symbol rules.
@@ -1261,6 +1373,136 @@ mod tests {
         .unwrap();
         p
     }
+    fn v7_prices() -> crate::futures_demo_rules::DemoMarketPrices {
+        crate::futures_demo_rules::DemoMarketPrices {
+            reference_close: dec!(1000),
+            mark: dec!(1000),
+            trade: dec!(1000),
+            bid: dec!(999),
+            ask: dec!(1001),
+        }
+    }
+
+    fn v7_account(
+        p: &DemoSettledProjection,
+        available: Decimal,
+        requested_at: DateTime<Utc>,
+        received_at: DateTime<Utc>,
+    ) -> DemoAccountObservation {
+        DemoAccountObservation::new(
+            "BTCUSDT".into(),
+            DemoAccountSource::TerminalReconciliation,
+            requested_at,
+            received_at,
+            DemoAccountAmounts {
+                wallet_usdt: p.wallet_usdt(),
+                available_usdt: available,
+                isolated_wallet_usdt: Decimal::ZERO,
+                position_quantity: p.position_quantity(),
+            },
+        ).unwrap()
+    }
+
+    fn v7_flat_preview(
+        p: &DemoSettledProjection,
+        available: Decimal,
+    ) -> Result<DemoV7OpeningPreview, DemoV7PreviewError> {
+        preview_v7_flat(
+            &inventory(), p,
+            &v7_account(p, available, now(), now()),
+            limits(), dec!(100), v7_prices(), now(),
+        )
+    }
+
+    #[test]
+    fn v7_flat_preview_uses_exact_quantity_and_shared_native_reserve() {
+        let p = DemoSettledProjection::from_flat(inventory()).unwrap();
+        let preview = v7_flat_preview(&p, dec!(200)).unwrap();
+        assert_eq!(preview.sizing.quantity, dec!(0.065));
+        assert_eq!(preview.sizing.reference_notional, dec!(65));
+        assert_eq!(preview.sizing.conservative_notional, dec!(84.5845));
+        assert_eq!(preview.effective_cap_usdt, dec!(120));
+        assert_eq!(preview.margin_estimate_usdt, dec!(42.29225));
+        assert_eq!(preview.fee_reserve_usdt, dec!(0.845845));
+        assert_eq!(preview.required_usdt, dec!(43.138095));
+        assert_eq!(preview.available_after_estimate_usdt, dec!(156.861905));
+        assert!(!preview.live_execution_authorized);
+        // On identical fixture prices the stricter preview is at least
+        // as conservative as the real dispatch admission arithmetic.
+        let mut hypothetical = intent();
+        hypothetical.quantity = preview.sizing.quantity;
+        for side in [Side::Buy, Side::Sell] {
+            hypothetical.side = side;
+            let native = check(&p, dec!(200), &hypothetical).unwrap();
+            assert!(preview.sizing.conservative_notional >= native);
+        }
+        assert_eq!(
+            v7_flat_preview(&p, dec!(143.138095)).unwrap().available_after_estimate_usdt,
+            dec!(100)
+        );
+        assert_eq!(v7_flat_preview(&p, dec!(143.138094)), Err(DemoV7PreviewError::Risk));
+    }
+
+    #[test]
+    fn v7_preview_refuses_nonflat_mismatched_or_excess_collateral() {
+        let p = long();
+        assert_eq!(v7_flat_preview(&p, dec!(200)), Err(DemoV7PreviewError::NonFlat));
+        let p = DemoSettledProjection::from_flat(inventory()).unwrap();
+        assert_eq!(v7_flat_preview(&p, dec!(201)), Err(DemoV7PreviewError::Risk));
+        let mut amounts = v7_account(&p, dec!(200), now(), now()).amounts();
+        amounts.wallet_usdt += Decimal::ONE;
+        let wrong = DemoAccountObservation::new(
+            "BTCUSDT".into(), DemoAccountSource::TerminalReconciliation,
+            now(), now(), amounts,
+        ).unwrap();
+        assert_eq!(preview_v7_flat(&inventory(), &p, &wrong, limits(), dec!(100), v7_prices(), now()),
+            Err(DemoV7PreviewError::Account));
+        let wrong = DemoAccountObservation::new(
+            "ETHUSDT".into(), DemoAccountSource::TerminalReconciliation,
+            now(), now(), v7_account(&p, dec!(200), now(), now()).amounts(),
+        ).unwrap();
+        assert_eq!(preview_v7_flat(&inventory(), &p, &wrong, limits(), dec!(100), v7_prices(), now()),
+            Err(DemoV7PreviewError::Scope));
+    }
+
+    #[test]
+    fn v7_preview_refuses_stale_or_future_reconciliation() {
+        let p = DemoSettledProjection::from_flat(inventory()).unwrap();
+        for a in [
+            v7_account(&p, dec!(200), now() - chrono::TimeDelta::seconds(31), now() - chrono::TimeDelta::seconds(1)),
+            v7_account(&p, dec!(200), now(), now() + chrono::TimeDelta::milliseconds(1)),
+        ] {
+            assert_eq!(
+                preview_v7_flat(&inventory(), &p, &a, limits(), dec!(100), v7_prices(), now()),
+                Err(DemoV7PreviewError::Account)
+            );
+        }
+    }
+
+    #[test]
+    fn v7_preview_cannot_raise_owner_caps_or_select_other_leverage() {
+        let p = DemoSettledProjection::from_flat(inventory()).unwrap();
+        let account = v7_account(&p, dec!(200), now(), now());
+        let mut inv = inventory();
+        inv.exchange_max_notional = dec!(84);
+        assert_eq!(
+            preview_v7_flat(&inv, &p, &account, limits(), dec!(100), v7_prices(), now()),
+            Err(DemoV7PreviewError::Rules(DemoRuleError::MaximumNotional))
+        );
+        let restricted = DemoDispatchLimits::new(dec!(84), dec!(84), dec!(0.01)).unwrap();
+        assert_eq!(
+            preview_v7_flat(&inventory(), &p, &account, restricted, dec!(100), v7_prices(), now()),
+            Err(DemoV7PreviewError::Rules(DemoRuleError::MaximumNotional))
+        );
+        for (leverage, mode) in [(1, MarginMode::Isolated), (2, MarginMode::Cross), (3, MarginMode::Isolated)] {
+            let mut inv = inventory();
+            inv.leverage = leverage;
+            inv.margin_mode = mode;
+            assert_eq!(preview_v7_flat(&inv, &p, &account, limits(), dec!(100), v7_prices(), now()),
+                Err(DemoV7PreviewError::Scope));
+        }
+    }
+
     #[test]
     fn risk_configuration_digest_binds_limits_and_canonical_decimals() {
         let sha = "a".repeat(64);
