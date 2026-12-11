@@ -754,10 +754,9 @@ mod tests {
         let mut max_buffered = 0_usize;
         let mut pauses = 0;
         loop {
-            let released = match tokio::time::timeout_at(
-                end,
-                next_released(&mut stream, &mut gate),
-            ).await {
+            let released = match tokio::time::timeout_at(end, next_released(&mut stream, &mut gate))
+                .await
+            {
                 Ok(Ok(value)) => value,
                 Ok(Err(error)) => panic!(
                     "public admission refused: {error}; sequence={seq}; counts={counts:?}; pauses={pauses}"
@@ -768,7 +767,11 @@ mod tests {
             assert!(last_time.is_none_or(|last| time >= last));
             seq += 1;
             assert_eq!(released.sequence, seq);
-            assert!(fresh(&released, Instant::now(), Utc::now().timestamp_millis()));
+            assert!(fresh(
+                &released,
+                Instant::now(),
+                Utc::now().timestamp_millis()
+            ));
             max_age_ms = max_age_ms.max(released.observed_ms.abs_diff(time));
             max_buffered = max_buffered.max(gate.buffer.len());
             match released.event {
@@ -792,7 +795,10 @@ mod tests {
             counts[0], counts[1], counts[2]
         );
         assert!(counts.into_iter().all(|n| n > 0));
-        assert!(pauses >= 2, "insufficient public observations to exercise pauses");
+        assert!(
+            pauses >= 2,
+            "insufficient public observations to exercise pauses"
+        );
     }
 
     #[test]
