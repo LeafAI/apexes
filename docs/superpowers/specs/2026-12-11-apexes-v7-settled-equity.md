@@ -55,3 +55,14 @@ quiescent account observations across intervals, persistent strategy
 checkpoint and recovery with the original owner, and actual paper/runtime
 qualification. Do not treat this diagnostic as a full V7 adapter or
 evidence of profitability.
+
+## Local qualification (2026-12-11)
+
+On aarch64 macOS all 29 targeted tests passed: seven settled-equity
+and 22 existing/extended terminal lifecycle tests. Strict all-target
+Clippy for apexes-engine passed with warnings denied. The ledger
+independently checks signed position and nonregressing fill time.
+Fixtures cover partial reductions, actual net loss including entry
+fees, exact cooldown expiry, long and short valuation, sticky risk
+lock, missing boundaries and atomic rejection. No authenticated
+account or order access was performed by this qualification.

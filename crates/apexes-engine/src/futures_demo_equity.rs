@@ -535,8 +535,14 @@ mod tests {
                 ..base
             },
             SettledFillDelta { time_ms: 0, ..base },
-            SettledFillDelta { time_ms: BOUNDARY + 9_999, ..base },
-            SettledFillDelta { previous_quantity: dec!(0.002), ..base },
+            SettledFillDelta {
+                time_ms: BOUNDARY + 9_999,
+                ..base
+            },
+            SettledFillDelta {
+                previous_quantity: dec!(0.002),
+                ..base
+            },
         ] {
             let mut trial = ledger;
             assert_eq!(trial.apply_fill(bad), Err(DemoEquityError::Accounting));
