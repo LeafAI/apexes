@@ -234,7 +234,7 @@ impl FuturesDemoOwnershipLease {
     /// original writer lock. No read can become submission authority.
     pub async fn v7_settlement_evidence(&mut self) -> Result<RecoveryEvidence, Error> {
         if self.poisoned || !self.is_oms_writer()
-            || self.phase != FuturesDemoOwnershipPhase::ExecutionUnresolved
+
         {
             return Err(Error::Transition);
         }
@@ -244,7 +244,13 @@ impl FuturesDemoOwnershipLease {
             if !present(&mut self.conn).await? { return Err(Error::Schema); }
             let evidence = recovery::sample(&mut self.conn,&self.owner).await?;
             if evidence.pending_order.is_some() { return Err(Error::Recovery); }
-            project_funding(&evidence)?;
+            if self.phase == FuturesDemoOwnershipPhase::Observing {
+                if evidence.startup_baseline.is_some() || !evidence.orders.is_empty() || !evidence.v7_funding.is_empty() {
+                    return Err(Error::Recovery);
+                }
+            } else {
+                project_funding(&evidence)?;
+            }
             self.verify_inner().await?;
             Ok(evidence)
         }).await.map_err(|_|Error::Storage)?;

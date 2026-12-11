@@ -888,6 +888,26 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
         persist(directory, record)
     }
 
+    pub(crate) fn checkpoint_v7_runtime(
+        &mut self, session:&DemoDispatchSession,
+        history:&apexes_market_data::futures_demo_history::DemoMarkHistory,
+        frame:crate::futures_demo_momentum::PublicPriceFrame,
+        directory:&std::path::Path,
+        previous:Option<&crate::futures_demo_v7_checkpoint::SelectedCheckpoint>,
+        evidence:&apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
+    )->Result<crate::futures_demo_v7_checkpoint::SelectedCheckpoint,crate::futures_demo_v7_checkpoint::CheckpointError>{
+        use crate::futures_demo_v7_checkpoint::{CheckpointError,CheckpointIdentity,next_checkpoint,persist};
+        use sha2::{Digest,Sha256};
+        if !session.v7_enabled() {return Err(CheckpointError::State);}
+        let policy_sha=format!("{:x}",Sha256::digest(b"apexes-v7-runtime-policy-v1"));
+        let identity=CheckpointIdentity::new(self.binding.owner_sha256().into(),self.binding.epoch(),self.binding.session_id(),policy_sha)?;
+        let opening=crate::futures_demo_momentum::evaluate_opening_diagnostic(history,frame,session).map_err(|_|CheckpointError::State)?;
+        let equity=self.observe_v7_equity(session,history).map_err(|_|CheckpointError::State)?;
+        let mut record=next_checkpoint(&identity,previous,&opening,&equity)?;
+        record.bind_oms(evidence)?;
+        persist(directory,record)
+    }
+
     /// Deliver only a positive terminal receipt from the same actual lease.
     /// Take the strategy before awaiting its blocking worker: if canceled or
     /// panicked, the adapter cannot reuse the strategy or redeliver callbacks.

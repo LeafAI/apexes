@@ -289,6 +289,8 @@ impl DemoMarketObservation {
     pub fn warmup_observations(&self) -> u64 {
         self.released.warmup_count
     }
+    pub(crate) fn observed_ms(&self) -> i64 { self.released.observed_ms }
+
     pub fn is_fresh(&self) -> bool {
         fresh(
             &self.released,

@@ -799,6 +799,21 @@ impl DemoDispatchSession {
         self.v7_enabled=true;
         Ok(())
     }
+    pub async fn v7_runtime_evidence(&mut self) -> Result<apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence, DemoDispatchError> {
+        if !self.v7_enabled { return Err(DemoDispatchError::Configuration); }
+        let before = self.strategy_quiescent_projection()?;
+        let evidence = self.lease.v7_settlement_evidence().await.map_err(|_| DemoDispatchError::Durable)?;
+        if self.strategy_quiescent_projection()? != before || evidence.signed_quantity != before.1 {
+            return Err(DemoDispatchError::Durable);
+        }
+        if self.lease.phase() == FuturesDemoOwnershipPhase::ExecutionUnresolved {
+            let p = apexes_oms::futures_demo_ownership::v7_funding::project_funding(&evidence)
+                .map_err(|_| DemoDispatchError::Durable)?;
+            if p.wallet_usdt != before.0 { return Err(DemoDispatchError::Durable); }
+        }
+        Ok(evidence)
+    }
+
     pub fn v7_enabled(&self)->bool {self.v7_enabled}
 
     async fn settle_v7_funding(&mut self, observation:&DemoPrivateObservation, delta:&DemoAccountDelta)

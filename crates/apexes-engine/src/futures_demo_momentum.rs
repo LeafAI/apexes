@@ -35,7 +35,7 @@ pub struct PublicPriceFrame {
 }
 
 impl PublicPriceFrame {
-    fn valid_at(self, boundary: i64, history_observed: i64) -> bool {
+    pub(crate) fn valid_at(self, boundary: i64, history_observed: i64) -> bool {
         let now = self.decision_ms;
         let points = [self.trade, self.mark, self.bid, self.ask];
         self.bid.price < self.ask.price
