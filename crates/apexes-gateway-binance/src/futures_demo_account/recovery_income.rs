@@ -581,6 +581,12 @@ impl BinanceFuturesDemoAccount {
             if fees != known.projection.fees_usdt || pnl != known.projection.realized_pnl_usdt {
                 return Err(RecoveryIncomeError::History);
             }
+            let durable = &guard.evidence().v7_funding;
+            if second.1.len() < durable.len() || second.1.iter().zip(durable).any(|(remote, local)|
+                remote.transaction_id != local.transaction_id || remote.time_ms != local.settlement_ms
+                || remote.amount_usdt != local.amount_usdt || remote.signed_position != local.signed_position) {
+                return Err(RecoveryIncomeError::History);
+            }
             let (net, wallet) = funding_wallet(baseline, &second.1, last.wallet_usdt)?;
             guard
                 .verify_unchanged()

@@ -844,7 +844,7 @@ impl DemoDispatchSession {
             || last.signed_position!=position.quantity
         {return Err(DemoDispatchError::Foreign);}
         let binding=self.strategy_binding();
-        let record=FundingRecord {
+        let mut record=FundingRecord {
             sequence:first.len() as i64,owner_sha256:binding.owner_sha256().into(),epoch:binding.epoch(),session_id:binding.session_id(),
             transaction_id:last.transaction_id,settlement_ms:last.time_ms,observed_at_ms:Utc::now().timestamp_millis(),
             fill_count:evidence.orders.iter().map(|o|o.fills.len() as i64).sum(),
@@ -859,6 +859,7 @@ impl DemoDispatchSession {
         if first!=second || account.isolated_wallet!=position.isolated_wallet
         {return Err(DemoDispatchError::Foreign);}
         self.pump.quiet()?;
+        record.observed_at_ms = Utc::now().timestamp_millis();
         let next=self.lease.commit_v7_funding(&evidence,record.clone()).await.map_err(|_|DemoDispatchError::Durable)?;
         if next.wallet_usdt!=candidate.wallet_usdt() || next.signed_position!=candidate.position_quantity(){
             return Err(DemoDispatchError::Durable);

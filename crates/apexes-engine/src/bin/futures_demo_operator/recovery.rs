@@ -56,7 +56,7 @@ fn report(identity: Value, evidence: &RecoveryEvidence) -> Value {
             })
         })
         .collect::<Vec<_>>();
-    json!({
+    let mut report = json!({
         "recovery_report_version": "apexes-futures-demo-native-recovery-v1",
         "action": "inspect-recovery",
         "identity": identity,
@@ -85,7 +85,9 @@ fn report(identity: Value, evidence: &RecoveryEvidence) -> Value {
         "ownership_release_authorized": false,
         "resume_authorized": false,
         "automatic_restart_allowed": false,
-    })
+    });
+    if !evidence.v7_funding.is_empty() { report["v7_funding"]=json!(evidence.v7_funding); }
+    report
 }
 
 pub(super) fn selected_report(
