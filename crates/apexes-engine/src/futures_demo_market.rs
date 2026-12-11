@@ -391,35 +391,45 @@ impl DemoMarketFeed {
 
     async fn next_inner(&mut self) -> Result<DemoMarketObservation, DemoMarketError> {
         let stream = self.stream.as_mut().ok_or(DemoMarketError::Ended)?;
-        loop {
-            // A due timer is not evidence that socket input is empty.
-            // In particular, the owner may have awaited an order dispatch
-            // since the last poll. Drain bounded ready input first.
-            drain_ready(stream, |event| {
-                self.gate
-                    .accept(event, Instant::now(), Utc::now().timestamp_millis())
-            })?;
-            let now = Instant::now();
-            let wall_ms = Utc::now().timestamp_millis();
-            if let Some(released) = self.gate.release(now, wall_ms)? {
-                return Ok(DemoMarketObservation {
-                    binding: self.binding.clone(),
-                    feed_id: self.feed_id,
-                    source: self.source,
-                    instrument: self.instrument.clone(),
-                    released,
-                });
-            }
-            let wakeup = self.gate.wakeup(now, wall_ms);
-            tokio::select! {
-                // Return to the bounded ready drain even when the timer
-                // wins against a ready socket. Never publish on timer alone.
-                biased;
-                _ = sleep_until(wakeup) => {},
-                event = stream.next() => {
-                    let event = event.ok_or(DemoMarketError::Transport)?;
-                    self.gate.accept(event, Instant::now(), Utc::now().timestamp_millis())?;
-                }
+        let released = next_released(stream, &mut self.gate).await?;
+        Ok(DemoMarketObservation {
+            binding: self.binding.clone(),
+            feed_id: self.feed_id,
+            source: self.source,
+            instrument: self.instrument.clone(),
+            released,
+        })
+    }
+}
+
+/// The exact admission pump used by the owner. Kept independent of the
+/// session binding so a public-only qualification can exercise it without
+/// creating an owner, accessing private endpoints, or dispatching orders.
+async fn next_released(
+    stream: &mut BoxStream<'static, MarketEvent>,
+    gate: &mut Gate,
+) -> Result<Released, DemoMarketError> {
+    loop {
+        // A due timer is not evidence that socket input is empty.
+        // In particular, the owner may have awaited an order dispatch
+        // since the last poll. Drain bounded ready input first.
+        drain_ready(stream, |event| {
+            gate.accept(event, Instant::now(), Utc::now().timestamp_millis())
+        })?;
+        let now = Instant::now();
+        let wall_ms = Utc::now().timestamp_millis();
+        if let Some(released) = gate.release(now, wall_ms)? {
+            return Ok(released);
+        }
+        let wakeup = gate.wakeup(now, wall_ms);
+        tokio::select! {
+            // Return to the bounded ready drain even when the timer
+            // wins against a ready socket. Never publish on timer alone.
+            biased;
+            _ = sleep_until(wakeup) => {},
+            event = stream.next() => {
+                let event = event.ok_or(DemoMarketError::Transport)?;
+                gate.accept(event, Instant::now(), Utc::now().timestamp_millis())?;
             }
         }
     }
@@ -720,6 +730,71 @@ mod tests {
         assert!(!fresh(&first, mono(base, 251), WALL + 249));
         assert!(!fresh(&first, mono(base, 251), WALL + 2251));
     }
+    /// Explicit public-network qualification, never part of normal CI.
+    /// Exercise the real provider and admission pump with controlled owner
+    /// pauses. The bounded duration and fixed endpoint are intentional.
+    #[tokio::test]
+    #[ignore = "requires public Binance USD-M Demo WebSocket access"]
+    async fn public_demo_admission_soak_with_owner_pauses() {
+        let instrument = instrument();
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(20),
+            BinanceFuturesDemoProvider.subscribe(std::slice::from_ref(&instrument)),
+        )
+        .await
+        .expect("bounded public connect")
+        .expect("public demo subscription");
+        let start = Instant::now();
+        let end = start + Duration::from_secs(45);
+        let mut gate = Gate::new(&instrument, start).unwrap();
+        let mut counts = [0_u64; 3];
+        let mut last_time = None;
+        let mut seq = 0;
+        let mut max_age_ms = 0_u64;
+        let mut max_buffered = 0_usize;
+        let mut pauses = 0;
+        loop {
+            let released = match tokio::time::timeout_at(
+                end,
+                next_released(&mut stream, &mut gate),
+            ).await {
+                Ok(Ok(value)) => value,
+                Ok(Err(error)) => panic!(
+                    "public admission refused: {error}; sequence={seq}; counts={counts:?}; pauses={pauses}"
+                ),
+                Err(_) => break,
+            };
+            let time = event_time(&released.event).unwrap().timestamp_millis();
+            assert!(last_time.is_none_or(|last| time >= last));
+            seq += 1;
+            assert_eq!(released.sequence, seq);
+            assert!(fresh(&released, Instant::now(), Utc::now().timestamp_millis()));
+            max_age_ms = max_age_ms.max(released.observed_ms.abs_diff(time));
+            max_buffered = max_buffered.max(gate.buffer.len());
+            match released.event {
+                MarketEvent::Trade(_) => counts[0] += 1,
+                MarketEvent::Tick(_) => counts[1] += 1,
+                MarketEvent::MarkPrice(_) => counts[2] += 1,
+                _ => panic!("unexpected public market event"),
+            }
+            last_time = Some(time);
+            if seq % 20 == 0 {
+                let pause = [250, 500, 1000][pauses % 3];
+                pauses += 1;
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+                if Instant::now() >= end {
+                    break;
+                }
+            }
+        }
+        println!(
+            "public demo admission: events={seq} trade={} quote={} mark={} pauses={pauses} max_event_age_ms={max_age_ms} max_retained_after_release={max_buffered}",
+            counts[0], counts[1], counts[2]
+        );
+        assert!(counts.into_iter().all(|n| n > 0));
+        assert!(pauses >= 2, "insufficient public observations to exercise pauses");
+    }
+
     #[test]
     fn rejects_non_perpetual_instrument_even_with_same_symbol() {
         let mut instrument = instrument();
