@@ -103,6 +103,18 @@ impl DemoSettledProjection {
         self.position
     }
 
+    pub(super) fn apply_funding_record(
+        &mut self, record: &apexes_oms::futures_demo_ownership::v7_funding::FundingRecord,
+    ) -> Result<(), SettledError> {
+        if self.position.is_zero() || self.position != record.signed_position
+            || self.wallet != record.wallet_before_usdt
+            || self.wallet.checked_add(record.amount_usdt) != Some(record.wallet_after_usdt)
+            || record.wallet_after_usdt < Decimal::ZERO
+        { return Err(SettledError::Mismatch); }
+        self.wallet = record.wallet_after_usdt;
+        Ok(())
+    }
+
     /// Apply one full terminal order exactly once. Caller must supply
     /// authenticated and committed evidence, not a stream fill or an
     /// arbitrary estimate. Zero fills on a canceled order are valid.

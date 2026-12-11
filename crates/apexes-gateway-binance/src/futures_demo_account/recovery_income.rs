@@ -481,6 +481,37 @@ impl BinanceFuturesDemoAccount {
         validate_rows(rows, expected, symbol, start, end)
     }
 
+    /// The complete unfiltered income window for the running, quiescent
+    /// original owner. No remote order suffix is admitted.
+    pub(super) async fn running_funding_rows(
+        &self, local: &RecoveryEvidence,
+    ) -> Result<Vec<FundingPayment>, RecoveryIncomeError> {
+        use apexes_core::Side;
+        let start = baseline_start(local)?;
+        if local.pending_order.is_some() { return Err(RecoveryIncomeError::History); }
+        let end = self.income_clock().await?;
+        window(start,end)?;
+        let mut expected = Expected::new();
+        let mut changes = Vec::new();
+        for order in &local.orders {
+            let sign = if order.order.side == Side::Buy { Decimal::ONE } else { -Decimal::ONE };
+            for durable in &order.fills {
+                let fill = &durable.fill;
+                let time = fill.filled_at.timestamp_millis();
+                insert_trade(&mut expected,durable.exchange_trade_id,fill.fee,
+                    durable.realized_pnl_usdt.ok_or(RecoveryIncomeError::History)?,time,start,end)?;
+                changes.push(ExposureChange { time, quantity:sign*fill.quantity });
+            }
+        }
+        let rows:Vec<WireIncome> = self.read_signed_query(PATH, |timestamp| query(start,end,timestamp))
+            .await.map_err(RecoveryIncomeError::Account)?;
+        let (trade,funding)=validate_funding_rows(rows,&expected,&changes,start,end)?;
+        if totals(&trade)? != (local.fees_usdt,local.realized_pnl_usdt) {
+            return Err(RecoveryIncomeError::History);
+        }
+        Ok(funding)
+    }
+
     /// Read-only funding-aware audit of the original unresolved owner.
     /// The strict legacy audit/finalization APIs are not relaxed.
     /// Never commit missing fills, income, or resume a session here.

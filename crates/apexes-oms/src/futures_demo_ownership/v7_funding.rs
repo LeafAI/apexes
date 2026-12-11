@@ -224,6 +224,12 @@ pub(super) async fn read(conn: &mut PgConnection) -> Result<Vec<FundingRecord>, 
 }
 
 impl FuturesDemoOwnershipLease {
+    /// The opt-in journal must be provisioned before the initial claim is used.
+    pub async fn v7_journal_available(&mut self) -> Result<bool, Error> {
+        self.verify().await?;
+        present(&mut self.conn).await
+    }
+
     /// Inspect the complete owned durable prefix while retaining the
     /// original writer lock. No read can become submission authority.
     pub async fn v7_settlement_evidence(&mut self) -> Result<RecoveryEvidence, Error> {

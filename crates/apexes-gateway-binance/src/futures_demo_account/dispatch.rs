@@ -640,9 +640,21 @@ impl DemoTerminalReceipt {
     }
 }
 
+/// Positive owned funding receipt returned only after durable append.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DemoFundingReceipt {
+    binding: DemoSessionBinding,
+    record: apexes_oms::futures_demo_ownership::v7_funding::FundingRecord,
+}
+impl DemoFundingReceipt {
+    pub fn binding(&self)->&DemoSessionBinding { &self.binding }
+    pub fn record(&self)->&apexes_oms::futures_demo_ownership::v7_funding::FundingRecord { &self.record }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum DemoSessionUpdate {
     AccountObserved,
+    FundingSettled(Box<DemoFundingReceipt>),
     OrderCommitted {
         order: Order,
         new_fill_count: usize,
@@ -668,6 +680,7 @@ pub struct DemoDispatchSession {
     inventory: DemoFlatInventory,
     startup_observed_ms: i64,
     last_account_observation: Option<DemoAccountObservation>,
+    v7_enabled: bool,
     projection: DemoSettledProjection,
     pending: Option<PendingOrder>,
     last_settled: Option<(OrderId, i64)>,
@@ -762,6 +775,7 @@ impl DemoDispatchSession {
             pump,
             inventory,
             last_account_observation,
+            v7_enabled:false,
             startup_observed_ms: Utc::now().timestamp_millis(),
             projection,
             pending: None,
@@ -769,6 +783,79 @@ impl DemoDispatchSession {
             draining: false,
             ended: false,
         })
+    }
+
+    /// Explicit V7 mode, only at the original flat startup with the
+    /// dedicated append-only schema. Legacy dispatch never adopts funding.
+    pub async fn enable_v7_funding(&mut self) -> Result<(),DemoDispatchError> {
+        if self.strategy_startup_wallet().is_none() || self.policy.symbol != "BTCUSDT"
+            || self.policy.leverage != 2 || self.policy.margin_mode != MarginMode::Isolated
+            || self.v7_enabled
+        { return Err(DemoDispatchError::Configuration); }
+        self.pump.quiet()?;
+        if !self.lease.v7_journal_available().await.map_err(|_|DemoDispatchError::Durable)? {
+            return Err(DemoDispatchError::Configuration);
+        }
+        self.v7_enabled=true;
+        Ok(())
+    }
+    pub fn v7_enabled(&self)->bool {self.v7_enabled}
+
+    async fn settle_v7_funding(&mut self, observation:&DemoPrivateObservation, delta:&DemoAccountDelta)
+        ->Result<DemoSessionUpdate,DemoDispatchError> {
+        use apexes_oms::futures_demo_ownership::v7_funding::{FundingRecord,project_funding};
+        if !self.v7_enabled || self.pending.is_some() || self.projection.position_quantity().is_zero()
+        { return Err(DemoDispatchError::Foreign); }
+        let balance=delta.balance.as_ref().ok_or(DemoDispatchError::Foreign)?;
+        let position=delta.position.as_ref().ok_or(DemoDispatchError::Foreign)?;
+        if position.symbol!=self.policy.symbol || position.margin_mode!=self.policy.margin_mode
+            || position.quantity!=self.projection.position_quantity()
+            || self.projection.wallet_usdt().checked_add(balance.balance_change)!=Some(balance.wallet_usdt)
+        {return Err(DemoDispatchError::Foreign);}
+        self.last_account_observation=None;
+        self.pump.quiet()?;
+        let evidence=self.lease.v7_settlement_evidence().await.map_err(|_|DemoDispatchError::Durable)?;
+        let old=project_funding(&evidence).map_err(|_|DemoDispatchError::Durable)?;
+        if old.wallet_usdt!=self.projection.wallet_usdt() || old.signed_position!=position.quantity {
+            return Err(DemoDispatchError::Durable);
+        }
+        let first=self.account.running_funding_rows(&evidence).await.map_err(|_|DemoDispatchError::Foreign)?;
+        if first.len()!=evidence.v7_funding.len()+1
+            || first.iter().zip(&evidence.v7_funding).any(|(a,b)|a.transaction_id!=b.transaction_id
+                || a.time_ms!=b.settlement_ms || a.amount_usdt!=b.amount_usdt || a.signed_position!=b.signed_position)
+        {return Err(DemoDispatchError::Foreign);}
+        let last=first.last().ok_or(DemoDispatchError::Foreign)?;
+        if last.time_ms.abs_diff(observation.transaction_ms)>2000 || last.amount_usdt!=balance.balance_change
+            || last.signed_position!=position.quantity
+        {return Err(DemoDispatchError::Foreign);}
+        let binding=self.strategy_binding();
+        let record=FundingRecord {
+            sequence:first.len() as i64,owner_sha256:binding.owner_sha256().into(),epoch:binding.epoch(),session_id:binding.session_id(),
+            transaction_id:last.transaction_id,settlement_ms:last.time_ms,observed_at_ms:Utc::now().timestamp_millis(),
+            fill_count:evidence.orders.iter().map(|o|o.fills.len() as i64).sum(),
+            signed_position:position.quantity,amount_usdt:last.amount_usdt,
+            wallet_before_usdt:old.wallet_usdt,wallet_after_usdt:balance.wallet_usdt,
+        };
+        let mut candidate=self.projection.clone();
+        candidate.apply_funding_record(&record).map_err(DemoDispatchError::Settled)?;
+        let requested_at=Utc::now();
+        let account=self.account.observe_settled_account(&self.policy,&candidate).await.map_err(DemoDispatchError::Settled)?;
+        let second=self.account.running_funding_rows(&evidence).await.map_err(|_|DemoDispatchError::Foreign)?;
+        if first!=second || account.isolated_wallet!=position.isolated_wallet
+        {return Err(DemoDispatchError::Foreign);}
+        self.pump.quiet()?;
+        let next=self.lease.commit_v7_funding(&evidence,record.clone()).await.map_err(|_|DemoDispatchError::Durable)?;
+        if next.wallet_usdt!=candidate.wallet_usdt() || next.signed_position!=candidate.position_quantity(){
+            return Err(DemoDispatchError::Durable);
+        }
+        self.pump.quiet()?;
+        self.projection=candidate;
+        self.last_account_observation=DemoAccountObservation::new(self.policy.symbol.clone(),
+            DemoAccountSource::QuiescentReconciliation,requested_at,Utc::now(),DemoAccountAmounts {
+                wallet_usdt:account.wallet_usdt,available_usdt:account.available_usdt,isolated_wallet_usdt:account.isolated_wallet,
+                position_quantity:account.position_quantity,
+            });
+        Ok(DemoSessionUpdate::FundingSettled(Box::new(DemoFundingReceipt {binding,record})))
     }
 
     /// Only the original, never-armed flat startup can seed callback state.
@@ -839,6 +926,13 @@ impl DemoDispatchSession {
                 .verify()
                 .await
                 .map_err(|_| DemoDispatchError::Durable)?;
+            if self.v7_enabled && self.lease.phase()==FuturesDemoOwnershipPhase::ExecutionUnresolved {
+                let evidence=self.lease.v7_settlement_evidence().await.map_err(|_|DemoDispatchError::Durable)?;
+                let funding=self.account.running_funding_rows(&evidence).await.map_err(|_|DemoDispatchError::Foreign)?;
+                if funding.len()!=evidence.v7_funding.len() || funding.iter().zip(&evidence.v7_funding).any(|(a,b)|
+                    a.transaction_id!=b.transaction_id || a.time_ms!=b.settlement_ms || a.amount_usdt!=b.amount_usdt || a.signed_position!=b.signed_position)
+                {return Err(DemoDispatchError::Foreign);}
+            }
             let observed = self
                 .account
                 .observe_settled_account(&self.policy, &self.projection)
@@ -1139,6 +1233,9 @@ impl DemoDispatchSession {
         observation: DemoPrivateObservation,
     ) -> Result<DemoSessionUpdate, DemoDispatchError> {
         if let DemoPrivateEvent::Account(delta) = &observation.event {
+            if delta.reason == DemoAccountReason::Funding {
+                return self.settle_v7_funding(&observation,delta).await;
+            }
             if delta.reason != DemoAccountReason::Order {
                 return Err(DemoDispatchError::Foreign);
             }
