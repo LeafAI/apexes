@@ -594,6 +594,15 @@ pub struct DemoSessionBinding {
 }
 
 impl DemoSessionBinding {
+    pub fn owner_sha256(&self) -> &str {
+        &self.owner_sha256
+    }
+    pub fn epoch(&self) -> i64 {
+        self.epoch
+    }
+    pub fn session_id(&self) -> Uuid {
+        self.session_id
+    }
     pub fn symbol(&self) -> &str {
         &self.symbol
     }
