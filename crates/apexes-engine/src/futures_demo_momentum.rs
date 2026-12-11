@@ -1,9 +1,14 @@
 //! Public-only causal V7 decision diagnostics. No account or order authority.
 //! A candidate is an observation, not an OrderIntent or fill.
+use apexes_gateway_binance::{
+    futures_demo_account::dispatch::{DemoDispatchSession, DemoV7OpeningPreview},
+    futures_demo_rules::DemoMarketPrices,
+};
 use apexes_market_data::futures_demo_history::{
     BAR_MS, DemoMarkHistory, FundingObservation, WARMUP_BARS,
 };
 use apexes_strategy::demo_momentum::{Bar, MarkMomentum, completed_mark_momentum};
+use chrono::Utc;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::Serialize;
 
@@ -192,6 +197,106 @@ pub fn evaluate(
     })
 }
 
+#[derive(Debug, Serialize)]
+pub struct OpeningDiagnostic {
+    pub decision: DecisionReport,
+    pub sizing: Option<DemoV7OpeningPreview>,
+    pub refusal: Option<String>,
+    pub live_execution_authorized: bool,
+}
+
+fn diagnostic_prices(
+    history: &DemoMarkHistory,
+    frame: PublicPriceFrame,
+) -> Option<DemoMarketPrices> {
+    // Use the original Decimal candle, not the f64 indicator reference.
+    let last = history.bars().last()?;
+    if last.open_ms.checked_add(BAR_MS)? != history.end_exclusive_ms() {
+        return None;
+    }
+    Some(DemoMarketPrices {
+        reference_close: last.close,
+        mark: frame.mark.price,
+        trade: frame.trade.price,
+        bid: frame.bid.price,
+        ask: frame.ask.price,
+    })
+}
+
+fn preview_frame_current(
+    frame: PublicPriceFrame,
+    boundary: i64,
+    history_observed_ms: i64,
+    now: i64,
+) -> bool {
+    now >= frame.decision_ms
+        && boundary > 0
+        && boundary % DAY_MS == 0
+        && now >= boundary
+        && now.saturating_sub(boundary) <= ENTRY_WINDOW_MS
+        && PublicPriceFrame {
+            decision_ms: now,
+            ..frame
+        }
+        .valid_at(boundary, history_observed_ms)
+}
+
+/// Evaluate a causal public frame against an already-owned quiet demo
+/// session. This is deliberately not called by the run loop and cannot
+/// register a strategy or construct an OrderIntent. In particular, an
+/// account observation missing at this seam is not fetched or inferred.
+pub fn evaluate_opening_diagnostic(
+    history: &DemoMarkHistory,
+    frame: PublicPriceFrame,
+    session: &DemoDispatchSession,
+) -> Result<OpeningDiagnostic, DecisionError> {
+    let decision = evaluate(history, frame)?;
+    let mut report = OpeningDiagnostic {
+        decision,
+        sizing: None,
+        refusal: None,
+        live_execution_authorized: false,
+    };
+    if report.decision.status != DecisionStatus::DirectionalCandidate {
+        return Ok(report);
+    }
+    // Revalidate the captured prices against actual time before consulting
+    // account state. A cached diagnostic cannot be revived by resetting its
+    // decision timestamp, nor can a previous daily boundary be reopened.
+    let now = Utc::now().timestamp_millis();
+    let boundary = history.end_exclusive_ms();
+    if !preview_frame_current(frame, boundary, history.observed_at_ms(), now)
+        || history.settled_before_boundary(boundary, now) != report.decision.funding
+    {
+        report.refusal = Some("decision_expired".into());
+        return Ok(report);
+    }
+    let Some(prices) = diagnostic_prices(history, frame) else {
+        report.refusal = Some("reference_unavailable".into());
+        return Ok(report);
+    };
+    match session.strategy_v7_opening_preview(prices) {
+        Ok(preview) => {
+            if preview.evaluated_at_ms < now
+                || !preview_frame_current(
+                    frame,
+                    boundary,
+                    history.observed_at_ms(),
+                    preview.evaluated_at_ms,
+                )
+                || history.settled_before_boundary(boundary, preview.evaluated_at_ms)
+                    != report.decision.funding
+            {
+                report.refusal = Some("decision_expired".into());
+            } else {
+                report.sizing = Some(preview);
+            }
+        }
+        Err(error) => report.refusal = Some(error.to_string()),
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +338,65 @@ mod tests {
                 decision_ms: MIDNIGHT + 5_000,
             },
         }
+    }
+
+    #[test]
+    fn diagnostic_does_not_revive_expired_candidate_or_move_its_boundary() {
+        let x = input();
+        assert!(preview_frame_current(
+            x.prices,
+            MIDNIGHT,
+            x.observed,
+            MIDNIGHT + 6_500
+        ));
+        for now in [
+            MIDNIGHT + 4_999,
+            MIDNIGHT + 6_501,
+            MIDNIGHT + ENTRY_WINDOW_MS + 1,
+        ] {
+            assert!(!preview_frame_current(x.prices, MIDNIGHT, x.observed, now));
+        }
+        assert!(!preview_frame_current(
+            x.prices,
+            MIDNIGHT - BAR_MS,
+            x.observed,
+            MIDNIGHT + 5_000
+        ));
+        assert!(!preview_frame_current(
+            x.prices,
+            MIDNIGHT,
+            MIDNIGHT + 4_801,
+            MIDNIGHT + 5_000
+        ));
+        let mut late = x.prices;
+        let point = PricePoint {
+            event_ms: MIDNIGHT + ENTRY_WINDOW_MS - 500,
+            observed_ms: MIDNIGHT + ENTRY_WINDOW_MS - 200,
+            ..late.trade
+        };
+        late.trade = point;
+        late.mark = point;
+        late.bid = PricePoint {
+            price: dec!(49999),
+            ..point
+        };
+        late.ask = PricePoint {
+            price: dec!(50001),
+            ..point
+        };
+        late.decision_ms = MIDNIGHT + ENTRY_WINDOW_MS;
+        assert!(preview_frame_current(
+            late,
+            MIDNIGHT,
+            x.observed,
+            late.decision_ms
+        ));
+        assert!(!preview_frame_current(
+            late,
+            MIDNIGHT,
+            x.observed,
+            late.decision_ms + 1
+        ));
     }
 
     #[test]
