@@ -673,25 +673,25 @@ fn replay_window(
         if let Some(bar) = bar {
             last = Some(bar.close);
         }
-        if i == b - 1 {
-            if let Some(p) = pos.take() {
-                let last_price = last.ok_or(ReplayError::Arithmetic)?;
-                r.modeled_terminal_exit = true;
-                if bar.is_none()
-                    || p.qty
-                        * last_price.max(mark.map_or(last_price, |m| m.close))
-                        * rules.market_take_multiplier
-                        > CAP + 1e-8
-                {
-                    r.admission_refusals += 1;
-                    r.modeled_terminal_exit_refused = true;
-                }
-                let fee = p.qty * last_price * cost_rate;
-                r.net -= fee;
-                r.cost += fee;
-                r.trades += 1;
-                r.wins += usize::from(r.net > p.trade_base);
+        if i == b - 1
+            && let Some(p) = pos.take()
+        {
+            let last_price = last.ok_or(ReplayError::Arithmetic)?;
+            r.modeled_terminal_exit = true;
+            if bar.is_none()
+                || p.qty
+                    * last_price.max(mark.map_or(last_price, |m| m.close))
+                    * rules.market_take_multiplier
+                    > CAP + 1e-8
+            {
+                r.admission_refusals += 1;
+                r.modeled_terminal_exit_refused = true;
             }
+            let fee = p.qty * last_price * cost_rate;
+            r.net -= fee;
+            r.cost += fee;
+            r.trades += 1;
+            r.wins += usize::from(r.net > p.trade_base);
         }
         risk.close_equity(r.net, d.time(i) + BAR_MS);
         r.trade_dd = r.trade_dd.max(risk.peak - r.net);
