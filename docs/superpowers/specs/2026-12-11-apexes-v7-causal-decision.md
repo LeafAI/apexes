@@ -44,3 +44,22 @@ qualified Decimal quantity/admission bridge, actual settled OMS/equity
 inputs, once-per-boundary state, durable checkpoints and restart/recovery,
 and bounded paper/runtime qualification. An entry candidate must not
 be treated as a trading signal or promotion decision on its own.
+
+## Local qualification (2026-12-11)
+
+On aarch64 macOS, the targeted strategy, history, decision and market
+admission suites passed 38 tests (the opt-in network soak was not rerun).
+Strict all-target Clippy for the three affected packages passed with
+warnings denied. Repeating the frozen Python/Rust 455-day parity
+comparison after sharing the mark indicator and signal implementation
+matched all 12 base/stress runs, 102 entries and 98 explicit exits; the
+largest aggregate metric delta was 4.47e-9 USDT. The normalized native
+report SHA-256 remained
+b1dff4ed0434a6ee6258f41b2a7ba2bad23220bcde03e7e3995f8c08fc34052e.
+
+The public observer also succeeded with 2784 contiguous completed mark
+bars and no missing bars, a preceding settlement and fresh admitted
+trade/mark/bid/ask observations. At the observed non-midnight boundary
+it correctly reported outside_daily_window, no candidate direction and
+live_execution_authorized=false. This is public-only observation, not
+an actual midnight candidate or an execution qualification.
