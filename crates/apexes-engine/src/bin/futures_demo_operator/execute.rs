@@ -85,9 +85,13 @@ impl ExecuteArgs {
             DrainPolicy::CancelOwnedOrder => DemoDrainPolicy::CancelOwnedOrder,
         };
         let new_limits = if self.checkpoint_directory.is_some() {
-            if self.market_source != MarketSource::Direct { return Err("native V7 requires direct demo feed".into()); }
+            if self.market_source != MarketSource::Direct {
+                return Err("native V7 requires direct demo feed".into());
+            }
             DemoRunLimits::new_v7
-        } else { DemoRunLimits::new };
+        } else {
+            DemoRunLimits::new
+        };
         new_limits(
             Duration::from_secs(self.duration_seconds),
             Duration::from_secs(self.drain_seconds),
@@ -193,7 +197,7 @@ impl ExecutionContract {
                 DrainPolicy::CancelOwnedOrder => "cancel-owned-order",
             },
             relay_port: args.relay_port,
-            checkpoint_directory:args.checkpoint_directory.clone(),
+            checkpoint_directory: args.checkpoint_directory.clone(),
         }
     }
 }
@@ -455,10 +459,14 @@ async fn admission(
     let limits = args.limits()?;
     let (selected, verified_plan_sha256) = args.selected.admit().await?;
     if selected.summary.native_v7 != args.checkpoint_directory.is_some() {
-        return Err("native V7 plan requires its explicit checkpoint directory, and legacy plan forbids it".into());
+        return Err(
+            "native V7 plan requires its explicit checkpoint directory, and legacy plan forbids it"
+                .into(),
+        );
     }
-    if let Some(dir)=&args.checkpoint_directory {
-        apexes_engine::futures_demo_v7_runtime::admit_checkpoint_directory(dir).map_err(|e|e.to_string())?;
+    if let Some(dir) = &args.checkpoint_directory {
+        apexes_engine::futures_demo_v7_runtime::admit_checkpoint_directory(dir)
+            .map_err(|e| e.to_string())?;
     }
     let identity = Identity::from_plan(&selected, args, verified_plan_sha256);
     Ok((limits, selected, identity))
@@ -555,17 +563,23 @@ pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
     if signals.requested() {
         return finish_unarmed(session, &identity, None).await;
     }
-    let outcome=if let Some(directory)=args.checkpoint_directory {
-        run_v7_strategy(session,directory,limits,signals.receiver.clone()).await
+    let outcome = if let Some(directory) = args.checkpoint_directory {
+        run_v7_strategy(session, directory, limits, signals.receiver.clone()).await
     } else {
-        let feed=match choice.connect(&session).await {
-            Ok(feed)=>feed,
-            Err(error)=>return finish_unarmed(session,&identity,Some(error)).await,
+        let feed = match choice.connect(&session).await {
+            Ok(feed) => feed,
+            Err(error) => return finish_unarmed(session, &identity, Some(error)).await,
         };
-        run_demo_strategy(session,feed,selected.into_strategy(),limits,signals.receiver.clone()).await
+        run_demo_strategy(
+            session,
+            feed,
+            selected.into_strategy(),
+            limits,
+            signals.receiver.clone(),
+        )
+        .await
     };
-    let report=match outcome
-    {
+    let report = match outcome {
         Ok(report) => report,
         Err(error) => {
             return emit_startup(

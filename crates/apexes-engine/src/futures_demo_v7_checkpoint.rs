@@ -138,17 +138,21 @@ struct OmsPrefix {
     armed: bool,
 }
 
-fn prefix_digest(e: &apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence) -> Result<String, CheckpointError> {
+fn prefix_digest(
+    e: &apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
+) -> Result<String, CheckpointError> {
     let orders: Vec<_> = e.orders.iter().map(|o| {
         let fills: Vec<_> = o.fills.iter().map(|f| serde_json::json!({
             "trade_id": f.exchange_trade_id, "fill": f.fill, "realized": f.realized_pnl_usdt
         })).collect();
         serde_json::json!({"order":o.order,"submission":format!("{:?}",o.submission),"fills":fills})
     }).collect();
-    let baseline = e.startup_baseline.as_ref().map(|b| serde_json::json!({
-        "owner":b.owner_sha256,"epoch":b.epoch,"session":b.session_id,"wallet":b.wallet_usdt,
-        "available":b.available_usdt,"observed":b.observed_at_ms
-    }));
+    let baseline = e.startup_baseline.as_ref().map(|b| {
+        serde_json::json!({
+            "owner":b.owner_sha256,"epoch":b.epoch,"session":b.session_id,"wallet":b.wallet_usdt,
+            "available":b.available_usdt,"observed":b.observed_at_ms
+        })
+    });
     Ok(hash(&serde_json::to_vec(&serde_json::json!({
         "domain":"apexes-v7-oms-prefix-v1","epoch":e.epoch,"session":e.session_id,
         "baseline":baseline,"orders":orders,"funding":e.v7_funding
@@ -180,93 +184,182 @@ impl Checkpoint {
         self.locked_at
     }
 
-    pub(crate) fn bind_oms(&mut self, evidence: &apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence) -> Result<(), CheckpointError> {
-        use apexes_oms::futures_demo_ownership::{recovery::RecoveryPhase, v7_funding::project_funding};
-        if evidence.epoch != self.identity.epoch || evidence.session_id != Some(self.identity.session_id)
-            || evidence.pending_order.is_some() || evidence.signed_quantity != self.signed_position
-            || evidence.orders.iter().map(|o|o.fills.len() as u64).sum::<u64>() != self.committed_fill_count
+    pub(crate) fn bind_oms(
+        &mut self,
+        evidence: &apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
+    ) -> Result<(), CheckpointError> {
+        use apexes_oms::futures_demo_ownership::{
+            recovery::RecoveryPhase, v7_funding::project_funding,
+        };
+        if evidence.epoch != self.identity.epoch
+            || evidence.session_id != Some(self.identity.session_id)
+            || evidence.pending_order.is_some()
+            || evidence.signed_quantity != self.signed_position
+            || evidence
+                .orders
+                .iter()
+                .map(|o| o.fills.len() as u64)
+                .sum::<u64>()
+                != self.committed_fill_count
             || evidence.v7_funding.len() as i64 != self.committed_funding_count
-            || !self.funding_reconciliation_supported {
+            || !self.funding_reconciliation_supported
+        {
             return Err(CheckpointError::State);
         }
         let armed = evidence.phase == RecoveryPhase::ExecutionUnresolved;
         if armed {
-            let baseline = evidence.startup_baseline.as_ref().ok_or(CheckpointError::State)?;
+            let baseline = evidence
+                .startup_baseline
+                .as_ref()
+                .ok_or(CheckpointError::State)?;
             let p = project_funding(evidence).map_err(|_| CheckpointError::State)?;
-            if baseline.owner_sha256 != self.identity.owner_sha256 || p.wallet_usdt != self.settled_wallet
-                || Some(p.funding_net_usdt) != self.funding_net_usdt {
+            if baseline.owner_sha256 != self.identity.owner_sha256
+                || p.wallet_usdt != self.settled_wallet
+                || Some(p.funding_net_usdt) != self.funding_net_usdt
+            {
                 return Err(CheckpointError::State);
             }
-        } else if evidence.phase != RecoveryPhase::Observing || evidence.startup_baseline.is_some()
-            || !evidence.orders.is_empty() || !evidence.v7_funding.is_empty() || !self.signed_position.is_zero() {
+        } else if evidence.phase != RecoveryPhase::Observing
+            || evidence.startup_baseline.is_some()
+            || !evidence.orders.is_empty()
+            || !evidence.v7_funding.is_empty()
+            || !self.signed_position.is_zero()
+        {
             return Err(CheckpointError::State);
         }
-        self.oms_prefix = Some(OmsPrefix { sha256:prefix_digest(evidence)?,order_count:evidence.orders.len(),armed });
+        self.oms_prefix = Some(OmsPrefix {
+            sha256: prefix_digest(evidence)?,
+            order_count: evidence.orders.len(),
+            armed,
+        });
         Ok(())
     }
 
     /// Only the runtime can turn a freshly persisted, bound decision into
     /// an intent. The ordinary dispatcher still owns all admission.
-    pub(crate) fn runtime_intent(&self, position: Decimal) -> Result<Option<apexes_strategy::OrderIntent>, CheckpointError> {
+    pub(crate) fn runtime_intent(
+        &self,
+        position: Decimal,
+    ) -> Result<Option<apexes_strategy::OrderIntent>, CheckpointError> {
         use apexes_core::{AssetClass, MarginMode, OrderType, Side, Venue};
         use apexes_strategy::{OrderIntent, OrderRouting};
-        if self.oms_prefix.is_none() || !self.funding_reconciliation_supported || position != self.signed_position {
+        if self.oms_prefix.is_none()
+            || !self.funding_reconciliation_supported
+            || position != self.signed_position
+        {
             return Err(CheckpointError::State);
         }
         let (side, quantity, reduce_only) = match self.advice {
             Advice::Hold | Advice::Skip => return Ok(None),
             Advice::ReconciliationRequired => return Err(CheckpointError::State),
             Advice::EntryCandidate if position.is_zero() => (
-                if self.proposed_direction == Some(1) {Side::Buy} else {Side::Sell},
-                self.proposed_quantity.ok_or(CheckpointError::State)?,false
+                if self.proposed_direction == Some(1) {
+                    Side::Buy
+                } else {
+                    Side::Sell
+                },
+                self.proposed_quantity.ok_or(CheckpointError::State)?,
+                false,
             ),
-            Advice::ReduceRiskLock | Advice::ReduceStaleHistory | Advice::ReduceTrailing | Advice::ReduceMomentumReversal
-                if !position.is_zero() => (if position>Decimal::ZERO {Side::Sell} else {Side::Buy},position.abs(),true),
+            Advice::ReduceRiskLock
+            | Advice::ReduceStaleHistory
+            | Advice::ReduceTrailing
+            | Advice::ReduceMomentumReversal
+                if !position.is_zero() =>
+            {
+                (
+                    if position > Decimal::ZERO {
+                        Side::Sell
+                    } else {
+                        Side::Buy
+                    },
+                    position.abs(),
+                    true,
+                )
+            }
             _ => return Err(CheckpointError::State),
         };
-        Ok(Some(OrderIntent {symbol:"BTCUSDT".into(),venue:Venue::Binance,asset_class:AssetClass::Perpetual,
-            side,order_type:OrderType::Market,quantity,price:None,stop_price:None,leverage:Some(Decimal::from(2)),
-            margin_mode:Some(MarginMode::Isolated),reduce_only,routing:OrderRouting::Fixed,execution_algo:None}))
+        Ok(Some(OrderIntent {
+            symbol: "BTCUSDT".into(),
+            venue: Venue::Binance,
+            asset_class: AssetClass::Perpetual,
+            side,
+            order_type: OrderType::Market,
+            quantity,
+            price: None,
+            stop_price: None,
+            leverage: Some(Decimal::from(2)),
+            margin_mode: Some(MarginMode::Isolated),
+            reduce_only,
+            routing: OrderRouting::Fixed,
+            execution_algo: None,
+        }))
     }
 
     /// Reconcile a selected checkpoint against the exact original OMS
     /// prefix. A suffix remains evidence, never implied permission to
     /// recreate market callbacks, resubmit, or resume an armed lease.
-    pub fn verify_oms_recovery(&self, evidence:&apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence)
-        ->Result<RuntimeRecovery,CheckpointError> {
-        use apexes_oms::futures_demo_ownership::{recovery::RecoveryPhase, v7_funding::project_funding};
-        let selected=self.oms_prefix.as_ref().ok_or(CheckpointError::State)?;
-        if evidence.phase!=RecoveryPhase::ExecutionUnresolved || evidence.epoch!=self.identity.epoch
-            || evidence.session_id!=Some(self.identity.session_id)
-            || evidence.orders.len()<selected.order_count
-            || evidence.v7_funding.len() < self.committed_funding_count as usize {
+    pub fn verify_oms_recovery(
+        &self,
+        evidence: &apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
+    ) -> Result<RuntimeRecovery, CheckpointError> {
+        use apexes_oms::futures_demo_ownership::{
+            recovery::RecoveryPhase, v7_funding::project_funding,
+        };
+        let selected = self.oms_prefix.as_ref().ok_or(CheckpointError::State)?;
+        if evidence.phase != RecoveryPhase::ExecutionUnresolved
+            || evidence.epoch != self.identity.epoch
+            || evidence.session_id != Some(self.identity.session_id)
+            || evidence.orders.len() < selected.order_count
+            || evidence.v7_funding.len() < self.committed_funding_count as usize
+        {
             return Err(CheckpointError::Identity);
         }
-        let baseline=evidence.startup_baseline.as_ref().ok_or(CheckpointError::State)?;
-        if baseline.owner_sha256!=self.identity.owner_sha256 {return Err(CheckpointError::Identity);}
-        let mut prefix=evidence.clone();
+        let baseline = evidence
+            .startup_baseline
+            .as_ref()
+            .ok_or(CheckpointError::State)?;
+        if baseline.owner_sha256 != self.identity.owner_sha256 {
+            return Err(CheckpointError::Identity);
+        }
+        let mut prefix = evidence.clone();
         prefix.orders.truncate(selected.order_count);
-        prefix.v7_funding.truncate(self.committed_funding_count as usize);
-        prefix.pending_order=None;
-        prefix.signed_quantity=self.signed_position;
+        prefix
+            .v7_funding
+            .truncate(self.committed_funding_count as usize);
+        prefix.pending_order = None;
+        prefix.signed_quantity = self.signed_position;
         if !selected.armed {
-            if baseline.wallet_usdt!=self.settled_wallet || !prefix.orders.is_empty() || !prefix.v7_funding.is_empty() {
+            if baseline.wallet_usdt != self.settled_wallet
+                || !prefix.orders.is_empty()
+                || !prefix.v7_funding.is_empty()
+            {
                 return Err(CheckpointError::State);
             }
-            prefix.startup_baseline=None;
-            prefix.phase=RecoveryPhase::Observing;
+            prefix.startup_baseline = None;
+            prefix.phase = RecoveryPhase::Observing;
         } else {
-            let p=project_funding(&prefix).map_err(|_|CheckpointError::State)?;
-            if p.wallet_usdt!=self.settled_wallet || Some(p.funding_net_usdt)!=self.funding_net_usdt {
+            let p = project_funding(&prefix).map_err(|_| CheckpointError::State)?;
+            if p.wallet_usdt != self.settled_wallet
+                || Some(p.funding_net_usdt) != self.funding_net_usdt
+            {
                 return Err(CheckpointError::State);
             }
         }
-        if prefix_digest(&prefix)?!=selected.sha256 {return Err(CheckpointError::Identity);}
-        let p=project_funding(evidence).map_err(|_|CheckpointError::State)?;
-        Ok(RuntimeRecovery {checkpoint_prefix_verified:true,durable_suffix_orders:evidence.orders.len()-selected.order_count,
-            durable_suffix_funding:evidence.v7_funding.len()-self.committed_funding_count as usize,
-            current_wallet_usdt:p.wallet_usdt,current_position:p.signed_position,pending_order:evidence.pending_order.is_some(),
-            resume_authorized:false})
+        if prefix_digest(&prefix)? != selected.sha256 {
+            return Err(CheckpointError::Identity);
+        }
+        let p = project_funding(evidence).map_err(|_| CheckpointError::State)?;
+        Ok(RuntimeRecovery {
+            checkpoint_prefix_verified: true,
+            durable_suffix_orders: evidence.orders.len() - selected.order_count,
+            durable_suffix_funding: evidence.v7_funding.len()
+                - self.committed_funding_count as usize,
+            current_wallet_usdt: p.wallet_usdt,
+            current_position: p.signed_position,
+            pending_order: evidence.pending_order.is_some(),
+            resume_authorized: false,
+        })
     }
 
     fn validate(&self) -> Result<(), CheckpointError> {
@@ -309,11 +402,17 @@ impl Checkpoint {
                     || r.trail <= Decimal::ZERO
             })
             || self.live_execution_authorized
-            || self.oms_prefix.as_ref().is_some_and(|p| !digest_ok(&p.sha256) || !self.funding_reconciliation_supported || p.order_count>1000 || (!p.armed && p.order_count!=0))
+            || self.oms_prefix.as_ref().is_some_and(|p| {
+                !digest_ok(&p.sha256)
+                    || !self.funding_reconciliation_supported
+                    || p.order_count > 1000
+                    || (!p.armed && p.order_count != 0)
+            })
             || self.funding_reconciliation_supported != self.funding_net_usdt.is_some()
             || self.committed_funding_count < 0
             || (!self.funding_reconciliation_supported && self.committed_funding_count != 0)
-            || (self.committed_funding_count == 0 && self.funding_net_usdt.is_some_and(|v| !v.is_zero()))
+            || (self.committed_funding_count == 0
+                && self.funding_net_usdt.is_some_and(|v| !v.is_zero()))
         {
             return Err(CheckpointError::State);
         }
@@ -471,7 +570,8 @@ pub fn next_checkpoint(
             || e.committed_fill_count < old.committed_fill_count
             || e.funding_reconciliation_supported != old.funding_reconciliation_supported
             || e.committed_funding_count < old.committed_funding_count
-            || (e.committed_funding_count == old.committed_funding_count && e.authenticated_funding_usdt != old.funding_net_usdt)
+            || (e.committed_funding_count == old.committed_funding_count
+                && e.authenticated_funding_usdt != old.funding_net_usdt)
             || e.modeled_peak_equity_usdt < old.peak_equity
             || old.locked_at.is_some() && old.locked_at != e.risk_locked_at_boundary_ms
             || old
@@ -514,7 +614,13 @@ pub fn next_checkpoint(
                             && quantity_changed == count_changed
                     }
             });
-        let reducing = matches!(old.advice, Advice::ReduceRiskLock | Advice::ReduceStaleHistory | Advice::ReduceTrailing | Advice::ReduceMomentumReversal);
+        let reducing = matches!(
+            old.advice,
+            Advice::ReduceRiskLock
+                | Advice::ReduceStaleHistory
+                | Advice::ReduceTrailing
+                | Advice::ReduceMomentumReversal
+        );
         if !consistent || (reducing && !quantity_changed) {
             Advice::ReconciliationRequired
         } else if reducing {
@@ -715,13 +821,18 @@ pub fn verify_chain(dir: &Path, mut head: SelectedCheckpoint) -> Result<(), Chec
         if previous.record.boundary_ms.checked_add(BAR_MS) != Some(head.record.boundary_ms)
             || previous.record.evaluated_at_ms >= head.record.evaluated_at_ms
             || previous.record.committed_fill_count > head.record.committed_fill_count
-            || previous.record.funding_reconciliation_supported != head.record.funding_reconciliation_supported
+            || previous.record.funding_reconciliation_supported
+                != head.record.funding_reconciliation_supported
             || previous.record.committed_funding_count > head.record.committed_funding_count
             || (previous.record.committed_funding_count == head.record.committed_funding_count
                 && previous.record.funding_net_usdt != head.record.funding_net_usdt)
             || previous.record.oms_prefix.is_some() != head.record.oms_prefix.is_some()
-            || previous.record.oms_prefix.as_ref().zip(head.record.oms_prefix.as_ref()).is_some_and(|(a,b)|
-                a.order_count>b.order_count || (a.armed && !b.armed))
+            || previous
+                .record
+                .oms_prefix
+                .as_ref()
+                .zip(head.record.oms_prefix.as_ref())
+                .is_some_and(|(a, b)| a.order_count > b.order_count || (a.armed && !b.armed))
             || previous.record.peak_equity > head.record.peak_equity
             || previous.record.locked_at.is_some()
                 && previous.record.locked_at != head.record.locked_at
@@ -859,28 +970,46 @@ mod tests {
 
     #[test]
     fn runtime_intent_requires_owned_oms_prefix_and_recovery_rejects_wrong_owner() {
-        use apexes_oms::futures_demo_ownership::{baseline::StartupBaseline,recovery::{RecoveryEvidence,RecoveryPhase}};
-        let id=identity();
-        let mut e=equity(B,Decimal::ZERO,0);
-        e.funding_reconciliation_supported=true;
-        e.authenticated_funding_usdt=Some(Decimal::ZERO);
-        let mut record=next_checkpoint(&id,None,&opening(B,true),&e).unwrap();
+        use apexes_oms::futures_demo_ownership::{
+            baseline::StartupBaseline,
+            recovery::{RecoveryEvidence, RecoveryPhase},
+        };
+        let id = identity();
+        let mut e = equity(B, Decimal::ZERO, 0);
+        e.funding_reconciliation_supported = true;
+        e.authenticated_funding_usdt = Some(Decimal::ZERO);
+        let mut record = next_checkpoint(&id, None, &opening(B, true), &e).unwrap();
         assert!(record.runtime_intent(Decimal::ZERO).is_err());
-        let mut evidence=RecoveryEvidence{phase:RecoveryPhase::Observing,startup_baseline:None,epoch:id.epoch,
-            session_id:Some(id.session_id),orders:vec![],signed_quantity:Decimal::ZERO,realized_pnl_usdt:Decimal::ZERO,
-            fees_usdt:Decimal::ZERO,v7_funding:vec![],pending_order:None};
+        let mut evidence = RecoveryEvidence {
+            phase: RecoveryPhase::Observing,
+            startup_baseline: None,
+            epoch: id.epoch,
+            session_id: Some(id.session_id),
+            orders: vec![],
+            signed_quantity: Decimal::ZERO,
+            realized_pnl_usdt: Decimal::ZERO,
+            fees_usdt: Decimal::ZERO,
+            v7_funding: vec![],
+            pending_order: None,
+        };
         record.bind_oms(&evidence).unwrap();
-        let intent=record.runtime_intent(Decimal::ZERO).unwrap().unwrap();
-        assert_eq!(intent.quantity,dec!(0.0013));
+        let intent = record.runtime_intent(Decimal::ZERO).unwrap().unwrap();
+        assert_eq!(intent.quantity, dec!(0.0013));
         assert!(!intent.reduce_only);
         assert!(record.runtime_intent(dec!(0.001)).is_err());
-        evidence.phase=RecoveryPhase::ExecutionUnresolved;
-        evidence.startup_baseline=Some(StartupBaseline{owner_sha256:id.owner_sha256.clone(),epoch:id.epoch,
-            session_id:id.session_id,wallet_usdt:dec!(200),available_usdt:dec!(200),observed_at_ms:B-10000});
-        let recovered=record.verify_oms_recovery(&evidence).unwrap();
+        evidence.phase = RecoveryPhase::ExecutionUnresolved;
+        evidence.startup_baseline = Some(StartupBaseline {
+            owner_sha256: id.owner_sha256.clone(),
+            epoch: id.epoch,
+            session_id: id.session_id,
+            wallet_usdt: dec!(200),
+            available_usdt: dec!(200),
+            observed_at_ms: B - 10000,
+        });
+        let recovered = record.verify_oms_recovery(&evidence).unwrap();
         assert!(recovered.checkpoint_prefix_verified);
         assert!(!recovered.resume_authorized);
-        evidence.startup_baseline.as_mut().unwrap().wallet_usdt=dec!(201);
+        evidence.startup_baseline.as_mut().unwrap().wallet_usdt = dec!(201);
         assert!(record.verify_oms_recovery(&evidence).is_err());
     }
 

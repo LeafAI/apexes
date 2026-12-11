@@ -86,7 +86,9 @@ fn report(identity: Value, evidence: &RecoveryEvidence) -> Value {
         "resume_authorized": false,
         "automatic_restart_allowed": false,
     });
-    if !evidence.v7_funding.is_empty() { report["v7_funding"]=json!(evidence.v7_funding); }
+    if !evidence.v7_funding.is_empty() {
+        report["v7_funding"] = json!(evidence.v7_funding);
+    }
     report
 }
 

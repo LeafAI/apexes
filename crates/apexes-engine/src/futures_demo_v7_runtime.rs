@@ -37,10 +37,18 @@ impl FrameCollector {
             return;
         }
         let observed_ms = observation.observed_ms();
-        let point = |price, event_ms| PricePoint { price, event_ms, observed_ms };
+        let point = |price, event_ms| PricePoint {
+            price,
+            event_ms,
+            observed_ms,
+        };
         match observation.event() {
-            MarketEvent::Trade(t) => self.trade = Some(point(t.price, t.timestamp.timestamp_millis())),
-            MarketEvent::MarkPrice(m) => self.mark = Some(point(m.mark_price, m.timestamp.timestamp_millis())),
+            MarketEvent::Trade(t) => {
+                self.trade = Some(point(t.price, t.timestamp.timestamp_millis()))
+            }
+            MarketEvent::MarkPrice(m) => {
+                self.mark = Some(point(m.mark_price, m.timestamp.timestamp_millis()))
+            }
             MarketEvent::Tick(t) => {
                 self.bid = Some(point(t.bid_price, t.timestamp.timestamp_millis()));
                 self.ask = Some(point(t.ask_price, t.timestamp.timestamp_millis()));
@@ -50,7 +58,11 @@ impl FrameCollector {
     }
     fn frame(&self, now: i64, boundary: i64, observed: i64) -> Option<PublicPriceFrame> {
         let frame = PublicPriceFrame {
-            trade: self.trade?, mark: self.mark?, bid: self.bid?, ask: self.ask?, decision_ms: now,
+            trade: self.trade?,
+            mark: self.mark?,
+            bid: self.bid?,
+            ask: self.ask?,
+            decision_ms: now,
         };
         frame.valid_at(boundary, observed).then_some(frame)
     }
@@ -60,7 +72,12 @@ const WINDOW_MS: i64 = 30_000;
 const GRACE_MS: i64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Schedule { Wait, Prepare(i64), Evaluate(i64), Missed }
+enum Schedule {
+    Wait,
+    Prepare(i64),
+    Evaluate(i64),
+    Missed,
+}
 
 fn schedule(now: i64, prior: Option<i64>, prepared: Option<i64>) -> Schedule {
     let boundary = now / BAR_MS * BAR_MS;
@@ -74,24 +91,41 @@ fn schedule(now: i64, prior: Option<i64>, prepared: Option<i64>) -> Schedule {
         return Schedule::Missed;
     }
     let elapsed = now - boundary;
-    if elapsed < GRACE_MS { return Schedule::Wait; }
-    if elapsed > WINDOW_MS {
-        return if prior.is_none() { Schedule::Wait } else { Schedule::Missed };
+    if elapsed < GRACE_MS {
+        return Schedule::Wait;
     }
-    if prepared == Some(boundary) { Schedule::Evaluate(boundary) } else { Schedule::Prepare(boundary) }
+    if elapsed > WINDOW_MS {
+        return if prior.is_none() {
+            Schedule::Wait
+        } else {
+            Schedule::Missed
+        };
+    }
+    if prepared == Some(boundary) {
+        Schedule::Evaluate(boundary)
+    } else {
+        Schedule::Prepare(boundary)
+    }
 }
 
 /// The directory is explicit, empty, private and not a symlink. The
 /// original owner marker prevents two runtime instances from sharing it.
 pub fn admit_checkpoint_directory(dir: &Path) -> Result<(), DemoLifecycleError> {
     let meta = std::fs::symlink_metadata(dir).map_err(|_| DemoLifecycleError::Evidence)?;
-    if !meta.is_dir() || std::fs::read_dir(dir).map_err(|_| DemoLifecycleError::Evidence)?.next().is_some() {
+    if !meta.is_dir()
+        || std::fs::read_dir(dir)
+            .map_err(|_| DemoLifecycleError::Evidence)?
+            .next()
+            .is_some()
+    {
         return Err(DemoLifecycleError::Evidence);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 { return Err(DemoLifecycleError::Evidence); }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(DemoLifecycleError::Evidence);
+        }
     }
     #[cfg(not(unix))]
     return Err(DemoLifecycleError::Evidence);
@@ -112,19 +146,35 @@ impl V7Runtime {
     pub(crate) async fn new(directory: PathBuf) -> Result<Self, DemoLifecycleError> {
         admit_checkpoint_directory(&directory)?;
         let reader = DemoMarkHistoryReader::new().map_err(|_| DemoLifecycleError::Market)?;
-        let history = reader.bootstrap().await.map_err(|_| DemoLifecycleError::Market)?;
-        if !history.has_momentum_warmup() { return Err(DemoLifecycleError::Market); }
-        Ok(Self { directory, reader, history, collector: FrameCollector::default(), previous: None, prepared: None })
+        let history = reader
+            .bootstrap()
+            .await
+            .map_err(|_| DemoLifecycleError::Market)?;
+        if !history.has_momentum_warmup() {
+            return Err(DemoLifecycleError::Market);
+        }
+        Ok(Self {
+            directory,
+            reader,
+            history,
+            collector: FrameCollector::default(),
+            previous: None,
+            prepared: None,
+        })
     }
 
-    pub(crate) fn accept(&mut self, observation: &DemoMarketObservation) { self.collector.accept(observation); }
+    pub(crate) fn accept(&mut self, observation: &DemoMarketObservation) {
+        self.collector.accept(observation);
+    }
     pub(crate) fn invalidate_account(&mut self) {
         self.prepared = None;
         self.collector = FrameCollector::default();
     }
 
     pub(crate) async fn step<S: Strategy + 'static>(
-        &mut self, session: &mut DemoDispatchSession, lifecycle: &mut DemoStrategyLifecycle<S>,
+        &mut self,
+        session: &mut DemoDispatchSession,
+        lifecycle: &mut DemoStrategyLifecycle<S>,
     ) -> Result<Option<OrderIntent>, DemoLifecycleError> {
         let now = Utc::now().timestamp_millis();
         let prior = self.previous.as_ref().map(|p| p.record().boundary_ms());
@@ -135,11 +185,22 @@ impl V7Runtime {
             Schedule::Missed => Err(DemoLifecycleError::Market),
             Schedule::Prepare(boundary) => {
                 if self.history.end_exclusive_ms() < boundary {
-                    self.reader.advance(&mut self.history).await.map_err(|_| DemoLifecycleError::Market)?;
+                    self.reader
+                        .advance(&mut self.history)
+                        .await
+                        .map_err(|_| DemoLifecycleError::Market)?;
                 }
-                if self.history.end_exclusive_ms() != boundary { return Err(DemoLifecycleError::Market); }
-                session.refresh_v7_quiescent_account().await.map_err(|_| DemoLifecycleError::Account)?;
-                let evidence = session.v7_runtime_evidence().await.map_err(|_| DemoLifecycleError::Account)?;
+                if self.history.end_exclusive_ms() != boundary {
+                    return Err(DemoLifecycleError::Market);
+                }
+                session
+                    .refresh_v7_quiescent_account()
+                    .await
+                    .map_err(|_| DemoLifecycleError::Account)?;
+                let evidence = session
+                    .v7_runtime_evidence()
+                    .await
+                    .map_err(|_| DemoLifecycleError::Account)?;
                 if Utc::now().timestamp_millis().saturating_sub(boundary) > WINDOW_MS {
                     return Err(DemoLifecycleError::Market);
                 }
@@ -148,16 +209,38 @@ impl V7Runtime {
                 Ok(None)
             }
             Schedule::Evaluate(boundary) => {
-                let Some(frame) = self.collector.frame(now, boundary, self.history.observed_at_ms()) else { return Ok(None) };
-                let evidence = &self.prepared.as_ref().ok_or(DemoLifecycleError::Evidence)?.1;
-                let selected = lifecycle.checkpoint_v7_runtime(session, &self.history, frame, &self.directory,
-                    self.previous.as_ref(), evidence).map_err(|_| DemoLifecycleError::Evidence)?;
-                let intent = selected.record().runtime_intent(session.position_quantity()).map_err(|_| DemoLifecycleError::Decision)?;
+                let Some(frame) =
+                    self.collector
+                        .frame(now, boundary, self.history.observed_at_ms())
+                else {
+                    return Ok(None);
+                };
+                let evidence = &self
+                    .prepared
+                    .as_ref()
+                    .ok_or(DemoLifecycleError::Evidence)?
+                    .1;
+                let selected = lifecycle
+                    .checkpoint_v7_runtime(
+                        session,
+                        &self.history,
+                        frame,
+                        &self.directory,
+                        self.previous.as_ref(),
+                        evidence,
+                    )
+                    .map_err(|_| DemoLifecycleError::Evidence)?;
+                let intent = selected
+                    .record()
+                    .runtime_intent(session.position_quantity())
+                    .map_err(|_| DemoLifecycleError::Decision)?;
                 // A durable checkpoint precedes every intent, and no
                 // later event can reissue a proposal for this boundary.
                 self.previous = Some(selected);
                 self.prepared = None;
-                if let Some(intent) = &intent { lifecycle.begin_attempt(intent.clone())?; }
+                if let Some(intent) = &intent {
+                    lifecycle.begin_attempt(intent.clone())?;
+                }
                 Ok(intent)
             }
         }
@@ -170,23 +253,29 @@ mod tests {
     const B: i64 = 1_800_000_000_000 / BAR_MS * BAR_MS;
     #[test]
     fn one_boundary_only_and_no_retroactive_decisions() {
-        assert_eq!(schedule(B+1999,None,None),Schedule::Wait);
-        assert_eq!(schedule(B+2000,None,None),Schedule::Prepare(B));
-        assert_eq!(schedule(B+5000,None,Some(B)),Schedule::Evaluate(B));
-        assert_eq!(schedule(B+5000,Some(B),None),Schedule::Wait);
-        assert_eq!(schedule(B+BAR_MS+30001,Some(B),None),Schedule::Missed);
-        assert_eq!(schedule(B+2*BAR_MS+3000,Some(B),None),Schedule::Missed);
-        assert_eq!(schedule(B+30001,None,None),Schedule::Wait);
-        assert_eq!(schedule(B-1,Some(B),None),Schedule::Missed);
+        assert_eq!(schedule(B + 1999, None, None), Schedule::Wait);
+        assert_eq!(schedule(B + 2000, None, None), Schedule::Prepare(B));
+        assert_eq!(schedule(B + 5000, None, Some(B)), Schedule::Evaluate(B));
+        assert_eq!(schedule(B + 5000, Some(B), None), Schedule::Wait);
+        assert_eq!(
+            schedule(B + BAR_MS + 30001, Some(B), None),
+            Schedule::Missed
+        );
+        assert_eq!(
+            schedule(B + 2 * BAR_MS + 3000, Some(B), None),
+            Schedule::Missed
+        );
+        assert_eq!(schedule(B + 30001, None, None), Schedule::Wait);
+        assert_eq!(schedule(B - 1, Some(B), None), Schedule::Missed);
     }
     #[cfg(unix)]
     #[test]
     fn only_empty_private_checkpoint_directory_is_admitted() {
         use std::os::unix::fs::PermissionsExt;
-        let dir=tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(admit_checkpoint_directory(dir.path()).is_ok());
-        std::fs::write(dir.path().join("previous"),b"evidence").unwrap();
+        std::fs::write(dir.path().join("previous"), b"evidence").unwrap();
         assert!(admit_checkpoint_directory(dir.path()).is_err());
     }
 }

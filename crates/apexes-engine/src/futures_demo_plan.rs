@@ -202,7 +202,11 @@ impl FuturesDemoPlan {
         let source = std::str::from_utf8(&bytes).map_err(|_| DemoPlanError::Source)?;
         let (canonical, overrides) = parse_parameters(config.parameters)?;
         let identity = StrategyIdentity {
-            domain: if config.native_v7 {"apexes-futures-demo-native-v7-v1"} else {"apexes-futures-demo-operator-v1"},
+            domain: if config.native_v7 {
+                "apexes-futures-demo-native-v7-v1"
+            } else {
+                "apexes-futures-demo-operator-v1"
+            },
             source_sha256: &config.source_sha256,
             parameters: &canonical,
         };
@@ -221,8 +225,13 @@ impl FuturesDemoPlan {
             .map_err(|_| DemoPlanError::Risk)?;
         let limits = DemoDispatchLimits::new(order_cap, position_cap, fees)
             .map_err(|_| DemoPlanError::Risk)?;
-        if config.native_v7 && (config.symbol!="BTCUSDT" || config.leverage!=2 || mode!=MarginMode::Isolated
-            || !canonical.is_empty() || source!=include_str!("../../../deploy/strategy.futures-demo-v7.drift")) {
+        if config.native_v7
+            && (config.symbol != "BTCUSDT"
+                || config.leverage != 2
+                || mode != MarginMode::Isolated
+                || !canonical.is_empty()
+                || source != include_str!("../../../deploy/strategy.futures-demo-v7.drift"))
+        {
             return Err(DemoPlanError::Strategy);
         }
         let strategy = DriftScriptStrategy::from_verified_futures_demo_source_with_params(

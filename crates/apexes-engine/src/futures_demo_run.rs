@@ -81,18 +81,33 @@ impl DemoRunLimits {
             native_v7: false,
         })
     }
-    pub fn new_v7(duration:Duration,drain_duration:Duration,orders:u64,market_events:u64,drain_policy:DemoDrainPolicy)
-        ->Result<Self,DemoRunStartError>{
+    pub fn new_v7(
+        duration: Duration,
+        drain_duration: Duration,
+        orders: u64,
+        market_events: u64,
+        drain_policy: DemoDrainPolicy,
+    ) -> Result<Self, DemoRunStartError> {
         // Income window is bounded to seven days. Retain a full day of
         // safety margin for observation/drain timing.
-        if duration.is_zero() || duration>Duration::from_secs(6*86400)
-            || drain_duration.is_zero() || drain_duration>MAX_DRAIN
-            || !(1..=20).contains(&orders) || !(1..=50_000_000).contains(&market_events) {
+        if duration.is_zero()
+            || duration > Duration::from_secs(6 * 86400)
+            || drain_duration.is_zero()
+            || drain_duration > MAX_DRAIN
+            || !(1..=20).contains(&orders)
+            || !(1..=50_000_000).contains(&market_events)
+        {
             return Err(DemoRunStartError::Limits);
         }
-        Ok(Self{duration,drain_duration,orders,market_events,drain_policy,native_v7:true})
+        Ok(Self {
+            duration,
+            drain_duration,
+            orders,
+            market_events,
+            drain_policy,
+            native_v7: true,
+        })
     }
-
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,10 +326,14 @@ impl<S: Strategy + 'static> RunDriver for OwnedRun<S> {
         self.session.stage_next_update().await
     }
     async fn process(&mut self) -> Result<Self::Update, DemoDispatchError> {
-        let update=self.session.process_staged_update().await?;
-        if let DemoSessionUpdate::FundingSettled(receipt)=&update {
-            self.lifecycle.settle_v7_funding(receipt).map_err(|_|DemoDispatchError::Durable)?;
-            if let Some(v7)=&mut self.v7 {v7.invalidate_account();}
+        let update = self.session.process_staged_update().await?;
+        if let DemoSessionUpdate::FundingSettled(receipt) = &update {
+            self.lifecycle
+                .settle_v7_funding(receipt)
+                .map_err(|_| DemoDispatchError::Durable)?;
+            if let Some(v7) = &mut self.v7 {
+                v7.invalidate_account();
+            }
         }
         Ok(update)
     }
@@ -322,17 +341,27 @@ impl<S: Strategy + 'static> RunDriver for OwnedRun<S> {
         &mut self,
         observation: Self::Observation,
     ) -> Result<RunStep, DemoLifecycleError> {
-        if let Some(v7)=&mut self.v7 {v7.accept(&observation);}
-        match self.lifecycle.observe_market(observation,&self.session).await? {
+        if let Some(v7) = &mut self.v7 {
+            v7.accept(&observation);
+        }
+        match self
+            .lifecycle
+            .observe_market(observation, &self.session)
+            .await?
+        {
             DemoMarketStep::NoIntent => {
-                if let Some(v7)=&mut self.v7
-                    && let Some(intent)=v7.step(&mut self.session,&mut self.lifecycle).await?
-                { return Ok(RunStep::Decision(Box::new(intent))); }
+                if let Some(v7) = &mut self.v7
+                    && let Some(intent) = v7.step(&mut self.session, &mut self.lifecycle).await?
+                {
+                    return Ok(RunStep::Decision(Box::new(intent)));
+                }
                 Ok(RunStep::NoIntent)
             }
-            DemoMarketStep::SuppressedWhileWorking {..} => Ok(RunStep::Suppressed),
+            DemoMarketStep::SuppressedWhileWorking { .. } => Ok(RunStep::Suppressed),
             DemoMarketStep::Decision(decision) => {
-                if self.v7.is_some() { return Err(DemoLifecycleError::Decision); }
+                if self.v7.is_some() {
+                    return Err(DemoLifecycleError::Decision);
+                }
                 Ok(RunStep::Decision(Box::new(decision.intent().clone())))
             }
         }
@@ -447,7 +476,13 @@ async fn active<D: RunDriver>(
                 budget.counts.market_observations += 1;
                 let now = Instant::now();
                 let decision_deadline = budget.dispatch_deadline(now);
-                let callback_end = (now + if budget.limits.native_v7 { Duration::from_secs(30) } else { CALLBACK_DEADLINE }).min(budget.end);
+                let callback_end = (now
+                    + if budget.limits.native_v7 {
+                        Duration::from_secs(30)
+                    } else {
+                        CALLBACK_DEADLINE
+                    })
+                .min(budget.end);
                 let step = match timeout_at(callback_end, driver.observe(*observation)).await {
                     Ok(Ok(step)) => step,
                     Ok(Err(error)) => return lifecycle_error(error),
@@ -586,7 +621,10 @@ pub async fn run_demo_strategy<S: Strategy + 'static>(
     limits: DemoRunLimits,
     stop: watch::Receiver<bool>,
 ) -> Result<DemoRunReport, DemoRunStartError> {
-    if limits.native_v7 || !feed.matches_session(&session) || session.strategy_startup_wallet().is_none() {
+    if limits.native_v7
+        || !feed.matches_session(&session)
+        || session.strategy_startup_wallet().is_none()
+    {
         return Err(DemoRunStartError::Scope);
     }
     let lifecycle =
@@ -607,16 +645,40 @@ pub async fn run_demo_strategy<S: Strategy + 'static>(
 /// Explicit native V7 run, using the original dispatch and terminal
 /// callback loop. No automatic restart or alternate transport.
 pub async fn run_v7_strategy(
-    mut session:DemoDispatchSession, directory:std::path::PathBuf,
-    limits:DemoRunLimits, stop:watch::Receiver<bool>,
-)->Result<DemoRunReport,DemoRunStartError>{
-    if !limits.native_v7 || session.strategy_startup_wallet().is_none() {return Err(DemoRunStartError::Scope);}
-    let v7=V7Runtime::new(directory).await.map_err(DemoRunStartError::Lifecycle)?;
-    session.enable_v7_funding().await.map_err(|_|DemoRunStartError::Scope)?;
-    let feed=DemoMarketFeed::connect_direct(&session).await.map_err(|_|DemoRunStartError::Scope)?;
-    let mut lifecycle=DemoStrategyLifecycle::new(NativeV7,&session).map_err(DemoRunStartError::Lifecycle)?;
-    lifecycle.enable_v7_funding(&session).map_err(DemoRunStartError::Lifecycle)?;
-    Ok(run_owned(OwnedRun{session,feed,lifecycle,v7:Some(v7)},limits,stop).await)
+    mut session: DemoDispatchSession,
+    directory: std::path::PathBuf,
+    limits: DemoRunLimits,
+    stop: watch::Receiver<bool>,
+) -> Result<DemoRunReport, DemoRunStartError> {
+    if !limits.native_v7 || session.strategy_startup_wallet().is_none() {
+        return Err(DemoRunStartError::Scope);
+    }
+    let v7 = V7Runtime::new(directory)
+        .await
+        .map_err(DemoRunStartError::Lifecycle)?;
+    session
+        .enable_v7_funding()
+        .await
+        .map_err(|_| DemoRunStartError::Scope)?;
+    let feed = DemoMarketFeed::connect_direct(&session)
+        .await
+        .map_err(|_| DemoRunStartError::Scope)?;
+    let mut lifecycle =
+        DemoStrategyLifecycle::new(NativeV7, &session).map_err(DemoRunStartError::Lifecycle)?;
+    lifecycle
+        .enable_v7_funding(&session)
+        .map_err(DemoRunStartError::Lifecycle)?;
+    Ok(run_owned(
+        OwnedRun {
+            session,
+            feed,
+            lifecycle,
+            v7: Some(v7),
+        },
+        limits,
+        stop,
+    )
+    .await)
 }
 
 async fn run_owned<D: RunDriver>(

@@ -108,8 +108,12 @@ fn project(
         // Every fill before this settlement must be present in the prefix.
         // No order or fill near settlement or between settlement and
         // observation can be silently assigned to either side.
-        if fills[..count].iter().any(|f| f.time >= boundary.saturating_sub(2000))
-            || fills[count..].iter().any(|f| f.time <= record.observed_at_ms.max(boundary.saturating_add(2000)))
+        if fills[..count]
+            .iter()
+            .any(|f| f.time >= boundary.saturating_sub(2000))
+            || fills[count..]
+                .iter()
+                .any(|f| f.time <= record.observed_at_ms.max(boundary.saturating_add(2000)))
         {
             return Err(Error::Recovery);
         }
@@ -117,7 +121,8 @@ fn project(
             position = add(position, fill.signed)?;
             wallet = add(add(wallet, fill.pnl)?, -fill.fee)?;
         }
-        if position.is_zero() || position != record.signed_position
+        if position.is_zero()
+            || position != record.signed_position
             || wallet != record.wallet_before_usdt
         {
             return Err(Error::Recovery);
@@ -138,7 +143,11 @@ fn project(
     if wallet < Decimal::ZERO {
         return Err(Error::Recovery);
     }
-    Ok(FundingProjection { signed_position: position, funding_net_usdt: funding, wallet_usdt: wallet })
+    Ok(FundingProjection {
+        signed_position: position,
+        funding_net_usdt: funding,
+        wallet_usdt: wallet,
+    })
 }
 
 /// Reconstruct funding-aware wallet from original durable evidence. No
@@ -153,7 +162,11 @@ pub fn project_funding(evidence: &RecoveryEvidence) -> Result<FundingProjection,
     }
     let mut fills = Vec::new();
     for order in &evidence.orders {
-        let sign = if order.order.side == Side::Buy { Decimal::ONE } else { -Decimal::ONE };
+        let sign = if order.order.side == Side::Buy {
+            Decimal::ONE
+        } else {
+            -Decimal::ONE
+        };
         for durable in &order.fills {
             let fill = &durable.fill;
             fills.push(FillPoint {
@@ -192,7 +205,9 @@ pub(super) async fn verify_schema(conn: &mut PgConnection) -> Result<(), Error> 
          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
          WHERE n.nspname=current_schema() AND c.relname='futures_demo_v7_funding'")
         .fetch_one(conn).await.map_err(|_|Error::Schema)?;
-    if !ok { return Err(Error::Schema); }
+    if !ok {
+        return Err(Error::Schema);
+    }
     Ok(())
 }
 
@@ -208,18 +223,28 @@ pub(super) async fn verify_role(conn: &mut PgConnection, writer: bool) -> Result
          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
          WHERE n.nspname=current_schema() AND c.relname='futures_demo_v7_funding'")
         .bind(writer).fetch_one(conn).await.map_err(|_|Error::Role)?;
-    if !ok { return Err(Error::Role); }
+    if !ok {
+        return Err(Error::Role);
+    }
     Ok(())
 }
 
 pub(super) async fn read(conn: &mut PgConnection) -> Result<Vec<FundingRecord>, Error> {
-    if !present(conn).await? { return Ok(Vec::new()); }
-    let rows:Vec<FundingRecord> = sqlx::query_as(
+    if !present(conn).await? {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<FundingRecord> = sqlx::query_as(
         "SELECT sequence,owner_sha256,epoch,session_id,transaction_id,settlement_ms,observed_at_ms,
                 fill_count,signed_position,amount_usdt,wallet_before_usdt,wallet_after_usdt
-         FROM futures_demo_v7_funding ORDER BY sequence LIMIT $1")
-        .bind((MAX_PAYMENTS+1) as i64).fetch_all(conn).await.map_err(|_|Error::Recovery)?;
-    if rows.len()>MAX_PAYMENTS { return Err(Error::Recovery); }
+         FROM futures_demo_v7_funding ORDER BY sequence LIMIT $1",
+    )
+    .bind((MAX_PAYMENTS + 1) as i64)
+    .fetch_all(conn)
+    .await
+    .map_err(|_| Error::Recovery)?;
+    if rows.len() > MAX_PAYMENTS {
+        return Err(Error::Recovery);
+    }
     Ok(rows)
 }
 
@@ -233,19 +258,24 @@ impl FuturesDemoOwnershipLease {
     /// Inspect the complete owned durable prefix while retaining the
     /// original writer lock. No read can become submission authority.
     pub async fn v7_settlement_evidence(&mut self) -> Result<RecoveryEvidence, Error> {
-        if self.poisoned || !self.is_oms_writer()
-
-        {
+        if self.poisoned || !self.is_oms_writer() {
             return Err(Error::Transition);
         }
         self.poisoned = true;
         let result = tokio::time::timeout(Duration::from_secs(30), async {
             self.verify_inner().await?;
-            if !present(&mut self.conn).await? { return Err(Error::Schema); }
-            let evidence = recovery::sample(&mut self.conn,&self.owner).await?;
-            if evidence.pending_order.is_some() { return Err(Error::Recovery); }
+            if !present(&mut self.conn).await? {
+                return Err(Error::Schema);
+            }
+            let evidence = recovery::sample(&mut self.conn, &self.owner).await?;
+            if evidence.pending_order.is_some() {
+                return Err(Error::Recovery);
+            }
             if self.phase == FuturesDemoOwnershipPhase::Observing {
-                if evidence.startup_baseline.is_some() || !evidence.orders.is_empty() || !evidence.v7_funding.is_empty() {
+                if evidence.startup_baseline.is_some()
+                    || !evidence.orders.is_empty()
+                    || !evidence.v7_funding.is_empty()
+                {
                     return Err(Error::Recovery);
                 }
             } else {
@@ -253,21 +283,30 @@ impl FuturesDemoOwnershipLease {
             }
             self.verify_inner().await?;
             Ok(evidence)
-        }).await.map_err(|_|Error::Storage)?;
-        if result.is_ok() { self.poisoned=false; }
+        })
+        .await
+        .map_err(|_| Error::Storage)?;
+        if result.is_ok() {
+            self.poisoned = false;
+        }
         result
     }
 
     /// Persist a single authenticated payment at a verified quiet seam.
     /// The prior evidence and wallet must match the exact durable prefix.
     /// A failure/cancellation poisons the lease; no duplicate retry.
-    pub async fn commit_v7_funding(&mut self, prior: &RecoveryEvidence, record: FundingRecord)
-        -> Result<FundingProjection, Error>
-    {
-        if self.poisoned || !self.is_oms_writer() || self.phase != FuturesDemoOwnershipPhase::ExecutionUnresolved {
+    pub async fn commit_v7_funding(
+        &mut self,
+        prior: &RecoveryEvidence,
+        record: FundingRecord,
+    ) -> Result<FundingProjection, Error> {
+        if self.poisoned
+            || !self.is_oms_writer()
+            || self.phase != FuturesDemoOwnershipPhase::ExecutionUnresolved
+        {
             return Err(Error::Transition);
         }
-        self.poisoned=true;
+        self.poisoned = true;
         let result=tokio::time::timeout(Duration::from_secs(30),async {
             self.verify_inner().await?;
             let mut tx=self.conn.begin().await.map_err(|_|Error::Storage)?;
@@ -296,7 +335,9 @@ impl FuturesDemoOwnershipLease {
             self.verify_inner().await?;
             Ok(next)
         }).await.map_err(|_|Error::Storage)?;
-        if result.is_ok() { self.poisoned=false; }
+        if result.is_ok() {
+            self.poisoned = false;
+        }
         result
     }
 }
@@ -305,44 +346,102 @@ impl FuturesDemoOwnershipLease {
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
-    const B:i64=1_700_000_000_000/PERIOD_MS*PERIOD_MS;
-    fn base()->baseline::StartupBaseline {
-        baseline::StartupBaseline {owner_sha256:"a".repeat(64),epoch:1,session_id:Uuid::new_v4(),
-            wallet_usdt:dec!(200),available_usdt:dec!(200),observed_at_ms:B-20_000}
+    const B: i64 = 1_700_000_000_000 / PERIOD_MS * PERIOD_MS;
+    fn base() -> baseline::StartupBaseline {
+        baseline::StartupBaseline {
+            owner_sha256: "a".repeat(64),
+            epoch: 1,
+            session_id: Uuid::new_v4(),
+            wallet_usdt: dec!(200),
+            available_usdt: dec!(200),
+            observed_at_ms: B - 20_000,
+        }
     }
-    fn payment(b:&baseline::StartupBaseline)->FundingRecord {
-        FundingRecord {sequence:1,owner_sha256:b.owner_sha256.clone(),epoch:b.epoch,session_id:b.session_id,
-            transaction_id:1,settlement_ms:B,observed_at_ms:B+5000,fill_count:1,
-            signed_position:dec!(0.001),amount_usdt:dec!(-0.03),wallet_before_usdt:dec!(199.9),wallet_after_usdt:dec!(199.87)}
+    fn payment(b: &baseline::StartupBaseline) -> FundingRecord {
+        FundingRecord {
+            sequence: 1,
+            owner_sha256: b.owner_sha256.clone(),
+            epoch: b.epoch,
+            session_id: b.session_id,
+            transaction_id: 1,
+            settlement_ms: B,
+            observed_at_ms: B + 5000,
+            fill_count: 1,
+            signed_position: dec!(0.001),
+            amount_usdt: dec!(-0.03),
+            wallet_before_usdt: dec!(199.9),
+            wallet_after_usdt: dec!(199.87),
+        }
     }
-    fn fills()->Vec<FillPoint> {
-        vec![FillPoint{time:B-10_000,signed:dec!(0.001),pnl:Decimal::ZERO,fee:dec!(0.1)},
-            FillPoint{time:B+10_000,signed:dec!(-0.001),pnl:dec!(0.5),fee:dec!(0.1)}]
+    fn fills() -> Vec<FillPoint> {
+        vec![
+            FillPoint {
+                time: B - 10_000,
+                signed: dec!(0.001),
+                pnl: Decimal::ZERO,
+                fee: dec!(0.1),
+            },
+            FillPoint {
+                time: B + 10_000,
+                signed: dec!(-0.001),
+                pnl: dec!(0.5),
+                fee: dec!(0.1),
+            },
+        ]
     }
     #[test]
     fn funding_reconstructs_exact_wallet_and_position_across_later_close() {
-        let b=base();
-        let p=payment(&b);
-        let result=project(&b,&fills(),&[p]).unwrap();
-        assert_eq!(result.signed_position,Decimal::ZERO);
-        assert_eq!(result.funding_net_usdt,dec!(-0.03));
-        assert_eq!(result.wallet_usdt,dec!(200.27));
+        let b = base();
+        let p = payment(&b);
+        let result = project(&b, &fills(), &[p]).unwrap();
+        assert_eq!(result.signed_position, Decimal::ZERO);
+        assert_eq!(result.funding_net_usdt, dec!(-0.03));
+        assert_eq!(result.wallet_usdt, dec!(200.27));
     }
     #[test]
     fn refuses_wrong_owner_replay_wallet_and_ambiguous_fill_order() {
-        let b=base();let p=payment(&b);
+        let b = base();
+        let p = payment(&b);
         for bad in [
-            FundingRecord{epoch:2,..p.clone()},
-            FundingRecord{session_id:Uuid::new_v4(),..p.clone()},
-            FundingRecord{sequence:2,..p.clone()},
-            FundingRecord{signed_position:dec!(-0.001),..p.clone()},
-            FundingRecord{wallet_after_usdt:dec!(199.88),..p.clone()},
-            FundingRecord{fill_count:2,..p.clone()},
-        ] {assert_eq!(project(&b,&fills(),&[bad]),Err(Error::Recovery));}
-        assert_eq!(project(&b,&fills(),&[p.clone(),p.clone()]),Err(Error::Recovery));
-        let mut f=fills();f[0].time=B-1000;
-        assert_eq!(project(&b,&f,&[p.clone()]),Err(Error::Recovery));
-        let mut f=fills();f[1].time=B+3000;
-        assert_eq!(project(&b,&f,&[p]),Err(Error::Recovery));
+            FundingRecord {
+                epoch: 2,
+                ..p.clone()
+            },
+            FundingRecord {
+                session_id: Uuid::new_v4(),
+                ..p.clone()
+            },
+            FundingRecord {
+                sequence: 2,
+                ..p.clone()
+            },
+            FundingRecord {
+                signed_position: dec!(-0.001),
+                ..p.clone()
+            },
+            FundingRecord {
+                wallet_after_usdt: dec!(199.88),
+                ..p.clone()
+            },
+            FundingRecord {
+                fill_count: 2,
+                ..p.clone()
+            },
+        ] {
+            assert_eq!(project(&b, &fills(), &[bad]), Err(Error::Recovery));
+        }
+        assert_eq!(
+            project(&b, &fills(), &[p.clone(), p.clone()]),
+            Err(Error::Recovery)
+        );
+        let mut f = fills();
+        f[0].time = B - 1000;
+        assert_eq!(
+            project(&b, &f, std::slice::from_ref(&p)),
+            Err(Error::Recovery)
+        );
+        let mut f = fills();
+        f[1].time = B + 3000;
+        assert_eq!(project(&b, &f, &[p]), Err(Error::Recovery));
     }
 }

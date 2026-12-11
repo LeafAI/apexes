@@ -9,8 +9,8 @@ use apexes_core::{
 };
 use apexes_gateway_binance::futures_demo_account::{
     dispatch::{
-        DemoDispatchOutcome, DemoDispatchSession, DemoFundingReceipt, DemoOperatorSnapshot, DemoOperatorState,
-        DemoSessionBinding, DemoTerminalReceipt,
+        DemoDispatchOutcome, DemoDispatchSession, DemoFundingReceipt, DemoOperatorSnapshot,
+        DemoOperatorState, DemoSessionBinding, DemoTerminalReceipt,
     },
     settled::DemoSettledAccount,
 };
@@ -775,29 +775,45 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
 
     /// Apply only a positive funding receipt from the same actual lease.
     /// The gateway has already authenticated and committed the payment.
-    pub fn settle_v7_funding(&mut self, receipt:&DemoFundingReceipt) -> Result<(),DemoLifecycleError> {
-        if self.stopped() || self.state.pending.is_some() || receipt.binding()!=&self.binding
-            || receipt.record().wallet_before_usdt!=self.state.wallet
-            || receipt.record().signed_position!=self.state.position
+    pub fn settle_v7_funding(
+        &mut self,
+        receipt: &DemoFundingReceipt,
+    ) -> Result<(), DemoLifecycleError> {
+        if self.stopped()
+            || self.state.pending.is_some()
+            || receipt.binding() != &self.binding
+            || receipt.record().wallet_before_usdt != self.state.wallet
+            || receipt.record().signed_position != self.state.position
         {
             self.stop();
             return Err(DemoLifecycleError::Account);
         }
-        let mut ledger=self.state.ledger;
+        let mut ledger = self.state.ledger;
         if ledger.apply_funding(receipt.record()).is_err() {
             self.stop();
             return Err(DemoLifecycleError::Account);
         }
-        self.state.ledger=ledger;
-        self.state.wallet=receipt.record().wallet_after_usdt;
+        self.state.ledger = ledger;
+        self.state.wallet = receipt.record().wallet_after_usdt;
         Ok(())
     }
 
-    pub fn enable_v7_funding(&mut self,session:&DemoDispatchSession)->Result<(),DemoLifecycleError> {
-        if self.stopped() || !session.v7_enabled() || session.strategy_binding()!=self.binding
-            || session.strategy_startup_wallet()!=Some(self.state.wallet) || self.state.pending.is_some()
-        {return Err(DemoLifecycleError::Account);}
-        self.state.ledger.enable_funding().map_err(|_|DemoLifecycleError::Account)
+    pub fn enable_v7_funding(
+        &mut self,
+        session: &DemoDispatchSession,
+    ) -> Result<(), DemoLifecycleError> {
+        if self.stopped()
+            || !session.v7_enabled()
+            || session.strategy_binding() != self.binding
+            || session.strategy_startup_wallet() != Some(self.state.wallet)
+            || self.state.pending.is_some()
+        {
+            return Err(DemoLifecycleError::Account);
+        }
+        self.state
+            .ledger
+            .enable_funding()
+            .map_err(|_| DemoLifecycleError::Account)
     }
 
     /// Read-only diagnostic from the SAME owned, quiet, original session.
@@ -889,23 +905,40 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
     }
 
     pub(crate) fn checkpoint_v7_runtime(
-        &mut self, session:&DemoDispatchSession,
-        history:&apexes_market_data::futures_demo_history::DemoMarkHistory,
-        frame:crate::futures_demo_momentum::PublicPriceFrame,
-        directory:&std::path::Path,
-        previous:Option<&crate::futures_demo_v7_checkpoint::SelectedCheckpoint>,
-        evidence:&apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
-    )->Result<crate::futures_demo_v7_checkpoint::SelectedCheckpoint,crate::futures_demo_v7_checkpoint::CheckpointError>{
-        use crate::futures_demo_v7_checkpoint::{CheckpointError,CheckpointIdentity,next_checkpoint,persist};
-        use sha2::{Digest,Sha256};
-        if !session.v7_enabled() {return Err(CheckpointError::State);}
-        let policy_sha=format!("{:x}",Sha256::digest(b"apexes-v7-runtime-policy-v1"));
-        let identity=CheckpointIdentity::new(self.binding.owner_sha256().into(),self.binding.epoch(),self.binding.session_id(),policy_sha)?;
-        let opening=crate::futures_demo_momentum::evaluate_opening_diagnostic(history,frame,session).map_err(|_|CheckpointError::State)?;
-        let equity=self.observe_v7_equity(session,history).map_err(|_|CheckpointError::State)?;
-        let mut record=next_checkpoint(&identity,previous,&opening,&equity)?;
+        &mut self,
+        session: &DemoDispatchSession,
+        history: &apexes_market_data::futures_demo_history::DemoMarkHistory,
+        frame: crate::futures_demo_momentum::PublicPriceFrame,
+        directory: &std::path::Path,
+        previous: Option<&crate::futures_demo_v7_checkpoint::SelectedCheckpoint>,
+        evidence: &apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
+    ) -> Result<
+        crate::futures_demo_v7_checkpoint::SelectedCheckpoint,
+        crate::futures_demo_v7_checkpoint::CheckpointError,
+    > {
+        use crate::futures_demo_v7_checkpoint::{
+            CheckpointError, CheckpointIdentity, next_checkpoint, persist,
+        };
+        use sha2::{Digest, Sha256};
+        if !session.v7_enabled() {
+            return Err(CheckpointError::State);
+        }
+        let policy_sha = format!("{:x}", Sha256::digest(b"apexes-v7-runtime-policy-v1"));
+        let identity = CheckpointIdentity::new(
+            self.binding.owner_sha256().into(),
+            self.binding.epoch(),
+            self.binding.session_id(),
+            policy_sha,
+        )?;
+        let opening =
+            crate::futures_demo_momentum::evaluate_opening_diagnostic(history, frame, session)
+                .map_err(|_| CheckpointError::State)?;
+        let equity = self
+            .observe_v7_equity(session, history)
+            .map_err(|_| CheckpointError::State)?;
+        let mut record = next_checkpoint(&identity, previous, &opening, &equity)?;
         record.bind_oms(evidence)?;
-        persist(directory,record)
+        persist(directory, record)
     }
 
     /// Deliver only a positive terminal receipt from the same actual lease.

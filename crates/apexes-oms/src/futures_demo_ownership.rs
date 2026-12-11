@@ -313,7 +313,9 @@ async fn verify_relations(conn: &mut PgConnection, mode: SchemaMode) -> Result<(
         recovery::archive::verify_schema(conn).await?;
     }
     if mode != SchemaMode::OwnerOnly && actual.iter().any(|name| name == v7_funding::TABLE) {
-        if !actual.iter().any(|name| name == baseline::BASELINE_TABLE) { return Err(Error::Schema); }
+        if !actual.iter().any(|name| name == baseline::BASELINE_TABLE) {
+            return Err(Error::Schema);
+        }
         expected.push(v7_funding::TABLE.to_owned());
         expected.sort_unstable();
         v7_funding::verify_schema(conn).await?;
@@ -533,9 +535,12 @@ pub async fn provision_futures_demo_owner_with_oms(
 
 /// Explicit fresh V7 schema provisioning. No upgrade/adoption of an existing owner.
 pub async fn provision_futures_demo_v7_owner(
-    url: &str, expected: &ConnectedDatabaseIdentity, owner: &FuturesDemoOwner,
+    url: &str,
+    expected: &ConnectedDatabaseIdentity,
+    owner: &FuturesDemoOwner,
 ) -> Result<(), Error> {
-    if owner.symbol != "BTCUSDT" || owner.leverage != 2 || owner.margin_mode != MarginMode::Isolated {
+    if owner.symbol != "BTCUSDT" || owner.leverage != 2 || owner.margin_mode != MarginMode::Isolated
+    {
         return Err(Error::Identity);
     }
     provision_with_mode(url, expected, owner, SchemaMode::OwnedOmsReader, true).await

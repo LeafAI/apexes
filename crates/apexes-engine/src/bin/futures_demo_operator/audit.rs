@@ -39,36 +39,83 @@ pub(super) struct RuntimeAuditArgs {
     checkpoint_sha256: String,
 }
 
-pub(super) async fn run_v7_runtime(args: RuntimeAuditArgs) -> Result<u8,String> {
-    use apexes_engine::futures_demo_v7_checkpoint::{CheckpointIdentity,load,verify_chain};
-    use sha2::{Digest,Sha256};
-    let (selected, confirmed)=args.audit.selected.admit().await?;
-    if !selected.summary.native_v7 {return Err("native V7 plan required".into());}
-    let identity=CheckpointIdentity::new(selected.summary.owner_sha256.clone(),args.audit.confirm_epoch,args.audit.confirm_session_id,
-        format!("{:x}",Sha256::digest(b"apexes-v7-runtime-policy-v1"))).map_err(|e|e.to_string())?;
-    let checkpoint=load(&args.checkpoint_directory,args.checkpoint_sequence,&args.checkpoint_sha256,&identity).map_err(|e|e.to_string())?;
-    let chain_head=load(&args.checkpoint_directory,args.checkpoint_sequence,&args.checkpoint_sha256,&identity).map_err(|e|e.to_string())?;
-    verify_chain(&args.checkpoint_directory,chain_head).map_err(|e|e.to_string())?;
-    let url=required(RUNTIME_URL)?;
-    let mut guard=RecoveryAuditLock::acquire(&url,&selected.runtime_database,&selected.owner).await.map_err(|e|e.to_string())?;
-    verify_marker(guard.evidence(),args.audit.confirm_epoch,args.audit.confirm_session_id)?;
-    let local=checkpoint.record().verify_oms_recovery(guard.evidence()).map_err(|e|e.to_string())?;
-    let account=BinanceFuturesDemoAccount::new(required(KEY)?,required(SECRET)?).map_err(|e|e.to_string())?;
-    selected.verify_account(&account).map_err(|e|e.to_string())?;
-    let remote=account.audit_unresolved_v7_funding(&selected.policy,&selected.summary.configuration_sha256,&mut guard).await.map_err(|e|e.to_string())?;
-    let funding_suffix=remote.funding.len().checked_sub(guard.evidence().v7_funding.len()).ok_or("funding prefix missing")?;
-    let fully_reconciled=!local.pending_order && remote.known.projection.missing_fill_count==0 && funding_suffix==0
-        && remote.reconciled_account.wallet_usdt==local.current_wallet_usdt
-        && remote.reconciled_account.position_quantity==local.current_position;
-    let evidence=v7_funding_report(recovery::selected_report(&selected,&confirmed,guard.evidence()),&remote)?;
-    guard.verify_unchanged().await.map_err(|e|e.to_string())?;
+pub(super) async fn run_v7_runtime(args: RuntimeAuditArgs) -> Result<u8, String> {
+    use apexes_engine::futures_demo_v7_checkpoint::{CheckpointIdentity, load, verify_chain};
+    use sha2::{Digest, Sha256};
+    let (selected, confirmed) = args.audit.selected.admit().await?;
+    if !selected.summary.native_v7 {
+        return Err("native V7 plan required".into());
+    }
+    let identity = CheckpointIdentity::new(
+        selected.summary.owner_sha256.clone(),
+        args.audit.confirm_epoch,
+        args.audit.confirm_session_id,
+        format!("{:x}", Sha256::digest(b"apexes-v7-runtime-policy-v1")),
+    )
+    .map_err(|e| e.to_string())?;
+    let checkpoint = load(
+        &args.checkpoint_directory,
+        args.checkpoint_sequence,
+        &args.checkpoint_sha256,
+        &identity,
+    )
+    .map_err(|e| e.to_string())?;
+    let chain_head = load(
+        &args.checkpoint_directory,
+        args.checkpoint_sequence,
+        &args.checkpoint_sha256,
+        &identity,
+    )
+    .map_err(|e| e.to_string())?;
+    verify_chain(&args.checkpoint_directory, chain_head).map_err(|e| e.to_string())?;
+    let url = required(RUNTIME_URL)?;
+    let mut guard = RecoveryAuditLock::acquire(&url, &selected.runtime_database, &selected.owner)
+        .await
+        .map_err(|e| e.to_string())?;
+    verify_marker(
+        guard.evidence(),
+        args.audit.confirm_epoch,
+        args.audit.confirm_session_id,
+    )?;
+    let local = checkpoint
+        .record()
+        .verify_oms_recovery(guard.evidence())
+        .map_err(|e| e.to_string())?;
+    let account = BinanceFuturesDemoAccount::new(required(KEY)?, required(SECRET)?)
+        .map_err(|e| e.to_string())?;
+    selected
+        .verify_account(&account)
+        .map_err(|e| e.to_string())?;
+    let remote = account
+        .audit_unresolved_v7_funding(
+            &selected.policy,
+            &selected.summary.configuration_sha256,
+            &mut guard,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let funding_suffix = remote
+        .funding
+        .len()
+        .checked_sub(guard.evidence().v7_funding.len())
+        .ok_or("funding prefix missing")?;
+    let fully_reconciled = !local.pending_order
+        && remote.known.projection.missing_fill_count == 0
+        && funding_suffix == 0
+        && remote.reconciled_account.wallet_usdt == local.current_wallet_usdt
+        && remote.reconciled_account.position_quantity == local.current_position;
+    let evidence = v7_funding_report(
+        recovery::selected_report(&selected, &confirmed, guard.evidence()),
+        &remote,
+    )?;
+    guard.verify_unchanged().await.map_err(|e| e.to_string())?;
     print(json!({
         "action":"audit-v7-runtime","checkpoint_sequence":args.checkpoint_sequence,"checkpoint_sha256":args.checkpoint_sha256,
         "local":local,"authenticated":evidence,"remote_funding_suffix":funding_suffix,
         "bounded_current_account_reconciled":fully_reconciled,
         "resume_authorized":false,"automatic_restart_allowed":false,"owner_marker_changed":false
     }))?;
-    Ok(if fully_reconciled {0} else {3})
+    Ok(if fully_reconciled { 0 } else { 3 })
 }
 
 fn verify_marker(evidence: &RecoveryEvidence, epoch: i64, session: Uuid) -> Result<(), String> {

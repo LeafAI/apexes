@@ -6,7 +6,10 @@ use apexes_gateway_binance::futures_demo_account::{
 };
 use apexes_oms::{
     OrderStore,
-    futures_demo_ownership::{FuturesDemoOwnershipLease, provision_futures_demo_owner_with_oms, provision_futures_demo_v7_owner},
+    futures_demo_ownership::{
+        FuturesDemoOwnershipLease, provision_futures_demo_owner_with_oms,
+        provision_futures_demo_v7_owner,
+    },
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -276,7 +279,9 @@ async fn run(action: Action) -> Result<u8, String> {
         }
         Action::Provision(args) => {
             let (selected, confirmed) = args.admit().await?;
-            if selected.summary.native_v7 {return Err("native V7 requires provision-v7".into());}
+            if selected.summary.native_v7 {
+                return Err("native V7 requires provision-v7".into());
+            }
             let url = required(MIGRATION_URL)?;
             provision_futures_demo_owner_with_oms(
                 &url,
@@ -289,10 +294,13 @@ async fn run(action: Action) -> Result<u8, String> {
         }
         Action::ProvisionV7(args) => {
             let (selected, confirmed) = args.admit().await?;
-            if !selected.summary.native_v7 {return Err("provision-v7 requires a native V7 plan".into());}
+            if !selected.summary.native_v7 {
+                return Err("provision-v7 requires a native V7 plan".into());
+            }
             let url = required(MIGRATION_URL)?;
             provision_futures_demo_v7_owner(&url, &selected.migration_database, &selected.owner)
-                .await.map_err(|e| e.to_string())?;
+                .await
+                .map_err(|e| e.to_string())?;
             let mut receipt = provision_report(&selected, &confirmed);
             receipt["v7_funding_journal_provisioned"] = json!(true);
             print(receipt)

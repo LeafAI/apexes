@@ -214,7 +214,9 @@ pub(super) async fn sample_in(
     let mut evidence = project(&row, orders)?;
     evidence.startup_baseline = baseline::read(&mut *conn, owner, &row).await?;
     evidence.v7_funding = v7_funding::read(conn).await?;
-    if !evidence.v7_funding.is_empty() { v7_funding::project_funding(&evidence)?; }
+    if !evidence.v7_funding.is_empty() {
+        v7_funding::project_funding(&evidence)?;
+    }
     Ok(evidence)
 }
 

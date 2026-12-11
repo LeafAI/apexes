@@ -100,25 +100,31 @@ impl SettledLedger {
     }
 
     pub(crate) fn apply_funding(
-        &mut self, record: &apexes_oms::futures_demo_ownership::v7_funding::FundingRecord,
+        &mut self,
+        record: &apexes_oms::futures_demo_ownership::v7_funding::FundingRecord,
     ) -> Result<(), DemoEquityError> {
-        if !self.funding_enabled || self.signed_position.is_zero()
+        if !self.funding_enabled
+            || self.signed_position.is_zero()
             || record.signed_position != self.signed_position
             || self.funding_count.checked_add(1) != Some(record.sequence)
             || i64::try_from(self.fill_count).ok() != Some(record.fill_count)
             || self.wallet()? != record.wallet_before_usdt
             || self.last_fill_ms.is_none_or(|t| t >= record.settlement_ms)
-            || self.last_funding_observed.is_some_and(|t| t >= record.settlement_ms)
+            || self
+                .last_funding_observed
+                .is_some_and(|t| t >= record.settlement_ms)
             || record.observed_at_ms < record.settlement_ms
-        {return Err(DemoEquityError::Accounting);}
+        {
+            return Err(DemoEquityError::Accounting);
+        }
         let mut next = *self;
-        next.funding_net = add(next.funding_net,record.amount_usdt)?;
+        next.funding_net = add(next.funding_net, record.amount_usdt)?;
         next.funding_count = record.sequence;
         next.last_funding_observed = Some(record.observed_at_ms);
         if next.wallet()? != record.wallet_after_usdt || record.wallet_after_usdt < Decimal::ZERO {
             return Err(DemoEquityError::Accounting);
         }
-        *self=next;
+        *self = next;
         Ok(())
     }
 
@@ -135,7 +141,9 @@ impl SettledLedger {
         if time_ms <= 0
             || self.signed_position != previous_quantity
             || self.last_fill_ms.is_some_and(|last| time_ms < last)
-            || self.last_funding_observed.is_some_and(|last| time_ms <= last)
+            || self
+                .last_funding_observed
+                .is_some_and(|last| time_ms <= last)
             || fee < Decimal::ZERO
             || (previous_quantity.is_zero() != self.episode_wallet.is_none())
             || (previous_quantity.is_zero() && next_quantity.is_zero())
@@ -180,7 +188,10 @@ impl SettledLedger {
     }
 
     pub(crate) fn wallet(self) -> Result<Decimal, DemoEquityError> {
-        add(sub(add(self.startup_wallet, self.realized)?, self.fees)?, self.funding_net)
+        add(
+            sub(add(self.startup_wallet, self.realized)?, self.fees)?,
+            self.funding_net,
+        )
     }
 }
 
@@ -308,7 +319,9 @@ impl V7EquityTracker {
             || (input.position.is_zero() != input.average_entry.is_none())
             || (input.position.is_zero() != ledger.episode_wallet.is_none())
             || (ledger.fill_count == 0) != input.last_fill_ms.is_none()
-            || ledger.last_funding_observed.is_some_and(|t| t > input.account_received_ms)
+            || ledger
+                .last_funding_observed
+                .is_some_and(|t| t > input.account_received_ms)
             || input
                 .last_fill_ms
                 .is_some_and(|t| t > input.account_received_ms)
@@ -423,24 +436,53 @@ mod tests {
     #[test]
     fn funding_receipt_is_included_in_episode_loss_and_duplicate_refused() {
         use apexes_oms::futures_demo_ownership::v7_funding::FundingRecord;
-        let mut ledger=SettledLedger::new(dec!(100));
+        let mut ledger = SettledLedger::new(dec!(100));
         ledger.enable_funding().unwrap();
-        ledger.apply_fill(SettledFillDelta {
-            previous_quantity:Decimal::ZERO,next_quantity:dec!(0.001),previous_wallet:dec!(100),
-            next_wallet:dec!(99.9),realized:Decimal::ZERO,fee:dec!(0.1),time_ms:BOUNDARY+1000,
-        }).unwrap();
-        let record=FundingRecord{sequence:1,owner_sha256:"a".repeat(64),epoch:1,session_id:uuid::Uuid::new_v4(),
-            transaction_id:1,settlement_ms:BOUNDARY+10_000,observed_at_ms:BOUNDARY+11_000,fill_count:1,
-            signed_position:dec!(0.001),amount_usdt:dec!(-0.3),wallet_before_usdt:dec!(99.9),wallet_after_usdt:dec!(99.6)};
+        ledger
+            .apply_fill(SettledFillDelta {
+                previous_quantity: Decimal::ZERO,
+                next_quantity: dec!(0.001),
+                previous_wallet: dec!(100),
+                next_wallet: dec!(99.9),
+                realized: Decimal::ZERO,
+                fee: dec!(0.1),
+                time_ms: BOUNDARY + 1000,
+            })
+            .unwrap();
+        let record = FundingRecord {
+            sequence: 1,
+            owner_sha256: "a".repeat(64),
+            epoch: 1,
+            session_id: uuid::Uuid::new_v4(),
+            transaction_id: 1,
+            settlement_ms: BOUNDARY + 10_000,
+            observed_at_ms: BOUNDARY + 11_000,
+            fill_count: 1,
+            signed_position: dec!(0.001),
+            amount_usdt: dec!(-0.3),
+            wallet_before_usdt: dec!(99.9),
+            wallet_after_usdt: dec!(99.6),
+        };
         ledger.apply_funding(&record).unwrap();
-        assert_eq!(ledger.wallet().unwrap(),dec!(99.6));
+        assert_eq!(ledger.wallet().unwrap(), dec!(99.6));
         assert!(ledger.apply_funding(&record).is_err());
-        ledger.apply_fill(SettledFillDelta{previous_quantity:dec!(0.001),next_quantity:Decimal::ZERO,
-            previous_wallet:dec!(99.6),next_wallet:dec!(99.75),realized:dec!(0.2),fee:dec!(0.05),
-            time_ms:BOUNDARY+15_000}).unwrap();
-        assert_eq!(ledger.last_closed_net,Some(dec!(-0.25)));
-        assert_eq!(ledger.funding_count,1);
-        assert_eq!(ledger.cooldown_until_ms,Some(BOUNDARY+15_000+COOLDOWN_MS));
+        ledger
+            .apply_fill(SettledFillDelta {
+                previous_quantity: dec!(0.001),
+                next_quantity: Decimal::ZERO,
+                previous_wallet: dec!(99.6),
+                next_wallet: dec!(99.75),
+                realized: dec!(0.2),
+                fee: dec!(0.05),
+                time_ms: BOUNDARY + 15_000,
+            })
+            .unwrap();
+        assert_eq!(ledger.last_closed_net, Some(dec!(-0.25)));
+        assert_eq!(ledger.funding_count, 1);
+        assert_eq!(
+            ledger.cooldown_until_ms,
+            Some(BOUNDARY + 15_000 + COOLDOWN_MS)
+        );
     }
 
     #[test]
