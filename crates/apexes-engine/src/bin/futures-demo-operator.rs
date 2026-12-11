@@ -274,6 +274,7 @@ async fn run(action: Action) -> Result<u8, String> {
         }
         Action::Provision(args) => {
             let (selected, confirmed) = args.admit().await?;
+            if selected.summary.native_v7 {return Err("native V7 requires provision-v7".into());}
             let url = required(MIGRATION_URL)?;
             provision_futures_demo_owner_with_oms(
                 &url,
@@ -286,6 +287,7 @@ async fn run(action: Action) -> Result<u8, String> {
         }
         Action::ProvisionV7(args) => {
             let (selected, confirmed) = args.admit().await?;
+            if !selected.summary.native_v7 {return Err("provision-v7 requires a native V7 plan".into());}
             let url = required(MIGRATION_URL)?;
             provision_futures_demo_v7_owner(&url, &selected.migration_database, &selected.owner)
                 .await.map_err(|e| e.to_string())?;

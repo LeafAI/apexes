@@ -48,6 +48,8 @@ pub enum DemoPlanError {
 #[serde(deny_unknown_fields)]
 struct Config {
     product: String,
+    #[serde(default)]
+    native_v7: bool,
     strategy_path: PathBuf,
     source_sha256: String,
     #[serde(deserialize_with = "unique_parameters")]
@@ -134,6 +136,8 @@ struct StrategyIdentity<'a> {
 
 #[derive(Debug, Serialize)]
 pub struct DemoPlanSummary {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub native_v7: bool,
     pub product: &'static str,
     pub schema: String,
     pub owner_sha256: String,
@@ -198,7 +202,7 @@ impl FuturesDemoPlan {
         let source = std::str::from_utf8(&bytes).map_err(|_| DemoPlanError::Source)?;
         let (canonical, overrides) = parse_parameters(config.parameters)?;
         let identity = StrategyIdentity {
-            domain: "apexes-futures-demo-operator-v1",
+            domain: if config.native_v7 {"apexes-futures-demo-native-v7-v1"} else {"apexes-futures-demo-operator-v1"},
             source_sha256: &config.source_sha256,
             parameters: &canonical,
         };
@@ -217,6 +221,10 @@ impl FuturesDemoPlan {
             .map_err(|_| DemoPlanError::Risk)?;
         let limits = DemoDispatchLimits::new(order_cap, position_cap, fees)
             .map_err(|_| DemoPlanError::Risk)?;
+        if config.native_v7 && (config.symbol!="BTCUSDT" || config.leverage!=2 || mode!=MarginMode::Isolated
+            || !canonical.is_empty() || source!=include_str!("../../../deploy/strategy.futures-demo-v7.drift")) {
+            return Err(DemoPlanError::Strategy);
+        }
         let strategy = DriftScriptStrategy::from_verified_futures_demo_source_with_params(
             source,
             overrides,
@@ -252,6 +260,7 @@ impl FuturesDemoPlan {
             return Err(DemoPlanError::Identity);
         }
         let summary = DemoPlanSummary {
+            native_v7: config.native_v7,
             product: PRODUCT,
             schema: owner.schema_name(),
             owner_sha256: owner.digest(),

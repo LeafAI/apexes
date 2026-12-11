@@ -7,7 +7,7 @@ use apexes_engine::{
     futures_demo_plan::FuturesDemoPlan,
     futures_demo_run::{
         DemoCancelResult, DemoDrainPolicy, DemoDrainResult, DemoRunLimits, DemoRunReport,
-        DemoStopReason, run_demo_strategy,
+        DemoStopReason, run_demo_strategy, run_v7_strategy,
     },
 };
 use apexes_gateway_binance::futures_demo_account::{
@@ -65,6 +65,9 @@ pub(super) struct ExecuteArgs {
     /// Explicit shutdown behavior. Never sends a compensating order.
     #[arg(long, value_enum)]
     drain_policy: DrainPolicy,
+    /// Explicit native V7 runtime checkpoint directory; must be empty and private.
+    #[arg(long)]
+    checkpoint_directory: Option<std::path::PathBuf>,
 }
 
 impl ExecuteArgs {
@@ -81,7 +84,11 @@ impl ExecuteArgs {
             DrainPolicy::ObserveOnly => DemoDrainPolicy::ObserveOnly,
             DrainPolicy::CancelOwnedOrder => DemoDrainPolicy::CancelOwnedOrder,
         };
-        DemoRunLimits::new(
+        let new_limits = if self.checkpoint_directory.is_some() {
+            if self.market_source != MarketSource::Direct { return Err("native V7 requires direct demo feed".into()); }
+            DemoRunLimits::new_v7
+        } else { DemoRunLimits::new };
+        new_limits(
             Duration::from_secs(self.duration_seconds),
             Duration::from_secs(self.drain_seconds),
             self.max_orders,
@@ -171,6 +178,8 @@ struct ExecutionContract {
     max_market_events: u64,
     drain_policy: &'static str,
     relay_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_directory: Option<std::path::PathBuf>,
 }
 impl ExecutionContract {
     fn from_args(args: &ExecuteArgs) -> Self {
@@ -184,6 +193,7 @@ impl ExecutionContract {
                 DrainPolicy::CancelOwnedOrder => "cancel-owned-order",
             },
             relay_port: args.relay_port,
+            checkpoint_directory:args.checkpoint_directory.clone(),
         }
     }
 }
@@ -444,6 +454,12 @@ async fn admission(
 ) -> Result<(DemoRunLimits, FuturesDemoPlan, Identity), String> {
     let limits = args.limits()?;
     let (selected, verified_plan_sha256) = args.selected.admit().await?;
+    if selected.summary.native_v7 != args.checkpoint_directory.is_some() {
+        return Err("native V7 plan requires its explicit checkpoint directory, and legacy plan forbids it".into());
+    }
+    if let Some(dir)=&args.checkpoint_directory {
+        apexes_engine::futures_demo_v7_runtime::admit_checkpoint_directory(dir).map_err(|e|e.to_string())?;
+    }
     let identity = Identity::from_plan(&selected, args, verified_plan_sha256);
     Ok((limits, selected, identity))
 }
@@ -539,19 +555,16 @@ pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
     if signals.requested() {
         return finish_unarmed(session, &identity, None).await;
     }
-    let feed = match choice.connect(&session).await {
-        Ok(feed) => feed,
-        Err(error) => return finish_unarmed(session, &identity, Some(error)).await,
+    let outcome=if let Some(directory)=args.checkpoint_directory {
+        run_v7_strategy(session,directory,limits,signals.receiver.clone()).await
+    } else {
+        let feed=match choice.connect(&session).await {
+            Ok(feed)=>feed,
+            Err(error)=>return finish_unarmed(session,&identity,Some(error)).await,
+        };
+        run_demo_strategy(session,feed,selected.into_strategy(),limits,signals.receiver.clone()).await
     };
-    // The exact retained compiled source is moved, never reread from disk.
-    let report = match run_demo_strategy(
-        session,
-        feed,
-        selected.into_strategy(),
-        limits,
-        signals.receiver.clone(),
-    )
-    .await
+    let report=match outcome
     {
         Ok(report) => report,
         Err(error) => {
