@@ -7,7 +7,10 @@ use reqwest::{Client, Response};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::{BTreeMap, BTreeSet}, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use tokio::time::{Instant, timeout};
 
 const BASE: &str = "https://demo-fapi.binance.com/fapi/v1";
@@ -141,9 +144,10 @@ impl DemoMarkHistory {
             || batch.end_exclusive_ms <= batch.start_ms
             || batch.end_exclusive_ms - self.start_ms > MAX_RETAINED_BARS as i64 * BAR_MS
             || batch.observed_at_ms < self.observed_at_ms
-            || self.batches.last().is_some_and(|b| {
-                batch.selected_server_ms < b.completed_server_ms
-            })
+            || self
+                .batches
+                .last()
+                .is_some_and(|b| batch.selected_server_ms < b.completed_server_ms)
         {
             return Err(HistoryError::Continuity);
         }
@@ -168,7 +172,10 @@ impl DemoMarkHistory {
                 return Err(HistoryError::Mark);
             }
             if bar.open_ms > cursor {
-                gaps.push(Gap { start_ms: cursor, end_exclusive_ms: bar.open_ms });
+                gaps.push(Gap {
+                    start_ms: cursor,
+                    end_exclusive_ms: bar.open_ms,
+                });
                 missing += ((bar.open_ms - cursor) / BAR_MS) as usize;
                 tail = 0;
             }
@@ -176,7 +183,10 @@ impl DemoMarkHistory {
             cursor = bar.open_ms + BAR_MS;
         }
         if cursor < batch.end_exclusive_ms {
-            gaps.push(Gap { start_ms: cursor, end_exclusive_ms: batch.end_exclusive_ms });
+            gaps.push(Gap {
+                start_ms: cursor,
+                end_exclusive_ms: batch.end_exclusive_ms,
+            });
             missing += ((batch.end_exclusive_ms - cursor) / BAR_MS) as usize;
             tail = 0;
         }
@@ -198,12 +208,24 @@ impl DemoMarkHistory {
         Ok(())
     }
 
-    pub fn start_ms(&self) -> i64 { self.start_ms }
-    pub fn end_exclusive_ms(&self) -> i64 { self.end_exclusive_ms }
-    pub fn observed_at_ms(&self) -> i64 { self.observed_at_ms }
-    pub fn contiguous_tail_bars(&self) -> usize { self.contiguous_tail_bars }
-    pub fn missing_bars(&self) -> usize { self.missing_bars }
-    pub fn gaps(&self) -> &[Gap] { &self.gaps }
+    pub fn start_ms(&self) -> i64 {
+        self.start_ms
+    }
+    pub fn end_exclusive_ms(&self) -> i64 {
+        self.end_exclusive_ms
+    }
+    pub fn observed_at_ms(&self) -> i64 {
+        self.observed_at_ms
+    }
+    pub fn contiguous_tail_bars(&self) -> usize {
+        self.contiguous_tail_bars
+    }
+    pub fn missing_bars(&self) -> usize {
+        self.missing_bars
+    }
+    pub fn gaps(&self) -> &[Gap] {
+        &self.gaps
+    }
 
     /// This is a coverage predicate, not a permission to trade. The
     /// caller must separately prove a fresh history/price/risk context.
@@ -218,10 +240,14 @@ impl DemoMarkHistory {
     /// Find the latest settlement known strictly BEFORE a decision time.
     /// A funding record fetched later is not backdated to settlement time.
     pub fn settled_before(&self, decision_ms: i64) -> Option<FundingObservation> {
-        self.first_funding.values().copied()
-            .filter(|f| f.observed_at_ms < decision_ms
-                && f.settlement.time_ms < decision_ms
-                && decision_ms.saturating_sub(f.settlement.time_ms) <= FUND_MS + 60_000)
+        self.first_funding
+            .values()
+            .copied()
+            .filter(|f| {
+                f.observed_at_ms < decision_ms
+                    && f.settlement.time_ms < decision_ms
+                    && decision_ms.saturating_sub(f.settlement.time_ms) <= FUND_MS + 60_000
+            })
             .max_by_key(|f| f.settlement.time_ms)
     }
 }
@@ -242,9 +268,13 @@ struct Clock {
     mono: Instant,
 }
 impl Clock {
-    fn checked(server_ms: i64, before_ms: i64, after_ms: i64, elapsed_ms: i64, mono: Instant)
-        -> Result<Self, HistoryError>
-    {
+    fn checked(
+        server_ms: i64,
+        before_ms: i64,
+        after_ms: i64,
+        elapsed_ms: i64,
+        mono: Instant,
+    ) -> Result<Self, HistoryError> {
         if server_ms <= FUND_MS
             || server_ms > i64::MAX - DAY_MS * 100
             || before_ms <= FUND_MS
@@ -256,7 +286,11 @@ impl Clock {
         {
             return Err(HistoryError::Clock);
         }
-        Ok(Self { server_ms, wall_ms: after_ms, mono })
+        Ok(Self {
+            server_ms,
+            wall_ms: after_ms,
+            mono,
+        })
     }
 
     fn closed_end(self) -> i64 {
@@ -264,7 +298,10 @@ impl Clock {
     }
 
     fn check_continuation(self, later: Self) -> Result<(), HistoryError> {
-        if later.mono < self.mono || later.server_ms < self.server_ms || later.wall_ms < self.wall_ms {
+        if later.mono < self.mono
+            || later.server_ms < self.server_ms
+            || later.wall_ms < self.wall_ms
+        {
             return Err(HistoryError::Clock);
         }
         let elapsed = i64::try_from(later.mono.duration_since(self.mono).as_millis())
@@ -279,14 +316,28 @@ impl Clock {
 }
 
 fn price(text: &str) -> Result<Decimal, HistoryError> {
-    Decimal::from_str_exact(text).ok().filter(|p| *p > Decimal::ZERO)
+    Decimal::from_str_exact(text)
+        .ok()
+        .filter(|p| *p > Decimal::ZERO)
         .ok_or(HistoryError::Mark)
 }
 
 // Binance mark-price kline arrays use string OHLC values and integer
 // open/close timestamps. Unknown fields are not used for trade volume.
-type MarkWire = (i64, String, String, String, String, serde_json::Value, i64,
-    serde_json::Value, serde_json::Value, serde_json::Value, serde_json::Value, serde_json::Value);
+type MarkWire = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    serde_json::Value,
+    i64,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+);
 
 fn decode_marks(bytes: &[u8], start: i64, end: i64) -> Result<Vec<MarkBar>, HistoryError> {
     let rows: Vec<MarkWire> = serde_json::from_slice(bytes).map_err(|_| HistoryError::Mark)?;
@@ -295,7 +346,9 @@ fn decode_marks(bytes: &[u8], start: i64, end: i64) -> Result<Vec<MarkBar>, Hist
     }
     let mut out: Vec<MarkBar> = Vec::with_capacity(rows.len());
     for (open_ms, o, h, l, c, _, close_ms, _, _, _, _, _) in rows {
-        if open_ms < start || open_ms >= end || open_ms % BAR_MS != 0
+        if open_ms < start
+            || open_ms >= end
+            || open_ms % BAR_MS != 0
             || close_ms != open_ms + BAR_MS - 1
             || out.last().is_some_and(|b| b.open_ms >= open_ms)
         {
@@ -305,7 +358,14 @@ fn decode_marks(bytes: &[u8], start: i64, end: i64) -> Result<Vec<MarkBar>, Hist
         if low > open.min(close) || high < open.max(close) {
             return Err(HistoryError::Mark);
         }
-        out.push(MarkBar { open_ms, close_ms, open, high, low, close });
+        out.push(MarkBar {
+            open_ms,
+            close_ms,
+            open,
+            high,
+            low,
+            close,
+        });
     }
     Ok(out)
 }
@@ -324,17 +384,18 @@ fn funding_boundary(time_ms: i64) -> i64 {
     ((time_ms + FUND_MS / 2) / FUND_MS) * FUND_MS
 }
 
-fn decode_funding(bytes: &[u8], start: i64, end: i64)
-    -> Result<Vec<SettledFunding>, HistoryError>
-{
-    let rows: Vec<FundingWire> = serde_json::from_slice(bytes).map_err(|_| HistoryError::Funding)?;
+fn decode_funding(bytes: &[u8], start: i64, end: i64) -> Result<Vec<SettledFunding>, HistoryError> {
+    let rows: Vec<FundingWire> =
+        serde_json::from_slice(bytes).map_err(|_| HistoryError::Funding)?;
     let mut out: Vec<SettledFunding> = Vec::new();
     let mut seen = BTreeSet::new();
     if rows.len() > 5 {
         return Err(HistoryError::Funding);
     }
     for r in rows {
-        if r.symbol != SYMBOL || r.time_ms < start || r.time_ms >= end
+        if r.symbol != SYMBOL
+            || r.time_ms < start
+            || r.time_ms >= end
             || out.last().is_some_and(|p| p.time_ms >= r.time_ms)
         {
             return Err(HistoryError::Funding);
@@ -342,24 +403,35 @@ fn decode_funding(bytes: &[u8], start: i64, end: i64)
         let boundary = funding_boundary(r.time_ms);
         let rate = Decimal::from_str_exact(&r.rate).map_err(|_| HistoryError::Funding)?;
         let mark_price = price(&r.mark_price).map_err(|_| HistoryError::Funding)?;
-        if boundary.abs_diff(r.time_ms) > 2000 || !seen.insert(boundary)
+        if boundary.abs_diff(r.time_ms) > 2000
+            || !seen.insert(boundary)
             || rate.abs() > Decimal::ONE
         {
             return Err(HistoryError::Funding);
         }
-        out.push(SettledFunding { time_ms: r.time_ms, rate, mark_price });
+        out.push(SettledFunding {
+            time_ms: r.time_ms,
+            rate,
+            mark_price,
+        });
     }
     Ok(out)
 }
 
 async fn bounded_body(mut response: Response) -> Result<Vec<u8>, HistoryError> {
     if response.status() != reqwest::StatusCode::OK
-        || response.content_length().is_some_and(|n| n > MAX_RESPONSE as u64)
+        || response
+            .content_length()
+            .is_some_and(|n| n > MAX_RESPONSE as u64)
     {
         return Err(HistoryError::Transport);
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| HistoryError::Transport)? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| HistoryError::Transport)?
+    {
         if chunk.len() > MAX_RESPONSE - bytes.len() {
             return Err(HistoryError::Transport);
         }
@@ -383,11 +455,18 @@ impl DemoMarkHistoryReader {
         Ok(Self { client })
     }
 
-    async fn get(&self, path: &'static str, query: &[( &str, String)])
-        -> Result<Vec<u8>, HistoryError>
-    {
-        let response = self.client.get(format!("{BASE}/{path}"))
-            .query(query).send().await.map_err(|_| HistoryError::Transport)?;
+    async fn get(
+        &self,
+        path: &'static str,
+        query: &[(&str, String)],
+    ) -> Result<Vec<u8>, HistoryError> {
+        let response = self
+            .client
+            .get(format!("{BASE}/{path}"))
+            .query(query)
+            .send()
+            .await
+            .map_err(|_| HistoryError::Transport)?;
         bounded_body(response).await
     }
 
@@ -398,14 +477,17 @@ impl DemoMarkHistoryReader {
         let now = Instant::now();
         let after = Utc::now().timestamp_millis();
         let v: TimeWire = serde_json::from_slice(&bytes).map_err(|_| HistoryError::Clock)?;
-        let elapsed = i64::try_from(now.duration_since(mono).as_millis())
-            .map_err(|_| HistoryError::Clock)?;
+        let elapsed =
+            i64::try_from(now.duration_since(mono).as_millis()).map_err(|_| HistoryError::Clock)?;
         Clock::checked(v.server_ms, wall, after, elapsed, now)
     }
 
     async fn batch(&self, selected: Clock, start: i64, end: i64) -> Result<Batch, HistoryError> {
-        if start <= FUND_MS || start % BAR_MS != 0 || end % BAR_MS != 0
-            || start >= end || end != selected.closed_end()
+        if start <= FUND_MS
+            || start % BAR_MS != 0
+            || end % BAR_MS != 0
+            || start >= end
+            || end != selected.closed_end()
             || end - start > BOOTSTRAP_BARS as i64 * BAR_MS
         {
             return Err(HistoryError::Range);
@@ -416,15 +498,26 @@ impl DemoMarkHistoryReader {
         while cursor < end {
             let page_end = end.min(cursor + PAGE_LIMIT as i64 * BAR_MS);
             let count = (page_end - cursor) / BAR_MS;
-            let bytes = self.get("markPriceKlines", &[
-                ("symbol", SYMBOL.into()), ("interval", "15m".into()),
-                ("startTime", cursor.to_string()), ("endTime", (page_end - 1).to_string()),
-                ("limit", count.to_string()),
-            ]).await?;
+            let bytes = self
+                .get(
+                    "markPriceKlines",
+                    &[
+                        ("symbol", SYMBOL.into()),
+                        ("interval", "15m".into()),
+                        ("startTime", cursor.to_string()),
+                        ("endTime", (page_end - 1).to_string()),
+                        ("limit", count.to_string()),
+                    ],
+                )
+                .await?;
             let mut rows = decode_marks(&bytes, cursor, page_end)?;
-            pages.push(PageReceipt { path: "markPriceKlines", start_ms: cursor,
-                end_exclusive_ms: page_end, count: rows.len(),
-                body_sha256: format!("{:x}", Sha256::digest(&bytes)) });
+            pages.push(PageReceipt {
+                path: "markPriceKlines",
+                start_ms: cursor,
+                end_exclusive_ms: page_end,
+                count: rows.len(),
+                body_sha256: format!("{:x}", Sha256::digest(&bytes)),
+            });
             bars.append(&mut rows);
             // Advance by the requested range, never the last returned row.
             // A sparse response remains sparse and is never patched later.
@@ -432,14 +525,25 @@ impl DemoMarkHistoryReader {
         }
         let funding_start = selected.server_ms - 2 * FUND_MS - 60_000;
         let funding_end = selected.server_ms;
-        let bytes = self.get("fundingRate", &[
-            ("symbol", SYMBOL.into()), ("startTime", funding_start.to_string()),
-            ("endTime", (funding_end - 1).to_string()), ("limit", "5".into()),
-        ]).await?;
+        let bytes = self
+            .get(
+                "fundingRate",
+                &[
+                    ("symbol", SYMBOL.into()),
+                    ("startTime", funding_start.to_string()),
+                    ("endTime", (funding_end - 1).to_string()),
+                    ("limit", "5".into()),
+                ],
+            )
+            .await?;
         let settlements = decode_funding(&bytes, funding_start, funding_end)?;
-        pages.push(PageReceipt { path: "fundingRate", start_ms: funding_start,
-            end_exclusive_ms: funding_end, count: settlements.len(),
-            body_sha256: format!("{:x}", Sha256::digest(&bytes)) });
+        pages.push(PageReceipt {
+            path: "fundingRate",
+            start_ms: funding_start,
+            end_exclusive_ms: funding_end,
+            count: settlements.len(),
+            body_sha256: format!("{:x}", Sha256::digest(&bytes)),
+        });
         let completed = self.clock().await?;
         selected.check_continuation(completed)?;
         // If another candle became eligible during this capture, refuse
@@ -450,21 +554,36 @@ impl DemoMarkHistoryReader {
         // Conservatively use the later of the observed wall/server times
         // so funding can never be consumed before the completed capture.
         let observed_at_ms = completed.wall_ms.max(completed.server_ms);
-        let funding = settlements.into_iter().map(|settlement| FundingObservation {
-            settlement, observed_at_ms,
-        }).collect();
-        Ok(Batch { start_ms: start, end_exclusive_ms: end,
-            selected_server_ms: selected.server_ms, completed_server_ms: completed.server_ms,
-            observed_at_ms, bars, funding, pages })
+        let funding = settlements
+            .into_iter()
+            .map(|settlement| FundingObservation {
+                settlement,
+                observed_at_ms,
+            })
+            .collect();
+        Ok(Batch {
+            start_ms: start,
+            end_exclusive_ms: end,
+            selected_server_ms: selected.server_ms,
+            completed_server_ms: completed.server_ms,
+            observed_at_ms,
+            bars,
+            funding,
+            pages,
+        })
     }
 
     pub async fn bootstrap(&self) -> Result<DemoMarkHistory, HistoryError> {
         timeout(Duration::from_secs(45), async {
             let selected = self.clock().await?;
             let end = selected.closed_end();
-            let batch = self.batch(selected, end - BOOTSTRAP_BARS as i64 * BAR_MS, end).await?;
+            let batch = self
+                .batch(selected, end - BOOTSTRAP_BARS as i64 * BAR_MS, end)
+                .await?;
             DemoMarkHistory::new(batch)
-        }).await.map_err(|_| HistoryError::Transport)?
+        })
+        .await
+        .map_err(|_| HistoryError::Transport)?
     }
 
     /// Fetch only the next new closed intervals; no reconnect/backfill
@@ -478,7 +597,8 @@ impl DemoMarkHistoryReader {
             if end == start {
                 return Ok(false);
             }
-            if end < start || end - start > MAX_ADVANCE_BARS as i64 * BAR_MS
+            if end < start
+                || end - start > MAX_ADVANCE_BARS as i64 * BAR_MS
                 || end - history.start_ms > MAX_RETAINED_BARS as i64 * BAR_MS
             {
                 return Err(HistoryError::Continuity);
@@ -486,7 +606,9 @@ impl DemoMarkHistoryReader {
             let batch = self.batch(selected, start, end).await?;
             history.append(batch)?;
             Ok(true)
-        }).await.map_err(|_| HistoryError::Transport)?
+        })
+        .await
+        .map_err(|_| HistoryError::Transport)?
     }
 }
 
@@ -498,23 +620,53 @@ mod tests {
 
     const START: i64 = 1_800_000_000_000 / DAY_MS * DAY_MS;
     fn bar(t: i64) -> MarkBar {
-        MarkBar { open_ms: t, close_ms: t + BAR_MS - 1, open: dec!(50000),
-            high: dec!(50020), low: dec!(49980), close: dec!(50001) }
+        MarkBar {
+            open_ms: t,
+            close_ms: t + BAR_MS - 1,
+            open: dec!(50000),
+            high: dec!(50020),
+            low: dec!(49980),
+            close: dec!(50001),
+        }
     }
     fn batch(start: i64, count: usize, omit: &[usize]) -> Batch {
         let end = start + count as i64 * BAR_MS;
         Batch {
-            start_ms: start, end_exclusive_ms: end, selected_server_ms: end + 2000,
-            completed_server_ms: end + 2500, observed_at_ms: end + 2500,
-            bars: (0..count).filter(|i| !omit.contains(i)).map(|i| bar(start + i as i64 * BAR_MS)).collect(),
-            funding: Vec::new(), pages: Vec::new(),
+            start_ms: start,
+            end_exclusive_ms: end,
+            selected_server_ms: end + 2000,
+            completed_server_ms: end + 2500,
+            observed_at_ms: end + 2500,
+            bars: (0..count)
+                .filter(|i| !omit.contains(i))
+                .map(|i| bar(start + i as i64 * BAR_MS))
+                .collect(),
+            funding: Vec::new(),
+            pages: Vec::new(),
         }
     }
     fn wire(t: i64) -> serde_json::Value {
-        json!([t, "50000", "50020", "49980", "50001", "0", t + BAR_MS - 1, "0", 0, "0", "0", "0"])
+        json!([
+            t,
+            "50000",
+            "50020",
+            "49980",
+            "50001",
+            "0",
+            t + BAR_MS - 1,
+            "0",
+            0,
+            "0",
+            "0",
+            "0"
+        ])
     }
     fn marks(v: serde_json::Value, count: i64) -> Result<Vec<MarkBar>, HistoryError> {
-        decode_marks(&serde_json::to_vec(&v).unwrap(), START, START + count * BAR_MS)
+        decode_marks(
+            &serde_json::to_vec(&v).unwrap(),
+            START,
+            START + count * BAR_MS,
+        )
     }
 
     #[test]
@@ -536,7 +688,10 @@ mod tests {
         assert!(!h.has_momentum_warmup());
         let end = h.end_exclusive_ms();
         let before = serde_json::to_vec(&h).unwrap();
-        assert_eq!(h.append(batch(end - BAR_MS, 2, &[])), Err(HistoryError::Continuity));
+        assert_eq!(
+            h.append(batch(end - BAR_MS, 2, &[])),
+            Err(HistoryError::Continuity)
+        );
         assert_eq!(serde_json::to_vec(&h).unwrap(), before);
         h.append(batch(end, 5, &[])).unwrap();
         assert_eq!(h.missing_bars(), 1);
@@ -545,13 +700,20 @@ mod tests {
 
     #[test]
     fn adjacent_missing_ranges_merge_and_trailing_coverage_resets() {
-        let mut h = DemoMarkHistory::new(batch(START, BOOTSTRAP_BARS, &[BOOTSTRAP_BARS - 1])).unwrap();
+        let mut h =
+            DemoMarkHistory::new(batch(START, BOOTSTRAP_BARS, &[BOOTSTRAP_BARS - 1])).unwrap();
         let end = h.end_exclusive_ms();
         assert_eq!(h.contiguous_tail_bars(), 0);
         h.append(batch(end, 4, &[0, 1])).unwrap();
         assert_eq!(h.contiguous_tail_bars(), 2);
         assert_eq!(h.missing_bars(), 3);
-        assert_eq!(h.gaps(), &[Gap { start_ms: end - BAR_MS, end_exclusive_ms: end + 2 * BAR_MS }]);
+        assert_eq!(
+            h.gaps(),
+            &[Gap {
+                start_ms: end - BAR_MS,
+                end_exclusive_ms: end + 2 * BAR_MS
+            }]
+        );
         assert!(!h.has_momentum_warmup());
     }
 
@@ -560,7 +722,10 @@ mod tests {
         let mut h = DemoMarkHistory::new(batch(START, BOOTSTRAP_BARS, &[])).unwrap();
         let end = h.end_exclusive_ms();
         let before = serde_json::to_vec(&h).unwrap();
-        assert_eq!(h.append(batch(end + BAR_MS, 1, &[])), Err(HistoryError::Continuity));
+        assert_eq!(
+            h.append(batch(end + BAR_MS, 1, &[])),
+            Err(HistoryError::Continuity)
+        );
         let mut next = batch(end, 1, &[]);
         next.selected_server_ms = h.batches[0].selected_server_ms;
         assert_eq!(h.append(next), Err(HistoryError::Continuity));
@@ -571,8 +736,15 @@ mod tests {
     fn funding_is_only_known_after_first_observation_and_not_rewritten() {
         let mut initial = batch(START, BOOTSTRAP_BARS, &[]);
         let t = initial.end_exclusive_ms - FUND_MS;
-        let settlement = SettledFunding { time_ms: t, rate: dec!(0.0001), mark_price: dec!(50000) };
-        let first = FundingObservation { settlement, observed_at_ms: initial.observed_at_ms };
+        let settlement = SettledFunding {
+            time_ms: t,
+            rate: dec!(0.0001),
+            mark_price: dec!(50000),
+        };
+        let first = FundingObservation {
+            settlement,
+            observed_at_ms: initial.observed_at_ms,
+        };
         initial.funding.push(first);
         let mut h = DemoMarkHistory::new(initial).unwrap();
         assert_eq!(h.settled_before(t + 1), None);
@@ -581,13 +753,21 @@ mod tests {
         assert_eq!(h.settled_before(t + FUND_MS + 60_001), None);
         let end = h.end_exclusive_ms();
         let mut next = batch(end, 1, &[]);
-        next.funding.push(FundingObservation { settlement, observed_at_ms: next.observed_at_ms });
+        next.funding.push(FundingObservation {
+            settlement,
+            observed_at_ms: next.observed_at_ms,
+        });
         h.append(next).unwrap();
         assert_eq!(h.settled_before(first.observed_at_ms + 1), Some(first));
         assert_eq!(h.first_funding.len(), 1);
         let mut changed = batch(h.end_exclusive_ms(), 1, &[]);
-        changed.funding.push(FundingObservation { settlement: SettledFunding { rate: dec!(0.0002), ..settlement },
-            observed_at_ms: changed.observed_at_ms });
+        changed.funding.push(FundingObservation {
+            settlement: SettledFunding {
+                rate: dec!(0.0002),
+                ..settlement
+            },
+            observed_at_ms: changed.observed_at_ms,
+        });
         let before = serde_json::to_vec(&h).unwrap();
         assert_eq!(h.append(changed), Err(HistoryError::Funding));
         assert_eq!(serde_json::to_vec(&h).unwrap(), before);
@@ -607,8 +787,14 @@ mod tests {
         ] {
             assert_eq!(marks(v, 3), Err(HistoryError::Mark));
         }
-        for (index, value) in [(1, json!("-1")), (2, json!("49999")), (3, json!("50002")),
-            (4, json!(50000)), (6, json!(START + BAR_MS)), (1, json!("NaN"))] {
+        for (index, value) in [
+            (1, json!("-1")),
+            (2, json!("49999")),
+            (3, json!("50002")),
+            (4, json!(50000)),
+            (6, json!(START + BAR_MS)),
+            (1, json!("NaN")),
+        ] {
             let mut row = wire(START);
             row[index] = value;
             assert_eq!(marks(json!([row]), 3), Err(HistoryError::Mark));
@@ -619,8 +805,9 @@ mod tests {
     #[test]
     fn funding_scope_boundaries_and_duplicates_are_checked() {
         let f = |sym: &str, ts: i64| json!({"symbol":sym,"fundingTime":ts,"fundingRate":"-0.0001","markPrice":"50000"});
-        let decode = |v| decode_funding(&serde_json::to_vec(&v).unwrap(), START, START + FUND_MS * 2);
-        let rows = decode(json!([f(SYMBOL,START + 1), f(SYMBOL,START + FUND_MS)])).unwrap();
+        let decode =
+            |v| decode_funding(&serde_json::to_vec(&v).unwrap(), START, START + FUND_MS * 2);
+        let rows = decode(json!([f(SYMBOL, START + 1), f(SYMBOL, START + FUND_MS)])).unwrap();
         assert_eq!(rows[0].rate, dec!(-0.0001));
         for v in [
             json!([f("ETHUSDT", START)]),
@@ -636,15 +823,33 @@ mod tests {
     #[test]
     fn clock_brackets_bound_publication_and_detect_regression() {
         let m = Instant::now();
-        let sample = |server, before, after, elapsed, mono| Clock::checked(server, before, after, elapsed, mono);
+        let sample = |server, before, after, elapsed, mono| {
+            Clock::checked(server, before, after, elapsed, mono)
+        };
         let a = sample(START + 1999, START + 1950, START + 2050, 100, m).unwrap();
         assert_eq!(a.closed_end(), START - BAR_MS);
-        let b = sample(START + 2999, START + 2950, START + 3050, 100, m + Duration::from_secs(1)).unwrap();
+        let b = sample(
+            START + 2999,
+            START + 2950,
+            START + 3050,
+            100,
+            m + Duration::from_secs(1),
+        )
+        .unwrap();
         assert_eq!(b.closed_end(), START);
         assert!(a.check_continuation(b).is_ok());
         assert_eq!(b.check_continuation(a), Err(HistoryError::Clock));
-        assert!(matches!(sample(START, START + 5000, START + 5100, 100, m), Err(HistoryError::Clock)));
-        assert!(matches!(sample(START, START, START + 100, 500, m), Err(HistoryError::Clock)));
-        assert!(matches!(sample(START, START, START + 3000, 3000, m), Err(HistoryError::Clock)));
+        assert!(matches!(
+            sample(START, START + 5000, START + 5100, 100, m),
+            Err(HistoryError::Clock)
+        ));
+        assert!(matches!(
+            sample(START, START, START + 100, 500, m),
+            Err(HistoryError::Clock)
+        ));
+        assert!(matches!(
+            sample(START, START, START + 3000, 3000, m),
+            Err(HistoryError::Clock)
+        ));
     }
 }

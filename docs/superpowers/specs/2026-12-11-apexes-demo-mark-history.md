@@ -39,3 +39,15 @@ Remaining work: causal bridge from captured history to decision time
 and the shared native kernel, exact Decimal risk and settled OMS/equity
 linkage, checkpoint/restart semantics, and paper/runtime qualification.
 Fetching a bar after midnight cannot authorize a retroactive entry.
+
+## Local public qualification (2026-12-11)
+
+Aarch64 macOS: eight targeted tests passed and strict package Clippy
+with all targets and warnings denied passed. The no-argument binary
+successfully retrieved 2,784 contiguous completed marks (29 days), no
+missing bars, and two recent settled funding records through the closed
+boundary 2026-12-11 08:15 UTC. Three mark pages of 1000/1000/784 rows
+were retained in the normalized capture. The selected receipt SHA-256
+was 9dd9536bf2718eabc60669fb2b9c7dee91f8bdf4efcff4e790eeb3b6fcbd5f2c.
+The receipt is retained on the operator's Mac; it is not independent
+proof of exchange origin, durable live state, or executable prices.

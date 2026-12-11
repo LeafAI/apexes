@@ -12,7 +12,8 @@ async fn main() -> ExitCode {
     let result = async {
         let history = DemoMarkHistoryReader::new()?.bootstrap().await?;
         Ok::<_, apexes_market_data::futures_demo_history::HistoryError>(history)
-    }.await;
+    }
+    .await;
     match result {
         Ok(history) => {
             let mut out = std::io::stdout().lock();
