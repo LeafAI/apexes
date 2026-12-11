@@ -13,6 +13,7 @@ pub mod credentials;
 pub mod evidence_input;
 pub mod futures_demo_lifecycle;
 pub mod futures_demo_market;
+pub mod futures_demo_momentum;
 pub mod futures_demo_plan;
 mod futures_demo_position;
 pub mod futures_demo_run;

@@ -220,9 +220,7 @@ struct Prepared {
     start: i64,
     trade: Vec<Option<Bar>>,
     mark: Vec<Option<Bar>>,
-    warm: Vec<usize>,
-    atr: Vec<f64>,
-    ema: Vec<f64>,
+    indicators: MarkIndicators,
     settled: Vec<Option<Funding>>,
     funding: Vec<Vec<FundingEvent>>,
 }
@@ -250,6 +248,117 @@ fn align(rows: &[Bar], start: i64, end: i64, n: usize) -> Result<Vec<Option<Bar>
         prev = Some(row.open_ms);
     }
     Ok(aligned)
+}
+
+struct MarkIndicators {
+    warm: Vec<usize>,
+    atr: Vec<f64>,
+    ema: Vec<f64>,
+}
+
+fn mark_indicators(mark: &[Option<Bar>]) -> Result<MarkIndicators, ReplayError> {
+    let n = mark.len();
+    let mut warm = vec![0; n];
+    let mut atr = vec![0.0; n];
+    let mut ema = vec![0.0; n];
+    for (i, row) in mark.iter().enumerate() {
+        let Some(row) = row else { continue };
+        if let Some(previous) = i.checked_sub(1).and_then(|j| mark[j]) {
+            let tr = (row.high - row.low)
+                .max((row.high - previous.close).abs())
+                .max((row.low - previous.close).abs());
+            warm[i] = warm[i - 1] + 1;
+            atr[i] = atr[i - 1] + (tr - atr[i - 1]) / 14.0;
+            ema[i] = ema[i - 1] + (2.0 / 193.0) * (row.close - ema[i - 1]);
+        } else {
+            warm[i] = 1;
+            atr[i] = row.high - row.low;
+            ema[i] = row.close;
+        }
+        if !atr[i].is_finite() || !positive(ema[i]) {
+            return Err(ReplayError::Arithmetic);
+        }
+    }
+    Ok(MarkIndicators { warm, atr, ema })
+}
+
+/// Completed mark-only inputs to the shared momentum decision. These
+/// diagnostics contain no position, fill, account, or execution authority.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct MarkMomentum {
+    pub boundary_ms: i64,
+    pub contiguous_bars: usize,
+    pub reference_close: f64,
+    pub atr14: f64,
+    pub ema192: f64,
+    pub return_3d: Option<f64>,
+    pub return_7d: Option<f64>,
+    pub return_28d: Option<f64>,
+}
+
+impl MarkMomentum {
+    /// Same directional gate as the frozen V7 replay; timing, funding,
+    /// price and ownership are separate, mandatory runtime prerequisites.
+    pub fn direction(self) -> Option<i8> {
+        let r7 = self.return_7d?;
+        let r28 = self.return_28d?;
+        let side = if r7 >= 0.01 && r28 >= 0.02 {
+            1
+        } else if r7 <= -0.01 && r28 <= -0.02 {
+            -1
+        } else {
+            return None;
+        };
+        (f64::from(side) * (self.reference_close - self.ema192) > 0.0).then_some(side)
+    }
+}
+
+fn mark_momentum_at(mark: &[Option<Bar>], indicators: &MarkIndicators, j: usize)
+    -> Result<Option<MarkMomentum>, ReplayError>
+{
+    let Some(previous) = mark[j] else { return Ok(None) };
+    let warm = indicators.warm[j];
+    let px = previous.close;
+    let ret = |days: usize| -> Result<Option<f64>, ReplayError> {
+        let lookback = days * BARS_PER_DAY;
+        if warm <= lookback {
+            return Ok(None);
+        }
+        let value = px / mark[j - lookback].ok_or(ReplayError::Bar)?.close - 1.0;
+        if !value.is_finite() {
+            return Err(ReplayError::Arithmetic);
+        }
+        Ok(Some(value))
+    };
+    Ok(Some(MarkMomentum {
+        boundary_ms: previous.open_ms.checked_add(BAR_MS).ok_or(ReplayError::Window)?,
+        contiguous_bars: warm,
+        reference_close: px,
+        atr14: indicators.atr[j],
+        ema192: indicators.ema[j],
+        return_3d: ret(3)?,
+        return_7d: ret(7)?,
+        return_28d: ret(28)?,
+    }))
+}
+
+/// Analyze only a selected half-open interval of completed marks.
+/// An absent last bar yields no snapshot; absent earlier bars reset warmup.
+/// No synthetic trade candle or future price is required.
+pub fn completed_mark_momentum(start_ms: i64, end_ms: i64, bars: &[Bar])
+    -> Result<Option<MarkMomentum>, ReplayError>
+{
+    let duration = end_ms.checked_sub(start_ms).ok_or(ReplayError::Window)?;
+    if start_ms <= 0 || start_ms % BAR_MS != 0 || duration <= 0
+        || duration % BAR_MS != 0 || duration / BAR_MS > MAX_BARS as i64
+        || end_ms > i64::MAX - BAR_MS
+    {
+        return Err(ReplayError::Window);
+    }
+    let n = (duration / BAR_MS) as usize;
+    let mark = align(bars, start_ms, end_ms, n)?;
+    let indicators = mark_indicators(&mark)?;
+    mark_momentum_at(&mark, &indicators, n - 1)
 }
 
 impl Prepared {
@@ -286,27 +395,7 @@ impl Prepared {
         }
         let trade = align(&input.trade, start, end, n)?;
         let mark = align(&input.mark, start, end, n)?;
-        let mut warm = vec![0; n];
-        let mut atr = vec![0.0; n];
-        let mut ema = vec![0.0; n];
-        for (i, row) in mark.iter().enumerate() {
-            let Some(row) = row else { continue };
-            if let Some(previous) = i.checked_sub(1).and_then(|j| mark[j]) {
-                let tr = (row.high - row.low)
-                    .max((row.high - previous.close).abs())
-                    .max((row.low - previous.close).abs());
-                warm[i] = warm[i - 1] + 1;
-                atr[i] = atr[i - 1] + (tr - atr[i - 1]) / 14.0;
-                ema[i] = ema[i - 1] + (2.0 / 193.0) * (row.close - ema[i - 1]);
-            } else {
-                warm[i] = 1;
-                atr[i] = row.high - row.low;
-                ema[i] = row.close;
-            }
-            if !atr[i].is_finite() || !positive(ema[i]) {
-                return Err(ReplayError::Arithmetic);
-            }
-        }
+        let indicators = mark_indicators(&mark)?;
         let mut funding = vec![Vec::new(); n];
         let mut seen = std::collections::BTreeSet::new();
         let mut last_time = None;
@@ -366,9 +455,7 @@ impl Prepared {
             start,
             trade,
             mark,
-            warm,
-            atr,
-            ema,
+            indicators,
             settled,
             funding,
         })
@@ -391,26 +478,20 @@ impl Prepared {
             return skip(EntrySkip::NotReady);
         }
         let j = i - 1;
-        let (Some(prev), Some(t), Some(m)) = (self.mark[j], self.trade[i], self.mark[i]) else {
+        let (Some(t), Some(m)) = (self.trade[i], self.mark[i]) else {
             return skip(EntrySkip::NotReady);
         };
-        if self.warm[j] <= 28 * BARS_PER_DAY {
+        let Ok(Some(momentum)) = mark_momentum_at(&self.mark, &self.indicators, j) else {
+            return skip(EntrySkip::NotReady);
+        };
+        if momentum.contiguous_bars <= 28 * BARS_PER_DAY {
             return skip(EntrySkip::NotReady);
         }
-        let px = prev.close;
-        let r7 = px / self.mark[j - 7 * BARS_PER_DAY].unwrap().close - 1.0;
-        let r28 = px / self.mark[j - 28 * BARS_PER_DAY].unwrap().close - 1.0;
-        let side: i8 = if r7 >= 0.01 && r28 >= 0.02 {
-            1
-        } else if r7 <= -0.01 && r28 <= -0.02 {
-            -1
-        } else {
+        let Some(side) = momentum.direction() else {
             return skip(EntrySkip::NoSignal);
         };
+        let px = momentum.reference_close;
         let signed = f64::from(side);
-        if signed * (px - self.ema[j]) <= 0.0 {
-            return skip(EntrySkip::NoSignal);
-        }
         if (t.open / m.open - 1.0).abs() > 0.01 {
             return skip(EntrySkip::PriceDeviation);
         }
@@ -461,14 +542,14 @@ impl Position {
             Some(ExitReason::Pending)
         } else if locked {
             Some(ExitReason::RiskLock)
-        } else if prev.is_none() || d.mark[i].is_none() || d.warm[j] <= 192 {
+        } else if prev.is_none() || d.mark[i].is_none() || d.indicators.warm[j] <= 192 {
             Some(ExitReason::Stale)
         } else if prev.is_some_and(|p| {
             side * (p.close - self.trail) <= -(0.025 * self.entry_ref).max(12.0 * self.atr)
         }) {
             Some(ExitReason::Trailing)
         } else if d.time(i) % DAY_MS == 0
-            && d.warm[j] > 3 * BARS_PER_DAY
+            && d.indicators.warm[j] > 3 * BARS_PER_DAY
             && prev.is_some_and(|p| {
                 side * (p.close / d.mark[j - 3 * BARS_PER_DAY].unwrap().close - 1.0) <= 0.0
             })
@@ -591,7 +672,7 @@ fn replay_window(
                                 qty,
                                 trail: prev.close,
                                 entry_ref: prev.close,
-                                atr: d.atr[i - 1],
+                                atr: d.indicators.atr[i - 1],
                                 trade_base: r.net,
                                 pending: false,
                             });
@@ -804,6 +885,28 @@ mod tests {
         input.mark[i + 1].high = 100_000.0;
         input.mark[i + 1].close = 80_000.0;
         assert_eq!(Prepared::new(&input).unwrap().entry(i, input.rules), before);
+    }
+
+    #[test]
+    fn mark_only_snapshot_matches_replay_and_rejects_future_candle() {
+        let input = fixture();
+        let i = 30 * BARS_PER_DAY;
+        let end = input.start_ms + i as i64 * BAR_MS;
+        let snapshot = completed_mark_momentum(input.start_ms, end, &input.mark[..i])
+            .unwrap().unwrap();
+        let prepared = Prepared::new(&input).unwrap();
+        let replay_snapshot = mark_momentum_at(&prepared.mark, &prepared.indicators, i - 1)
+            .unwrap().unwrap();
+        assert_eq!(snapshot, replay_snapshot);
+        assert_eq!(snapshot.direction(), Some(1));
+        assert_eq!(completed_mark_momentum(input.start_ms, end, &input.mark[..=i]), Err(ReplayError::Bar));
+        assert!(completed_mark_momentum(input.start_ms, end, &input.mark[..i - 1])
+            .unwrap().is_none());
+        let sparse: Vec<_> = input.mark[..i].iter().copied()
+            .filter(|b| b.open_ms != input.start_ms + 10 * BARS_PER_DAY as i64 * BAR_MS).collect();
+        let reset = completed_mark_momentum(input.start_ms, end, &sparse).unwrap().unwrap();
+        assert!(reset.return_28d.is_none());
+        assert_eq!(reset.direction(), None);
     }
 
     #[test]

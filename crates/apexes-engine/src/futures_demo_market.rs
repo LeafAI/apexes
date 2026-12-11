@@ -435,6 +435,63 @@ async fn next_released(
     }
 }
 
+/// Collect a coherent public-only quote/trade/mark frame through the
+/// exact native admission pump. No dispatch session is created.
+pub async fn public_momentum_prices(
+    history_observed_ms: i64,
+) -> Result<crate::futures_demo_momentum::PublicPriceFrame, DemoMarketError> {
+    use crate::futures_demo_momentum::{PricePoint, PublicPriceFrame};
+    use apexes_core::{AssetClass, MarketType, Venue};
+    use rust_decimal::Decimal;
+    let instrument = Instrument::new(
+        "BTCUSDT", MarketType::Crypto, Venue::Binance, AssetClass::Perpetual,
+        Some("BTC".into()), Some("USDT".into()), Decimal::new(1, 1),
+        Decimal::new(1, 4), Decimal::ONE,
+    ).map_err(|_| DemoMarketError::Scope)?;
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(20),
+        BinanceFuturesDemoProvider.subscribe(std::slice::from_ref(&instrument)),
+    ).await.map_err(|_| DemoMarketError::Transport)?
+        .map_err(|_| DemoMarketError::Transport)?;
+    let mut gate = Gate::new(&instrument, Instant::now())?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut trade: Option<Released> = None;
+    let mut mark: Option<Released> = None;
+    let mut quote: Option<Released> = None;
+    // A bounded single subscription; no reconnect, background polling or
+    // consumption of private state. Use only still-fresh admitted events.
+    loop {
+        let r = tokio::time::timeout_at(deadline, next_released(&mut stream, &mut gate))
+            .await.map_err(|_| DemoMarketError::Transport)??;
+        match &r.event {
+            MarketEvent::Trade(_) => trade = Some(r),
+            MarketEvent::MarkPrice(_) => mark = Some(r),
+            MarketEvent::Tick(_) => quote = Some(r),
+            _ => return Err(DemoMarketError::Observation),
+        }
+        let (Some(t), Some(m), Some(q)) = (&trade, &mark, &quote) else { continue };
+        let now = Instant::now();
+        let wall = Utc::now().timestamp_millis();
+        let valid = |r: &Released| fresh(r, now, wall)
+            && r.observed_ms >= history_observed_ms
+            && event_time(&r.event).is_some_and(|time| wall.saturating_sub(time.timestamp_millis()) <= 2000);
+        if ![t, m, q].into_iter().all(valid) {
+            continue;
+        }
+        let point = |r: &Released, price| PricePoint {
+            price,
+            event_ms: event_time(&r.event).expect("admitted event").timestamp_millis(),
+            observed_ms: r.observed_ms,
+        };
+        let (MarketEvent::Trade(tick_trade), MarketEvent::MarkPrice(mark_price), MarketEvent::Tick(tick)) =
+            (&t.event, &m.event, &q.event) else { return Err(DemoMarketError::Observation) };
+        return Ok(PublicPriceFrame {
+            trade: point(t, tick_trade.price), mark: point(m, mark_price.mark_price),
+            bid: point(q, tick.bid_price), ask: point(q, tick.ask_price), decision_ms: wall,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
