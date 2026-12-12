@@ -15,6 +15,13 @@ SELECT set_config('apexes.bootstrap_database', :'database_name', true) AS db,
        set_config('apexes.bootstrap_runtime_oid', :'runtime_role_oid', true) AS runtime_oid,
        set_config('apexes.bootstrap_credential', :'credential_sha256', true) AS credential
 \gset
+\if :{?schema_prefix}
+SELECT set_config('apexes.bootstrap_schema_prefix', :'schema_prefix', true) AS schema_prefix
+\gset
+\else
+SELECT set_config('apexes.bootstrap_schema_prefix', 'apexes_futures_demo_', true) AS schema_prefix
+\gset
+\endif
 DO $bootstrap$
 DECLARE
     db_name text := current_setting('apexes.bootstrap_database');
@@ -26,11 +33,15 @@ DECLARE
     runtime_name text := current_setting('apexes.bootstrap_runtime');
     runtime_id oid := current_setting('apexes.bootstrap_runtime_oid')::oid;
     credential text := current_setting('apexes.bootstrap_credential');
-    schema_name text := 'apexes_futures_demo_' || left(credential,40);
+    schema_prefix text := current_setting('apexes.bootstrap_schema_prefix');
+    schema_name text := schema_prefix || left(credential,40);
     db_owner oid;
     schema_id oid;
     role_id oid;
 BEGIN
+    IF schema_prefix NOT IN ('apexes_futures_demo_', 'apexes_futures_mainnet_') THEN
+        RAISE EXCEPTION 'Futures bootstrap refused: unsupported schema prefix';
+    END IF;
     IF credential !~ '^[0-9a-f]{64}$' OR db_name <> current_database()
        OR current_user <> session_user OR current_user::text <> admin_name
        OR admin_id <> (SELECT oid FROM pg_roles WHERE rolname=current_user)

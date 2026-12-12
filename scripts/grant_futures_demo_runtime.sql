@@ -19,6 +19,13 @@ SELECT set_config('apexes.demo_database_name', :'database_name', true) AS select
        set_config('apexes.demo_credential', :'credential_sha256', true) AS selected_credential,
        set_config('apexes.demo_owner', :'owner_sha256', true) AS selected_owner
 \gset
+\if :{?schema_prefix}
+SELECT set_config('apexes.demo_schema_prefix', :'schema_prefix', true) AS selected_schema_prefix
+\gset
+\else
+SELECT set_config('apexes.demo_schema_prefix', 'apexes_futures_demo_', true) AS selected_schema_prefix
+\gset
+\endif
 -- Portable applications additionally bind both role-specific fingerprints
 -- to the observed administrator connection's catalog and route.
 \if :{?migration_database_sha256}
@@ -98,7 +105,8 @@ DECLARE
 BEGIN
     IF v7_selected THEN tables := tables || ARRAY['futures_demo_v7_funding']; END IF;
     IF credential !~ '^[0-9a-f]{64}$' OR owner_pin !~ '^[0-9a-f]{64}$'
-       OR schema_name <> 'apexes_futures_demo_' || left(credential,40)
+       OR current_setting('apexes.demo_schema_prefix') NOT IN ('apexes_futures_demo_', 'apexes_futures_mainnet_')
+       OR schema_name <> current_setting('apexes.demo_schema_prefix') || left(credential,40)
        OR db_name <> current_database() OR current_user <> session_user THEN
         RAISE EXCEPTION 'Futures demo grant refused: selected database, schema or owner identity';
     END IF;

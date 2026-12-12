@@ -251,7 +251,8 @@ impl FuturesDemoPlan {
         let configuration_sha256 = limits
             .configuration_digest(&strategy_sha256)
             .map_err(|_| DemoPlanError::Identity)?;
-        let owner = FuturesDemoOwner::new(
+        let owner = FuturesDemoOwner::new_for_environment(
+            environment,
             &config.credential_sha256,
             &configuration_sha256,
             &config.symbol,
