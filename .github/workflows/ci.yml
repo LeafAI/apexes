@@ -535,6 +535,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
+      - name: Ensure PostgreSQL client for grant-script integration test
+        run: |
+          if ! command -v psql >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          psql --version
       # Postgres-backed packages share ONE database that their tests
       # TRUNCATE, so they run serially, OMS first (it creates the tables the
       # others truncate). Their #[ignore]d tests are included here.

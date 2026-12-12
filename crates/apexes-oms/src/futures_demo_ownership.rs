@@ -941,6 +941,7 @@ mod tests {
 
     struct Fixture {
         admin: PgConnection,
+        admin_url: String,
         schema: String,
         role: String,
         migration_url: String,
@@ -983,6 +984,7 @@ mod tests {
                 .unwrap();
             Self {
                 admin,
+                admin_url: url,
                 schema,
                 role,
                 migration_url,
@@ -1444,13 +1446,11 @@ mod tests {
         let (db,oid,migration):(String,i64,String)=sqlx::query_as(
             "SELECT current_database()::text,oid::bigint,current_user::text FROM pg_database WHERE datname=current_database()")
             .fetch_one(&mut f.admin).await.unwrap();
-        let url = std::env::var("APEXES_POST_TRADE_TEST_POSTGRES_URL")
-            .expect("explicit disposable test database required");
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../scripts/grant_futures_demo_runtime.sql");
         let output = std::process::Command::new("psql")
             .arg("-X")
-            .arg(&url)
+            .arg(&f.admin_url)
             .args([
                 "-v",
                 "ON_ERROR_STOP=1",
