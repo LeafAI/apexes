@@ -57,6 +57,22 @@ pub enum DemoMarketSource {
     LoopbackRelay,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeedKind {
+    Trade = 0,
+    Tick = 1,
+    Mark = 2,
+}
+
+fn feed_kind(event: &MarketEvent) -> Option<FeedKind> {
+    match event {
+        MarketEvent::Trade(_) => Some(FeedKind::Trade),
+        MarketEvent::Tick(_) => Some(FeedKind::Tick),
+        MarketEvent::MarkPrice(_) => Some(FeedKind::Mark),
+        _ => None,
+    }
+}
+
 fn event_time(event: &MarketEvent) -> Option<DateTime<Utc>> {
     match event {
         MarketEvent::Trade(t) => Some(t.timestamp),
@@ -69,11 +85,13 @@ fn event_time(event: &MarketEvent) -> Option<DateTime<Utc>> {
 /// Ingestion gate shared by the fixed direct and relay sources. The
 /// cross-feed reorder window is bounded, not a promise of global exchange
 /// ordering. Both exchange-time and receive-time horizons must mature.
-/// A late event beyond the delivered watermark fails closed.
+/// Each independent WebSocket feed enforces its own monotonic delivered
+/// watermark so cross-socket jitter does not abort the session while
+/// same-feed regressions still fail closed.
 struct Gate {
     coverage: DemoRelayCoverage,
     buffer: BTreeMap<(i64, u64), Buffered>,
-    last_delivered_ms: Option<i64>,
+    last_delivered_ms: [Option<i64>; 3],
     ingress: u64,
     sequence: u64,
     warmup_count: u64,
@@ -100,7 +118,7 @@ impl Gate {
         Ok(Self {
             coverage: DemoRelayCoverage::new(&scope, now),
             buffer: BTreeMap::new(),
-            last_delivered_ms: None,
+            last_delivered_ms: [None; 3],
             ingress: 0,
             sequence: 0,
             warmup_count: 0,
@@ -149,7 +167,8 @@ impl Gate {
                 .ok_or(DemoMarketError::Ordering)?;
             return Ok(());
         }
-        self.check_watermark(time)?;
+        let kind = feed_kind(&event).ok_or(DemoMarketError::Observation)?;
+        self.check_watermark(kind, time)?;
         if self.buffer.len() >= MAX_BUFFER {
             return Err(DemoMarketError::BufferFull);
         }
@@ -167,8 +186,8 @@ impl Gate {
         Ok(())
     }
 
-    fn check_watermark(&self, time: i64) -> Result<(), DemoMarketError> {
-        if let Some(last) = self.last_delivered_ms
+    fn check_watermark(&self, kind: FeedKind, time: i64) -> Result<(), DemoMarketError> {
+        if let Some(last) = self.last_delivered_ms[kind as usize]
             && time < last
         {
             return Err(DemoMarketError::LateEvent {
@@ -195,9 +214,10 @@ impl Gate {
         if wall_ms < time.saturating_add(REORDER_MS) || now < buffered.received_at + RECEIVE_HOLD {
             return Ok(None);
         }
-        self.check_watermark(time)?;
+        let kind = feed_kind(&buffered.event).ok_or(DemoMarketError::Observation)?;
+        self.check_watermark(kind, time)?;
         let (_, buffered) = self.buffer.pop_first().ok_or(DemoMarketError::Ordering)?;
-        self.last_delivered_ms = Some(time);
+        self.last_delivered_ms[kind as usize] = Some(time);
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -663,14 +683,29 @@ mod tests {
         assert_eq!(first.event, mark(2000));
     }
     #[test]
-    fn late_cross_feed_event_fails_instead_of_reordering_past_decision() {
+    fn late_same_feed_event_fails_instead_of_reordering_past_decision() {
         let base = Instant::now();
         let mut gate = warm(base, 100);
         assert!(gate.release(mono(base, 350), WALL + 350).unwrap().is_some());
+        // DemoRelayCoverage already rejects same-feed timestamp regressions
+        // before the reorder gate runs.
         assert_eq!(
-            gate.accept(trade(2, 50), mono(base, 351), WALL + 351),
-            Err(DemoMarketError::LateEvent { lag_ms: 50 })
+            gate.accept(mark(50), mono(base, 351), WALL + 351),
+            Err(DemoMarketError::Observation)
         );
+    }
+    #[test]
+    fn cross_feed_jitter_past_other_feed_watermark_is_accepted() {
+        let base = Instant::now();
+        let mut gate = warm(base, 100);
+        let first = gate.release(mono(base, 350), WALL + 350).unwrap().unwrap();
+        assert_eq!(first.event, mark(100));
+        // A separate WebSocket feed (aggTrade) arriving 3 ms behind markPrice's
+        // delivered watermark is normal on Binance USD-M and must be accepted.
+        gate.accept(trade(2, 97), mono(base, 351), WALL + 351)
+            .unwrap();
+        let second = gate.release(mono(base, 601), WALL + 601).unwrap().unwrap();
+        assert_eq!(second.event, trade(2, 97));
     }
     #[test]
     fn received_backlog_does_not_mature_using_dispatch_elapsed_time() {
@@ -856,7 +891,7 @@ mod tests {
         let end = start + Duration::from_secs(45);
         let mut gate = Gate::new(&instrument, start).unwrap();
         let mut counts = [0_u64; 3];
-        let mut last_time = None;
+        let mut last_time = [None::<i64>; 3];
         let mut seq = 0;
         let mut max_age_ms = 0_u64;
         let mut max_buffered = 0_usize;
@@ -871,8 +906,9 @@ mod tests {
                 ),
                 Err(_) => break,
             };
+            let kind = feed_kind(&released.event).unwrap();
             let time = event_time(&released.event).unwrap().timestamp_millis();
-            assert!(last_time.is_none_or(|last| time >= last));
+            assert!(last_time[kind as usize].is_none_or(|last| time >= last));
             seq += 1;
             assert_eq!(released.sequence, seq);
             assert!(fresh(
@@ -888,7 +924,7 @@ mod tests {
                 MarketEvent::MarkPrice(_) => counts[2] += 1,
                 _ => panic!("unexpected public market event"),
             }
-            last_time = Some(time);
+            last_time[kind as usize] = Some(time);
             if seq % 20 == 0 {
                 let pause = [250, 500, 1000][pauses % 3];
                 pauses += 1;
