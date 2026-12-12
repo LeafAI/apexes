@@ -94,6 +94,8 @@ enum Action {
     CheckRuntime(execute::ExecuteArgs),
     /// Explicit bounded strategy execution on the isolated demo product.
     Execute(execute::ExecuteArgs),
+    /// Explicit same-epoch V7 continuation from an exact reconciled flat checkpoint.
+    ResumeV7(execute::ResumeArgs),
 }
 
 /// Common explicit admission for owner-scoped actions.
@@ -362,6 +364,7 @@ async fn run(action: Action) -> Result<u8, String> {
         Action::PrepareExecute(args) => return execute::prepare(args).await,
         Action::CheckRuntime(args) => return execute::check_runtime(args).await,
         Action::Execute(args) => return execute::run(args).await,
+        Action::ResumeV7(args) => return execute::resume(args).await,
     }?;
     Ok(0)
 }
