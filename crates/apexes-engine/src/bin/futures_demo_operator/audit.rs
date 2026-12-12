@@ -40,7 +40,7 @@ pub(super) struct RuntimeAuditArgs {
 }
 
 pub(super) async fn run_v7_runtime(args: RuntimeAuditArgs) -> Result<u8, String> {
-    use apexes_engine::futures_demo_v7_checkpoint::{CheckpointIdentity, load, verify_chain};
+    use apexes_engine::futures_demo_v7_checkpoint::{CheckpointIdentity, load_latest};
     use sha2::{Digest, Sha256};
     let (selected, confirmed) = args.audit.selected.admit().await?;
     if !selected.summary.native_v7 {
@@ -53,21 +53,13 @@ pub(super) async fn run_v7_runtime(args: RuntimeAuditArgs) -> Result<u8, String>
         format!("{:x}", Sha256::digest(b"apexes-v7-runtime-policy-v1")),
     )
     .map_err(|e| e.to_string())?;
-    let checkpoint = load(
+    let checkpoint = load_latest(
         &args.checkpoint_directory,
         args.checkpoint_sequence,
         &args.checkpoint_sha256,
         &identity,
     )
     .map_err(|e| e.to_string())?;
-    let chain_head = load(
-        &args.checkpoint_directory,
-        args.checkpoint_sequence,
-        &args.checkpoint_sha256,
-        &identity,
-    )
-    .map_err(|e| e.to_string())?;
-    verify_chain(&args.checkpoint_directory, chain_head).map_err(|e| e.to_string())?;
     let url = required(RUNTIME_URL)?;
     let mut guard = RecoveryAuditLock::acquire(&url, &selected.runtime_database, &selected.owner)
         .await
@@ -104,6 +96,16 @@ pub(super) async fn run_v7_runtime(args: RuntimeAuditArgs) -> Result<u8, String>
         && funding_suffix == 0
         && remote.reconciled_account.wallet_usdt == local.current_wallet_usdt
         && remote.reconciled_account.position_quantity == local.current_position;
+    let bounded_history = if fully_reconciled {
+        Some(
+            account
+                .verify_v7_runtime_history(&selected.policy, &mut guard, &remote)
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let evidence = v7_funding_report(
         recovery::selected_report(&selected, &confirmed, guard.evidence()),
         &remote,
@@ -113,6 +115,8 @@ pub(super) async fn run_v7_runtime(args: RuntimeAuditArgs) -> Result<u8, String>
         "action":"audit-v7-runtime","checkpoint_sequence":args.checkpoint_sequence,"checkpoint_sha256":args.checkpoint_sha256,
         "local":local,"authenticated":evidence,"remote_funding_suffix":funding_suffix,
         "bounded_current_account_reconciled":fully_reconciled,
+        "bounded_history":bounded_history,
+        "latest_checkpoint_verified":true,
         "resume_authorized":false,"automatic_restart_allowed":false,"owner_marker_changed":false
     }))?;
     Ok(if fully_reconciled { 0 } else { 3 })

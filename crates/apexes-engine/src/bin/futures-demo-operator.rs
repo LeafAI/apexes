@@ -94,7 +94,7 @@ enum Action {
     CheckRuntime(execute::ExecuteArgs),
     /// Explicit bounded strategy execution on the isolated demo product.
     Execute(execute::ExecuteArgs),
-    /// Explicit same-epoch V7 continuation from an exact reconciled flat checkpoint.
+    /// Explicit same-epoch V7 continuation from an exact reconciled checkpoint.
     ResumeV7(execute::ResumeArgs),
 }
 

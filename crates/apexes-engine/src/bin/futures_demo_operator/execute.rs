@@ -85,6 +85,9 @@ pub(super) struct ResumeArgs {
     /// Independently confirm that no other system uses this demo account.
     #[arg(long)]
     confirm_dedicated_account: bool,
+    /// Exact signed BTCUSDT position; non-flat restart requires this explicit pin.
+    #[arg(long, default_value = "0", allow_hyphen_values = true)]
+    confirm_position: rust_decimal::Decimal,
 }
 
 impl ExecuteArgs {
@@ -658,10 +661,13 @@ pub(super) async fn resume(args: ResumeArgs) -> Result<u8, String> {
     let guard = RecoveryAuditLock::acquire(&url, &selected.runtime_database, &selected.owner)
         .await
         .map_err(|e| e.to_string())?;
-    checkpoint
+    let recovered = checkpoint
         .record()
-        .verify_flat_resume(guard.evidence(), chrono::Utc::now().timestamp_millis())
+        .verify_reconciled_resume(guard.evidence(), chrono::Utc::now().timestamp_millis())
         .map_err(|e| e.to_string())?;
+    if recovered.current_position != args.confirm_position {
+        return Err("confirmed signed position differs from original durable checkpoint".into());
+    }
     if signals.requested() {
         return Err("restart stopped before account audit; original owner retained".into());
     }
@@ -670,13 +676,14 @@ pub(super) async fn resume(args: ResumeArgs) -> Result<u8, String> {
     selected
         .verify_account(&account)
         .map_err(|e| e.to_string())?;
-    let session = DemoDispatchSession::resume_v7_flat(
+    let session = DemoDispatchSession::resume_v7_reconciled(
         account,
         selected.policy.clone(),
         selected.summary.strategy_sha256.clone(),
         selected.limits,
         guard,
         args.confirm_dedicated_account,
+        args.confirm_position,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -691,6 +698,7 @@ pub(super) async fn resume(args: ResumeArgs) -> Result<u8, String> {
     .map_err(|e| e.to_string())?;
     let mut output = report_json(&identity, &report);
     output["action"] = json!("resume-v7");
+    output["confirmed_signed_position"] = json!(args.confirm_position.to_string());
     output["resumed_original_epoch"] = json!(args.confirm_epoch);
     output["resumed_original_session"] = json!(args.confirm_session_id);
     output["selected_checkpoint_sha256"] = json!(args.checkpoint_sha256);

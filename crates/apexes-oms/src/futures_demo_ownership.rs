@@ -1437,7 +1437,7 @@ mod tests {
     #[ignore = "requires isolated PostgreSQL with role creation and psql"]
     async fn v7_funding_restart_postgres() {
         use apexes_core::{OrderStatus, Side};
-        use recovery::{RecoveryAuditLock, V7FlatResumeProof};
+        use recovery::{RecoveryAuditLock, V7ResumeProof};
         use v7_funding::{FundingRecord, project_funding};
         let mut f = Fixture::new().await;
         provision_futures_demo_v7_owner(&f.migration_url, &f.migration_identity, &f.owner)
@@ -1524,6 +1524,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next.wallet_usdt, Decimal::new(19996, 2));
+        let funded = lease.v7_settlement_evidence().await.unwrap();
+        let funded_marker = f.row().await;
+        drop(lease);
+        let guard = RecoveryAuditLock::acquire(&f.runtime_url, &f.runtime_identity, &f.owner)
+            .await
+            .unwrap();
+        let open_proof = V7ResumeProof {
+            owner_sha256: f.owner.digest(),
+            epoch,
+            session_id: session,
+            order_count: 1,
+            fill_count: 1,
+            funding_count: 1,
+            wallet_usdt: next.wallet_usdt,
+            available_usdt: Decimal::from(150),
+            signed_position: Decimal::ONE,
+            isolated_wallet_usdt: Decimal::from(49),
+            observed_at_ms: chrono::Utc::now().timestamp_millis(),
+            dedicated_account_confirmed: true,
+        };
+        let wrong = V7ResumeProof {
+            signed_position: -Decimal::ONE,
+            ..open_proof.clone()
+        };
+        assert!(matches!(
+            guard.resume_v7_reconciled(wrong).await,
+            Err(Error::Recovery)
+        ));
+        let guard = RecoveryAuditLock::acquire(&f.runtime_url, &f.runtime_identity, &f.owner)
+            .await
+            .unwrap();
+        let mut lease = guard.resume_v7_reconciled(open_proof).await.unwrap();
+        assert_eq!(lease.v7_settlement_evidence().await.unwrap(), funded);
+        assert_eq!(f.row().await, funded_marker);
+        assert!(matches!(f.claim_writer().await, Err(Error::Busy)));
         let mut close = pending_order(Side::Sell, true, 1);
         close.created_at = chrono::DateTime::from_timestamp_millis(boundary + 10_000).unwrap();
         close.updated_at = close.created_at;
@@ -1550,7 +1585,7 @@ mod tests {
         let guard = RecoveryAuditLock::acquire(&f.runtime_url, &f.runtime_identity, &f.owner)
             .await
             .unwrap();
-        let proof = V7FlatResumeProof {
+        let proof = V7ResumeProof {
             owner_sha256: f.owner.digest(),
             epoch,
             session_id: session,
@@ -1559,19 +1594,21 @@ mod tests {
             funding_count: 1,
             wallet_usdt: final_wallet,
             available_usdt: final_wallet,
+            signed_position: Decimal::ZERO,
+            isolated_wallet_usdt: Decimal::ZERO,
             observed_at_ms: chrono::Utc::now().timestamp_millis(),
             dedicated_account_confirmed: true,
         };
         let mut bad = proof.clone();
         bad.wallet_usdt = Decimal::ONE;
         assert!(matches!(
-            guard.resume_v7_flat(bad).await,
+            guard.resume_v7_reconciled(bad).await,
             Err(Error::Recovery)
         ));
         let guard = RecoveryAuditLock::acquire(&f.runtime_url, &f.runtime_identity, &f.owner)
             .await
             .unwrap();
-        let mut resumed = guard.resume_v7_flat(proof).await.unwrap();
+        let mut resumed = guard.resume_v7_reconciled(proof).await.unwrap();
         assert_eq!(resumed.epoch(), epoch);
         assert_eq!(resumed.session_id(), session);
         assert_eq!(resumed.v7_settlement_evidence().await.unwrap(), closed);

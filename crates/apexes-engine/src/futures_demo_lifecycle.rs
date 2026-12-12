@@ -634,7 +634,7 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
 
     /// Restore only pure native V7 state from exact durable terminal
     /// receipts. No callbacks are replayed and no new intent is generated.
-    pub(crate) fn restore_v7_flat(
+    pub(crate) fn restore_v7_reconciled(
         strategy: S,
         session: &DemoDispatchSession,
         evidence: &apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
@@ -645,7 +645,7 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
             return Err(DemoLifecycleError::Stopped);
         }
         checkpoint
-            .verify_flat_resume(evidence, Utc::now().timestamp_millis())
+            .verify_reconciled_resume(evidence, Utc::now().timestamp_millis())
             .map_err(|_| DemoLifecycleError::Evidence)?;
         let binding = session.strategy_binding();
         let baseline = evidence
@@ -733,7 +733,7 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
         }
         let projected = project_funding(evidence).map_err(|_| DemoLifecycleError::Evidence)?;
         if funding.next().is_some()
-            || !state.position.is_zero()
+            || state.position != projected.signed_position
             || state.wallet != projected.wallet_usdt
             || state.basis.quantity() != state.position
             || session.strategy_quiescent_projection().ok() != Some((state.wallet, state.position))

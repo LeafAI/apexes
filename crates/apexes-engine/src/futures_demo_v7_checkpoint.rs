@@ -184,10 +184,10 @@ impl Checkpoint {
         self.locked_at
     }
 
-    /// Exact, no-suffix, flat restart selection. The original armed
+    /// Exact, no-suffix restart selection. The original armed
     /// epoch and risk state stay intact. A newer boundary or any unknown
     /// evidence must be investigated, not skipped or replayed.
-    pub fn verify_flat_resume(
+    pub fn verify_reconciled_resume(
         &self,
         evidence: &apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
         now: i64,
@@ -195,8 +195,23 @@ impl Checkpoint {
         let result = self.verify_oms_recovery(evidence)?;
         let boundary = now / BAR_MS * BAR_MS;
         if self.oms_prefix.as_ref().is_none_or(|p| !p.armed)
-            || !self.signed_position.is_zero()
-            || !result.current_position.is_zero()
+            || self.signed_position != result.current_position
+            || (!self.signed_position.is_zero()
+                && (self.advice != Advice::Hold
+                    || self.locked_at.is_some()
+                    || self.reference.is_none_or(|r| {
+                        r.direction != sign(self.signed_position)
+                            || self.signed_position.abs() > r.quantity
+                    })))
+            || evidence
+                .orders
+                .iter()
+                .flat_map(|o| &o.fills)
+                .any(|f| f.fill.filled_at.timestamp_millis() >= self.boundary_ms)
+            || evidence
+                .v7_funding
+                .iter()
+                .any(|f| f.observed_at_ms >= self.boundary_ms)
             || result.pending_order
             || result.durable_suffix_orders != 0
             || result.durable_suffix_funding != 0
@@ -210,6 +225,10 @@ impl Checkpoint {
             return Err(CheckpointError::Continuity);
         }
         Ok(result)
+    }
+
+    pub(crate) fn restored_account(&self) -> (Decimal, Decimal) {
+        (self.settled_wallet, self.signed_position)
     }
 
     pub(crate) fn restored_risk(&self) -> (i64, Decimal, Option<i64>, Option<i64>) {
@@ -1085,6 +1104,145 @@ mod tests {
         assert!(record.verify_oms_recovery(&evidence).is_err());
     }
 
+    #[test]
+    fn nonflat_resume_requires_exact_hold_prefix_and_retains_entry_reference() {
+        use apexes_core::{
+            AssetClass, Fill, FillId, MarginMode, Order, OrderId, OrderStatus, OrderType, Side,
+            Venue,
+        };
+        use apexes_oms::{
+            SubmissionState,
+            futures_demo_ownership::{
+                baseline::StartupBaseline,
+                recovery::{RecoveryEvidence, RecoveryPhase},
+            },
+            store::futures_demo_order_evidence::{
+                FuturesDemoDurableFill, FuturesDemoOrderEvidence,
+            },
+        };
+        let id = identity();
+        for side in [Side::Buy, Side::Sell] {
+            let direction = if side == Side::Buy { 1 } else { -1 };
+            let pos = dec!(0.0013) * Decimal::from(direction);
+            let mut entry = opening(B, true);
+            entry.decision.candidate_direction = Some(direction);
+            let mut e = equity(B, Decimal::ZERO, 0);
+            e.funding_reconciliation_supported = true;
+            e.authenticated_funding_usdt = Some(Decimal::ZERO);
+            let mut first = next_checkpoint(&id, None, &entry, &e).unwrap();
+            let mut durable = RecoveryEvidence {
+                phase: RecoveryPhase::Observing,
+                startup_baseline: None,
+                epoch: id.epoch,
+                session_id: Some(id.session_id),
+                orders: vec![],
+                signed_quantity: Decimal::ZERO,
+                realized_pnl_usdt: Decimal::ZERO,
+                fees_usdt: Decimal::ZERO,
+                v7_funding: vec![],
+                pending_order: None,
+            };
+            first.bind_oms(&durable).unwrap();
+            let first = selected(first);
+            let when = chrono::DateTime::from_timestamp_millis(B + 10_000).unwrap();
+            let order = Order {
+                id: OrderId(Uuid::new_v4()),
+                exchange_order_id: Some("41".into()),
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                asset_class: AssetClass::Perpetual,
+                side,
+                order_type: OrderType::Market,
+                quantity: pos.abs(),
+                price: None,
+                stop_price: None,
+                leverage: Some(dec!(2)),
+                margin_mode: Some(MarginMode::Isolated),
+                filled_quantity: pos.abs(),
+                status: OrderStatus::Filled,
+                created_at: when,
+                updated_at: when,
+                reduce_only: false,
+            };
+            let fill = Fill {
+                id: FillId(Uuid::new_v4()),
+                order_id: order.id,
+                symbol: order.symbol.clone(),
+                venue: order.venue,
+                side,
+                price: dec!(50000),
+                quantity: pos.abs(),
+                fee: dec!(0.1),
+                fee_currency: Some("USDT".into()),
+                filled_at: when,
+                leverage: order.leverage,
+                margin_mode: order.margin_mode,
+            };
+            durable.phase = RecoveryPhase::ExecutionUnresolved;
+            durable.startup_baseline = Some(StartupBaseline {
+                owner_sha256: id.owner_sha256.clone(),
+                epoch: id.epoch,
+                session_id: id.session_id,
+                wallet_usdt: dec!(200),
+                available_usdt: dec!(200),
+                observed_at_ms: B + 6000,
+            });
+            durable.orders.push(FuturesDemoOrderEvidence {
+                order,
+                submission: SubmissionState::Accepted,
+                fills: vec![FuturesDemoDurableFill {
+                    exchange_trade_id: 1,
+                    fill,
+                    realized_pnl_usdt: Some(Decimal::ZERO),
+                }],
+            });
+            durable.signed_quantity = pos;
+            durable.fees_usdt = dec!(0.1);
+            let b = B + BAR_MS;
+            let mut e = equity(b, pos, 1);
+            e.funding_reconciliation_supported = true;
+            e.authenticated_funding_usdt = Some(Decimal::ZERO);
+            e.settled_wallet_usdt = dec!(199.9);
+            e.modeled_close_equity_usdt = dec!(199.9);
+            e.modeled_drawdown_usdt = dec!(0.1);
+            let mut hold = next_checkpoint(&id, Some(&first), &opening(b, false), &e).unwrap();
+            assert_eq!(hold.advice(), Advice::Hold);
+            hold.bind_oms(&durable).unwrap();
+            let checked = hold.verify_reconciled_resume(&durable, b + 6000).unwrap();
+            assert_eq!(checked.current_position, pos);
+            assert!(hold.runtime_intent(pos).unwrap().is_none());
+            assert!(
+                hold.verify_reconciled_resume(&durable, b + BAR_MS + 30_001)
+                    .is_err()
+            );
+            for bad in [Advice::ReduceTrailing, Advice::ReconciliationRequired] {
+                let mut trial = hold.clone();
+                trial.advice = bad;
+                assert!(trial.verify_reconciled_resume(&durable, b + 6000).is_err());
+            }
+            let mut wrong = hold.clone();
+            wrong.reference.as_mut().unwrap().direction = -direction;
+            assert!(wrong.verify_reconciled_resume(&durable, b + 6000).is_err());
+            let mut ledger = crate::futures_demo_equity::SettledLedger::new(dec!(200));
+            ledger.enable_funding().unwrap();
+            ledger
+                .apply_fill(crate::futures_demo_equity::SettledFillDelta {
+                    previous_quantity: Decimal::ZERO,
+                    next_quantity: pos,
+                    previous_wallet: dec!(200),
+                    next_wallet: dec!(199.9),
+                    realized: Decimal::ZERO,
+                    fee: dec!(0.1),
+                    time_ms: B + 10_000,
+                })
+                .unwrap();
+            assert!(crate::futures_demo_equity::V7EquityTracker::restore(&hold, ledger).is_ok());
+            let mut wrong = durable.clone();
+            wrong.pending_order = Some(wrong.orders[0].order.id);
+            assert!(hold.verify_reconciled_resume(&wrong, b + 6000).is_err());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn restart_requires_latest_armed_flat_prefix_and_no_missed_boundary() {
@@ -1122,23 +1280,27 @@ mod tests {
         let mut first = next_checkpoint(&id, None, &opening(B, true), &e).unwrap();
         first.bind_oms(&evidence).unwrap();
         assert_eq!(first.advice(), Advice::Skip);
-        assert!(first.verify_flat_resume(&evidence, B + 6000).is_ok());
+        assert!(first.verify_reconciled_resume(&evidence, B + 6000).is_ok());
         assert!(
             first
-                .verify_flat_resume(&evidence, B + BAR_MS + 20_000)
+                .verify_reconciled_resume(&evidence, B + BAR_MS + 20_000)
                 .is_ok()
         );
         assert!(
             first
-                .verify_flat_resume(&evidence, B + BAR_MS + 30_001)
+                .verify_reconciled_resume(&evidence, B + BAR_MS + 30_001)
                 .is_err()
         );
-        assert!(first.verify_flat_resume(&evidence, B + 2 * BAR_MS).is_err());
+        assert!(
+            first
+                .verify_reconciled_resume(&evidence, B + 2 * BAR_MS)
+                .is_err()
+        );
         evidence.pending_order = Some(apexes_core::OrderId(Uuid::new_v4()));
-        assert!(first.verify_flat_resume(&evidence, B + 6000).is_err());
+        assert!(first.verify_reconciled_resume(&evidence, B + 6000).is_err());
         evidence.pending_order = None;
         evidence.startup_baseline.as_mut().unwrap().wallet_usdt = dec!(201);
-        assert!(first.verify_flat_resume(&evidence, B + 6000).is_err());
+        assert!(first.verify_reconciled_resume(&evidence, B + 6000).is_err());
         evidence.startup_baseline.as_mut().unwrap().wallet_usdt = dec!(200);
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();

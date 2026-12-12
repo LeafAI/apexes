@@ -285,10 +285,12 @@ impl V7EquityTracker {
         ledger: SettledLedger,
     ) -> Result<Self, DemoEquityError> {
         let (boundary, peak, locked, cooldown) = checkpoint.restored_risk();
+        let (wallet, position) = checkpoint.restored_account();
         if !ledger.funding_enabled
-            || !ledger.signed_position.is_zero()
+            || ledger.signed_position != position
+            || ledger.wallet()? != wallet
             || ledger.cooldown_until_ms != cooldown
-            || ledger.wallet()? > peak
+            || (position.is_zero() && wallet > peak)
             || ledger.last_fill_ms.is_some_and(|t| t >= boundary)
             || ledger.last_funding_observed.is_some_and(|t| t >= boundary)
         {

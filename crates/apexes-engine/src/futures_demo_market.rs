@@ -368,10 +368,7 @@ impl DemoMarketFeed {
     ) -> Result<Self, DemoMarketError> {
         let ready = || {
             if resumed {
-                session.v7_enabled()
-                    && session
-                        .strategy_quiescent_projection()
-                        .is_ok_and(|(_, q)| q.is_zero())
+                session.v7_enabled() && session.strategy_quiescent_projection().is_ok()
             } else {
                 session.strategy_startup_wallet().is_some()
             }

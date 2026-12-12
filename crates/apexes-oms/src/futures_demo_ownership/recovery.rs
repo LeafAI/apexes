@@ -236,7 +236,7 @@ pub struct RecoveryAuditLock {
 /// after repeated authenticated history/flat-account observations.
 /// Deliberately not deserializable. Does not itself prove provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct V7FlatResumeProof {
+pub struct V7ResumeProof {
     pub owner_sha256: String,
     pub epoch: i64,
     pub session_id: Uuid,
@@ -245,6 +245,8 @@ pub struct V7FlatResumeProof {
     pub funding_count: usize,
     pub wallet_usdt: Decimal,
     pub available_usdt: Decimal,
+    pub signed_position: Decimal,
+    pub isolated_wallet_usdt: Decimal,
     pub observed_at_ms: i64,
     pub dedicated_account_confirmed: bool,
 }
@@ -298,15 +300,15 @@ impl RecoveryAuditLock {
         &self.evidence
     }
 
-    /// Explicit same-epoch continuation at a reconciled flat boundary.
+    /// Explicit same-epoch continuation at a fully reconciled boundary.
     /// Trusted native caller must freshly authenticate the original
     /// account, income and complete bounded order/trade history under
     /// this very guard. No deserialized receipt or new owner is accepted.
     /// The guard transfers its existing locked connection; there is no
     /// unlock/claim gap, marker reset or journal rewrite.
-    pub async fn resume_v7_flat(
+    pub async fn resume_v7_reconciled(
         mut self,
-        proof: V7FlatResumeProof,
+        proof: V7ResumeProof,
     ) -> Result<FuturesDemoOwnershipLease, Error> {
         use chrono::Utc;
         let baseline = self
@@ -323,7 +325,7 @@ impl RecoveryAuditLock {
             || self.owner.margin_mode != MarginMode::Isolated
             || self.evidence.phase != RecoveryPhase::ExecutionUnresolved
             || self.evidence.pending_order.is_some()
-            || !projected.signed_position.is_zero()
+            || proof.signed_position != projected.signed_position
             || proof.epoch != self.evidence.epoch
             || Some(proof.session_id) != self.evidence.session_id
             || proof.owner_sha256 != self.owner.digest()
@@ -338,7 +340,14 @@ impl RecoveryAuditLock {
                     .map(|o| o.fills.len())
                     .sum::<usize>()
             || proof.wallet_usdt != projected.wallet_usdt
-            || proof.available_usdt != proof.wallet_usdt
+            || proof.available_usdt < Decimal::ZERO
+            || proof.available_usdt > proof.wallet_usdt
+            || (proof.signed_position.is_zero()
+                && (proof.available_usdt != proof.wallet_usdt
+                    || !proof.isolated_wallet_usdt.is_zero()))
+            || (!proof.signed_position.is_zero()
+                && (proof.isolated_wallet_usdt <= Decimal::ZERO
+                    || proof.isolated_wallet_usdt > proof.wallet_usdt))
             || proof.wallet_usdt < self.owner.minimum_available_usdt
             || proof.observed_at_ms < baseline.observed_at_ms
             || proof.observed_at_ms > now

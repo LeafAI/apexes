@@ -789,21 +789,22 @@ impl DemoDispatchSession {
         })
     }
 
-    /// Explicit restart of the original, fully reconciled FLAT V7
+    /// Explicit restart of the original, fully reconciled V7
     /// session. No pending order or remote suffix is adopted. The caller
     /// must also verify the exact latest strategy checkpoint and restore
     /// its risk state before driving this session. The native operator
     /// does that on the same original guard, before entering the run.
-    pub async fn resume_v7_flat(
+    pub async fn resume_v7_reconciled(
         account: BinanceFuturesDemoAccount,
         policy: DemoStartupPolicy,
         strategy_sha256: String,
         limits: DemoDispatchLimits,
         mut guard: apexes_oms::futures_demo_ownership::recovery::RecoveryAuditLock,
         dedicated_account_confirmed: bool,
+        confirmed_position: Decimal,
     ) -> Result<Self, DemoDispatchError> {
         use apexes_oms::futures_demo_ownership::{
-            recovery::V7FlatResumeProof, v7_funding::project_funding,
+            recovery::V7ResumeProof, v7_funding::project_funding,
         };
         if !dedicated_account_confirmed
             || policy.symbol != "BTCUSDT"
@@ -826,7 +827,7 @@ impl DemoDispatchSession {
             .ok_or(DemoDispatchError::Durable)?;
         let projected = project_funding(&local).map_err(|_| DemoDispatchError::Durable)?;
         if local.pending_order.is_some()
-            || !projected.signed_position.is_zero()
+            || projected.signed_position != confirmed_position
             || local.orders.len() >= 20
         {
             return Err(DemoDispatchError::Durable);
@@ -850,7 +851,7 @@ impl DemoDispatchSession {
         if audit.known.projection.missing_fill_count != 0
             || audit.funding.len() != local.v7_funding.len()
             || audit.wallet_after_funding_usdt != projected.wallet_usdt
-            || !audit.reconciled_account.position_quantity.is_zero()
+            || audit.reconciled_account.position_quantity != confirmed_position
         {
             return Err(DemoDispatchError::Foreign);
         }
@@ -869,7 +870,7 @@ impl DemoDispatchSession {
             .await
             .map_err(|_| DemoDispatchError::Foreign)?;
         let (sample, max, rules) = account
-            .recovery_sample(&policy, Decimal::ZERO)
+            .recovery_sample(&policy, confirmed_position)
             .await
             .map_err(|_| DemoDispatchError::Foreign)?;
         let second_end = account
@@ -895,18 +896,26 @@ impl DemoDispatchSession {
             .map_err(|_| DemoDispatchError::Foreign)?;
         let requested_at = Utc::now();
         let (last, max2, rules2) = account
-            .recovery_sample(&policy, Decimal::ZERO)
+            .recovery_sample(&policy, confirmed_position)
             .await
             .map_err(|_| DemoDispatchError::Foreign)?;
         let received_at = Utc::now();
         if first != second
             || funding != audit.funding
-            || sample != last
+            || sample.wallet_usdt != last.wallet_usdt
+            || sample.position_quantity != last.position_quantity
+            || sample.isolated_wallet != last.isolated_wallet
             || max != max2
             || rules != rules2
             || last.wallet_usdt != projected.wallet_usdt
-            || last.available_usdt != last.wallet_usdt
-            || !last.isolated_wallet.is_zero()
+            || last.position_quantity != confirmed_position
+            || (confirmed_position.is_zero()
+                && (last.available_usdt != last.wallet_usdt || !last.isolated_wallet.is_zero()))
+            || (!confirmed_position.is_zero()
+                && (last.isolated_wallet <= Decimal::ZERO
+                    || last.isolated_wallet > last.wallet_usdt))
+            || sample.available_usdt > sample.wallet_usdt
+            || last.available_usdt > last.wallet_usdt
         {
             return Err(DemoDispatchError::Foreign);
         }
@@ -924,10 +933,10 @@ impl DemoDispatchSession {
             return Err(DemoDispatchError::Foreign);
         }
         pump.quiet()?;
-        let projection = DemoSettledProjection::restore_v7_flat(inventory.clone(), &local)
+        let projection = DemoSettledProjection::restore_v7_reconciled(inventory.clone(), &local)
             .map_err(DemoDispatchError::Settled)?;
         let lease = guard
-            .resume_v7_flat(V7FlatResumeProof {
+            .resume_v7_reconciled(V7ResumeProof {
                 owner_sha256: expected.digest(),
                 epoch: local.epoch,
                 session_id: local.session_id.ok_or(DemoDispatchError::Durable)?,
@@ -935,7 +944,9 @@ impl DemoDispatchSession {
                 fill_count: local.orders.iter().map(|o| o.fills.len()).sum(),
                 funding_count: local.v7_funding.len(),
                 wallet_usdt: last.wallet_usdt,
-                available_usdt: last.available_usdt,
+                available_usdt: sample.available_usdt.min(last.available_usdt),
+                signed_position: confirmed_position,
+                isolated_wallet_usdt: last.isolated_wallet,
                 observed_at_ms: received_at.timestamp_millis(),
                 dedicated_account_confirmed,
             })
@@ -964,7 +975,7 @@ impl DemoDispatchSession {
                 received_at,
                 DemoAccountAmounts {
                     wallet_usdt: last.wallet_usdt,
-                    available_usdt: last.available_usdt,
+                    available_usdt: sample.available_usdt.min(last.available_usdt),
                     isolated_wallet_usdt: last.isolated_wallet,
                     position_quantity: last.position_quantity,
                 },

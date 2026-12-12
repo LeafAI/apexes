@@ -96,13 +96,13 @@ impl DemoSettledProjection {
         })
     }
 
-    pub(super) fn restore_v7_flat(
+    pub(super) fn restore_v7_reconciled(
         inventory: DemoFlatInventory,
         evidence: &apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
     ) -> Result<Self, SettledError> {
         use apexes_oms::futures_demo_ownership::v7_funding::project_funding;
         let expected = project_funding(evidence).map_err(|_| SettledError::Durable)?;
-        if evidence.pending_order.is_some() || !expected.signed_position.is_zero() {
+        if evidence.pending_order.is_some() {
             return Err(SettledError::Pending);
         }
         let mut projection = Self::from_flat(inventory)?;
@@ -131,7 +131,7 @@ impl DemoSettledProjection {
         }
         if funding.next().is_some()
             || projection.wallet != expected.wallet_usdt
-            || !projection.position.is_zero()
+            || projection.position != expected.signed_position
         {
             return Err(SettledError::Mismatch);
         }

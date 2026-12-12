@@ -711,9 +711,13 @@ pub async fn resume_v7_strategy(
     if age < 0 || age.saturating_add(limits.duration.as_millis() as i64) >= 48 * 3600 * 1000 {
         return Err(DemoRunStartError::Limits);
     }
-    let lifecycle =
-        DemoStrategyLifecycle::restore_v7_flat(NativeV7, &session, &evidence, previous.record())
-            .map_err(DemoRunStartError::Lifecycle)?;
+    let lifecycle = DemoStrategyLifecycle::restore_v7_reconciled(
+        NativeV7,
+        &session,
+        &evidence,
+        previous.record(),
+    )
+    .map_err(DemoRunStartError::Lifecycle)?;
     let v7 = V7Runtime::resume(directory, previous, &evidence)
         .await
         .map_err(DemoRunStartError::Lifecycle)?;

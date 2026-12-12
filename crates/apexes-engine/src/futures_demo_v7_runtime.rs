@@ -170,7 +170,7 @@ impl V7Runtime {
     ) -> Result<Self, DemoLifecycleError> {
         previous
             .record()
-            .verify_flat_resume(evidence, Utc::now().timestamp_millis())
+            .verify_reconciled_resume(evidence, Utc::now().timestamp_millis())
             .map_err(|_| DemoLifecycleError::Evidence)?;
         let reader = DemoMarkHistoryReader::new().map_err(|_| DemoLifecycleError::Market)?;
         let history = reader
@@ -186,7 +186,7 @@ impl V7Runtime {
         }
         previous
             .record()
-            .verify_flat_resume(evidence, Utc::now().timestamp_millis())
+            .verify_reconciled_resume(evidence, Utc::now().timestamp_millis())
             .map_err(|_| DemoLifecycleError::Evidence)?;
         Ok(Self {
             directory,
