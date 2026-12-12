@@ -73,6 +73,9 @@ pub(super) struct ExecuteArgs {
     /// Required when --confirm-product is binance-usdm-mainnet to acknowledge real capital.
     #[arg(long)]
     confirm_real_funds: bool,
+    /// Daily realized wallet-loss limit in USDT (> 0); required for binance-usdm-mainnet.
+    #[arg(long)]
+    max_daily_loss_usdt: Option<rust_decimal::Decimal>,
 }
 
 #[derive(Args)]
@@ -100,8 +103,16 @@ impl ExecuteArgs {
     /// acquiring ownership. No defaults and no source fallback.
     fn limits(&self) -> Result<DemoRunLimits, String> {
         self.selected.validate()?;
-        if self.selected.confirm_product == "binance-usdm-mainnet" && !self.confirm_real_funds {
-            return Err("mainnet execution requires explicit --confirm-real-funds".into());
+        if self.selected.confirm_product == "binance-usdm-mainnet" {
+            if !self.confirm_real_funds {
+                return Err("mainnet execution requires explicit --confirm-real-funds".into());
+            }
+            if self
+                .max_daily_loss_usdt
+                .is_none_or(|d| d <= rust_decimal::Decimal::ZERO)
+            {
+                return Err("mainnet execution requires positive --max-daily-loss-usdt".into());
+            }
         }
         match (self.market_source, self.relay_port) {
             (MarketSource::Direct, None) => {}
@@ -120,14 +131,20 @@ impl ExecuteArgs {
         } else {
             DemoRunLimits::new
         };
-        new_limits(
+        let mut limits = new_limits(
             Duration::from_secs(self.duration_seconds),
             Duration::from_secs(self.drain_seconds),
             self.max_orders,
             self.max_market_events,
             policy,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        if let Some(loss_limit) = self.max_daily_loss_usdt {
+            limits = limits
+                .with_max_daily_loss_usdt(loss_limit)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(limits)
     }
 
     fn market_label(&self) -> &'static str {
@@ -284,6 +301,7 @@ fn reason_code(reason: DemoStopReason) -> &'static str {
         DemoStopReason::OrderLimit => "order_limit",
         DemoStopReason::MarketLimit => "market_limit",
         DemoStopReason::PrivateLimit => "private_limit",
+        DemoStopReason::DailyLossLimit => "daily_loss_limit",
         DemoStopReason::Market(_) => "market_failure",
         DemoStopReason::Dispatch(_) => "dispatch_failure",
         DemoStopReason::Lifecycle(_) => "lifecycle_failure",
@@ -828,12 +846,20 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_requires_explicit_confirm_real_funds() {
+    fn mainnet_requires_explicit_confirm_real_funds_and_daily_loss_limit() {
         let mut args = arguments();
         change(&mut args, "--confirm-product", "binance-usdm-mainnet");
         assert!(parse(args.clone()).limits().is_err());
         args.push("--confirm-real-funds".into());
-        assert!(parse(args).limits().is_ok());
+        assert!(parse(args.clone()).limits().is_err());
+        args.extend(["--max-daily-loss-usdt".into(), "0".into()]);
+        assert!(parse(args.clone()).limits().is_err());
+        change(&mut args, "--max-daily-loss-usdt", "50");
+        let limits = parse(args).limits().unwrap();
+        assert_eq!(
+            limits.max_daily_loss_usdt(),
+            Some(rust_decimal::Decimal::from(50))
+        );
     }
 
     #[test]

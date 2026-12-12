@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use apexes_core::{
     AssetClass, Instrument, MarketDataProvider, MarketEvent, MarketType, UsdmEnvironment, Venue,
 };
+use apexes_engine::futures_demo_run::DailyLossGuard;
 use apexes_market_data::{
     futures_demo::BinanceFuturesProvider, futures_demo_history::DemoMarkHistoryReader,
 };
@@ -18,8 +19,6 @@ use serde_json::json;
 
 use super::{kill_switch_triggered, print};
 
-#[cfg(test)]
-const DAY_MS: i64 = 86_400_000;
 const MAX_DURATION_SECONDS: u64 = 3600;
 const MAX_EVENTS: u64 = 100_000;
 const MAX_STALE_GAP_MS: i64 = 30_000;
@@ -43,59 +42,6 @@ pub(super) struct ShadowArgs {
     max_daily_loss_usdt: Option<Decimal>,
 }
 
-/// Exact decimal UTC-day realized loss circuit breaker.
-/// Resets cumulative net PnL when the UTC calendar day advances and fails closed
-/// once cumulative net PnL <= -limit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DailyLossGuard {
-    limit_usdt: Decimal,
-    utc_day: Option<i64>,
-    realized_net_pnl: Decimal,
-}
-
-impl DailyLossGuard {
-    pub(crate) fn new(limit_usdt: Decimal) -> Result<Self, String> {
-        if limit_usdt <= Decimal::ZERO {
-            return Err("max-daily-loss-usdt must be strictly positive".into());
-        }
-        Ok(Self {
-            limit_usdt: limit_usdt.normalize(),
-            utc_day: None,
-            realized_net_pnl: Decimal::ZERO,
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn record_realized_pnl(&mut self, ts_ms: i64, net_pnl: Decimal) {
-        let day = ts_ms.div_euclid(DAY_MS);
-        match self.utc_day {
-            Some(current) if day < current => (), // ignore stale prior-day event
-            Some(current) if day == current => {
-                self.realized_net_pnl += net_pnl;
-            }
-            _ => {
-                self.utc_day = Some(day);
-                self.realized_net_pnl = net_pnl;
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn breached(&self, ts_ms: i64) -> bool {
-        let day = ts_ms.div_euclid(DAY_MS);
-        if self.utc_day == Some(day) {
-            self.realized_net_pnl <= -self.limit_usdt
-        } else {
-            false
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn daily_net_pnl(&self) -> Decimal {
-        self.realized_net_pnl
-    }
-}
-
 fn validate_args(args: &ShadowArgs) -> Result<(UsdmEnvironment, Option<DailyLossGuard>), String> {
     let env = UsdmEnvironment::from_product(&args.product).map_err(|e| e.to_string())?;
     if args.symbol != "BTCUSDT" {
@@ -110,7 +56,7 @@ fn validate_args(args: &ShadowArgs) -> Result<(UsdmEnvironment, Option<DailyLoss
         return Err(format!("max-events must be in 1..={MAX_EVENTS}"));
     }
     let guard = match args.max_daily_loss_usdt {
-        Some(limit) => Some(DailyLossGuard::new(limit)?),
+        Some(limit) => Some(DailyLossGuard::new(limit).map_err(|e| e.to_string())?),
         None => None,
     };
     Ok((env, guard))
@@ -259,22 +205,20 @@ mod tests {
     #[test]
     fn daily_loss_guard_triggers_at_exact_limit_and_resets_next_utc_day() {
         let mut g = DailyLossGuard::new(dec!(100)).unwrap();
-        let day1 = 1_796_083_200_000_i64; // exact UTC midnight
-        g.record_realized_pnl(day1 + 1000, dec!(-40));
+        let day1 = 1_796_083_200_000_i64;
+        g.update_wallet(day1 + 1000, dec!(1000));
         assert!(!g.breached(day1 + 2000));
-        g.record_realized_pnl(day1 + 3000, dec!(-60));
+        g.update_wallet(day1 + 3000, dec!(900));
         assert!(g.breached(day1 + 4000));
-        assert_eq!(g.daily_net_pnl(), dec!(-100));
 
-        // Stale prior-day fill cannot overwrite current day state
-        g.record_realized_pnl(day1 - 1000, dec!(500));
+        // Stale prior-day update cannot overwrite current day state
+        g.update_wallet(day1 - 1000, dec!(2000));
         assert!(g.breached(day1 + 5000));
 
         // Next UTC day resets cleanly
-        let day2 = day1 + DAY_MS;
+        let day2 = day1 + 86_400_000;
         assert!(!g.breached(day2));
-        g.record_realized_pnl(day2 + 1000, dec!(-10));
-        assert_eq!(g.daily_net_pnl(), dec!(-10));
+        g.update_wallet(day2 + 1000, dec!(890));
         assert!(!g.breached(day2 + 2000));
     }
 

@@ -2,6 +2,8 @@
 //! consumes an already qualified dispatch session and exact demo feed.
 //! It does not provision a database, select credentials, resume an armed
 //! session, flatten a position, or enable a production/Spot route.
+use chrono::Utc;
+use rust_decimal::Decimal;
 use std::{future::Future, time::Duration};
 
 use apexes_gateway_binance::futures_demo_account::dispatch::{
@@ -35,7 +37,60 @@ pub enum DemoDrainPolicy {
     CancelOwnedOrder,
 }
 
-#[derive(Debug, Clone, Copy)]
+const UTC_DAY_MS: i64 = 86_400_000;
+
+/// Exact decimal UTC-day wallet-delta loss circuit breaker.
+/// Uses reconciled exchange wallet balances (capturing realized PnL, fees,
+/// and funding in a single authoritative figure) and fails closed once
+/// `latest_wallet - baseline_wallet <= -limit_usdt` for the current UTC day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DailyLossGuard {
+    limit_usdt: Decimal,
+    utc_day: Option<i64>,
+    baseline_wallet: Option<Decimal>,
+    latest_wallet: Option<Decimal>,
+}
+
+impl DailyLossGuard {
+    pub fn new(limit_usdt: Decimal) -> Result<Self, DemoRunStartError> {
+        if limit_usdt <= Decimal::ZERO {
+            return Err(DemoRunStartError::Limits);
+        }
+        Ok(Self {
+            limit_usdt: limit_usdt.normalize(),
+            utc_day: None,
+            baseline_wallet: None,
+            latest_wallet: None,
+        })
+    }
+
+    pub fn update_wallet(&mut self, ts_ms: i64, wallet_usdt: Decimal) {
+        let day = ts_ms.div_euclid(UTC_DAY_MS);
+        match self.utc_day {
+            Some(current) if day < current => (),
+            Some(current) if day == current => {
+                self.latest_wallet = Some(wallet_usdt);
+            }
+            _ => {
+                self.utc_day = Some(day);
+                self.baseline_wallet = Some(wallet_usdt);
+                self.latest_wallet = Some(wallet_usdt);
+            }
+        }
+    }
+
+    pub fn breached(&self, ts_ms: i64) -> bool {
+        let day = ts_ms.div_euclid(UTC_DAY_MS);
+        match (self.utc_day, self.baseline_wallet, self.latest_wallet) {
+            (Some(current), Some(baseline), Some(latest)) if current == day => {
+                latest - baseline <= -self.limit_usdt
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DemoRunLimits {
     duration: Duration,
     drain_duration: Duration,
@@ -43,6 +98,7 @@ pub struct DemoRunLimits {
     market_events: u64,
     drain_policy: DemoDrainPolicy,
     native_v7: bool,
+    max_daily_loss_usdt: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -79,6 +135,7 @@ impl DemoRunLimits {
             market_events,
             drain_policy,
             native_v7: false,
+            max_daily_loss_usdt: None,
         })
     }
     pub fn new_v7(
@@ -106,7 +163,20 @@ impl DemoRunLimits {
             market_events,
             drain_policy,
             native_v7: true,
+            max_daily_loss_usdt: None,
         })
+    }
+
+    pub fn with_max_daily_loss_usdt(mut self, limit: Decimal) -> Result<Self, DemoRunStartError> {
+        if limit <= Decimal::ZERO {
+            return Err(DemoRunStartError::Limits);
+        }
+        self.max_daily_loss_usdt = Some(limit.normalize());
+        Ok(self)
+    }
+
+    pub fn max_daily_loss_usdt(&self) -> Option<Decimal> {
+        self.max_daily_loss_usdt
     }
 }
 
@@ -117,6 +187,7 @@ pub enum DemoStopReason {
     OrderLimit,
     MarketLimit,
     PrivateLimit,
+    DailyLossLimit,
     Market(DemoMarketError),
     Dispatch(DemoDispatchError),
     Lifecycle(DemoLifecycleError),
@@ -288,6 +359,9 @@ trait RunDriver: Sized {
     fn pending_attempt(&self) -> bool;
     fn pending_order(&self) -> bool;
     fn stopped(&self) -> bool;
+    fn daily_loss_breached(&self, _intent: &OrderIntent) -> bool {
+        false
+    }
     fn abandon(&mut self);
     fn begin_drain(&mut self);
     fn quiet(&self) -> Result<bool, DemoDispatchError>;
@@ -304,6 +378,7 @@ struct OwnedRun<S> {
     feed: DemoMarketFeed,
     lifecycle: DemoStrategyLifecycle<S>,
     v7: Option<V7Runtime>,
+    daily_loss: Option<DailyLossGuard>,
 }
 impl<S: Strategy + 'static> RunDriver for OwnedRun<S> {
     type Observation = DemoMarketObservation;
@@ -391,6 +466,13 @@ impl<S: Strategy + 'static> RunDriver for OwnedRun<S> {
     fn stopped(&self) -> bool {
         self.lifecycle.stopped()
     }
+    fn daily_loss_breached(&self, intent: &OrderIntent) -> bool {
+        !intent.reduce_only
+            && self
+                .daily_loss
+                .as_ref()
+                .is_some_and(|guard| guard.breached(Utc::now().timestamp_millis()))
+    }
     fn abandon(&mut self) {
         self.lifecycle.stop();
     }
@@ -419,6 +501,12 @@ impl<S: Strategy + 'static> RunDriver for OwnedRun<S> {
     }
     async fn settle(&mut self, update: Self::Update) -> Result<(), DemoLifecycleError> {
         if let DemoSessionUpdate::Settled { terminal, .. } = update {
+            if let Some(guard) = self.daily_loss.as_mut() {
+                guard.update_wallet(
+                    Utc::now().timestamp_millis(),
+                    terminal.account().wallet_usdt,
+                );
+            }
             self.lifecycle.settle(&terminal).await
         } else {
             Err(DemoLifecycleError::Evidence)
@@ -506,6 +594,10 @@ async fn active<D: RunDriver>(
                         if Instant::now() >= decision_deadline {
                             budget.counts.abandoned_decisions += 1;
                             return dispatch_error(DemoDispatchError::DecisionDeadline);
+                        }
+                        if driver.daily_loss_breached(&intent) {
+                            budget.counts.abandoned_decisions += 1;
+                            return DemoStopReason::DailyLossLimit;
                         }
                         budget.counts.dispatch_attempts += 1;
                         let outcome = match driver.dispatch(&intent, decision_deadline, stop).await
@@ -614,6 +706,23 @@ async fn drain<D: RunDriver>(
 /// strategy. There is no automatic restart, session adoption, or release
 /// of armed ownership. A caller cancellation drops the owned resources;
 /// it is not an orderly stop. Use the stop channel for graceful drain.
+fn init_daily_loss(
+    session: &DemoDispatchSession,
+    limits: DemoRunLimits,
+) -> Result<Option<DailyLossGuard>, DemoRunStartError> {
+    limits
+        .max_daily_loss_usdt
+        .map(|limit| {
+            let mut guard = DailyLossGuard::new(limit)?;
+            let now = Utc::now();
+            if let Ok(Some(acct)) = session.strategy_quiescent_account(now) {
+                guard.update_wallet(now.timestamp_millis(), acct.amounts().wallet_usdt);
+            }
+            Ok(guard)
+        })
+        .transpose()
+}
+
 pub async fn run_demo_strategy<S: Strategy + 'static>(
     session: DemoDispatchSession,
     feed: DemoMarketFeed,
@@ -629,12 +738,14 @@ pub async fn run_demo_strategy<S: Strategy + 'static>(
     }
     let lifecycle =
         DemoStrategyLifecycle::new(strategy, &session).map_err(DemoRunStartError::Lifecycle)?;
+    let daily_loss = init_daily_loss(&session, limits)?;
     Ok(run_owned(
         OwnedRun {
             session,
             feed,
             lifecycle,
             v7: None,
+            daily_loss,
         },
         limits,
         stop,
@@ -668,12 +779,14 @@ pub async fn run_v7_strategy(
     lifecycle
         .enable_v7_funding(&session)
         .map_err(DemoRunStartError::Lifecycle)?;
+    let daily_loss = init_daily_loss(&session, limits)?;
     Ok(run_owned(
         OwnedRun {
             session,
             feed,
             lifecycle,
             v7: Some(v7),
+            daily_loss,
         },
         limits,
         stop,
@@ -724,12 +837,14 @@ pub async fn resume_v7_strategy(
     let feed = DemoMarketFeed::connect_v7_resumed_direct(&session)
         .await
         .map_err(|_| DemoRunStartError::Scope)?;
+    let daily_loss = init_daily_loss(&session, limits)?;
     Ok(run_owned(
         OwnedRun {
             session,
             feed,
             lifecycle,
             v7: Some(v7),
+            daily_loss,
         },
         limits,
         stop,
