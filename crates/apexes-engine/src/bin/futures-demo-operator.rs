@@ -32,6 +32,9 @@ mod reconcile;
 #[path = "futures_demo_operator/archive.rs"]
 mod archive;
 
+#[path = "futures_demo_operator/shadow.rs"]
+mod shadow;
+
 #[cfg(test)]
 const PRODUCT: &str = "binance-usdm-demo";
 const RUNTIME_URL: &str = "APEXES_FUTURES_DEMO_DATABASE_URL";
@@ -103,6 +106,8 @@ enum Action {
     Execute(execute::ExecuteArgs),
     /// Explicit same-epoch V7 continuation from an exact reconciled checkpoint.
     ResumeV7(execute::ResumeArgs),
+    /// Read-only public market shadow mode (no credentials, DB, or orders).
+    ShadowV7(shadow::ShadowArgs),
 }
 
 /// Common explicit admission for owner-scoped actions.
@@ -395,6 +400,7 @@ async fn run(action: Action) -> Result<u8, String> {
         Action::CheckRuntime(args) => return execute::check_runtime(args).await,
         Action::Execute(args) => return execute::run(args).await,
         Action::ResumeV7(args) => return execute::resume(args).await,
+        Action::ShadowV7(args) => return shadow::run(args).await,
     }?;
     Ok(0)
 }
