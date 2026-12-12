@@ -693,6 +693,10 @@ pub struct DemoDispatchSession {
 }
 
 impl DemoDispatchSession {
+    pub fn environment(&self) -> UsdmEnvironment {
+        self.account.environment()
+    }
+
     pub async fn start(
         account: BinanceFuturesDemoAccount,
         policy: DemoStartupPolicy,
@@ -706,9 +710,14 @@ impl DemoDispatchSession {
             .api_key
             .to_str()
             .map_err(|_| DemoDispatchError::Configuration)?;
-        let stream = BinanceFuturesDemoUserStream::connect(key, &policy.symbol, policy.margin_mode)
-            .await
-            .map_err(|_| DemoDispatchError::Stream)?;
+        let stream = BinanceFuturesDemoUserStream::connect_for_environment(
+            account.environment(),
+            key,
+            &policy.symbol,
+            policy.margin_mode,
+        )
+        .await
+        .map_err(|_| DemoDispatchError::Stream)?;
         let pump = PrivatePump::start(stream);
         Self::start_observing(account, policy, configuration_sha256, limits, lease, pump).await
     }
@@ -840,9 +849,14 @@ impl DemoDispatchSession {
             .api_key
             .to_str()
             .map_err(|_| DemoDispatchError::Configuration)?;
-        let stream = BinanceFuturesDemoUserStream::connect(key, &policy.symbol, policy.margin_mode)
-            .await
-            .map_err(|_| DemoDispatchError::Stream)?;
+        let stream = BinanceFuturesDemoUserStream::connect_for_environment(
+            account.environment(),
+            key,
+            &policy.symbol,
+            policy.margin_mode,
+        )
+        .await
+        .map_err(|_| DemoDispatchError::Stream)?;
         let pump = PrivatePump::start(stream);
         let audit = account
             .audit_unresolved_v7_funding(&policy, &configuration_sha256, &mut guard)

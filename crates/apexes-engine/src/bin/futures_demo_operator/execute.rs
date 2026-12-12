@@ -22,7 +22,9 @@ use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 use tokio::{sync::watch, task::JoinHandle};
 
-use super::{KEY, PRODUCT, PlanConfirmation, RUNTIME_URL, SECRET, print, required};
+#[cfg(test)]
+use super::PRODUCT;
+use super::{PlanConfirmation, kill_switch_triggered, print, required};
 
 const RELAY_TOKEN: &str = "APEXES_FUTURES_DEMO_RELAY_TOKEN";
 const RECOVERY_REQUIRED: u8 = 3;
@@ -68,6 +70,9 @@ pub(super) struct ExecuteArgs {
     /// Explicit native V7 runtime checkpoint directory; must be empty and private.
     #[arg(long)]
     checkpoint_directory: Option<std::path::PathBuf>,
+    /// Required when --confirm-product is binance-usdm-mainnet to acknowledge real capital.
+    #[arg(long)]
+    confirm_real_funds: bool,
 }
 
 #[derive(Args)]
@@ -95,6 +100,9 @@ impl ExecuteArgs {
     /// acquiring ownership. No defaults and no source fallback.
     fn limits(&self) -> Result<DemoRunLimits, String> {
         self.selected.validate()?;
+        if self.selected.confirm_product == "binance-usdm-mainnet" && !self.confirm_real_funds {
+            return Err("mainnet execution requires explicit --confirm-real-funds".into());
+        }
         match (self.market_source, self.relay_port) {
             (MarketSource::Direct, None) => {}
             (MarketSource::LoopbackRelay, Some(port)) if port != 0 => {}
@@ -167,21 +175,37 @@ struct StopSignals {
 }
 impl StopSignals {
     #[cfg(unix)]
-    fn install() -> Result<Self, String> {
+    fn install(environment: apexes_core::UsdmEnvironment) -> Result<Self, String> {
         use tokio::signal::unix::{SignalKind, signal};
         let mut interrupt =
             signal(SignalKind::interrupt()).map_err(|_| "SIGINT registration failed")?;
         let mut terminate =
             signal(SignalKind::terminate()).map_err(|_| "SIGTERM registration failed")?;
         let (sender, receiver) = watch::channel(false);
+        let kill_var = environment.env_vars().kill_switch_path;
+        let kill_path = std::env::var_os(kill_var)
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from);
         let task = tokio::spawn(async move {
-            tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = interrupt.recv() => break,
+                    _ = terminate.recv() => break,
+                    _ = ticker.tick() => {
+                        if let Some(ref path) = kill_path && path.exists() {
+                            break;
+                        }
+                    }
+                }
+            }
             let _ = sender.send(true);
         });
         Ok(Self { receiver, task })
     }
     #[cfg(not(unix))]
-    fn install() -> Result<Self, String> {
+    fn install(_environment: apexes_core::UsdmEnvironment) -> Result<Self, String> {
         Err("execution requires Unix SIGINT/SIGTERM handling".into())
     }
     fn requested(&self) -> bool {
@@ -223,6 +247,7 @@ impl ExecutionContract {
 }
 
 struct Identity {
+    product: &'static str,
     schema: String,
     owner_sha256: String,
     runtime_db_sha256: String,
@@ -234,6 +259,7 @@ struct Identity {
 impl Identity {
     fn from_plan(plan: &FuturesDemoPlan, args: &ExecuteArgs, verified_plan_sha256: String) -> Self {
         Self {
+            product: plan.summary.product,
             schema: plan.summary.schema.clone(),
             owner_sha256: plan.summary.owner_sha256.clone(),
             runtime_db_sha256: plan.summary.runtime_database_sha256.clone(),
@@ -244,7 +270,7 @@ impl Identity {
         }
     }
     fn json(&self) -> Value {
-        json!({"product":PRODUCT,"schema":self.schema,"owner_sha256":self.owner_sha256,
+        json!({"product":self.product,"schema":self.schema,"owner_sha256":self.owner_sha256,
             "runtime_database_sha256":self.runtime_db_sha256,"strategy_sha256":self.strategy_sha256,
             "plan_sha256":self.plan_sha256,"market_source":self.market_source,
             "execution_contract":self.contract})
@@ -525,7 +551,7 @@ fn runtime_preflight_report(identity: &Identity, observed_idle_epoch: i64) -> Va
 pub(super) async fn check_runtime(args: ExecuteArgs) -> Result<u8, String> {
     let (_, selected, identity) = admission(&args).await?;
     // No migration URL, exchange credential or relay token is consulted.
-    let url = required(RUNTIME_URL)?;
+    let url = required(selected.environment().env_vars().runtime_db_url)?;
     let evidence =
         preflight_futures_demo_runtime(&url, &selected.runtime_database, &selected.owner)
             .await
@@ -540,13 +566,22 @@ pub(super) async fn check_runtime(args: ExecuteArgs) -> Result<u8, String> {
 pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
     let (limits, selected, identity) = admission(&args).await?;
     let choice = FeedChoice::read(&args)?;
-    let url = required(RUNTIME_URL)?;
-    let account = BinanceFuturesDemoAccount::new(required(KEY)?, required(SECRET)?)
-        .map_err(|e| e.to_string())?;
+    let env = selected.environment();
+    let vars = env.env_vars();
+    if kill_switch_triggered(env)? {
+        return Err(format!("kill switch active for {}", env.product()));
+    }
+    let url = required(vars.runtime_db_url)?;
+    let account = BinanceFuturesDemoAccount::new_for_environment(
+        env,
+        required(vars.api_key)?,
+        required(vars.api_secret)?,
+    )
+    .map_err(|e| e.to_string())?;
     selected
         .verify_account(&account)
         .map_err(|e| e.to_string())?;
-    let signals = StopSignals::install()?;
+    let signals = StopSignals::install(env)?;
     if signals.requested() {
         return emit_startup(&identity, StartupOutcome::RequestedBeforeClaim);
     }
@@ -656,8 +691,9 @@ pub(super) async fn resume(args: ResumeArgs) -> Result<u8, String> {
         &checkpoint_identity,
     )
     .map_err(|e| e.to_string())?;
-    let signals = StopSignals::install()?;
-    let url = required(RUNTIME_URL)?;
+    let env = selected.environment();
+    let signals = StopSignals::install(env)?;
+    let url = required(env.env_vars().runtime_db_url)?;
     let guard = RecoveryAuditLock::acquire(&url, &selected.runtime_database, &selected.owner)
         .await
         .map_err(|e| e.to_string())?;
@@ -671,8 +707,17 @@ pub(super) async fn resume(args: ResumeArgs) -> Result<u8, String> {
     if signals.requested() {
         return Err("restart stopped before account audit; original owner retained".into());
     }
-    let account = BinanceFuturesDemoAccount::new(required(KEY)?, required(SECRET)?)
-        .map_err(|e| e.to_string())?;
+    let env = selected.environment();
+    let vars = env.env_vars();
+    if kill_switch_triggered(env)? {
+        return Err(format!("kill switch active for {}", env.product()));
+    }
+    let account = BinanceFuturesDemoAccount::new_for_environment(
+        env,
+        required(vars.api_key)?,
+        required(vars.api_secret)?,
+    )
+    .map_err(|e| e.to_string())?;
     selected
         .verify_account(&account)
         .map_err(|e| e.to_string())?;
@@ -783,9 +828,17 @@ mod tests {
     }
 
     #[test]
+    fn mainnet_requires_explicit_confirm_real_funds() {
+        let mut args = arguments();
+        change(&mut args, "--confirm-product", "binance-usdm-mainnet");
+        assert!(parse(args.clone()).limits().is_err());
+        args.push("--confirm-real-funds".into());
+        assert!(parse(args).limits().is_ok());
+    }
+
+    #[test]
     fn refuses_wrong_product_digests_or_out_of_range_execution() {
         for (flag, value) in [
-            ("--confirm-product", "binance-usdm-mainnet"),
             ("--confirm-product", "binance-spot-testnet"),
             ("--confirm-owner-sha256", "abc"),
             ("--confirm-runtime-db-sha256", &"A".repeat(64)),
@@ -847,6 +900,7 @@ mod tests {
     }
     fn identity() -> Identity {
         Identity {
+            product: PRODUCT,
             schema: "demo_schema".into(),
             owner_sha256: "a".repeat(64),
             runtime_db_sha256: "b".repeat(64),

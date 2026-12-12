@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use apexes_core::MarginMode;
+use apexes_core::{MarginMode, UsdmEnvironment};
 use apexes_gateway_binance::futures_demo_account::{
     BinanceFuturesDemoAccount, DemoStartupPolicy, dispatch::DemoDispatchLimits,
 };
@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 const MAX_CONFIG: u64 = 64 * 1024;
 const MAX_SOURCE: u64 = 256 * 1024;
 const MAX_PARAMETERS: usize = 32;
+#[cfg(test)]
 const PRODUCT: &str = "binance-usdm-demo";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -30,7 +31,7 @@ pub enum DemoPlanError {
     File,
     #[error("Futures demo configuration JSON is invalid")]
     Config,
-    #[error("only the explicit binance-usdm-demo product is supported")]
+    #[error("only explicit binance-usdm-demo or binance-usdm-mainnet products are supported")]
     Product,
     #[error("Futures demo strategy path or source digest is invalid")]
     Source,
@@ -159,6 +160,7 @@ pub struct DemoPlanSummary {
 }
 
 pub struct FuturesDemoPlan {
+    environment: UsdmEnvironment,
     pub summary: DemoPlanSummary,
     pub owner: FuturesDemoOwner,
     pub policy: DemoStartupPolicy,
@@ -188,9 +190,8 @@ impl FuturesDemoPlan {
     }
 
     fn from_config(config: Config, base: &Path) -> Result<Self, DemoPlanError> {
-        if config.product != PRODUCT {
-            return Err(DemoPlanError::Product);
-        }
+        let environment =
+            UsdmEnvironment::from_product(&config.product).map_err(|_| DemoPlanError::Product)?;
         if config.strategy_path.extension().and_then(|s| s.to_str()) != Some("drift") {
             return Err(DemoPlanError::Source);
         }
@@ -270,9 +271,9 @@ impl FuturesDemoPlan {
         }
         let summary = DemoPlanSummary {
             native_v7: config.native_v7,
-            product: PRODUCT,
-            schema: owner.schema_name(),
-            owner_sha256: owner.digest(),
+            product: environment.product(),
+            schema: owner.schema_name_for_environment(environment),
+            owner_sha256: owner.digest_for_environment(environment),
             source_sha256: config.source_sha256,
             strategy_sha256,
             configuration_sha256,
@@ -290,6 +291,7 @@ impl FuturesDemoPlan {
             strategy_execution_enabled: false,
         };
         Ok(Self {
+            environment,
             summary,
             owner,
             policy,
@@ -302,7 +304,14 @@ impl FuturesDemoPlan {
 
     /// The caller cannot substitute a different credential/account while
     /// keeping the same owner schema and strategy plan.
+    pub fn environment(&self) -> UsdmEnvironment {
+        self.environment
+    }
+
     pub fn verify_account(&self, account: &BinanceFuturesDemoAccount) -> Result<(), DemoPlanError> {
+        if account.environment() != self.environment {
+            return Err(DemoPlanError::Identity);
+        }
         let actual = account
             .ownership_identity(&self.policy, &self.summary.configuration_sha256)
             .map_err(|_| DemoPlanError::Identity)?;
@@ -519,5 +528,67 @@ mod tests {
         std::fs::write(d.path().join("safe.drift"), "invalid source").unwrap();
         let _strategy = a.into_strategy();
         assert!(matches!(load(&p, &raw).await, Err(DemoPlanError::Source)));
+    }
+
+    #[tokio::test]
+    async fn mainnet_plan_is_disjoint_from_demo_and_refuses_demo_account() {
+        let (_d, p, mut raw) = fixture();
+        let key = "0123456789abcdef0123456789abcdef";
+        let secret = "fedcba9876543210fedcba9876543210";
+
+        raw["product"] = json!("binance-usdm-demo");
+        raw["credential_sha256"] = json!(digest(
+            UsdmEnvironment::Demo
+                .credential_digest_input(key)
+                .as_bytes()
+        ));
+        let demo_plan = load(&p, &raw).await.unwrap();
+
+        raw["product"] = json!("binance-usdm-mainnet");
+        raw["credential_sha256"] = json!(digest(
+            UsdmEnvironment::Mainnet
+                .credential_digest_input(key)
+                .as_bytes()
+        ));
+        let main_plan = load(&p, &raw).await.unwrap();
+
+        assert_eq!(demo_plan.environment(), UsdmEnvironment::Demo);
+        assert_eq!(main_plan.environment(), UsdmEnvironment::Mainnet);
+        assert_eq!(demo_plan.summary.product, "binance-usdm-demo");
+        assert_eq!(main_plan.summary.product, "binance-usdm-mainnet");
+        assert!(demo_plan.summary.schema.starts_with("apexes_futures_demo_"));
+        assert!(
+            main_plan
+                .summary
+                .schema
+                .starts_with("apexes_futures_mainnet_")
+        );
+        assert_ne!(
+            demo_plan.summary.owner_sha256,
+            main_plan.summary.owner_sha256
+        );
+
+        let demo_acct = BinanceFuturesDemoAccount::new_for_environment(
+            UsdmEnvironment::Demo,
+            key.into(),
+            secret.into(),
+        )
+        .unwrap();
+        let main_acct = BinanceFuturesDemoAccount::new_for_environment(
+            UsdmEnvironment::Mainnet,
+            key.into(),
+            secret.into(),
+        )
+        .unwrap();
+        assert_eq!(demo_plan.verify_account(&demo_acct), Ok(()));
+        assert_eq!(main_plan.verify_account(&main_acct), Ok(()));
+        assert_eq!(
+            main_plan.verify_account(&demo_acct),
+            Err(DemoPlanError::Identity)
+        );
+        assert_eq!(
+            demo_plan.verify_account(&main_acct),
+            Err(DemoPlanError::Identity)
+        );
     }
 }

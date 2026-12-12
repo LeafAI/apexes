@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use apexes_core::{
     ApexesError, AssetClass, Instrument, MarkPriceUpdate, MarketDataProvider, MarketEvent,
-    MarketType, Side, Tick, TradeEvent, Venue,
+    MarketType, Side, Tick, TradeEvent, UsdmEnvironment, Venue,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -24,6 +24,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
+#[cfg(test)]
 const BASE: &str = "wss://demo-fstream.binance.com";
 const MAX_SYMBOLS: usize = 4;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
@@ -64,6 +65,7 @@ impl Feed {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Subscription {
+    environment: UsdmEnvironment,
     symbol: String,
     feed: Feed,
 }
@@ -79,7 +81,11 @@ impl Subscription {
     }
 
     fn url(&self) -> String {
-        format!("{BASE}{}", self.path())
+        format!(
+            "{}{}",
+            self.environment.endpoints().market_ws_base,
+            self.path()
+        )
     }
 }
 
@@ -92,7 +98,10 @@ fn failure(symbol: &str, reason: &str) -> ApexesError {
     }
 }
 
-fn subscriptions(instruments: &[Instrument]) -> Result<Vec<Subscription>, ApexesError> {
+fn subscriptions(
+    environment: UsdmEnvironment,
+    instruments: &[Instrument],
+) -> Result<Vec<Subscription>, ApexesError> {
     if instruments.is_empty() || instruments.len() > MAX_SYMBOLS {
         return Err(failure("", "demo feed requires one to four instruments"));
     }
@@ -120,6 +129,7 @@ fn subscriptions(instruments: &[Instrument]) -> Result<Vec<Subscription>, Apexes
         }
         for feed in [Feed::Trade, Feed::Tick, Feed::Mark] {
             result.push(Subscription {
+                environment,
                 symbol: symbol.to_owned(),
                 feed,
             });
@@ -130,7 +140,7 @@ fn subscriptions(instruments: &[Instrument]) -> Result<Vec<Subscription>, Apexes
 
 /// Canonical symbol scope shared with the isolated cross-process relay.
 pub(crate) fn canonical_scope(instruments: &[Instrument]) -> Result<Vec<String>, ApexesError> {
-    let specs = subscriptions(instruments)?;
+    let specs = subscriptions(UsdmEnvironment::Demo, instruments)?;
     let mut symbols: Vec<_> = specs.into_iter().map(|spec| spec.symbol).collect();
     symbols.sort_unstable();
     symbols.dedup();
@@ -430,10 +440,11 @@ fn all_or_stop(feeds: Vec<BoxStream<'static, Observation>>) -> BoxStream<'static
 }
 
 async fn subscribe_inner(
+    environment: UsdmEnvironment,
     instruments: &[Instrument],
     #[cfg(test)] fixture: Option<std::net::SocketAddr>,
 ) -> Result<BoxStream<'static, MarketEvent>, ApexesError> {
-    let specs = subscriptions(instruments)?;
+    let specs = subscriptions(environment, instruments)?;
     let connections = futures::future::try_join_all(specs.into_iter().map(|spec| {
         Connection::open(
             spec,
@@ -454,6 +465,38 @@ async fn subscribe_inner(
 #[derive(Debug, Default)]
 pub struct BinanceFuturesDemoProvider;
 
+/// Explicitly environment-scoped public USD-M provider supporting Demo or Mainnet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinanceFuturesProvider {
+    environment: UsdmEnvironment,
+}
+
+impl BinanceFuturesProvider {
+    pub fn new(environment: UsdmEnvironment) -> Self {
+        Self { environment }
+    }
+
+    pub fn environment(&self) -> UsdmEnvironment {
+        self.environment
+    }
+}
+
+#[async_trait]
+impl MarketDataProvider for BinanceFuturesProvider {
+    async fn subscribe(
+        &self,
+        instruments: &[Instrument],
+    ) -> Result<BoxStream<'static, MarketEvent>, ApexesError> {
+        subscribe_inner(
+            self.environment,
+            instruments,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+}
+
 #[async_trait]
 impl MarketDataProvider for BinanceFuturesDemoProvider {
     async fn subscribe(
@@ -461,6 +504,7 @@ impl MarketDataProvider for BinanceFuturesDemoProvider {
         instruments: &[Instrument],
     ) -> Result<BoxStream<'static, MarketEvent>, ApexesError> {
         subscribe_inner(
+            UsdmEnvironment::Demo,
             instruments,
             #[cfg(test)]
             None,
@@ -493,6 +537,7 @@ mod tests {
 
     fn spec(feed: Feed) -> Subscription {
         Subscription {
+            environment: UsdmEnvironment::Demo,
             symbol: "BTCUSDT".to_owned(),
             feed,
         }
@@ -530,18 +575,23 @@ mod tests {
         let good = instrument("BTCUSDT");
         let mut bad = good.clone();
         bad.asset_class = AssetClass::Spot;
-        assert!(subscriptions(&[good.clone(), bad]).is_err());
+        assert!(subscriptions(UsdmEnvironment::Demo, &[good.clone(), bad]).is_err());
         let mut bad = good.clone();
         bad.quote_currency = Some("USDC".into());
-        assert!(subscriptions(&[bad]).is_err());
-        assert!(subscriptions(&[good.clone(), good]).is_err());
+        assert!(subscriptions(UsdmEnvironment::Demo, &[bad]).is_err());
+        assert!(subscriptions(UsdmEnvironment::Demo, &[good.clone(), good]).is_err());
         for symbol in ["btcusdt", "BTCUSD", "BTC/USDT", "BTCUSDT?x", "USDT"] {
-            assert!(subscriptions(&[instrument(symbol)]).is_err());
+            assert!(subscriptions(UsdmEnvironment::Demo, &[instrument(symbol)]).is_err());
         }
-        assert!(subscriptions(&[]).is_err());
+        assert!(subscriptions(UsdmEnvironment::Demo, &[]).is_err());
         let many: Vec<_> = (0..5).map(|i| instrument(&format!("B{i}USDT"))).collect();
-        assert!(subscriptions(&many).is_err());
-        assert_eq!(subscriptions(&many[..4]).unwrap().len(), 12);
+        assert!(subscriptions(UsdmEnvironment::Demo, &many).is_err());
+        assert_eq!(
+            subscriptions(UsdmEnvironment::Demo, &many[..4])
+                .unwrap()
+                .len(),
+            12
+        );
     }
 
     #[test]
