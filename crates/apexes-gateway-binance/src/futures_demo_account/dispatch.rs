@@ -531,11 +531,20 @@ impl PrivatePump {
         let scope = stream.scope().clone();
         let (sender, events) = mpsc::channel(STREAM_CAPACITY);
         let task = tokio::spawn(async move {
-            while let Ok(event) = stream.next_observation().await {
-                // Never block the socket on backpressure. A dropped
-                // observation ends the stream and requires recovery.
-                if sender.try_send(event).is_err() {
-                    break;
+            loop {
+                match stream.next_observation().await {
+                    Ok(event) => {
+                        // Never block the socket on backpressure. A dropped
+                        // observation ends the stream and requires recovery.
+                        if sender.try_send(event).is_err() {
+                            tracing::warn!("demo private user stream channel closed or full");
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "demo private user stream ended");
+                        break;
+                    }
                 }
             }
         });
