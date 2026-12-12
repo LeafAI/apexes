@@ -632,6 +632,65 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
         })
     }
 
+    /// Restore only pure native V7 state from exact durable terminal
+    /// receipts. No callbacks are replayed and no new intent is generated.
+    pub(crate) fn restore_v7_flat(
+        strategy:S,session:&DemoDispatchSession,
+        evidence:&apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
+        checkpoint:&crate::futures_demo_v7_checkpoint::Checkpoint,
+    )->Result<Self,DemoLifecycleError>{
+        use apexes_oms::futures_demo_ownership::v7_funding::project_funding;
+        if !session.v7_enabled() || strategy.timer_capacity().is_some() {
+            return Err(DemoLifecycleError::Stopped);
+        }
+        checkpoint.verify_flat_resume(evidence,Utc::now().timestamp_millis()).map_err(|_|DemoLifecycleError::Evidence)?;
+        let binding=session.strategy_binding();
+        let baseline=evidence.startup_baseline.as_ref().ok_or(DemoLifecycleError::Evidence)?;
+        if baseline.owner_sha256!=binding.owner_sha256() || baseline.epoch!=binding.epoch()
+            || baseline.session_id!=binding.session_id() {
+            return Err(DemoLifecycleError::Evidence);
+        }
+        let scope=Scope{symbol:binding.symbol().into(),leverage:Decimal::from(binding.leverage()),margin_mode:binding.margin_mode()};
+        let mut state=State::new(scope,baseline.wallet_usdt)?;
+        state.ledger.enable_funding().map_err(|_|DemoLifecycleError::Account)?;
+        let mut funding=evidence.v7_funding.iter().peekable();
+        let mut count=0i64;
+        for order in &evidence.orders {
+            let exchange_id=order.order.exchange_order_id.as_deref().and_then(|v|v.parse::<i64>().ok()).ok_or(DemoLifecycleError::Evidence)?;
+            if !state.delivered.insert(order.order.id) || !state.delivered_exchange.insert(exchange_id) {
+                return Err(DemoLifecycleError::Evidence);
+            }
+            for durable in &order.fills {
+                let f=&durable.fill;
+                let pnl=durable.realized_pnl_usdt.ok_or(DemoLifecycleError::Evidence)?;
+                let quantity=if f.side==Side::Buy {f.quantity}else{-f.quantity};
+                let next_position=add(state.position,quantity)?;
+                let next_wallet=add(add(state.wallet,pnl)?,-f.fee)?;
+                state.basis=state.basis.after_fill(f,&state.scope.symbol,state.scope.leverage,state.scope.margin_mode,order.order.reduce_only)
+                    .map_err(|_|DemoLifecycleError::Evidence)?;
+                state.ledger.apply_fill(SettledFillDelta{previous_quantity:state.position,next_quantity:next_position,
+                    previous_wallet:state.wallet,next_wallet,realized:pnl,fee:f.fee,time_ms:f.filled_at.timestamp_millis()})
+                    .map_err(|_|DemoLifecycleError::Account)?;
+                state.wallet=next_wallet;state.position=next_position;
+                state.last_trade=Some((f.filled_at.timestamp_millis(),durable.exchange_trade_id));
+                count+=1;
+            }
+            while funding.peek().is_some_and(|f|f.fill_count==count){
+                let record=funding.next().ok_or(DemoLifecycleError::Evidence)?;
+                state.ledger.apply_funding(record).map_err(|_|DemoLifecycleError::Account)?;
+                state.wallet=record.wallet_after_usdt;
+            }
+        }
+        let projected=project_funding(evidence).map_err(|_|DemoLifecycleError::Evidence)?;
+        if funding.next().is_some() || !state.position.is_zero() || state.wallet!=projected.wallet_usdt
+            || state.basis.quantity()!=state.position || session.strategy_quiescent_projection().ok()!=Some((state.wallet,state.position)){
+            return Err(DemoLifecycleError::Account);
+        }
+        state.next_intent=u64::try_from(evidence.orders.len()).map_err(|_|DemoLifecycleError::Evidence)?+1;
+        let v7_equity=V7EquityTracker::restore(checkpoint,state.ledger).map_err(|_|DemoLifecycleError::Account)?;
+        Ok(Self{binding,state,strategy:Some(strategy),market_cursor:MarketCursor::default(),v7_equity})
+    }
+
     /// Consume one fresh observation from the pinned feed and actual
     /// dispatch session. While a submitted order is unresolved, continue
     /// validating sequence/clock continuity but do not call the strategy.

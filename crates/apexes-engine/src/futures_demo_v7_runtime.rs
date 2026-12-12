@@ -163,6 +163,22 @@ impl V7Runtime {
         })
     }
 
+    pub(crate) async fn resume(
+        directory:PathBuf,previous:SelectedCheckpoint,
+        evidence:&RecoveryEvidence,
+    )->Result<Self,DemoLifecycleError>{
+        previous.record().verify_flat_resume(evidence,Utc::now().timestamp_millis()).map_err(|_|DemoLifecycleError::Evidence)?;
+        let reader=DemoMarkHistoryReader::new().map_err(|_|DemoLifecycleError::Market)?;
+        let history=reader.bootstrap().await.map_err(|_|DemoLifecycleError::Market)?;
+        let boundary=previous.record().boundary_ms();
+        if !history.has_momentum_warmup() || history.end_exclusive_ms()<boundary
+            || history.end_exclusive_ms()>boundary.saturating_add(BAR_MS) {
+            return Err(DemoLifecycleError::Market);
+        }
+        previous.record().verify_flat_resume(evidence,Utc::now().timestamp_millis()).map_err(|_|DemoLifecycleError::Evidence)?;
+        Ok(Self{directory,reader,history,collector:FrameCollector::default(),previous:Some(previous),prepared:None})
+    }
+
     pub(crate) fn accept(&mut self, observation: &DemoMarketObservation) {
         self.collector.accept(observation);
     }

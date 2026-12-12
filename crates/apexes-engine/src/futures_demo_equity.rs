@@ -280,6 +280,20 @@ pub(crate) struct V7EquityTracker {
 }
 
 impl V7EquityTracker {
+    pub(crate) fn restore(
+        checkpoint:&crate::futures_demo_v7_checkpoint::Checkpoint,
+        ledger:SettledLedger,
+    )->Result<Self,DemoEquityError>{
+        let (boundary,peak,locked,cooldown)=checkpoint.restored_risk();
+        if !ledger.funding_enabled || !ledger.signed_position.is_zero()
+            || ledger.cooldown_until_ms!=cooldown
+            || ledger.wallet()?>peak
+            || ledger.last_fill_ms.is_some_and(|t|t>=boundary)
+            || ledger.last_funding_observed.is_some_and(|t|t>=boundary)
+        {return Err(DemoEquityError::Accounting);}
+        Ok(Self{last_boundary:Some(boundary),peak:Some(peak),locked_at:locked,interrupted:false})
+    }
+
     pub(crate) fn observe(
         &mut self,
         ledger: SettledLedger,

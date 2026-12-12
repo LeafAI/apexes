@@ -333,6 +333,7 @@ impl DemoMarketFeed {
             session,
             &BinanceFuturesDemoProvider,
             DemoMarketSource::Direct,
+            false,
         )
         .await
     }
@@ -344,15 +345,21 @@ impl DemoMarketFeed {
     ) -> Result<Self, DemoMarketError> {
         let provider = BinanceFuturesDemoRelayProvider::new(port, token)
             .map_err(|_| DemoMarketError::Scope)?;
-        Self::connect(session, &provider, DemoMarketSource::LoopbackRelay).await
+        Self::connect(session, &provider, DemoMarketSource::LoopbackRelay, false).await
+    }
+
+    pub(crate) async fn connect_v7_resumed_direct(session:&DemoDispatchSession)->Result<Self,DemoMarketError>{
+        Self::connect(session,&BinanceFuturesDemoProvider,DemoMarketSource::Direct,true).await
     }
 
     async fn connect(
         session: &DemoDispatchSession,
         provider: &impl MarketDataProvider,
         source: DemoMarketSource,
+        resumed:bool,
     ) -> Result<Self, DemoMarketError> {
-        if session.strategy_startup_wallet().is_none() {
+        let ready=|| if resumed {session.v7_enabled() && session.strategy_quiescent_projection().is_ok_and(|(_,q)|q.is_zero())} else {session.strategy_startup_wallet().is_some()};
+        if !ready() {
             return Err(DemoMarketError::Scope);
         }
         let binding = session.strategy_binding();
@@ -363,7 +370,7 @@ impl DemoMarketFeed {
             .subscribe(std::slice::from_ref(&instrument))
             .await
             .map_err(|_| DemoMarketError::Transport)?;
-        if session.strategy_startup_wallet().is_none() {
+        if !ready() {
             return Err(DemoMarketError::Scope);
         }
         let gate = Gate::new(&instrument, Instant::now())?;

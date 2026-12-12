@@ -681,6 +681,29 @@ pub async fn run_v7_strategy(
     .await)
 }
 
+/// Explicit continuation only after the native authenticated restart gate.
+pub async fn resume_v7_strategy(
+    mut session:DemoDispatchSession,directory:std::path::PathBuf,
+    previous:crate::futures_demo_v7_checkpoint::SelectedCheckpoint,
+    mut limits:DemoRunLimits,stop:watch::Receiver<bool>,
+)->Result<DemoRunReport,DemoRunStartError>{
+    if !limits.native_v7 || !session.v7_enabled() {return Err(DemoRunStartError::Scope);}
+    let evidence=session.v7_runtime_evidence().await.map_err(|_|DemoRunStartError::Scope)?;
+    let prior_orders=evidence.orders.len() as u64;
+    if limits.orders<=prior_orders {return Err(DemoRunStartError::Limits);}
+    limits.orders-=prior_orders;
+    let baseline=evidence.startup_baseline.as_ref().ok_or(DemoRunStartError::Scope)?;
+    let age=chrono::Utc::now().timestamp_millis().saturating_sub(baseline.observed_at_ms);
+    if age<0 || age.saturating_add(limits.duration.as_millis() as i64)>=48*3600*1000 {
+        return Err(DemoRunStartError::Limits);
+    }
+    let lifecycle=DemoStrategyLifecycle::restore_v7_flat(NativeV7,&session,&evidence,previous.record())
+        .map_err(DemoRunStartError::Lifecycle)?;
+    let v7=V7Runtime::resume(directory,previous,&evidence).await.map_err(DemoRunStartError::Lifecycle)?;
+    let feed=DemoMarketFeed::connect_v7_resumed_direct(&session).await.map_err(|_|DemoRunStartError::Scope)?;
+    Ok(run_owned(OwnedRun{session,feed,lifecycle,v7:Some(v7)},limits,stop).await)
+}
+
 async fn run_owned<D: RunDriver>(
     mut driver: D,
     limits: DemoRunLimits,

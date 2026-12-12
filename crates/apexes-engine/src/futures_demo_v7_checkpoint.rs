@@ -184,6 +184,30 @@ impl Checkpoint {
         self.locked_at
     }
 
+    /// Exact, no-suffix, flat restart selection. The original armed
+    /// epoch and risk state stay intact. A newer boundary or any unknown
+    /// evidence must be investigated, not skipped or replayed.
+    pub fn verify_flat_resume(
+        &self, evidence:&apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
+        now:i64,
+    )->Result<RuntimeRecovery,CheckpointError>{
+        let result=self.verify_oms_recovery(evidence)?;
+        let boundary=now / BAR_MS * BAR_MS;
+        if self.oms_prefix.as_ref().is_none_or(|p|!p.armed)
+            || !self.signed_position.is_zero() || !result.current_position.is_zero()
+            || result.pending_order || result.durable_suffix_orders!=0 || result.durable_suffix_funding!=0
+            || result.current_wallet_usdt!=self.settled_wallet
+            || self.advice==Advice::ReconciliationRequired || now<self.evaluated_at_ms
+            || !(boundary==self.boundary_ms || (self.boundary_ms.checked_add(BAR_MS)==Some(boundary)
+                && now.saturating_sub(boundary)<=30_000))
+        {return Err(CheckpointError::Continuity);}
+        Ok(result)
+    }
+
+    pub(crate) fn restored_risk(&self)->(i64,Decimal,Option<i64>,Option<i64>){
+        (self.boundary_ms,self.peak_equity,self.locked_at,self.cooldown_until)
+    }
+
     pub(crate) fn bind_oms(
         &mut self,
         evidence: &apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
@@ -803,6 +827,29 @@ pub fn load(
         record,
         sha256: expected_sha256.into(),
     })
+}
+
+/// Restart may not select a stale prefix or ignore an interrupted
+/// publication. The supplied digest remains an independent pin.
+pub fn load_latest(
+    dir:&Path,sequence:u64,expected_sha256:&str,identity:&CheckpointIdentity
+)->Result<SelectedCheckpoint,CheckpointError>{
+    let head=load(dir,sequence,expected_sha256,identity)?;
+    verify_chain(dir,load(dir,sequence,expected_sha256,identity)?)?;
+    let mut count=0u64;
+    for item in fs::read_dir(dir)? {
+        let item=item?;
+        let name=item.file_name();
+        let name=name.to_str().ok_or(CheckpointError::Identity)?;
+        let n=name.strip_prefix("v7-").and_then(|v|v.strip_suffix(".json"))
+            .and_then(|v|v.parse::<u64>().ok()).ok_or(CheckpointError::Continuity)?;
+        if n==0 || n>sequence || item.path()!=record_path(dir,n) || !item.file_type()?.is_file() {
+            return Err(CheckpointError::Continuity);
+        }
+        count+=1;
+    }
+    if count!=sequence {return Err(CheckpointError::Continuity);}
+    Ok(head)
 }
 
 /// Verify the full selected chain, not just a mutable head pointer. This
