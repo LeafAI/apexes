@@ -19,6 +19,7 @@ pub mod futures_demo_plan;
 mod futures_demo_position;
 pub mod futures_demo_run;
 pub mod futures_demo_v7_checkpoint;
+pub mod futures_demo_v7_runtime;
 pub mod gateway_client;
 pub mod launch_config;
 pub mod mtls;

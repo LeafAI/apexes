@@ -255,7 +255,9 @@ impl DemoDispatchSession {
                 return Ok(DemoCancelOutcome::AlreadySettled(Box::new(update)));
             }
             DemoSessionUpdate::OrderCommitted { order, .. } => order,
-            DemoSessionUpdate::AccountObserved => return Err(DemoDispatchError::Foreign),
+            DemoSessionUpdate::AccountObserved | DemoSessionUpdate::FundingSettled(_) => {
+                return Err(DemoDispatchError::Foreign);
+            }
         };
         let pending = self.pending.as_mut().ok_or(DemoDispatchError::Foreign)?;
         let exchange_id = pending.ack.ok_or(DemoDispatchError::Foreign)?;

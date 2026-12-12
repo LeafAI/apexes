@@ -1,0 +1,4 @@
+// Native V7 identity marker. The compiled script never emits an order.
+function on_market_event(event, ctx) {
+    return [];
+}

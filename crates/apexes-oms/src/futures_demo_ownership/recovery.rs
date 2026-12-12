@@ -27,6 +27,7 @@ pub struct RecoveryEvidence {
     pub signed_quantity: Decimal,
     pub realized_pnl_usdt: Decimal,
     pub fees_usdt: Decimal,
+    pub v7_funding: Vec<v7_funding::FundingRecord>,
     /// Even a flat terminal journal is not evidence of a flat exchange.
     pub pending_order: Option<OrderId>,
 }
@@ -136,11 +137,12 @@ fn project(
         signed_quantity: position,
         realized_pnl_usdt: pnl,
         fees_usdt: fees,
+        v7_funding: Vec::new(),
         pending_order: pending,
     })
 }
 
-async fn sample(
+pub(super) async fn sample(
     conn: &mut PgConnection,
     owner: &FuturesDemoOwner,
 ) -> Result<RecoveryEvidence, Error> {
@@ -155,7 +157,7 @@ async fn sample(
 }
 
 /// Reconstruct the entire journal within an existing transaction snapshot.
-async fn sample_in(
+pub(super) async fn sample_in(
     conn: &mut PgConnection,
     owner: &FuturesDemoOwner,
 ) -> Result<RecoveryEvidence, Error> {
@@ -211,6 +213,10 @@ async fn sample_in(
     }
     let mut evidence = project(&row, orders)?;
     evidence.startup_baseline = baseline::read(&mut *conn, owner, &row).await?;
+    evidence.v7_funding = v7_funding::read(conn).await?;
+    if !evidence.v7_funding.is_empty() {
+        v7_funding::project_funding(&evidence)?;
+    }
     Ok(evidence)
 }
 
@@ -224,6 +230,25 @@ pub struct RecoveryAuditLock {
     evidence: RecoveryEvidence,
     poisoned: bool,
     archived: Option<archive::ArchiveCandidate>,
+}
+
+/// Fresh in-process evidence supplied by the trusted native gateway
+/// after repeated authenticated history/flat-account observations.
+/// Deliberately not deserializable. Does not itself prove provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V7ResumeProof {
+    pub owner_sha256: String,
+    pub epoch: i64,
+    pub session_id: Uuid,
+    pub order_count: usize,
+    pub fill_count: usize,
+    pub funding_count: usize,
+    pub wallet_usdt: Decimal,
+    pub available_usdt: Decimal,
+    pub signed_position: Decimal,
+    pub isolated_wallet_usdt: Decimal,
+    pub observed_at_ms: i64,
+    pub dedicated_account_confirmed: bool,
 }
 
 async fn verify_context(
@@ -273,6 +298,85 @@ impl RecoveryAuditLock {
     }
     pub fn evidence(&self) -> &RecoveryEvidence {
         &self.evidence
+    }
+
+    /// Explicit same-epoch continuation at a fully reconciled boundary.
+    /// Trusted native caller must freshly authenticate the original
+    /// account, income and complete bounded order/trade history under
+    /// this very guard. No deserialized receipt or new owner is accepted.
+    /// The guard transfers its existing locked connection; there is no
+    /// unlock/claim gap, marker reset or journal rewrite.
+    pub async fn resume_v7_reconciled(
+        mut self,
+        proof: V7ResumeProof,
+    ) -> Result<FuturesDemoOwnershipLease, Error> {
+        use chrono::Utc;
+        let baseline = self
+            .evidence
+            .startup_baseline
+            .clone()
+            .ok_or(Error::Recovery)?;
+        let projected = v7_funding::project_funding(&self.evidence)?;
+        let now = Utc::now().timestamp_millis();
+        if self.archived.is_some()
+            || self.poisoned
+            || self.owner.symbol != "BTCUSDT"
+            || self.owner.leverage != 2
+            || self.owner.margin_mode != MarginMode::Isolated
+            || self.evidence.phase != RecoveryPhase::ExecutionUnresolved
+            || self.evidence.pending_order.is_some()
+            || proof.signed_position != projected.signed_position
+            || proof.epoch != self.evidence.epoch
+            || Some(proof.session_id) != self.evidence.session_id
+            || proof.owner_sha256 != self.owner.digest()
+            || !proof.dedicated_account_confirmed
+            || proof.order_count != self.evidence.orders.len()
+            || proof.funding_count != self.evidence.v7_funding.len()
+            || proof.fill_count
+                != self
+                    .evidence
+                    .orders
+                    .iter()
+                    .map(|o| o.fills.len())
+                    .sum::<usize>()
+            || proof.wallet_usdt != projected.wallet_usdt
+            || proof.available_usdt < Decimal::ZERO
+            || proof.available_usdt > proof.wallet_usdt
+            || (proof.signed_position.is_zero()
+                && (proof.available_usdt != proof.wallet_usdt
+                    || !proof.isolated_wallet_usdt.is_zero()))
+            || (!proof.signed_position.is_zero()
+                && (proof.isolated_wallet_usdt <= Decimal::ZERO
+                    || proof.isolated_wallet_usdt > proof.wallet_usdt))
+            || proof.wallet_usdt < self.owner.minimum_available_usdt
+            || proof.observed_at_ms < baseline.observed_at_ms
+            || proof.observed_at_ms > now
+            || now.saturating_sub(proof.observed_at_ms) > 15_000
+            || !v7_funding::present(&mut self.conn).await?
+        {
+            return Err(Error::Recovery);
+        }
+        self.verify_unchanged().await?;
+        let mut lease = FuturesDemoOwnershipLease {
+            conn: self.conn,
+            expected: self.expected,
+            owner: self.owner,
+            session_id: proof.session_id,
+            epoch: proof.epoch,
+            phase: FuturesDemoOwnershipPhase::ExecutionUnresolved,
+            schema_mode: SchemaMode::OwnedOmsWriter,
+            startup_baseline: Some(baseline),
+            poisoned: false,
+        };
+        lease.verify().await?;
+        if Utc::now()
+            .timestamp_millis()
+            .saturating_sub(proof.observed_at_ms)
+            > 15_000
+        {
+            return Err(Error::Recovery);
+        }
+        Ok(lease)
     }
 
     /// Recheck the entire durable prefix and original owner marker, not

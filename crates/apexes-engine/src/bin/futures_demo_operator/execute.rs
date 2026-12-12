@@ -7,7 +7,7 @@ use apexes_engine::{
     futures_demo_plan::FuturesDemoPlan,
     futures_demo_run::{
         DemoCancelResult, DemoDrainPolicy, DemoDrainResult, DemoRunLimits, DemoRunReport,
-        DemoStopReason, run_demo_strategy,
+        DemoStopReason, run_demo_strategy, run_v7_strategy,
     },
 };
 use apexes_gateway_binance::futures_demo_account::{
@@ -65,6 +65,29 @@ pub(super) struct ExecuteArgs {
     /// Explicit shutdown behavior. Never sends a compensating order.
     #[arg(long, value_enum)]
     drain_policy: DrainPolicy,
+    /// Explicit native V7 runtime checkpoint directory; must be empty and private.
+    #[arg(long)]
+    checkpoint_directory: Option<std::path::PathBuf>,
+}
+
+#[derive(Args)]
+pub(super) struct ResumeArgs {
+    #[command(flatten)]
+    execute: ExecuteArgs,
+    #[arg(long)]
+    confirm_epoch: i64,
+    #[arg(long)]
+    confirm_session_id: uuid::Uuid,
+    #[arg(long)]
+    checkpoint_sequence: u64,
+    #[arg(long)]
+    checkpoint_sha256: String,
+    /// Independently confirm that no other system uses this demo account.
+    #[arg(long)]
+    confirm_dedicated_account: bool,
+    /// Exact signed BTCUSDT position; non-flat restart requires this explicit pin.
+    #[arg(long, default_value = "0", allow_hyphen_values = true)]
+    confirm_position: rust_decimal::Decimal,
 }
 
 impl ExecuteArgs {
@@ -81,7 +104,15 @@ impl ExecuteArgs {
             DrainPolicy::ObserveOnly => DemoDrainPolicy::ObserveOnly,
             DrainPolicy::CancelOwnedOrder => DemoDrainPolicy::CancelOwnedOrder,
         };
-        DemoRunLimits::new(
+        let new_limits = if self.checkpoint_directory.is_some() {
+            if self.market_source != MarketSource::Direct {
+                return Err("native V7 requires direct demo feed".into());
+            }
+            DemoRunLimits::new_v7
+        } else {
+            DemoRunLimits::new
+        };
+        new_limits(
             Duration::from_secs(self.duration_seconds),
             Duration::from_secs(self.drain_seconds),
             self.max_orders,
@@ -171,6 +202,8 @@ struct ExecutionContract {
     max_market_events: u64,
     drain_policy: &'static str,
     relay_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_directory: Option<std::path::PathBuf>,
 }
 impl ExecutionContract {
     fn from_args(args: &ExecuteArgs) -> Self {
@@ -184,6 +217,7 @@ impl ExecutionContract {
                 DrainPolicy::CancelOwnedOrder => "cancel-owned-order",
             },
             relay_port: args.relay_port,
+            checkpoint_directory: args.checkpoint_directory.clone(),
         }
     }
 }
@@ -444,6 +478,16 @@ async fn admission(
 ) -> Result<(DemoRunLimits, FuturesDemoPlan, Identity), String> {
     let limits = args.limits()?;
     let (selected, verified_plan_sha256) = args.selected.admit().await?;
+    if selected.summary.native_v7 != args.checkpoint_directory.is_some() {
+        return Err(
+            "native V7 plan requires its explicit checkpoint directory, and legacy plan forbids it"
+                .into(),
+        );
+    }
+    if let Some(dir) = &args.checkpoint_directory {
+        apexes_engine::futures_demo_v7_runtime::admit_checkpoint_directory(dir)
+            .map_err(|e| e.to_string())?;
+    }
     let identity = Identity::from_plan(&selected, args, verified_plan_sha256);
     Ok((limits, selected, identity))
 }
@@ -539,20 +583,23 @@ pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
     if signals.requested() {
         return finish_unarmed(session, &identity, None).await;
     }
-    let feed = match choice.connect(&session).await {
-        Ok(feed) => feed,
-        Err(error) => return finish_unarmed(session, &identity, Some(error)).await,
+    let outcome = if let Some(directory) = args.checkpoint_directory {
+        run_v7_strategy(session, directory, limits, signals.receiver.clone()).await
+    } else {
+        let feed = match choice.connect(&session).await {
+            Ok(feed) => feed,
+            Err(error) => return finish_unarmed(session, &identity, Some(error)).await,
+        };
+        run_demo_strategy(
+            session,
+            feed,
+            selected.into_strategy(),
+            limits,
+            signals.receiver.clone(),
+        )
+        .await
     };
-    // The exact retained compiled source is moved, never reread from disk.
-    let report = match run_demo_strategy(
-        session,
-        feed,
-        selected.into_strategy(),
-        limits,
-        signals.receiver.clone(),
-    )
-    .await
-    {
+    let report = match outcome {
         Ok(report) => report,
         Err(error) => {
             return emit_startup(
@@ -562,6 +609,101 @@ pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
         }
     };
     print(report_json(&identity, &report))?;
+    Ok(exit_status(&report))
+}
+
+/// Explicit original-owner continuation, never selected by execute or
+/// by a prior audit receipt. Preserve the original marker on every error.
+pub(super) async fn resume(args: ResumeArgs) -> Result<u8, String> {
+    use apexes_engine::{
+        futures_demo_run::resume_v7_strategy,
+        futures_demo_v7_checkpoint::{CheckpointIdentity, load_latest},
+    };
+    use apexes_oms::futures_demo_ownership::recovery::RecoveryAuditLock;
+    use sha2::{Digest, Sha256};
+    if !args.confirm_dedicated_account
+        || args.confirm_epoch <= 0
+        || args.confirm_session_id.is_nil()
+    {
+        return Err(
+            "explicit original epoch/session and dedicated demo account confirmation required"
+                .into(),
+        );
+    }
+    let limits = args.execute.limits()?;
+    let (selected, confirmed) = args.execute.selected.admit().await?;
+    let directory = args
+        .execute
+        .checkpoint_directory
+        .as_ref()
+        .ok_or("original checkpoint directory required")?
+        .clone();
+    if !selected.summary.native_v7 || args.execute.market_source != MarketSource::Direct {
+        return Err("restart requires explicit native V7 direct demo plan".into());
+    }
+    let identity = Identity::from_plan(&selected, &args.execute, confirmed);
+    let checkpoint_identity = CheckpointIdentity::new(
+        selected.summary.owner_sha256.clone(),
+        args.confirm_epoch,
+        args.confirm_session_id,
+        format!("{:x}", Sha256::digest(b"apexes-v7-runtime-policy-v1")),
+    )
+    .map_err(|e| e.to_string())?;
+    let checkpoint = load_latest(
+        &directory,
+        args.checkpoint_sequence,
+        &args.checkpoint_sha256,
+        &checkpoint_identity,
+    )
+    .map_err(|e| e.to_string())?;
+    let signals = StopSignals::install()?;
+    let url = required(RUNTIME_URL)?;
+    let guard = RecoveryAuditLock::acquire(&url, &selected.runtime_database, &selected.owner)
+        .await
+        .map_err(|e| e.to_string())?;
+    let recovered = checkpoint
+        .record()
+        .verify_reconciled_resume(guard.evidence(), chrono::Utc::now().timestamp_millis())
+        .map_err(|e| e.to_string())?;
+    if recovered.current_position != args.confirm_position {
+        return Err("confirmed signed position differs from original durable checkpoint".into());
+    }
+    if signals.requested() {
+        return Err("restart stopped before account audit; original owner retained".into());
+    }
+    let account = BinanceFuturesDemoAccount::new(required(KEY)?, required(SECRET)?)
+        .map_err(|e| e.to_string())?;
+    selected
+        .verify_account(&account)
+        .map_err(|e| e.to_string())?;
+    let session = DemoDispatchSession::resume_v7_reconciled(
+        account,
+        selected.policy.clone(),
+        selected.summary.strategy_sha256.clone(),
+        selected.limits,
+        guard,
+        args.confirm_dedicated_account,
+        args.confirm_position,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let report = resume_v7_strategy(
+        session,
+        directory,
+        checkpoint,
+        limits,
+        signals.receiver.clone(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut output = report_json(&identity, &report);
+    output["action"] = json!("resume-v7");
+    output["confirmed_signed_position"] = json!(args.confirm_position.to_string());
+    output["resumed_original_epoch"] = json!(args.confirm_epoch);
+    output["resumed_original_session"] = json!(args.confirm_session_id);
+    output["selected_checkpoint_sha256"] = json!(args.checkpoint_sha256);
+    output["selected_checkpoint_sequence"] = json!(args.checkpoint_sequence);
+    print(output)?;
     Ok(exit_status(&report))
 }
 

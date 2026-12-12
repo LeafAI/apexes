@@ -6,7 +6,8 @@ use super::{
     reconciliation::{OrderWire, TradeWire, compare_prefix, remote_order, remote_trades},
     recovery_audit::{AuthenticatedRecoveryReport, RecoveryAuditError},
     recovery_income::{
-        AuthenticatedIncomeReport, RecoveryIncomeError, baseline_start, expected_trades,
+        AuthenticatedIncomeReport, FundingRecoveryReport, RecoveryIncomeError, baseline_start,
+        expected_trades,
     },
 };
 use apexes_core::{OrderId, OrderStatus};
@@ -70,7 +71,19 @@ pub struct RecoveryHistoryReport {
     pub orders: Vec<HistoryOrder>,
 }
 
-fn window(start: i64, end: i64) -> Result<(), RecoveryHistoryError> {
+/// Bounded read-only account-history qualification. No assertion about
+/// history outside the selected window or permission to resume.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct V7HistoryQualification {
+    pub start_ms: i64,
+    pub first_end_ms: i64,
+    pub second_end_ms: i64,
+    pub order_count: usize,
+    pub trade_count: usize,
+    pub funding_count: usize,
+}
+
+pub(super) fn window(start: i64, end: i64) -> Result<(), RecoveryHistoryError> {
     if start <= 0 || end < start || end.saturating_sub(start) >= WINDOW_MS {
         Err(RecoveryHistoryError::Bound)
     } else {
@@ -270,7 +283,7 @@ impl BinanceFuturesDemoAccount {
         })
     }
 
-    async fn history_observation(
+    pub(super) async fn history_observation(
         &self,
         policy: &DemoStartupPolicy,
         local: &RecoveryEvidence,
@@ -305,6 +318,100 @@ impl BinanceFuturesDemoAccount {
             return Err(RecoveryHistoryError::Algo);
         }
         validate(local, known, orders, trades, start, end)
+    }
+
+    /// Extend a fresh funding-aware audit with two bounded observations
+    /// of unfiltered regular orders, selected trades and conditional
+    /// orders, exact income prefix and repeated reconciled balances.
+    /// Refuse unknown or missing durable suffixes. Nothing is written.
+    pub async fn verify_v7_runtime_history(
+        &self,
+        policy: &DemoStartupPolicy,
+        guard: &mut RecoveryAuditLock,
+        audit: &FundingRecoveryReport,
+    ) -> Result<V7HistoryQualification, RecoveryHistoryError> {
+        use apexes_oms::futures_demo_ownership::v7_funding::project_funding;
+        tokio::time::timeout(DEADLINE, async {
+            let local = guard.evidence();
+            let start = baseline_start(local).map_err(RecoveryHistoryError::Income)?;
+            let projection = project_funding(local).map_err(|_| RecoveryHistoryError::Durable)?;
+            if local.pending_order.is_some()
+                || audit.known.epoch != local.epoch
+                || Some(audit.known.session_id) != local.session_id
+                || audit.known.projection.missing_fill_count != 0
+                || audit.funding.len() != local.v7_funding.len()
+                || audit.wallet_after_funding_usdt != projection.wallet_usdt
+                || audit.reconciled_account.position_quantity != projection.signed_position
+                || audit.income.start_ms != start
+            {
+                return Err(RecoveryHistoryError::Changed);
+            }
+            let first_end = self
+                .income_clock()
+                .await
+                .map_err(RecoveryHistoryError::Income)?;
+            if first_end < audit.income.second_end_ms {
+                return Err(RecoveryHistoryError::Changed);
+            }
+            let first = self
+                .history_observation(policy, local, &audit.known, start, first_end)
+                .await?;
+            let funding = self
+                .running_funding_rows(local)
+                .await
+                .map_err(RecoveryHistoryError::Income)?;
+            let (sample, cap, rules) = self
+                .recovery_sample(policy, projection.signed_position)
+                .await
+                .map_err(RecoveryHistoryError::Known)?;
+            let second_end = self
+                .income_clock()
+                .await
+                .map_err(RecoveryHistoryError::Income)?;
+            if second_end < first_end {
+                return Err(RecoveryHistoryError::Changed);
+            }
+            let second = self
+                .history_observation(policy, local, &audit.known, start, second_end)
+                .await?;
+            let later_funding = self
+                .running_funding_rows(local)
+                .await
+                .map_err(RecoveryHistoryError::Income)?;
+            let (last, cap2, rules2) = self
+                .recovery_sample(policy, projection.signed_position)
+                .await
+                .map_err(RecoveryHistoryError::Known)?;
+            if first != second
+                || funding != audit.funding
+                || later_funding != funding
+                || cap != cap2
+                || rules != rules2
+                || sample.wallet_usdt != projection.wallet_usdt
+                || last.wallet_usdt != sample.wallet_usdt
+                || sample.position_quantity != projection.signed_position
+                || last.position_quantity != sample.position_quantity
+                || sample.isolated_wallet != audit.reconciled_account.isolated_wallet
+                || last.isolated_wallet != sample.isolated_wallet
+            {
+                return Err(RecoveryHistoryError::Changed);
+            }
+            let result = V7HistoryQualification {
+                start_ms: start,
+                first_end_ms: first_end,
+                second_end_ms: second_end,
+                order_count: second.len(),
+                trade_count: second.iter().map(|o| o.trade_ids.len()).sum(),
+                funding_count: funding.len(),
+            };
+            guard
+                .verify_unchanged()
+                .await
+                .map_err(|_| RecoveryHistoryError::Durable)?;
+            Ok(result)
+        })
+        .await
+        .map_err(|_| RecoveryHistoryError::Timeout)?
     }
 
     async fn same_income_at(
@@ -427,6 +534,7 @@ mod tests {
             signed_quantity: Decimal::ZERO,
             realized_pnl_usdt: Decimal::ZERO,
             fees_usdt: Decimal::ZERO,
+            v7_funding: Vec::new(),
             orders: vec![FuturesDemoOrderEvidence {
                 order: Order {
                     id,

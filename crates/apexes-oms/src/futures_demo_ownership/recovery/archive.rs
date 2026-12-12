@@ -145,6 +145,7 @@ fn admit(local: &RecoveryEvidence, epoch: i64, session: Uuid) -> Result<usize, E
         || baseline.session_id != session
         || baseline.wallet_usdt != baseline.available_usdt
         || local.pending_order.is_some()
+        || !local.v7_funding.is_empty()
         || !local.signed_quantity.is_zero()
         || local.orders.len() > 20
         || count >= 1000

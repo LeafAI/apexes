@@ -27,6 +27,101 @@ pub(super) struct AuditArgs {
     confirm_session_id: Uuid,
 }
 
+#[derive(Args)]
+pub(super) struct RuntimeAuditArgs {
+    #[command(flatten)]
+    audit: AuditArgs,
+    #[arg(long)]
+    checkpoint_directory: std::path::PathBuf,
+    #[arg(long)]
+    checkpoint_sequence: u64,
+    #[arg(long)]
+    checkpoint_sha256: String,
+}
+
+pub(super) async fn run_v7_runtime(args: RuntimeAuditArgs) -> Result<u8, String> {
+    use apexes_engine::futures_demo_v7_checkpoint::{CheckpointIdentity, load_latest};
+    use sha2::{Digest, Sha256};
+    let (selected, confirmed) = args.audit.selected.admit().await?;
+    if !selected.summary.native_v7 {
+        return Err("native V7 plan required".into());
+    }
+    let identity = CheckpointIdentity::new(
+        selected.summary.owner_sha256.clone(),
+        args.audit.confirm_epoch,
+        args.audit.confirm_session_id,
+        format!("{:x}", Sha256::digest(b"apexes-v7-runtime-policy-v1")),
+    )
+    .map_err(|e| e.to_string())?;
+    let checkpoint = load_latest(
+        &args.checkpoint_directory,
+        args.checkpoint_sequence,
+        &args.checkpoint_sha256,
+        &identity,
+    )
+    .map_err(|e| e.to_string())?;
+    let url = required(RUNTIME_URL)?;
+    let mut guard = RecoveryAuditLock::acquire(&url, &selected.runtime_database, &selected.owner)
+        .await
+        .map_err(|e| e.to_string())?;
+    verify_marker(
+        guard.evidence(),
+        args.audit.confirm_epoch,
+        args.audit.confirm_session_id,
+    )?;
+    let local = checkpoint
+        .record()
+        .verify_oms_recovery(guard.evidence())
+        .map_err(|e| e.to_string())?;
+    let account = BinanceFuturesDemoAccount::new(required(KEY)?, required(SECRET)?)
+        .map_err(|e| e.to_string())?;
+    selected
+        .verify_account(&account)
+        .map_err(|e| e.to_string())?;
+    let remote = account
+        .audit_unresolved_v7_funding(
+            &selected.policy,
+            &selected.summary.configuration_sha256,
+            &mut guard,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let funding_suffix = remote
+        .funding
+        .len()
+        .checked_sub(guard.evidence().v7_funding.len())
+        .ok_or("funding prefix missing")?;
+    let fully_reconciled = !local.pending_order
+        && remote.known.projection.missing_fill_count == 0
+        && funding_suffix == 0
+        && remote.reconciled_account.wallet_usdt == local.current_wallet_usdt
+        && remote.reconciled_account.position_quantity == local.current_position;
+    let bounded_history = if fully_reconciled {
+        Some(
+            account
+                .verify_v7_runtime_history(&selected.policy, &mut guard, &remote)
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let evidence = v7_funding_report(
+        recovery::selected_report(&selected, &confirmed, guard.evidence()),
+        &remote,
+    )?;
+    guard.verify_unchanged().await.map_err(|e| e.to_string())?;
+    print(json!({
+        "action":"audit-v7-runtime","checkpoint_sequence":args.checkpoint_sequence,"checkpoint_sha256":args.checkpoint_sha256,
+        "local":local,"authenticated":evidence,"remote_funding_suffix":funding_suffix,
+        "bounded_current_account_reconciled":fully_reconciled,
+        "bounded_history":bounded_history,
+        "latest_checkpoint_verified":true,
+        "resume_authorized":false,"automatic_restart_allowed":false,"owner_marker_changed":false
+    }))?;
+    Ok(if fully_reconciled { 0 } else { 3 })
+}
+
 fn verify_marker(evidence: &RecoveryEvidence, epoch: i64, session: Uuid) -> Result<(), String> {
     if epoch <= 0
         || session.is_nil()
@@ -428,6 +523,7 @@ mod tests {
             signed_quantity: Decimal::ZERO,
             realized_pnl_usdt: Decimal::ZERO,
             fees_usdt: Decimal::ZERO,
+            v7_funding: Vec::new(),
             pending_order: None,
         }
     }

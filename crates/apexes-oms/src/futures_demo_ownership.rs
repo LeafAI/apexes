@@ -21,6 +21,7 @@ use crate::store::{
 pub mod baseline;
 pub mod execution;
 pub mod recovery;
+pub mod v7_funding;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 // Same cooperating schema lock namespace as the existing inventory lease.
@@ -311,6 +312,14 @@ async fn verify_relations(conn: &mut PgConnection, mode: SchemaMode) -> Result<(
         expected.sort_unstable();
         recovery::archive::verify_schema(conn).await?;
     }
+    if mode != SchemaMode::OwnerOnly && actual.iter().any(|name| name == v7_funding::TABLE) {
+        if !actual.iter().any(|name| name == baseline::BASELINE_TABLE) {
+            return Err(Error::Schema);
+        }
+        expected.push(v7_funding::TABLE.to_owned());
+        expected.sort_unstable();
+        v7_funding::verify_schema(conn).await?;
+    }
     if actual != expected {
         return Err(Error::Schema);
     }
@@ -337,6 +346,9 @@ async fn verify_oms_role(conn: &mut PgConnection, mode: SchemaMode) -> Result<()
     }
     if recovery::archive::present(conn).await? {
         recovery::archive::verify_runtime(conn).await?;
+    }
+    if v7_funding::present(conn).await? {
+        v7_funding::verify_role(conn, mode == SchemaMode::OwnedOmsWriter).await?;
     }
     if mode == SchemaMode::OwnedOmsWriter {
         return execution::verify_writer_role(conn).await;
@@ -401,6 +413,9 @@ async fn verify_oms_scope(
     .await
     .map_err(|_| Error::Schema)?;
     if !empty_aux {
+        return Err(Error::Recovery);
+    }
+    if require_empty && !v7_funding::read(conn).await?.is_empty() {
         return Err(Error::Recovery);
     }
     let valid: bool = sqlx::query_scalar(
@@ -504,7 +519,7 @@ pub async fn provision_futures_demo_owner(
     expected: &ConnectedDatabaseIdentity,
     owner: &FuturesDemoOwner,
 ) -> Result<(), Error> {
-    provision_with_mode(url, expected, owner, SchemaMode::OwnerOnly).await
+    provision_with_mode(url, expected, owner, SchemaMode::OwnerOnly, false).await
 }
 
 /// Explicit combined provisioning, only into the empty canonical schema.
@@ -515,7 +530,20 @@ pub async fn provision_futures_demo_owner_with_oms(
     expected: &ConnectedDatabaseIdentity,
     owner: &FuturesDemoOwner,
 ) -> Result<(), Error> {
-    provision_with_mode(url, expected, owner, SchemaMode::OwnedOmsReader).await
+    provision_with_mode(url, expected, owner, SchemaMode::OwnedOmsReader, false).await
+}
+
+/// Explicit fresh V7 schema provisioning. No upgrade/adoption of an existing owner.
+pub async fn provision_futures_demo_v7_owner(
+    url: &str,
+    expected: &ConnectedDatabaseIdentity,
+    owner: &FuturesDemoOwner,
+) -> Result<(), Error> {
+    if owner.symbol != "BTCUSDT" || owner.leverage != 2 || owner.margin_mode != MarginMode::Isolated
+    {
+        return Err(Error::Identity);
+    }
+    provision_with_mode(url, expected, owner, SchemaMode::OwnedOmsReader, true).await
 }
 
 async fn provision_with_mode(
@@ -523,6 +551,7 @@ async fn provision_with_mode(
     expected: &ConnectedDatabaseIdentity,
     owner: &FuturesDemoOwner,
     mode: SchemaMode,
+    v7: bool,
 ) -> Result<(), Error> {
     tokio::time::timeout(TIMEOUT,async {
         let mut conn=connected(url,expected,owner).await?;
@@ -536,6 +565,7 @@ async fn provision_with_mode(
         if mode!=SchemaMode::OwnerOnly {
             apply_schema_migrations_on(&mut tx).await.map_err(|_|Error::Schema)?;
             sqlx::query(baseline::BASELINE_DDL).execute(&mut *tx).await.map_err(|_|Error::Storage)?;
+            if v7 { sqlx::query(v7_funding::DDL).execute(&mut *tx).await.map_err(|_|Error::Storage)?; }
         }
         verify_relations(&mut tx,mode).await?;
         tx.commit().await.map_err(|_|Error::Storage)
@@ -911,6 +941,7 @@ mod tests {
 
     struct Fixture {
         admin: PgConnection,
+        admin_url: String,
         schema: String,
         role: String,
         migration_url: String,
@@ -953,6 +984,7 @@ mod tests {
                 .unwrap();
             Self {
                 admin,
+                admin_url: url,
                 schema,
                 role,
                 migration_url,
@@ -1397,6 +1429,213 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// Exercise the actual operator grant script and owned journal on a
+    /// disposable PostgreSQL server; no exchange or user data involved.
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL with role creation and psql"]
+    async fn v7_funding_restart_postgres() {
+        use apexes_core::{OrderStatus, Side};
+        use recovery::{RecoveryAuditLock, V7ResumeProof};
+        use v7_funding::{FundingRecord, project_funding};
+        let mut f = Fixture::new().await;
+        provision_futures_demo_v7_owner(&f.migration_url, &f.migration_identity, &f.owner)
+            .await
+            .unwrap();
+        let (db,oid,migration):(String,i64,String)=sqlx::query_as(
+            "SELECT current_database()::text,oid::bigint,current_user::text FROM pg_database WHERE datname=current_database()")
+            .fetch_one(&mut f.admin).await.unwrap();
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/grant_futures_demo_runtime.sql");
+        let output = std::process::Command::new("psql")
+            .arg("-X")
+            .arg(&f.admin_url)
+            .args([
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-v",
+                &format!("database_name={db}"),
+                "-v",
+                &format!("database_oid={oid}"),
+                "-v",
+                &format!("schema_name={}", f.schema),
+                "-v",
+                &format!("migration_role={migration}"),
+                "-v",
+                &format!("runtime_role={}", f.role),
+                "-v",
+                &format!("credential_sha256={}", f.owner.credential_sha256),
+                "-v",
+                &format!("owner_sha256={}", f.owner.digest()),
+                "-v",
+                "v7_funding_journal=true",
+            ])
+            .arg("-f")
+            .arg(script)
+            .output()
+            .expect("psql installed");
+        assert!(
+            output.status.success(),
+            "operator grant script refused: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut lease = f.claim_writer().await.unwrap();
+        let boundary = (chrono::Utc::now().timestamp_millis() / 28_800_000 - 1) * 28_800_000;
+        lease
+            .arm_with_startup_baseline(Decimal::from(200), Decimal::from(200), boundary - 20_000)
+            .await
+            .unwrap();
+        let epoch = lease.epoch();
+        let session = lease.session_id();
+        let mut open = pending_order(Side::Buy, false, 1);
+        open.created_at = chrono::DateTime::from_timestamp_millis(boundary - 10_000).unwrap();
+        open.updated_at = open.created_at;
+        lease.prepare_oms_order(&open).await.unwrap();
+        let initial = lease
+            .read_oms_order_evidence(open.id)
+            .await
+            .unwrap()
+            .unwrap();
+        lease
+            .commit_oms_execution(
+                &initial,
+                &execution_batch(&open, 41, OrderStatus::Filled, 1, &[(1, 1, 0)]),
+            )
+            .await
+            .unwrap();
+        let before = lease.v7_settlement_evidence().await.unwrap();
+        let payment = FundingRecord {
+            sequence: 1,
+            owner_sha256: f.owner.digest(),
+            epoch,
+            session_id: session,
+            transaction_id: 71,
+            settlement_ms: boundary,
+            observed_at_ms: boundary + 5000,
+            fill_count: 1,
+            signed_position: Decimal::ONE,
+            amount_usdt: Decimal::new(-3, 2),
+            wallet_before_usdt: Decimal::new(19999, 2),
+            wallet_after_usdt: Decimal::new(19996, 2),
+        };
+        let next = lease
+            .commit_v7_funding(&before, payment.clone())
+            .await
+            .unwrap();
+        assert_eq!(next.wallet_usdt, Decimal::new(19996, 2));
+        let funded = lease.v7_settlement_evidence().await.unwrap();
+        let funded_marker = f.row().await;
+        drop(lease);
+        let guard = RecoveryAuditLock::acquire(&f.runtime_url, &f.runtime_identity, &f.owner)
+            .await
+            .unwrap();
+        let open_proof = V7ResumeProof {
+            owner_sha256: f.owner.digest(),
+            epoch,
+            session_id: session,
+            order_count: 1,
+            fill_count: 1,
+            funding_count: 1,
+            wallet_usdt: next.wallet_usdt,
+            available_usdt: Decimal::from(150),
+            signed_position: Decimal::ONE,
+            isolated_wallet_usdt: Decimal::from(49),
+            observed_at_ms: chrono::Utc::now().timestamp_millis(),
+            dedicated_account_confirmed: true,
+        };
+        let wrong = V7ResumeProof {
+            signed_position: -Decimal::ONE,
+            ..open_proof.clone()
+        };
+        assert!(matches!(
+            guard.resume_v7_reconciled(wrong).await,
+            Err(Error::Recovery)
+        ));
+        let guard = RecoveryAuditLock::acquire(&f.runtime_url, &f.runtime_identity, &f.owner)
+            .await
+            .unwrap();
+        let mut lease = guard.resume_v7_reconciled(open_proof).await.unwrap();
+        assert_eq!(lease.v7_settlement_evidence().await.unwrap(), funded);
+        assert_eq!(f.row().await, funded_marker);
+        assert!(matches!(f.claim_writer().await, Err(Error::Busy)));
+        let mut close = pending_order(Side::Sell, true, 1);
+        close.created_at = chrono::DateTime::from_timestamp_millis(boundary + 10_000).unwrap();
+        close.updated_at = close.created_at;
+        lease.prepare_oms_order(&close).await.unwrap();
+        let initial = lease
+            .read_oms_order_evidence(close.id)
+            .await
+            .unwrap()
+            .unwrap();
+        lease
+            .commit_oms_execution(
+                &initial,
+                &execution_batch(&close, 42, OrderStatus::Filled, 1, &[(2, 1, 1)]),
+            )
+            .await
+            .unwrap();
+        let closed = lease.v7_settlement_evidence().await.unwrap();
+        let final_wallet = Decimal::new(20095, 2);
+        assert_eq!(project_funding(&closed).unwrap().wallet_usdt, final_wallet);
+        assert_eq!(closed.v7_funding, vec![payment]);
+        let marker = f.row().await;
+        drop(lease);
+        assert!(matches!(f.claim_writer().await, Err(Error::Recovery)));
+        let guard = RecoveryAuditLock::acquire(&f.runtime_url, &f.runtime_identity, &f.owner)
+            .await
+            .unwrap();
+        let proof = V7ResumeProof {
+            owner_sha256: f.owner.digest(),
+            epoch,
+            session_id: session,
+            order_count: 2,
+            fill_count: 2,
+            funding_count: 1,
+            wallet_usdt: final_wallet,
+            available_usdt: final_wallet,
+            signed_position: Decimal::ZERO,
+            isolated_wallet_usdt: Decimal::ZERO,
+            observed_at_ms: chrono::Utc::now().timestamp_millis(),
+            dedicated_account_confirmed: true,
+        };
+        let mut bad = proof.clone();
+        bad.wallet_usdt = Decimal::ONE;
+        assert!(matches!(
+            guard.resume_v7_reconciled(bad).await,
+            Err(Error::Recovery)
+        ));
+        let guard = RecoveryAuditLock::acquire(&f.runtime_url, &f.runtime_identity, &f.owner)
+            .await
+            .unwrap();
+        let mut resumed = guard.resume_v7_reconciled(proof).await.unwrap();
+        assert_eq!(resumed.epoch(), epoch);
+        assert_eq!(resumed.session_id(), session);
+        assert_eq!(resumed.v7_settlement_evidence().await.unwrap(), closed);
+        assert_eq!(f.row().await, marker);
+        assert!(matches!(f.claim_writer().await, Err(Error::Busy)));
+        drop(resumed);
+        // Runtime must not be able to modify or erase an already committed payment.
+        let mut runtime = PgConnection::connect(&f.runtime_url).await.unwrap();
+        assert!(
+            sqlx::query("UPDATE futures_demo_v7_funding SET amount_usdt=0")
+                .execute(&mut runtime)
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query("DELETE FROM futures_demo_v7_funding")
+                .execute(&mut runtime)
+                .await
+                .is_err()
+        );
+        drop(runtime);
+        let guard = RecoveryAuditLock::acquire(&f.runtime_url, &f.runtime_identity, &f.owner)
+            .await
+            .unwrap();
+        assert_eq!(guard.evidence(), &closed);
+        drop(guard);
+        f.cleanup().await;
     }
 
     #[tokio::test]

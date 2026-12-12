@@ -9,8 +9,8 @@ use apexes_core::{
 };
 use apexes_gateway_binance::futures_demo_account::{
     dispatch::{
-        DemoDispatchOutcome, DemoDispatchSession, DemoOperatorSnapshot, DemoOperatorState,
-        DemoSessionBinding, DemoTerminalReceipt,
+        DemoDispatchOutcome, DemoDispatchSession, DemoFundingReceipt, DemoOperatorSnapshot,
+        DemoOperatorState, DemoSessionBinding, DemoTerminalReceipt,
     },
     settled::DemoSettledAccount,
 };
@@ -632,6 +632,127 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
         })
     }
 
+    /// Restore only pure native V7 state from exact durable terminal
+    /// receipts. No callbacks are replayed and no new intent is generated.
+    pub(crate) fn restore_v7_reconciled(
+        strategy: S,
+        session: &DemoDispatchSession,
+        evidence: &apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
+        checkpoint: &crate::futures_demo_v7_checkpoint::Checkpoint,
+    ) -> Result<Self, DemoLifecycleError> {
+        use apexes_oms::futures_demo_ownership::v7_funding::project_funding;
+        if !session.v7_enabled() || strategy.timer_capacity().is_some() {
+            return Err(DemoLifecycleError::Stopped);
+        }
+        checkpoint
+            .verify_reconciled_resume(evidence, Utc::now().timestamp_millis())
+            .map_err(|_| DemoLifecycleError::Evidence)?;
+        let binding = session.strategy_binding();
+        let baseline = evidence
+            .startup_baseline
+            .as_ref()
+            .ok_or(DemoLifecycleError::Evidence)?;
+        if baseline.owner_sha256 != binding.owner_sha256()
+            || baseline.epoch != binding.epoch()
+            || baseline.session_id != binding.session_id()
+        {
+            return Err(DemoLifecycleError::Evidence);
+        }
+        let scope = Scope {
+            symbol: binding.symbol().into(),
+            leverage: Decimal::from(binding.leverage()),
+            margin_mode: binding.margin_mode(),
+        };
+        let mut state = State::new(scope, baseline.wallet_usdt)?;
+        state
+            .ledger
+            .enable_funding()
+            .map_err(|_| DemoLifecycleError::Account)?;
+        let mut funding = evidence.v7_funding.iter().peekable();
+        let mut count = 0i64;
+        for order in &evidence.orders {
+            let exchange_id = order
+                .order
+                .exchange_order_id
+                .as_deref()
+                .and_then(|v| v.parse::<i64>().ok())
+                .ok_or(DemoLifecycleError::Evidence)?;
+            if !state.delivered.insert(order.order.id)
+                || !state.delivered_exchange.insert(exchange_id)
+            {
+                return Err(DemoLifecycleError::Evidence);
+            }
+            for durable in &order.fills {
+                let f = &durable.fill;
+                let pnl = durable
+                    .realized_pnl_usdt
+                    .ok_or(DemoLifecycleError::Evidence)?;
+                let quantity = if f.side == Side::Buy {
+                    f.quantity
+                } else {
+                    -f.quantity
+                };
+                let next_position = add(state.position, quantity)?;
+                let next_wallet = add(add(state.wallet, pnl)?, -f.fee)?;
+                state.basis = state
+                    .basis
+                    .after_fill(
+                        f,
+                        &state.scope.symbol,
+                        state.scope.leverage,
+                        state.scope.margin_mode,
+                        order.order.reduce_only,
+                    )
+                    .map_err(|_| DemoLifecycleError::Evidence)?;
+                state
+                    .ledger
+                    .apply_fill(SettledFillDelta {
+                        previous_quantity: state.position,
+                        next_quantity: next_position,
+                        previous_wallet: state.wallet,
+                        next_wallet,
+                        realized: pnl,
+                        fee: f.fee,
+                        time_ms: f.filled_at.timestamp_millis(),
+                    })
+                    .map_err(|_| DemoLifecycleError::Account)?;
+                state.wallet = next_wallet;
+                state.position = next_position;
+                state.last_trade =
+                    Some((f.filled_at.timestamp_millis(), durable.exchange_trade_id));
+                count += 1;
+            }
+            while funding.peek().is_some_and(|f| f.fill_count == count) {
+                let record = funding.next().ok_or(DemoLifecycleError::Evidence)?;
+                state
+                    .ledger
+                    .apply_funding(record)
+                    .map_err(|_| DemoLifecycleError::Account)?;
+                state.wallet = record.wallet_after_usdt;
+            }
+        }
+        let projected = project_funding(evidence).map_err(|_| DemoLifecycleError::Evidence)?;
+        if funding.next().is_some()
+            || state.position != projected.signed_position
+            || state.wallet != projected.wallet_usdt
+            || state.basis.quantity() != state.position
+            || session.strategy_quiescent_projection().ok() != Some((state.wallet, state.position))
+        {
+            return Err(DemoLifecycleError::Account);
+        }
+        state.next_intent =
+            u64::try_from(evidence.orders.len()).map_err(|_| DemoLifecycleError::Evidence)? + 1;
+        let v7_equity = V7EquityTracker::restore(checkpoint, state.ledger)
+            .map_err(|_| DemoLifecycleError::Account)?;
+        Ok(Self {
+            binding,
+            state,
+            strategy: Some(strategy),
+            market_cursor: MarketCursor::default(),
+            v7_equity,
+        })
+    }
+
     /// Consume one fresh observation from the pinned feed and actual
     /// dispatch session. While a submitted order is unresolved, continue
     /// validating sequence/clock continuity but do not call the strategy.
@@ -773,6 +894,49 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
         self.strategy.is_none()
     }
 
+    /// Apply only a positive funding receipt from the same actual lease.
+    /// The gateway has already authenticated and committed the payment.
+    pub fn settle_v7_funding(
+        &mut self,
+        receipt: &DemoFundingReceipt,
+    ) -> Result<(), DemoLifecycleError> {
+        if self.stopped()
+            || self.state.pending.is_some()
+            || receipt.binding() != &self.binding
+            || receipt.record().wallet_before_usdt != self.state.wallet
+            || receipt.record().signed_position != self.state.position
+        {
+            self.stop();
+            return Err(DemoLifecycleError::Account);
+        }
+        let mut ledger = self.state.ledger;
+        if ledger.apply_funding(receipt.record()).is_err() {
+            self.stop();
+            return Err(DemoLifecycleError::Account);
+        }
+        self.state.ledger = ledger;
+        self.state.wallet = receipt.record().wallet_after_usdt;
+        Ok(())
+    }
+
+    pub fn enable_v7_funding(
+        &mut self,
+        session: &DemoDispatchSession,
+    ) -> Result<(), DemoLifecycleError> {
+        if self.stopped()
+            || !session.v7_enabled()
+            || session.strategy_binding() != self.binding
+            || session.strategy_startup_wallet() != Some(self.state.wallet)
+            || self.state.pending.is_some()
+        {
+            return Err(DemoLifecycleError::Account);
+        }
+        self.state
+            .ledger
+            .enable_funding()
+            .map_err(|_| DemoLifecycleError::Account)
+    }
+
     /// Read-only diagnostic from the SAME owned, quiet, original session.
     /// No caller-supplied wallet, basis or equity; no authenticated REST
     /// refresh. Neither the close-equity lock nor cooldown is connected
@@ -858,6 +1022,43 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
             .observe_v7_equity(session, history)
             .map_err(|_| CheckpointError::State)?;
         let record = next_checkpoint(&identity, previous, &opening, &equity)?;
+        persist(directory, record)
+    }
+
+    pub(crate) fn checkpoint_v7_runtime(
+        &mut self,
+        session: &DemoDispatchSession,
+        history: &apexes_market_data::futures_demo_history::DemoMarkHistory,
+        frame: crate::futures_demo_momentum::PublicPriceFrame,
+        directory: &std::path::Path,
+        previous: Option<&crate::futures_demo_v7_checkpoint::SelectedCheckpoint>,
+        evidence: &apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
+    ) -> Result<
+        crate::futures_demo_v7_checkpoint::SelectedCheckpoint,
+        crate::futures_demo_v7_checkpoint::CheckpointError,
+    > {
+        use crate::futures_demo_v7_checkpoint::{
+            CheckpointError, CheckpointIdentity, next_checkpoint, persist,
+        };
+        use sha2::{Digest, Sha256};
+        if !session.v7_enabled() {
+            return Err(CheckpointError::State);
+        }
+        let policy_sha = format!("{:x}", Sha256::digest(b"apexes-v7-runtime-policy-v1"));
+        let identity = CheckpointIdentity::new(
+            self.binding.owner_sha256().into(),
+            self.binding.epoch(),
+            self.binding.session_id(),
+            policy_sha,
+        )?;
+        let opening =
+            crate::futures_demo_momentum::evaluate_opening_diagnostic(history, frame, session)
+                .map_err(|_| CheckpointError::State)?;
+        let equity = self
+            .observe_v7_equity(session, history)
+            .map_err(|_| CheckpointError::State)?;
+        let mut record = next_checkpoint(&identity, previous, &opening, &equity)?;
+        record.bind_oms(evidence)?;
         persist(directory, record)
     }
 
