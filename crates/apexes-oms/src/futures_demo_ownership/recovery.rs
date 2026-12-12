@@ -309,11 +309,17 @@ impl RecoveryAuditLock {
         proof: V7FlatResumeProof,
     ) -> Result<FuturesDemoOwnershipLease, Error> {
         use chrono::Utc;
-        let baseline = self.evidence.startup_baseline.clone().ok_or(Error::Recovery)?;
+        let baseline = self
+            .evidence
+            .startup_baseline
+            .clone()
+            .ok_or(Error::Recovery)?;
         let projected = v7_funding::project_funding(&self.evidence)?;
         let now = Utc::now().timestamp_millis();
-        if self.archived.is_some() || self.poisoned
-            || self.owner.symbol != "BTCUSDT" || self.owner.leverage != 2
+        if self.archived.is_some()
+            || self.poisoned
+            || self.owner.symbol != "BTCUSDT"
+            || self.owner.leverage != 2
             || self.owner.margin_mode != MarginMode::Isolated
             || self.evidence.phase != RecoveryPhase::ExecutionUnresolved
             || self.evidence.pending_order.is_some()
@@ -324,7 +330,13 @@ impl RecoveryAuditLock {
             || !proof.dedicated_account_confirmed
             || proof.order_count != self.evidence.orders.len()
             || proof.funding_count != self.evidence.v7_funding.len()
-            || proof.fill_count != self.evidence.orders.iter().map(|o|o.fills.len()).sum::<usize>()
+            || proof.fill_count
+                != self
+                    .evidence
+                    .orders
+                    .iter()
+                    .map(|o| o.fills.len())
+                    .sum::<usize>()
             || proof.wallet_usdt != projected.wallet_usdt
             || proof.available_usdt != proof.wallet_usdt
             || proof.wallet_usdt < self.owner.minimum_available_usdt
@@ -337,14 +349,22 @@ impl RecoveryAuditLock {
         }
         self.verify_unchanged().await?;
         let mut lease = FuturesDemoOwnershipLease {
-            conn:self.conn, expected:self.expected, owner:self.owner,
-            session_id:proof.session_id, epoch:proof.epoch,
-            phase:FuturesDemoOwnershipPhase::ExecutionUnresolved,
-            schema_mode:SchemaMode::OwnedOmsWriter, startup_baseline:Some(baseline),
-            poisoned:false,
+            conn: self.conn,
+            expected: self.expected,
+            owner: self.owner,
+            session_id: proof.session_id,
+            epoch: proof.epoch,
+            phase: FuturesDemoOwnershipPhase::ExecutionUnresolved,
+            schema_mode: SchemaMode::OwnedOmsWriter,
+            startup_baseline: Some(baseline),
+            poisoned: false,
         };
         lease.verify().await?;
-        if Utc::now().timestamp_millis().saturating_sub(proof.observed_at_ms)>15_000 {
+        if Utc::now()
+            .timestamp_millis()
+            .saturating_sub(proof.observed_at_ms)
+            > 15_000
+        {
             return Err(Error::Recovery);
         }
         Ok(lease)

@@ -348,17 +348,34 @@ impl DemoMarketFeed {
         Self::connect(session, &provider, DemoMarketSource::LoopbackRelay, false).await
     }
 
-    pub(crate) async fn connect_v7_resumed_direct(session:&DemoDispatchSession)->Result<Self,DemoMarketError>{
-        Self::connect(session,&BinanceFuturesDemoProvider,DemoMarketSource::Direct,true).await
+    pub(crate) async fn connect_v7_resumed_direct(
+        session: &DemoDispatchSession,
+    ) -> Result<Self, DemoMarketError> {
+        Self::connect(
+            session,
+            &BinanceFuturesDemoProvider,
+            DemoMarketSource::Direct,
+            true,
+        )
+        .await
     }
 
     async fn connect(
         session: &DemoDispatchSession,
         provider: &impl MarketDataProvider,
         source: DemoMarketSource,
-        resumed:bool,
+        resumed: bool,
     ) -> Result<Self, DemoMarketError> {
-        let ready=|| if resumed {session.v7_enabled() && session.strategy_quiescent_projection().is_ok_and(|(_,q)|q.is_zero())} else {session.strategy_startup_wallet().is_some()};
+        let ready = || {
+            if resumed {
+                session.v7_enabled()
+                    && session
+                        .strategy_quiescent_projection()
+                        .is_ok_and(|(_, q)| q.is_zero())
+            } else {
+                session.strategy_startup_wallet().is_some()
+            }
+        };
         if !ready() {
             return Err(DemoMarketError::Scope);
         }

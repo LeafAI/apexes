@@ -73,18 +73,18 @@ pub(super) struct ExecuteArgs {
 #[derive(Args)]
 pub(super) struct ResumeArgs {
     #[command(flatten)]
-    execute:ExecuteArgs,
+    execute: ExecuteArgs,
     #[arg(long)]
-    confirm_epoch:i64,
+    confirm_epoch: i64,
     #[arg(long)]
-    confirm_session_id:uuid::Uuid,
+    confirm_session_id: uuid::Uuid,
     #[arg(long)]
-    checkpoint_sequence:u64,
+    checkpoint_sequence: u64,
     #[arg(long)]
-    checkpoint_sha256:String,
+    checkpoint_sha256: String,
     /// Independently confirm that no other system uses this demo account.
     #[arg(long)]
-    confirm_dedicated_account:bool,
+    confirm_dedicated_account: bool,
 }
 
 impl ExecuteArgs {
@@ -611,40 +611,90 @@ pub(super) async fn run(args: ExecuteArgs) -> Result<u8, String> {
 
 /// Explicit original-owner continuation, never selected by execute or
 /// by a prior audit receipt. Preserve the original marker on every error.
-pub(super) async fn resume(args:ResumeArgs)->Result<u8,String>{
-    use apexes_engine::{futures_demo_run::resume_v7_strategy,
-        futures_demo_v7_checkpoint::{CheckpointIdentity,load_latest}};
+pub(super) async fn resume(args: ResumeArgs) -> Result<u8, String> {
+    use apexes_engine::{
+        futures_demo_run::resume_v7_strategy,
+        futures_demo_v7_checkpoint::{CheckpointIdentity, load_latest},
+    };
     use apexes_oms::futures_demo_ownership::recovery::RecoveryAuditLock;
-    use sha2::{Digest,Sha256};
-    if !args.confirm_dedicated_account || args.confirm_epoch<=0 || args.confirm_session_id.is_nil(){
-        return Err("explicit original epoch/session and dedicated demo account confirmation required".into());
+    use sha2::{Digest, Sha256};
+    if !args.confirm_dedicated_account
+        || args.confirm_epoch <= 0
+        || args.confirm_session_id.is_nil()
+    {
+        return Err(
+            "explicit original epoch/session and dedicated demo account confirmation required"
+                .into(),
+        );
     }
-    let limits=args.execute.limits()?;
-    let (selected,confirmed)=args.execute.selected.admit().await?;
-    let directory=args.execute.checkpoint_directory.as_ref().ok_or("original checkpoint directory required")?.clone();
-    if !selected.summary.native_v7 || args.execute.market_source!=MarketSource::Direct {
+    let limits = args.execute.limits()?;
+    let (selected, confirmed) = args.execute.selected.admit().await?;
+    let directory = args
+        .execute
+        .checkpoint_directory
+        .as_ref()
+        .ok_or("original checkpoint directory required")?
+        .clone();
+    if !selected.summary.native_v7 || args.execute.market_source != MarketSource::Direct {
         return Err("restart requires explicit native V7 direct demo plan".into());
     }
-    let identity=Identity::from_plan(&selected,&args.execute,confirmed);
-    let checkpoint_identity=CheckpointIdentity::new(selected.summary.owner_sha256.clone(),args.confirm_epoch,args.confirm_session_id,
-        format!("{:x}",Sha256::digest(b"apexes-v7-runtime-policy-v1"))).map_err(|e|e.to_string())?;
-    let checkpoint=load_latest(&directory,args.checkpoint_sequence,&args.checkpoint_sha256,&checkpoint_identity).map_err(|e|e.to_string())?;
-    let signals=StopSignals::install()?;
-    let url=required(RUNTIME_URL)?;
-    let guard=RecoveryAuditLock::acquire(&url,&selected.runtime_database,&selected.owner).await.map_err(|e|e.to_string())?;
-    checkpoint.record().verify_flat_resume(guard.evidence(),chrono::Utc::now().timestamp_millis()).map_err(|e|e.to_string())?;
-    if signals.requested(){return Err("restart stopped before account audit; original owner retained".into());}
-    let account=BinanceFuturesDemoAccount::new(required(KEY)?,required(SECRET)?).map_err(|e|e.to_string())?;
-    selected.verify_account(&account).map_err(|e|e.to_string())?;
-    let session=DemoDispatchSession::resume_v7_flat(account,selected.policy.clone(),selected.summary.strategy_sha256.clone(),
-        selected.limits,guard,args.confirm_dedicated_account).await.map_err(|e|e.to_string())?;
-    let report=resume_v7_strategy(session,directory,checkpoint,limits,signals.receiver.clone()).await.map_err(|e|e.to_string())?;
-    let mut output=report_json(&identity,&report);
-    output["action"]=json!("resume-v7");
-    output["resumed_original_epoch"]=json!(args.confirm_epoch);
-    output["resumed_original_session"]=json!(args.confirm_session_id);
-    output["selected_checkpoint_sha256"]=json!(args.checkpoint_sha256);
-    output["selected_checkpoint_sequence"]=json!(args.checkpoint_sequence);
+    let identity = Identity::from_plan(&selected, &args.execute, confirmed);
+    let checkpoint_identity = CheckpointIdentity::new(
+        selected.summary.owner_sha256.clone(),
+        args.confirm_epoch,
+        args.confirm_session_id,
+        format!("{:x}", Sha256::digest(b"apexes-v7-runtime-policy-v1")),
+    )
+    .map_err(|e| e.to_string())?;
+    let checkpoint = load_latest(
+        &directory,
+        args.checkpoint_sequence,
+        &args.checkpoint_sha256,
+        &checkpoint_identity,
+    )
+    .map_err(|e| e.to_string())?;
+    let signals = StopSignals::install()?;
+    let url = required(RUNTIME_URL)?;
+    let guard = RecoveryAuditLock::acquire(&url, &selected.runtime_database, &selected.owner)
+        .await
+        .map_err(|e| e.to_string())?;
+    checkpoint
+        .record()
+        .verify_flat_resume(guard.evidence(), chrono::Utc::now().timestamp_millis())
+        .map_err(|e| e.to_string())?;
+    if signals.requested() {
+        return Err("restart stopped before account audit; original owner retained".into());
+    }
+    let account = BinanceFuturesDemoAccount::new(required(KEY)?, required(SECRET)?)
+        .map_err(|e| e.to_string())?;
+    selected
+        .verify_account(&account)
+        .map_err(|e| e.to_string())?;
+    let session = DemoDispatchSession::resume_v7_flat(
+        account,
+        selected.policy.clone(),
+        selected.summary.strategy_sha256.clone(),
+        selected.limits,
+        guard,
+        args.confirm_dedicated_account,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let report = resume_v7_strategy(
+        session,
+        directory,
+        checkpoint,
+        limits,
+        signals.receiver.clone(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut output = report_json(&identity, &report);
+    output["action"] = json!("resume-v7");
+    output["resumed_original_epoch"] = json!(args.confirm_epoch);
+    output["resumed_original_session"] = json!(args.confirm_session_id);
+    output["selected_checkpoint_sha256"] = json!(args.checkpoint_sha256);
+    output["selected_checkpoint_sequence"] = json!(args.checkpoint_sequence);
     print(output)?;
     Ok(exit_status(&report))
 }

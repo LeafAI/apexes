@@ -795,71 +795,187 @@ impl DemoDispatchSession {
     /// its risk state before driving this session. The native operator
     /// does that on the same original guard, before entering the run.
     pub async fn resume_v7_flat(
-        account:BinanceFuturesDemoAccount,
-        policy:DemoStartupPolicy,
-        strategy_sha256:String,
-        limits:DemoDispatchLimits,
-        mut guard:apexes_oms::futures_demo_ownership::recovery::RecoveryAuditLock,
-        dedicated_account_confirmed:bool,
-    )->Result<Self,DemoDispatchError>{
-        use apexes_oms::futures_demo_ownership::{recovery::V7FlatResumeProof,v7_funding::project_funding};
-        if !dedicated_account_confirmed || policy.symbol!="BTCUSDT" || policy.leverage!=2 || policy.margin_mode!=MarginMode::Isolated {
+        account: BinanceFuturesDemoAccount,
+        policy: DemoStartupPolicy,
+        strategy_sha256: String,
+        limits: DemoDispatchLimits,
+        mut guard: apexes_oms::futures_demo_ownership::recovery::RecoveryAuditLock,
+        dedicated_account_confirmed: bool,
+    ) -> Result<Self, DemoDispatchError> {
+        use apexes_oms::futures_demo_ownership::{
+            recovery::V7FlatResumeProof, v7_funding::project_funding,
+        };
+        if !dedicated_account_confirmed
+            || policy.symbol != "BTCUSDT"
+            || policy.leverage != 2
+            || policy.margin_mode != MarginMode::Isolated
+        {
             return Err(DemoDispatchError::Configuration);
         }
-        let configuration_sha256=limits.configuration_digest(&strategy_sha256)?;
-        let expected=account.ownership_identity(&policy,&configuration_sha256).map_err(DemoDispatchError::Account)?;
-        if guard.owner()!=&expected {return Err(DemoDispatchError::Durable);}
-        let local=guard.evidence().clone();
-        let baseline=local.startup_baseline.as_ref().ok_or(DemoDispatchError::Durable)?;
-        let projected=project_funding(&local).map_err(|_|DemoDispatchError::Durable)?;
-        if local.pending_order.is_some() || !projected.signed_position.is_zero() || local.orders.len()>=20 {
+        let configuration_sha256 = limits.configuration_digest(&strategy_sha256)?;
+        let expected = account
+            .ownership_identity(&policy, &configuration_sha256)
+            .map_err(DemoDispatchError::Account)?;
+        if guard.owner() != &expected {
+            return Err(DemoDispatchError::Durable);
+        }
+        let local = guard.evidence().clone();
+        let baseline = local
+            .startup_baseline
+            .as_ref()
+            .ok_or(DemoDispatchError::Durable)?;
+        let projected = project_funding(&local).map_err(|_| DemoDispatchError::Durable)?;
+        if local.pending_order.is_some()
+            || !projected.signed_position.is_zero()
+            || local.orders.len() >= 20
+        {
             return Err(DemoDispatchError::Durable);
         }
         // The history endpoint loses some cancelled orders after three days.
         // Use the existing strict 48-hour history bound even for funded runs.
-        super::recovery_history::window(baseline.observed_at_ms,Utc::now().timestamp_millis()).map_err(|_|DemoDispatchError::Foreign)?;
-        let key=account.api_key.to_str().map_err(|_|DemoDispatchError::Configuration)?;
-        let stream=BinanceFuturesDemoUserStream::connect(key,&policy.symbol,policy.margin_mode).await.map_err(|_|DemoDispatchError::Stream)?;
-        let pump=PrivatePump::start(stream);
-        let audit=account.audit_unresolved_v7_funding(&policy,&configuration_sha256,&mut guard).await.map_err(|_|DemoDispatchError::Foreign)?;
-        if audit.known.projection.missing_fill_count!=0 || audit.funding.len()!=local.v7_funding.len()
-            || audit.wallet_after_funding_usdt!=projected.wallet_usdt
-            || !audit.reconciled_account.position_quantity.is_zero() {
+        super::recovery_history::window(baseline.observed_at_ms, Utc::now().timestamp_millis())
+            .map_err(|_| DemoDispatchError::Foreign)?;
+        let key = account
+            .api_key
+            .to_str()
+            .map_err(|_| DemoDispatchError::Configuration)?;
+        let stream = BinanceFuturesDemoUserStream::connect(key, &policy.symbol, policy.margin_mode)
+            .await
+            .map_err(|_| DemoDispatchError::Stream)?;
+        let pump = PrivatePump::start(stream);
+        let audit = account
+            .audit_unresolved_v7_funding(&policy, &configuration_sha256, &mut guard)
+            .await
+            .map_err(|_| DemoDispatchError::Foreign)?;
+        if audit.known.projection.missing_fill_count != 0
+            || audit.funding.len() != local.v7_funding.len()
+            || audit.wallet_after_funding_usdt != projected.wallet_usdt
+            || !audit.reconciled_account.position_quantity.is_zero()
+        {
             return Err(DemoDispatchError::Foreign);
         }
-        let first_end=account.income_clock().await.map_err(|_|DemoDispatchError::Foreign)?;
-        let first=account.history_observation(&policy,&local,&audit.known,baseline.observed_at_ms,first_end).await.map_err(|_|DemoDispatchError::Foreign)?;
-        let (sample,max,rules)=account.recovery_sample(&policy,Decimal::ZERO).await.map_err(|_|DemoDispatchError::Foreign)?;
-        let second_end=account.income_clock().await.map_err(|_|DemoDispatchError::Foreign)?;
-        if second_end<first_end || first_end<audit.income.second_end_ms {return Err(DemoDispatchError::Foreign);}
-        let second=account.history_observation(&policy,&local,&audit.known,baseline.observed_at_ms,second_end).await.map_err(|_|DemoDispatchError::Foreign)?;
-        let funding=account.running_funding_rows(&local).await.map_err(|_|DemoDispatchError::Foreign)?;
-        let requested_at=Utc::now();
-        let (last,max2,rules2)=account.recovery_sample(&policy,Decimal::ZERO).await.map_err(|_|DemoDispatchError::Foreign)?;
-        let received_at=Utc::now();
-        if first!=second || funding!=audit.funding || sample!=last || max!=max2 || rules!=rules2
-            || last.wallet_usdt!=projected.wallet_usdt || last.available_usdt!=last.wallet_usdt || !last.isolated_wallet.is_zero() {
+        let first_end = account
+            .income_clock()
+            .await
+            .map_err(|_| DemoDispatchError::Foreign)?;
+        let first = account
+            .history_observation(
+                &policy,
+                &local,
+                &audit.known,
+                baseline.observed_at_ms,
+                first_end,
+            )
+            .await
+            .map_err(|_| DemoDispatchError::Foreign)?;
+        let (sample, max, rules) = account
+            .recovery_sample(&policy, Decimal::ZERO)
+            .await
+            .map_err(|_| DemoDispatchError::Foreign)?;
+        let second_end = account
+            .income_clock()
+            .await
+            .map_err(|_| DemoDispatchError::Foreign)?;
+        if second_end < first_end || first_end < audit.income.second_end_ms {
             return Err(DemoDispatchError::Foreign);
         }
-        let inventory=DemoFlatInventory{symbol:policy.symbol.clone(),leverage:policy.leverage,margin_mode:policy.margin_mode,
-            wallet_usdt:baseline.wallet_usdt,available_usdt:baseline.available_usdt,exchange_max_notional:max,
-            credential_fingerprint:account.fingerprint.clone(),symbol_rules:rules};
-        if !pump.scope.matches_inventory(&inventory) {return Err(DemoDispatchError::Foreign);}
+        let second = account
+            .history_observation(
+                &policy,
+                &local,
+                &audit.known,
+                baseline.observed_at_ms,
+                second_end,
+            )
+            .await
+            .map_err(|_| DemoDispatchError::Foreign)?;
+        let funding = account
+            .running_funding_rows(&local)
+            .await
+            .map_err(|_| DemoDispatchError::Foreign)?;
+        let requested_at = Utc::now();
+        let (last, max2, rules2) = account
+            .recovery_sample(&policy, Decimal::ZERO)
+            .await
+            .map_err(|_| DemoDispatchError::Foreign)?;
+        let received_at = Utc::now();
+        if first != second
+            || funding != audit.funding
+            || sample != last
+            || max != max2
+            || rules != rules2
+            || last.wallet_usdt != projected.wallet_usdt
+            || last.available_usdt != last.wallet_usdt
+            || !last.isolated_wallet.is_zero()
+        {
+            return Err(DemoDispatchError::Foreign);
+        }
+        let inventory = DemoFlatInventory {
+            symbol: policy.symbol.clone(),
+            leverage: policy.leverage,
+            margin_mode: policy.margin_mode,
+            wallet_usdt: baseline.wallet_usdt,
+            available_usdt: baseline.available_usdt,
+            exchange_max_notional: max,
+            credential_fingerprint: account.fingerprint.clone(),
+            symbol_rules: rules,
+        };
+        if !pump.scope.matches_inventory(&inventory) {
+            return Err(DemoDispatchError::Foreign);
+        }
         pump.quiet()?;
-        let projection=DemoSettledProjection::restore_v7_flat(inventory.clone(),&local).map_err(DemoDispatchError::Settled)?;
-        let lease=guard.resume_v7_flat(V7FlatResumeProof {
-            owner_sha256:expected.digest(),epoch:local.epoch,session_id:local.session_id.ok_or(DemoDispatchError::Durable)?,
-            order_count:local.orders.len(),fill_count:local.orders.iter().map(|o|o.fills.len()).sum(),
-            funding_count:local.v7_funding.len(),wallet_usdt:last.wallet_usdt,available_usdt:last.available_usdt,
-            observed_at_ms:received_at.timestamp_millis(),dedicated_account_confirmed,
-        }).await.map_err(|_|DemoDispatchError::Durable)?;
+        let projection = DemoSettledProjection::restore_v7_flat(inventory.clone(), &local)
+            .map_err(DemoDispatchError::Settled)?;
+        let lease = guard
+            .resume_v7_flat(V7FlatResumeProof {
+                owner_sha256: expected.digest(),
+                epoch: local.epoch,
+                session_id: local.session_id.ok_or(DemoDispatchError::Durable)?,
+                order_count: local.orders.len(),
+                fill_count: local.orders.iter().map(|o| o.fills.len()).sum(),
+                funding_count: local.v7_funding.len(),
+                wallet_usdt: last.wallet_usdt,
+                available_usdt: last.available_usdt,
+                observed_at_ms: received_at.timestamp_millis(),
+                dedicated_account_confirmed,
+            })
+            .await
+            .map_err(|_| DemoDispatchError::Durable)?;
         pump.quiet()?;
-        let last_settled=local.orders.last().and_then(|o|Some((o.order.id,o.order.exchange_order_id.as_deref()?.parse().ok()?)));
-        Ok(Self{account,policy,configuration_sha256,limits,lease,pump,inventory,
-            startup_observed_ms:baseline.observed_at_ms,last_account_observation:DemoAccountObservation::new(
-                "BTCUSDT".into(),DemoAccountSource::QuiescentReconciliation,requested_at,received_at,
-                DemoAccountAmounts{wallet_usdt:last.wallet_usdt,available_usdt:last.available_usdt,isolated_wallet_usdt:last.isolated_wallet,position_quantity:last.position_quantity}),
-            projection,pending:None,last_settled,draining:false,ended:false,v7_enabled:true})
+        let last_settled = local.orders.last().and_then(|o| {
+            Some((
+                o.order.id,
+                o.order.exchange_order_id.as_deref()?.parse().ok()?,
+            ))
+        });
+        Ok(Self {
+            account,
+            policy,
+            configuration_sha256,
+            limits,
+            lease,
+            pump,
+            inventory,
+            startup_observed_ms: baseline.observed_at_ms,
+            last_account_observation: DemoAccountObservation::new(
+                "BTCUSDT".into(),
+                DemoAccountSource::QuiescentReconciliation,
+                requested_at,
+                received_at,
+                DemoAccountAmounts {
+                    wallet_usdt: last.wallet_usdt,
+                    available_usdt: last.available_usdt,
+                    isolated_wallet_usdt: last.isolated_wallet,
+                    position_quantity: last.position_quantity,
+                },
+            ),
+            projection,
+            pending: None,
+            last_settled,
+            draining: false,
+            ended: false,
+            v7_enabled: true,
+        })
     }
 
     /// Explicit V7 mode, only at the original flat startup with the

@@ -164,19 +164,38 @@ impl V7Runtime {
     }
 
     pub(crate) async fn resume(
-        directory:PathBuf,previous:SelectedCheckpoint,
-        evidence:&RecoveryEvidence,
-    )->Result<Self,DemoLifecycleError>{
-        previous.record().verify_flat_resume(evidence,Utc::now().timestamp_millis()).map_err(|_|DemoLifecycleError::Evidence)?;
-        let reader=DemoMarkHistoryReader::new().map_err(|_|DemoLifecycleError::Market)?;
-        let history=reader.bootstrap().await.map_err(|_|DemoLifecycleError::Market)?;
-        let boundary=previous.record().boundary_ms();
-        if !history.has_momentum_warmup() || history.end_exclusive_ms()<boundary
-            || history.end_exclusive_ms()>boundary.saturating_add(BAR_MS) {
+        directory: PathBuf,
+        previous: SelectedCheckpoint,
+        evidence: &RecoveryEvidence,
+    ) -> Result<Self, DemoLifecycleError> {
+        previous
+            .record()
+            .verify_flat_resume(evidence, Utc::now().timestamp_millis())
+            .map_err(|_| DemoLifecycleError::Evidence)?;
+        let reader = DemoMarkHistoryReader::new().map_err(|_| DemoLifecycleError::Market)?;
+        let history = reader
+            .bootstrap()
+            .await
+            .map_err(|_| DemoLifecycleError::Market)?;
+        let boundary = previous.record().boundary_ms();
+        if !history.has_momentum_warmup()
+            || history.end_exclusive_ms() < boundary
+            || history.end_exclusive_ms() > boundary.saturating_add(BAR_MS)
+        {
             return Err(DemoLifecycleError::Market);
         }
-        previous.record().verify_flat_resume(evidence,Utc::now().timestamp_millis()).map_err(|_|DemoLifecycleError::Evidence)?;
-        Ok(Self{directory,reader,history,collector:FrameCollector::default(),previous:Some(previous),prepared:None})
+        previous
+            .record()
+            .verify_flat_resume(evidence, Utc::now().timestamp_millis())
+            .map_err(|_| DemoLifecycleError::Evidence)?;
+        Ok(Self {
+            directory,
+            reader,
+            history,
+            collector: FrameCollector::default(),
+            previous: Some(previous),
+            prepared: None,
+        })
     }
 
     pub(crate) fn accept(&mut self, observation: &DemoMarketObservation) {
@@ -287,11 +306,23 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires public Binance USD-M Demo REST access"]
     async fn public_v7_history_qualification() {
-        let reader=DemoMarkHistoryReader::new().unwrap();
-        let history=reader.bootstrap().await.expect("public demo completed mark history");
-        println!("public V7 history: boundary={}, observed={}, contiguous={}, missing={}, warmup={}",
-            history.end_exclusive_ms(),history.observed_at_ms(),history.contiguous_tail_bars(),history.missing_bars(),history.has_momentum_warmup());
-        assert!(history.has_momentum_warmup(),"native V7 requires a complete contiguous mark history warmup");
+        let reader = DemoMarkHistoryReader::new().unwrap();
+        let history = reader
+            .bootstrap()
+            .await
+            .expect("public demo completed mark history");
+        println!(
+            "public V7 history: boundary={}, observed={}, contiguous={}, missing={}, warmup={}",
+            history.end_exclusive_ms(),
+            history.observed_at_ms(),
+            history.contiguous_tail_bars(),
+            history.missing_bars(),
+            history.has_momentum_warmup()
+        );
+        assert!(
+            history.has_momentum_warmup(),
+            "native V7 requires a complete contiguous mark history warmup"
+        );
     }
 
     #[cfg(unix)]

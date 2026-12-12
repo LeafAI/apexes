@@ -33,22 +33,44 @@ payment into realized wallet, episode net and loss cooldown. Unsupported,
 missing, duplicate or ambiguous evidence fails closed. No public rate is
 substituted for account income.
 
-## Recovery and qualification boundary
+## Recovery and explicit restart
 
-`audit-v7-runtime` verifies an independently selected checkpoint chain,
-original unresolved owner and exact OMS prefix, then uses the bounded
-funding-aware authenticated recovery audit. It reports durable and remote
-suffixes separately. It never restarts an armed owner, replays callbacks,
-resubmits an order or clears the owner marker. The legacy flat archive gate
-refuses a nonempty V7 funding journal rather than dropping payment evidence.
-The current recovery path is read-only; a safe restart/release procedure for
-a funded armed owner is not established by these changes.
+`audit-v7-runtime` remains read-only. It verifies the original owner,
+checkpoint chain, OMS prefix and bounded authenticated account evidence.
+The separate `resume-v7` command requires explicit original epoch, session,
+latest checkpoint sequence and SHA-256, and dedicated-account confirmation,
+in addition to the native plan, direct feed and execution bounds. It never
+runs implicitly or from an old audit receipt.
 
-Local aarch64 macOS: 212 targeted tests passed (OMS funding 2, gateway 96,
-engine 94, operator 20); 11 pre-existing opt-in fixtures were ignored.
-Strict all-target Clippy passed for the three affected crates. Tests use
-synthetic evidence and local checkpoint files. No private exchange endpoint,
-credentials, orders or active trading instance were used in qualification.
-A real isolated PostgreSQL funding-journal/grant qualification and a bounded
-authenticated Demo run remain required before enabling the runtime in an
-operator environment. The frozen prospective research is unchanged.
+A restart is admitted only at an exact reconciled **flat** checkpoint, with
+no pending order, durable or remote suffix, missed decision boundary, stale
+checkpoint, or interrupted checkpoint publication. It opens the private
+stream before fresh bounded funding/order/trade/account verification, then
+transfers the existing locked connection into the original writer lease.
+No owner marker, epoch, session, baseline, funding row or order history is
+reset. The native lifecycle reconstructs the wallet, fills, cooldown and
+risk peak/lock without replaying callbacks or repeating a decision. Existing
+orders count against the selected session-wide attempt budget. Restart is
+bounded by the 48-hour complete-history qualification window. Non-flat or
+ambiguous recovery remains fail-closed; the legacy flat archive still
+refuses a nonempty V7 funding journal.
+
+## Qualification
+
+Local aarch64 macOS: 213 targeted tests passed (OMS funding 2, gateway 96,
+engine 95, operator 20), and strict all-target Clippy passed for the affected
+crates. The separate PostgreSQL 17 integration fixture exercised the actual
+operator grant script, funded open/close journal, exact original lock handoff,
+wrong-proof rejection, and denial of update/delete on committed income.
+The disposable database was stopped and removed after passing.
+
+Public Binance USD-M Demo qualification also passed: 2,784 contiguous
+completed mark bars, zero missing bars, and a 45-second WebSocket soak with
+251 admitted events through 12 simulated processing pauses (maximum retained
+buffer 9, maximum event age 1,258 ms).
+
+No private exchange endpoint, credential, actual order or active trading
+instance was used during these tests. Authenticated bounded Demo execution
+and real restart qualification remain outstanding. Do not interpret local
+and public checks as permission to restart the existing unresolved owner,
+or as evidence of strategy profitability. Frozen paper research is unchanged.

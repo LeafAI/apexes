@@ -101,26 +101,38 @@ impl DemoSettledProjection {
         evidence: &apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence,
     ) -> Result<Self, SettledError> {
         use apexes_oms::futures_demo_ownership::v7_funding::project_funding;
-        let expected=project_funding(evidence).map_err(|_|SettledError::Durable)?;
+        let expected = project_funding(evidence).map_err(|_| SettledError::Durable)?;
         if evidence.pending_order.is_some() || !expected.signed_position.is_zero() {
             return Err(SettledError::Pending);
         }
-        let mut projection=Self::from_flat(inventory)?;
-        let mut count=0i64;
-        let mut funding=evidence.v7_funding.iter().peekable();
+        let mut projection = Self::from_flat(inventory)?;
+        let mut count = 0i64;
+        let mut funding = evidence.v7_funding.iter().peekable();
         for order in &evidence.orders {
-            let trades=order.fills.iter().map(|f|Ok(SettledTrade{
-                trade_id:f.exchange_trade_id,quantity:f.fill.quantity,price:f.fill.price,
-                fee_usdt:f.fill.fee,realized_pnl_usdt:f.realized_pnl_usdt.ok_or(SettledError::Durable)?,
-                time_ms:f.fill.filled_at.timestamp_millis(),
-            })).collect::<Result<Vec<_>,SettledError>>()?;
-            projection.apply_terminal_order(&order.order,&trades)?;
-            count+=trades.len() as i64;
-            while funding.peek().is_some_and(|p|p.fill_count==count) {
+            let trades = order
+                .fills
+                .iter()
+                .map(|f| {
+                    Ok(SettledTrade {
+                        trade_id: f.exchange_trade_id,
+                        quantity: f.fill.quantity,
+                        price: f.fill.price,
+                        fee_usdt: f.fill.fee,
+                        realized_pnl_usdt: f.realized_pnl_usdt.ok_or(SettledError::Durable)?,
+                        time_ms: f.fill.filled_at.timestamp_millis(),
+                    })
+                })
+                .collect::<Result<Vec<_>, SettledError>>()?;
+            projection.apply_terminal_order(&order.order, &trades)?;
+            count += trades.len() as i64;
+            while funding.peek().is_some_and(|p| p.fill_count == count) {
                 projection.apply_funding_record(funding.next().ok_or(SettledError::Durable)?)?;
             }
         }
-        if funding.next().is_some() || projection.wallet!=expected.wallet_usdt || !projection.position.is_zero(){
+        if funding.next().is_some()
+            || projection.wallet != expected.wallet_usdt
+            || !projection.position.is_zero()
+        {
             return Err(SettledError::Mismatch);
         }
         Ok(projection)
