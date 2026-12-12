@@ -70,7 +70,7 @@ pub struct RecoveryHistoryReport {
     pub orders: Vec<HistoryOrder>,
 }
 
-fn window(start: i64, end: i64) -> Result<(), RecoveryHistoryError> {
+pub(super) fn window(start: i64, end: i64) -> Result<(), RecoveryHistoryError> {
     if start <= 0 || end < start || end.saturating_sub(start) >= WINDOW_MS {
         Err(RecoveryHistoryError::Bound)
     } else {
@@ -270,7 +270,7 @@ impl BinanceFuturesDemoAccount {
         })
     }
 
-    async fn history_observation(
+    pub(super) async fn history_observation(
         &self,
         policy: &DemoStartupPolicy,
         local: &RecoveryEvidence,

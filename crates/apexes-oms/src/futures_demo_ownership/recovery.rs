@@ -232,6 +232,23 @@ pub struct RecoveryAuditLock {
     archived: Option<archive::ArchiveCandidate>,
 }
 
+/// Fresh in-process evidence supplied by the trusted native gateway
+/// after repeated authenticated history/flat-account observations.
+/// Deliberately not deserializable. Does not itself prove provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V7FlatResumeProof {
+    pub owner_sha256: String,
+    pub epoch: i64,
+    pub session_id: Uuid,
+    pub order_count: usize,
+    pub fill_count: usize,
+    pub funding_count: usize,
+    pub wallet_usdt: Decimal,
+    pub available_usdt: Decimal,
+    pub observed_at_ms: i64,
+    pub dedicated_account_confirmed: bool,
+}
+
 async fn verify_context(
     conn: &mut PgConnection,
     expected: &ConnectedDatabaseIdentity,
@@ -279,6 +296,58 @@ impl RecoveryAuditLock {
     }
     pub fn evidence(&self) -> &RecoveryEvidence {
         &self.evidence
+    }
+
+    /// Explicit same-epoch continuation at a reconciled flat boundary.
+    /// Trusted native caller must freshly authenticate the original
+    /// account, income and complete bounded order/trade history under
+    /// this very guard. No deserialized receipt or new owner is accepted.
+    /// The guard transfers its existing locked connection; there is no
+    /// unlock/claim gap, marker reset or journal rewrite.
+    pub async fn resume_v7_flat(
+        mut self,
+        proof: V7FlatResumeProof,
+    ) -> Result<FuturesDemoOwnershipLease, Error> {
+        use chrono::Utc;
+        let baseline = self.evidence.startup_baseline.clone().ok_or(Error::Recovery)?;
+        let projected = v7_funding::project_funding(&self.evidence)?;
+        let now = Utc::now().timestamp_millis();
+        if self.archived.is_some() || self.poisoned
+            || self.owner.symbol != "BTCUSDT" || self.owner.leverage != 2
+            || self.owner.margin_mode != MarginMode::Isolated
+            || self.evidence.phase != RecoveryPhase::ExecutionUnresolved
+            || self.evidence.pending_order.is_some()
+            || !projected.signed_position.is_zero()
+            || proof.epoch != self.evidence.epoch
+            || Some(proof.session_id) != self.evidence.session_id
+            || proof.owner_sha256 != self.owner.digest()
+            || !proof.dedicated_account_confirmed
+            || proof.order_count != self.evidence.orders.len()
+            || proof.funding_count != self.evidence.v7_funding.len()
+            || proof.fill_count != self.evidence.orders.iter().map(|o|o.fills.len()).sum::<usize>()
+            || proof.wallet_usdt != projected.wallet_usdt
+            || proof.available_usdt != proof.wallet_usdt
+            || proof.wallet_usdt < self.owner.minimum_available_usdt
+            || proof.observed_at_ms < baseline.observed_at_ms
+            || proof.observed_at_ms > now
+            || now.saturating_sub(proof.observed_at_ms) > 15_000
+            || !v7_funding::present(&mut self.conn).await?
+        {
+            return Err(Error::Recovery);
+        }
+        self.verify_unchanged().await?;
+        let mut lease = FuturesDemoOwnershipLease {
+            conn:self.conn, expected:self.expected, owner:self.owner,
+            session_id:proof.session_id, epoch:proof.epoch,
+            phase:FuturesDemoOwnershipPhase::ExecutionUnresolved,
+            schema_mode:SchemaMode::OwnedOmsWriter, startup_baseline:Some(baseline),
+            poisoned:false,
+        };
+        lease.verify().await?;
+        if Utc::now().timestamp_millis().saturating_sub(proof.observed_at_ms)>15_000 {
+            return Err(Error::Recovery);
+        }
+        Ok(lease)
     }
 
     /// Recheck the entire durable prefix and original owner marker, not
