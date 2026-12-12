@@ -26,7 +26,7 @@ const REORDER_MS: i64 = 250;
 const RECEIVE_HOLD: Duration = Duration::from_millis(250);
 const MAX_AGE_MS: i64 = 30_000;
 const MAX_CLOCK_DRIFT_MS: i64 = 2_000;
-const MAX_BUFFER: usize = 256;
+const MAX_BUFFER: usize = 4096;
 const OBSERVATION_LIFETIME: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
