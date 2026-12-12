@@ -284,6 +284,16 @@ mod tests {
         assert_eq!(schedule(B + 30001, None, None), Schedule::Wait);
         assert_eq!(schedule(B - 1, Some(B), None), Schedule::Missed);
     }
+    #[tokio::test]
+    #[ignore = "requires public Binance USD-M Demo REST access"]
+    async fn public_v7_history_qualification() {
+        let reader=DemoMarkHistoryReader::new().unwrap();
+        let history=reader.bootstrap().await.expect("public demo completed mark history");
+        println!("public V7 history: boundary={}, observed={}, contiguous={}, missing={}, warmup={}",
+            history.end_exclusive_ms(),history.observed_at_ms(),history.contiguous_tail_bars(),history.missing_bars(),history.has_momentum_warmup());
+        assert!(history.has_momentum_warmup(),"native V7 requires a complete contiguous mark history warmup");
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_empty_private_checkpoint_directory_is_admitted() {

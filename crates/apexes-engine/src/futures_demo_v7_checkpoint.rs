@@ -1060,6 +1060,55 @@ mod tests {
         assert!(record.verify_oms_recovery(&evidence).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn restart_requires_latest_armed_flat_prefix_and_no_missed_boundary() {
+        use apexes_oms::futures_demo_ownership::{
+            baseline::StartupBaseline,recovery::{RecoveryEvidence,RecoveryPhase},
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let id=identity();
+        let mut e=equity(B,Decimal::ZERO,0);
+        e.funding_reconciliation_supported=true;e.authenticated_funding_usdt=Some(Decimal::ZERO);
+        e.modeled_peak_equity_usdt=dec!(210);e.modeled_drawdown_usdt=dec!(10);
+        e.risk_locked_at_boundary_ms=Some(B);
+        let mut evidence=RecoveryEvidence{phase:RecoveryPhase::ExecutionUnresolved,
+            startup_baseline:Some(StartupBaseline{owner_sha256:id.owner_sha256.clone(),epoch:id.epoch,
+                session_id:id.session_id,wallet_usdt:dec!(200),available_usdt:dec!(200),observed_at_ms:B-20_000}),
+            epoch:id.epoch,session_id:Some(id.session_id),orders:vec![],signed_quantity:Decimal::ZERO,
+            realized_pnl_usdt:Decimal::ZERO,fees_usdt:Decimal::ZERO,v7_funding:vec![],pending_order:None};
+        let mut first=next_checkpoint(&id,None,&opening(B,true),&e).unwrap();
+        first.bind_oms(&evidence).unwrap();
+        assert_eq!(first.advice(),Advice::Skip);
+        assert!(first.verify_flat_resume(&evidence,B+6000).is_ok());
+        assert!(first.verify_flat_resume(&evidence,B+BAR_MS+20_000).is_ok());
+        assert!(first.verify_flat_resume(&evidence,B+BAR_MS+30_001).is_err());
+        assert!(first.verify_flat_resume(&evidence,B+2*BAR_MS).is_err());
+        evidence.pending_order=Some(apexes_core::OrderId(Uuid::new_v4()));
+        assert!(first.verify_flat_resume(&evidence,B+6000).is_err());
+        evidence.pending_order=None;
+        evidence.startup_baseline.as_mut().unwrap().wallet_usdt=dec!(201);
+        assert!(first.verify_flat_resume(&evidence,B+6000).is_err());
+        evidence.startup_baseline.as_mut().unwrap().wallet_usdt=dec!(200);
+        let dir=tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(),fs::Permissions::from_mode(0o700)).unwrap();
+        let first=persist(dir.path(),first).unwrap();
+        assert!(load_latest(dir.path(),1,first.sha256(),&id).is_ok());
+        let b=B+BAR_MS;
+        e.boundary_ms=b;e.evaluated_at_ms=b+5200;e.history_observed_ms=b+3000;e.account_received_ms=b+5000;
+        let mut second=next_checkpoint(&id,Some(&first),&opening(b,false),&e).unwrap();
+        second.bind_oms(&evidence).unwrap();
+        let second=persist(dir.path(),second).unwrap();
+        assert!(load_latest(dir.path(),1,first.sha256(),&id).is_err());
+        let latest=load_latest(dir.path(),2,second.sha256(),&id).unwrap();
+        assert_eq!(latest.record().restored_risk(),(b,dec!(210),Some(B),None));
+        let mut ledger=crate::futures_demo_equity::SettledLedger::new(dec!(200));
+        ledger.enable_funding().unwrap();
+        assert!(crate::futures_demo_equity::V7EquityTracker::restore(latest.record(),ledger).is_ok());
+        fs::write(dir.path().join(".interrupted.tmp"),b"partial").unwrap();
+        assert!(load_latest(dir.path(),2,second.sha256(),&id).is_err());
+    }
+
     #[test]
     fn candidate_never_creates_position_and_next_boundary_requires_confirmed_fills() {
         let id = identity();
