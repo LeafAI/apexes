@@ -82,6 +82,7 @@ fn sha256(value: &str) -> bool {
 /// No secrets or raw API keys belong in this type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuturesDemoOwner {
+    environment: UsdmEnvironment,
     credential_sha256: String,
     configuration_sha256: String,
     symbol: String,
@@ -92,6 +93,26 @@ pub struct FuturesDemoOwner {
 
 impl FuturesDemoOwner {
     pub fn new(
+        credential_sha256: &str,
+        configuration_sha256: &str,
+        symbol: &str,
+        leverage: u8,
+        margin_mode: MarginMode,
+        minimum_available_usdt: Decimal,
+    ) -> Result<Self, Error> {
+        Self::new_for_environment(
+            UsdmEnvironment::Demo,
+            credential_sha256,
+            configuration_sha256,
+            symbol,
+            leverage,
+            margin_mode,
+            minimum_available_usdt,
+        )
+    }
+
+    pub fn new_for_environment(
+        environment: UsdmEnvironment,
         credential_sha256: &str,
         configuration_sha256: &str,
         symbol: &str,
@@ -113,6 +134,7 @@ impl FuturesDemoOwner {
             return Err(Error::Identity);
         }
         Ok(Self {
+            environment,
             credential_sha256: credential_sha256.into(),
             configuration_sha256: configuration_sha256.into(),
             symbol: symbol.into(),
@@ -122,10 +144,14 @@ impl FuturesDemoOwner {
         })
     }
 
+    pub fn environment(&self) -> UsdmEnvironment {
+        self.environment
+    }
+
     /// Canonical database-local owner namespace. Changing strategy or
     /// risk configuration does not create a fresh namespace.
     pub fn schema_name(&self) -> String {
-        self.schema_name_for_environment(UsdmEnvironment::Demo)
+        self.schema_name_for_environment(self.environment)
     }
 
     pub fn schema_name_for_environment(&self, environment: UsdmEnvironment) -> String {
@@ -137,7 +163,7 @@ impl FuturesDemoOwner {
     }
 
     pub fn digest(&self) -> String {
-        self.digest_for_environment(UsdmEnvironment::Demo)
+        self.digest_for_environment(self.environment)
     }
 
     pub fn digest_for_environment(&self, environment: UsdmEnvironment) -> String {

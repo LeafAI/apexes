@@ -618,7 +618,8 @@ impl BinanceFuturesDemoAccount {
         policy: &DemoStartupPolicy,
         configuration_sha256: &str,
     ) -> Result<FuturesDemoOwner, DemoAccountError> {
-        FuturesDemoOwner::new(
+        FuturesDemoOwner::new_for_environment(
+            self.environment,
             &self.fingerprint,
             configuration_sha256,
             &policy.symbol,
