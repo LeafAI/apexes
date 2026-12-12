@@ -585,7 +585,7 @@ impl Watermarks {
             || transaction_ms > event_ms
             || transaction_ms < now.saturating_sub(30_000)
             || event_ms > now.saturating_add(2_000)
-            || self.0[kind].is_some_and(|(e, t)| event_ms <= e || transaction_ms <= t)
+            || self.0[kind].is_some_and(|(e, t)| event_ms < e || transaction_ms < t)
         {
             return Err(DemoUserStreamError::Ordering);
         }
@@ -1056,8 +1056,15 @@ mod tests {
                 .parse(&scope(), &order(NOW - 1).to_string(), NOW)
                 .is_ok()
         );
+        // Binance USD-M legitimately emits NEW and TRADE/FILLED updates with
+        // identical E/T timestamps in the same millisecond for fast market fills.
+        assert!(
+            watermarks
+                .parse(&scope(), &order(NOW - 1).to_string(), NOW)
+                .is_ok()
+        );
         assert_eq!(
-            watermarks.parse(&scope(), &order(NOW - 1).to_string(), NOW),
+            watermarks.parse(&scope(), &order(NOW - 2).to_string(), NOW),
             Err(DemoUserStreamError::Ordering)
         );
         assert_eq!(

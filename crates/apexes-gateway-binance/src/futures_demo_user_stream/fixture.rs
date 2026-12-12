@@ -233,7 +233,7 @@ async fn same_key_renewal_preserves_watermark_and_connection_deadline() {
     assert!(stream.deadlines.heartbeat >= heartbeat);
     // A renewal is not permission to reset ordering or replay old events.
     expire_renewal(&mut stream);
-    peer.send(hint(at + 1, 2)).await;
+    peer.send(hint(at, 1)).await;
     assert_eq!(
         stream.next_observation().await,
         Err(DemoUserStreamError::Ordering)
