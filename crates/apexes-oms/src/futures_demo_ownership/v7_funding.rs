@@ -191,7 +191,7 @@ pub(super) async fn present(conn: &mut PgConnection) -> Result<bool, Error> {
 
 pub(super) async fn verify_schema(conn: &mut PgConnection) -> Result<(), Error> {
     let ok:bool=sqlx::query_scalar(
-        "SELECT c.relkind='r' AND c.relpersistence='p' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+        "SELECT c.relkind='r' AND c.relpersistence='p' AND c.relowner=n.nspowner AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
           AND (SELECT count(*) FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped)=12
           AND (SELECT count(*) FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped AND a.attnotnull
               AND (a.attname::text,a.atttypid::regtype::text) IN
@@ -200,7 +200,10 @@ pub(super) async fn verify_schema(conn: &mut PgConnection) -> Result<(), Error> 
                ('signed_position','numeric'),('amount_usdt','numeric'),('wallet_before_usdt','numeric'),('wallet_after_usdt','numeric')))=12
           AND (SELECT count(*) FROM pg_constraint k WHERE k.conrelid=c.oid AND k.contype='p' AND k.convalidated AND k.conkey=ARRAY[1]::smallint[])=1
           AND (SELECT count(*) FROM pg_constraint k WHERE k.conrelid=c.oid AND k.contype='u' AND k.convalidated AND k.conkey=ARRAY[5]::smallint[])=1
-          AND NOT EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal)
+          AND (SELECT count(*) FROM pg_constraint k WHERE k.conrelid=c.oid AND k.contype='c' AND k.convalidated)=12
+          AND NOT EXISTS(SELECT 1 FROM pg_constraint k WHERE k.conrelid=c.oid AND k.contype NOT IN ('c','p','u','n'))
+          AND NOT EXISTS(SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid)
+          AND NOT EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=c.oid)
           AND NOT EXISTS(SELECT 1 FROM pg_rewrite r WHERE r.ev_class=c.oid)
          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
          WHERE n.nspname=current_schema() AND c.relname='futures_demo_v7_funding'")
@@ -215,6 +218,7 @@ pub(super) async fn verify_role(conn: &mut PgConnection, writer: bool) -> Result
     let ok:bool=sqlx::query_scalar(
         "SELECT NOT pg_has_role(current_user,c.relowner,'MEMBER')
           AND has_table_privilege(current_user,c.oid,'SELECT')
+          AND NOT has_table_privilege(current_user,c.oid,'SELECT WITH GRANT OPTION')
           AND NOT has_table_privilege(current_user,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
           AND NOT has_any_column_privilege(current_user,c.oid,'UPDATE,REFERENCES')
           AND (SELECT bool_and(has_column_privilege(current_user,c.oid,a.attname,'INSERT')=$1
