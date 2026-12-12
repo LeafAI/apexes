@@ -32,6 +32,7 @@ mod reconcile;
 #[path = "futures_demo_operator/archive.rs"]
 mod archive;
 
+#[cfg(test)]
 const PRODUCT: &str = "binance-usdm-demo";
 const RUNTIME_URL: &str = "APEXES_FUTURES_DEMO_DATABASE_URL";
 const MIGRATION_URL: &str = "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL";
