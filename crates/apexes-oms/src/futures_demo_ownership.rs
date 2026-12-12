@@ -3,6 +3,7 @@
 //! A lost lease or an armed session requires audited recovery, not a
 //! replacement startup based on an apparently flat account.
 
+use apexes_core::UsdmEnvironment;
 use std::time::Duration;
 
 use apexes_core::{MarginMode, OrderId};
@@ -124,10 +125,22 @@ impl FuturesDemoOwner {
     /// Canonical database-local owner namespace. Changing strategy or
     /// risk configuration does not create a fresh namespace.
     pub fn schema_name(&self) -> String {
-        format!("apexes_futures_demo_{}", &self.credential_sha256[..40])
+        self.schema_name_for_environment(UsdmEnvironment::Demo)
+    }
+
+    pub fn schema_name_for_environment(&self, environment: UsdmEnvironment) -> String {
+        let prefix = match environment {
+            UsdmEnvironment::Demo => "apexes_futures_demo_",
+            UsdmEnvironment::Mainnet => "apexes_futures_mainnet_",
+        };
+        format!("{prefix}{}", &self.credential_sha256[..40])
     }
 
     pub fn digest(&self) -> String {
+        self.digest_for_environment(UsdmEnvironment::Demo)
+    }
+
+    pub fn digest_for_environment(&self, environment: UsdmEnvironment) -> String {
         let mode = match self.margin_mode {
             MarginMode::Cross => "cross",
             MarginMode::Isolated => "isolated",
@@ -136,7 +149,8 @@ impl FuturesDemoOwner {
             "{:x}",
             Sha256::digest(
                 format!(
-                    "apexes:binance-usdm-demo-owner:v1\0{}\0{}\0{}\0{}\0{mode}\0{}",
+                    "{}\0{}\0{}\0{}\0{}\0{mode}\0{}",
+                    environment.owner_marker_domain(),
                     self.credential_sha256,
                     self.configuration_sha256,
                     self.symbol,

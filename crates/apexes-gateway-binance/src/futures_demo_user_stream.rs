@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use apexes_core::{MarginMode, OrderStatus, OrderType, Side};
+use apexes_core::{MarginMode, OrderStatus, OrderType, Side, UsdmEnvironment};
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use reqwest::{Method, header::HeaderValue};
@@ -21,8 +21,6 @@ use uuid::Uuid;
 
 use crate::futures_demo_account::DemoFlatInventory;
 
-const REST: &str = "https://demo-fapi.binance.com/fapi/v1/listenKey";
-const WS: &str = "wss://demo-fstream.binance.com/private/ws";
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_KEY_BODY: usize = 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,6 +60,7 @@ pub enum DemoUserStreamError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DemoUserScope {
+    environment: UsdmEnvironment,
     symbol: String,
     margin_mode: MarginMode,
     fingerprint: String,
@@ -69,6 +68,15 @@ pub struct DemoUserScope {
 
 impl DemoUserScope {
     pub fn new(
+        api_key: &str,
+        symbol: &str,
+        margin_mode: MarginMode,
+    ) -> Result<Self, DemoUserStreamError> {
+        Self::new_for_environment(UsdmEnvironment::Demo, api_key, symbol, margin_mode)
+    }
+
+    pub fn new_for_environment(
+        environment: UsdmEnvironment,
         api_key: &str,
         symbol: &str,
         margin_mode: MarginMode,
@@ -85,12 +93,17 @@ impl DemoUserScope {
             return Err(DemoUserStreamError::Scope);
         }
         Ok(Self {
+            environment,
             symbol: symbol.into(),
             margin_mode,
             fingerprint: hex::encode(Sha256::digest(
-                format!("binance-usdm-demo:{api_key}").as_bytes(),
+                environment.credential_digest_input(api_key).as_bytes(),
             )),
         })
+    }
+
+    pub fn environment(&self) -> UsdmEnvironment {
+        self.environment
     }
 
     pub fn matches_inventory(&self, inventory: &DemoFlatInventory) -> bool {
@@ -606,6 +619,7 @@ fn key_response(raw: &[u8]) -> Result<String, DemoUserStreamError> {
 }
 
 struct KeyClient {
+    environment: UsdmEnvironment,
     http: reqwest::Client,
     api_key: HeaderValue,
     #[cfg(test)]
@@ -613,7 +627,15 @@ struct KeyClient {
 }
 
 impl KeyClient {
+    #[cfg(test)]
     fn new(api_key: &str) -> Result<Self, DemoUserStreamError> {
+        Self::new_for_environment(UsdmEnvironment::Demo, api_key)
+    }
+
+    fn new_for_environment(
+        environment: UsdmEnvironment,
+        api_key: &str,
+    ) -> Result<Self, DemoUserStreamError> {
         let mut header = HeaderValue::from_str(api_key).map_err(|_| DemoUserStreamError::Scope)?;
         header.set_sensitive(true);
         let http = reqwest::Client::builder()
@@ -626,6 +648,7 @@ impl KeyClient {
             .build()
             .map_err(|_| DemoUserStreamError::ListenKey)?;
         Ok(Self {
+            environment,
             http,
             api_key: header,
             #[cfg(test)]
@@ -638,7 +661,7 @@ impl KeyClient {
         if let Some(endpoint) = &self.fixture_rest {
             return endpoint;
         }
-        REST
+        self.environment.endpoints().listen_key_url
     }
 
     async fn key(&self, method: Method) -> Result<String, DemoUserStreamError> {
@@ -727,9 +750,18 @@ impl BinanceFuturesDemoUserStream {
         symbol: &str,
         margin_mode: MarginMode,
     ) -> Result<Self, DemoUserStreamError> {
-        let scope = DemoUserScope::new(api_key, symbol, margin_mode)?;
-        let client = KeyClient::new(api_key)?;
-        Self::connect_inner(scope, client, WS).await
+        Self::connect_for_environment(UsdmEnvironment::Demo, api_key, symbol, margin_mode).await
+    }
+
+    pub async fn connect_for_environment(
+        environment: UsdmEnvironment,
+        api_key: &str,
+        symbol: &str,
+        margin_mode: MarginMode,
+    ) -> Result<Self, DemoUserStreamError> {
+        let scope = DemoUserScope::new_for_environment(environment, api_key, symbol, margin_mode)?;
+        let client = KeyClient::new_for_environment(environment, api_key)?;
+        Self::connect_inner(scope, client, environment.endpoints().private_ws_url).await
     }
 
     // The only release-build caller supplies the fixed demo websocket host.

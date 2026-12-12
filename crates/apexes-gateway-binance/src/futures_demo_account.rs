@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use apexes_core::MarginMode;
+use apexes_core::{MarginMode, UsdmEnvironment};
 use apexes_oms::futures_demo_ownership::{
     FuturesDemoOwner, FuturesDemoOwnershipLease, FuturesDemoOwnershipPhase,
 };
@@ -22,6 +22,7 @@ use crate::signing::sign_query_string;
 #[path = "futures_demo_reconciliation.rs"]
 pub mod reconciliation;
 
+#[cfg(test)]
 const HOST: &str = "https://demo-fapi.binance.com";
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -448,6 +449,7 @@ fn check_clock(
 /// URLs (except the signed query), logs, or returned errors. No generic
 /// request method is public; all operations are read-only.
 pub struct BinanceFuturesDemoAccount {
+    environment: UsdmEnvironment,
     client: reqwest::Client,
     api_key: HeaderValue,
     secret: String,
@@ -458,6 +460,14 @@ pub struct BinanceFuturesDemoAccount {
 
 impl BinanceFuturesDemoAccount {
     pub fn new(api_key: String, api_secret: String) -> Result<Self, DemoAccountError> {
+        Self::new_for_environment(UsdmEnvironment::Demo, api_key, api_secret)
+    }
+
+    pub fn new_for_environment(
+        environment: UsdmEnvironment,
+        api_key: String,
+        api_secret: String,
+    ) -> Result<Self, DemoAccountError> {
         let valid =
             |s: &str| (16..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric());
         if !valid(&api_key) || !valid(&api_secret) {
@@ -467,7 +477,7 @@ impl BinanceFuturesDemoAccount {
             HeaderValue::from_str(&api_key).map_err(|_| DemoAccountError::Credentials)?;
         header.set_sensitive(true);
         let fingerprint = hex::encode(Sha256::digest(
-            format!("binance-usdm-demo:{api_key}").as_bytes(),
+            environment.credential_digest_input(&api_key).as_bytes(),
         ));
         let client = reqwest::Client::builder()
             .https_only(true)
@@ -479,6 +489,7 @@ impl BinanceFuturesDemoAccount {
             .build()
             .map_err(|_| DemoAccountError::Transport)?;
         Ok(Self {
+            environment,
             client,
             api_key: header,
             secret: api_secret,
@@ -488,14 +499,18 @@ impl BinanceFuturesDemoAccount {
         })
     }
 
-    // Release builds have no configurable origin. Only the in-crate
-    // offline fixture can install a numeric loopback HTTP origin.
+    pub fn environment(&self) -> UsdmEnvironment {
+        self.environment
+    }
+
+    // Release builds only supply the fixed endpoint for the selected environment.
+    // Only the in-crate offline fixture can install a numeric loopback HTTP origin.
     fn host(&self) -> &str {
         #[cfg(test)]
         if let Some(host) = &self.fixture_host {
             return host;
         }
-        HOST
+        self.environment.endpoints().rest_base
     }
 
     async fn get<T: DeserializeOwned>(

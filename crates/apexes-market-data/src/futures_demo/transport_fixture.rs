@@ -51,6 +51,7 @@ fn instrument(symbol: &str) -> Instrument {
 
 fn route(symbol: &str, feed: Feed) -> String {
     Subscription {
+        environment: UsdmEnvironment::Demo,
         symbol: symbol.into(),
         feed,
     }
@@ -95,10 +96,13 @@ impl Fixture {
         let (listener, address) = listener().await;
         let instruments: Vec<_> = symbols.iter().map(|s| instrument(s)).collect();
         let accepted: JoinHandle<_> = tokio::spawn(peers(listener, 3 * symbols.len()));
-        let output = timeout(IO, subscribe_inner(&instruments, Some(address)))
-            .await
-            .unwrap()
-            .unwrap();
+        let output = timeout(
+            IO,
+            subscribe_inner(UsdmEnvironment::Demo, &instruments, Some(address)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let peers = timeout(IO, accepted).await.unwrap().unwrap();
         let expected: HashSet<_> = symbols
             .iter()
@@ -196,10 +200,17 @@ async fn a_refused_handshake_never_returns_partial_subscription() {
         first
     });
     assert!(
-        timeout(IO, subscribe_inner(&[instrument("BTCUSDT")], Some(address)))
-            .await
-            .unwrap()
-            .is_err()
+        timeout(
+            IO,
+            subscribe_inner(
+                UsdmEnvironment::Demo,
+                &[instrument("BTCUSDT")],
+                Some(address)
+            )
+        )
+        .await
+        .unwrap()
+        .is_err()
     );
     drop(timeout(IO, task).await.unwrap().unwrap());
 }

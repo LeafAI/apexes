@@ -9,7 +9,7 @@ use apexes_gateway_binance::futures_demo_account::dispatch::{
     DemoDispatchSession, DemoSessionBinding,
 };
 use apexes_market_data::{
-    futures_demo::BinanceFuturesDemoProvider,
+    futures_demo::{BinanceFuturesDemoProvider, BinanceFuturesProvider},
     futures_demo_relay::{BinanceFuturesDemoRelayProvider, DemoRelayCoverage, DemoRelayScope},
 };
 use chrono::{DateTime, Utc};
@@ -331,7 +331,7 @@ impl DemoMarketFeed {
     pub async fn connect_direct(session: &DemoDispatchSession) -> Result<Self, DemoMarketError> {
         Self::connect(
             session,
-            &BinanceFuturesDemoProvider,
+            &BinanceFuturesProvider::new(session.environment()),
             DemoMarketSource::Direct,
             false,
         )

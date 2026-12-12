@@ -653,7 +653,7 @@ pub async fn run_v7_strategy(
     if !limits.native_v7 || session.strategy_startup_wallet().is_none() {
         return Err(DemoRunStartError::Scope);
     }
-    let v7 = V7Runtime::new(directory)
+    let v7 = V7Runtime::new(session.environment(), directory)
         .await
         .map_err(DemoRunStartError::Lifecycle)?;
     session
@@ -718,7 +718,7 @@ pub async fn resume_v7_strategy(
         previous.record(),
     )
     .map_err(DemoRunStartError::Lifecycle)?;
-    let v7 = V7Runtime::resume(directory, previous, &evidence)
+    let v7 = V7Runtime::resume(session.environment(), directory, previous, &evidence)
         .await
         .map_err(DemoRunStartError::Lifecycle)?;
     let feed = DemoMarketFeed::connect_v7_resumed_direct(&session)

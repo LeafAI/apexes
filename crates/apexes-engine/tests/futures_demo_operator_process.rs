@@ -527,12 +527,12 @@ fn product_and_configuration_fail_closed_before_any_environment_or_ownership() {
         (
             "product",
             json!("binance-mainnet"),
-            "only the explicit binance-usdm-demo product",
+            "only explicit binance-usdm-demo or binance-usdm-mainnet products are supported",
         ),
         (
             "product",
             json!("binance-spot-testnet"),
-            "only the explicit binance-usdm-demo product",
+            "only explicit binance-usdm-demo or binance-usdm-mainnet products are supported",
         ),
         (
             "symbol",
@@ -790,7 +790,6 @@ fn setup_actions_require_all_independent_confirmations_before_environment() {
         }
         for (flag, value) in [
             ("--confirm-product", "binance-spot-testnet"),
-            ("--confirm-product", "binance-usdm-mainnet"),
             ("--confirm-owner-sha256", "short"),
             ("--confirm-runtime-db-sha256", &"A".repeat(64)),
             ("--confirm-plan-sha256", &"g".repeat(64)),

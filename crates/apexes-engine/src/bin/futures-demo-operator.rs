@@ -1,5 +1,6 @@
 //! Explicit source-pinned Binance USD-M demo operator.
 //! Execution requires independent product/owner/runtime/exact-plan confirmation and bounds.
+use apexes_core::UsdmEnvironment;
 use apexes_engine::futures_demo_plan::FuturesDemoPlan;
 use apexes_gateway_binance::futures_demo_account::{
     BinanceFuturesDemoAccount, dispatch::DemoDispatchSession,
@@ -31,6 +32,7 @@ mod reconcile;
 #[path = "futures_demo_operator/archive.rs"]
 mod archive;
 
+#[cfg(test)]
 const PRODUCT: &str = "binance-usdm-demo";
 const RUNTIME_URL: &str = "APEXES_FUTURES_DEMO_DATABASE_URL";
 const MIGRATION_URL: &str = "APEXES_FUTURES_DEMO_MIGRATION_DATABASE_URL";
@@ -55,7 +57,12 @@ enum Action {
     /// Offline exact source and configuration validation.
     Plan { config: PathBuf },
     /// Observe a role-bound DB fingerprint; independently verify it before use.
-    InspectDb { database: Database },
+    InspectDb {
+        database: Database,
+        /// Explicit target product (binance-usdm-demo or binance-usdm-mainnet).
+        #[arg(long, default_value = "binance-usdm-demo")]
+        product: String,
+    },
     /// Provision a new empty canonical schema using the migration principal.
     Provision(ProvisionArgs),
     /// Provision an empty selected schema with the V7 funding journal.
@@ -131,9 +138,18 @@ fn plan_digest(plan: &FuturesDemoPlan) -> Result<String, String> {
     ))
 }
 
+fn kill_switch_triggered(environment: UsdmEnvironment) -> Result<bool, String> {
+    let var = environment.env_vars().kill_switch_path;
+    match std::env::var_os(var) {
+        None => Ok(false),
+        Some(path) if path.is_empty() => Ok(false),
+        Some(path) => Ok(std::path::Path::new(&path).exists()),
+    }
+}
+
 impl PlanConfirmation {
     fn validate(&self) -> Result<(), String> {
-        if self.confirm_product != PRODUCT
+        if UsdmEnvironment::from_product(&self.confirm_product).is_err()
             || !digest(&self.confirm_owner_sha256)
             || !digest(&self.confirm_runtime_db_sha256)
             || !digest(&self.confirm_plan_sha256)
@@ -150,7 +166,10 @@ impl PlanConfirmation {
         if self.confirm_plan_sha256 != plan_sha256
             || self.confirm_product != selected.summary.product
             || self.confirm_owner_sha256 != selected.summary.owner_sha256
-            || self.confirm_owner_sha256 != selected.owner.digest()
+            || self.confirm_owner_sha256
+                != selected
+                    .owner
+                    .digest_for_environment(selected.environment())
             || self.confirm_runtime_db_sha256 != selected.runtime_database.sha256()
             || self.confirm_runtime_db_sha256 != selected.summary.runtime_database_sha256
         {
@@ -266,10 +285,12 @@ async fn run(action: Action) -> Result<u8, String> {
             let selected = plan(&config).await?;
             print(serde_json::to_value(&selected.summary).map_err(|_| "report encoding failed")?)
         }
-        Action::InspectDb { database } => {
+        Action::InspectDb { database, product } => {
+            let env = UsdmEnvironment::from_product(&product).map_err(|e| e.to_string())?;
+            let vars = env.env_vars();
             let name = match database {
-                Database::Migration => MIGRATION_URL,
-                Database::Runtime => RUNTIME_URL,
+                Database::Migration => vars.migration_db_url,
+                Database::Runtime => vars.runtime_db_url,
             };
             let url = required(name)?;
             let identity = OrderStore::inspect_connected_database(&url)
@@ -284,7 +305,7 @@ async fn run(action: Action) -> Result<u8, String> {
             if selected.summary.native_v7 {
                 return Err("native V7 requires provision-v7".into());
             }
-            let url = required(MIGRATION_URL)?;
+            let url = required(selected.environment().env_vars().migration_db_url)?;
             provision_futures_demo_owner_with_oms(
                 &url,
                 &selected.migration_database,
@@ -299,7 +320,7 @@ async fn run(action: Action) -> Result<u8, String> {
             if !selected.summary.native_v7 {
                 return Err("provision-v7 requires a native V7 plan".into());
             }
-            let url = required(MIGRATION_URL)?;
+            let url = required(selected.environment().env_vars().migration_db_url)?;
             provision_futures_demo_v7_owner(&url, &selected.migration_database, &selected.owner)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -309,9 +330,18 @@ async fn run(action: Action) -> Result<u8, String> {
         }
         Action::Observe(args) => {
             let (selected, confirmed) = args.admit().await?;
-            let url = required(RUNTIME_URL)?;
-            let account = BinanceFuturesDemoAccount::new(required(KEY)?, required(SECRET)?)
-                .map_err(|e| e.to_string())?;
+            let env = selected.environment();
+            let vars = env.env_vars();
+            if kill_switch_triggered(env)? {
+                return Err(format!("kill switch active for {}", env.product()));
+            }
+            let url = required(vars.runtime_db_url)?;
+            let account = BinanceFuturesDemoAccount::new_for_environment(
+                env,
+                required(vars.api_key)?,
+                required(vars.api_secret)?,
+            )
+            .map_err(|e| e.to_string())?;
             selected
                 .verify_account(&account)
                 .map_err(|e| e.to_string())?;

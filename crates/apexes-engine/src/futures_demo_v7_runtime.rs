@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use apexes_core::MarketEvent;
+use apexes_core::UsdmEnvironment;
 use apexes_gateway_binance::futures_demo_account::dispatch::DemoDispatchSession;
 use apexes_market_data::futures_demo_history::{BAR_MS, DemoMarkHistory, DemoMarkHistoryReader};
 use apexes_oms::futures_demo_ownership::recovery::RecoveryEvidence;
@@ -143,9 +144,13 @@ pub(crate) struct V7Runtime {
 }
 
 impl V7Runtime {
-    pub(crate) async fn new(directory: PathBuf) -> Result<Self, DemoLifecycleError> {
+    pub(crate) async fn new(
+        environment: UsdmEnvironment,
+        directory: PathBuf,
+    ) -> Result<Self, DemoLifecycleError> {
         admit_checkpoint_directory(&directory)?;
-        let reader = DemoMarkHistoryReader::new().map_err(|_| DemoLifecycleError::Market)?;
+        let reader = DemoMarkHistoryReader::new_for_environment(environment)
+            .map_err(|_| DemoLifecycleError::Market)?;
         let history = reader
             .bootstrap()
             .await
@@ -164,6 +169,7 @@ impl V7Runtime {
     }
 
     pub(crate) async fn resume(
+        environment: UsdmEnvironment,
         directory: PathBuf,
         previous: SelectedCheckpoint,
         evidence: &RecoveryEvidence,
@@ -172,7 +178,8 @@ impl V7Runtime {
             .record()
             .verify_reconciled_resume(evidence, Utc::now().timestamp_millis())
             .map_err(|_| DemoLifecycleError::Evidence)?;
-        let reader = DemoMarkHistoryReader::new().map_err(|_| DemoLifecycleError::Market)?;
+        let reader = DemoMarkHistoryReader::new_for_environment(environment)
+            .map_err(|_| DemoLifecycleError::Market)?;
         let history = reader
             .bootstrap()
             .await

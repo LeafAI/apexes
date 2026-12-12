@@ -2,6 +2,7 @@
 //! history, not a live market feed, strategy decision or order receipt.
 //! A capture selects its closed interval BEFORE requesting its pages;
 //! advancing history never repairs earlier missing observations.
+use apexes_core::UsdmEnvironment;
 use chrono::Utc;
 use reqwest::{Client, Response};
 use rust_decimal::Decimal;
@@ -455,18 +456,30 @@ async fn bounded_body(mut response: Response) -> Result<Vec<u8>, HistoryError> {
 }
 
 pub struct DemoMarkHistoryReader {
+    environment: UsdmEnvironment,
     client: Client,
 }
 
 impl DemoMarkHistoryReader {
     pub fn new() -> Result<Self, HistoryError> {
+        Self::new_for_environment(UsdmEnvironment::Demo)
+    }
+
+    pub fn new_for_environment(environment: UsdmEnvironment) -> Result<Self, HistoryError> {
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|_| HistoryError::Transport)?;
-        Ok(Self { client })
+        Ok(Self {
+            environment,
+            client,
+        })
+    }
+
+    pub fn environment(&self) -> UsdmEnvironment {
+        self.environment
     }
 
     async fn get(
@@ -476,7 +489,10 @@ impl DemoMarkHistoryReader {
     ) -> Result<Vec<u8>, HistoryError> {
         let response = self
             .client
-            .get(format!("{BASE}/{path}"))
+            .get(format!(
+                "{}/{path}",
+                self.environment.endpoints().history_base
+            ))
             .query(query)
             .send()
             .await
