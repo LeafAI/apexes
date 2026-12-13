@@ -357,7 +357,7 @@ impl BinanceFuturesDemoAccount {
                 .history_observation(policy, local, &audit.known, start, first_end)
                 .await?;
             let funding = self
-                .running_funding_rows(local)
+                .running_funding_rows(local, &policy.symbol)
                 .await
                 .map_err(RecoveryHistoryError::Income)?;
             let (sample, cap, rules) = self
@@ -375,7 +375,7 @@ impl BinanceFuturesDemoAccount {
                 .history_observation(policy, local, &audit.known, start, second_end)
                 .await?;
             let later_funding = self
-                .running_funding_rows(local)
+                .running_funding_rows(local, &policy.symbol)
                 .await
                 .map_err(RecoveryHistoryError::Income)?;
             let (last, cap2, rules2) = self

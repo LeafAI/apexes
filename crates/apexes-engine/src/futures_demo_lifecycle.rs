@@ -948,7 +948,7 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
     ) -> Result<V7EquityDiagnostic, DemoEquityError> {
         if self.stopped()
             || session.strategy_binding() != self.binding
-            || self.binding.symbol() != "BTCUSDT"
+            || self.binding.symbol() != history.symbol()
             || self.binding.leverage() != 2
             || self.binding.margin_mode() != MarginMode::Isolated
             || self.state.pending.is_some()
@@ -972,6 +972,7 @@ impl<S: Strategy + 'static> DemoStrategyLifecycle<S> {
             .sdk_position()
             .map_err(|_| DemoEquityError::Accounting)?;
         self.v7_equity.observe(
+            self.binding.symbol(),
             self.state.ledger,
             CloseInputs {
                 wallet: self.state.wallet,

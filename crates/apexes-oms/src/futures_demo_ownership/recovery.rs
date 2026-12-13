@@ -320,7 +320,7 @@ impl RecoveryAuditLock {
         let now = Utc::now().timestamp_millis();
         if self.archived.is_some()
             || self.poisoned
-            || self.owner.symbol != "BTCUSDT"
+            || self.owner.symbol.trim().is_empty()
             || self.owner.leverage != 2
             || self.owner.margin_mode != MarginMode::Isolated
             || self.evidence.phase != RecoveryPhase::ExecutionUnresolved

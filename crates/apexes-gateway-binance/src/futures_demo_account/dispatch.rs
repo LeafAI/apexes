@@ -140,7 +140,7 @@ fn preview_v7_flat(
     now: DateTime<Utc>,
 ) -> Result<DemoV7OpeningPreview, DemoV7PreviewError> {
     use DemoV7PreviewError::*;
-    if inventory.symbol != "BTCUSDT"
+    if inventory.symbol.trim().is_empty()
         || inventory.leverage != 2
         || inventory.margin_mode != MarginMode::Isolated
         || account.symbol() != inventory.symbol
@@ -825,7 +825,7 @@ impl DemoDispatchSession {
             recovery::V7ResumeProof, v7_funding::project_funding,
         };
         if !dedicated_account_confirmed
-            || policy.symbol != "BTCUSDT"
+            || policy.symbol.trim().is_empty()
             || policy.leverage != 2
             || policy.margin_mode != MarginMode::Isolated
         {
@@ -914,7 +914,7 @@ impl DemoDispatchSession {
             .await
             .map_err(|_| DemoDispatchError::Foreign)?;
         let funding = account
-            .running_funding_rows(&local)
+            .running_funding_rows(&local, &policy.symbol)
             .await
             .map_err(|_| DemoDispatchError::Foreign)?;
         let requested_at = Utc::now();
@@ -982,6 +982,7 @@ impl DemoDispatchSession {
                 o.order.exchange_order_id.as_deref()?.parse().ok()?,
             ))
         });
+        let symbol = policy.symbol.clone();
         Ok(Self {
             account,
             policy,
@@ -992,7 +993,7 @@ impl DemoDispatchSession {
             inventory,
             startup_observed_ms: baseline.observed_at_ms,
             last_account_observation: DemoAccountObservation::new(
-                "BTCUSDT".into(),
+                symbol,
                 DemoAccountSource::QuiescentReconciliation,
                 requested_at,
                 received_at,
@@ -1016,7 +1017,7 @@ impl DemoDispatchSession {
     /// dedicated append-only schema. Legacy dispatch never adopts funding.
     pub async fn enable_v7_funding(&mut self) -> Result<(), DemoDispatchError> {
         if self.strategy_startup_wallet().is_none()
-            || self.policy.symbol != "BTCUSDT"
+            || self.policy.symbol.trim().is_empty()
             || self.policy.leverage != 2
             || self.policy.margin_mode != MarginMode::Isolated
             || self.v7_enabled
@@ -1105,7 +1106,7 @@ impl DemoDispatchSession {
         }
         let first = self
             .account
-            .running_funding_rows(&evidence)
+            .running_funding_rows(&evidence, &self.policy.symbol)
             .await
             .map_err(|_| DemoDispatchError::Foreign)?;
         if first.len() != evidence.v7_funding.len() + 1
@@ -1152,7 +1153,7 @@ impl DemoDispatchSession {
             .map_err(DemoDispatchError::Settled)?;
         let second = self
             .account
-            .running_funding_rows(&evidence)
+            .running_funding_rows(&evidence, &self.policy.symbol)
             .await
             .map_err(|_| DemoDispatchError::Foreign)?;
         if first != second || account.isolated_wallet != position.isolated_wallet {
@@ -1233,7 +1234,7 @@ impl DemoDispatchSession {
     /// No funding adoption, submission or lease phase transition.
     /// A canceled/failed refresh leaves no cached observation to reuse.
     pub async fn refresh_v7_quiescent_account(&mut self) -> Result<(), DemoDispatchError> {
-        if self.policy.symbol != "BTCUSDT"
+        if self.policy.symbol.trim().is_empty()
             || self.policy.leverage != 2
             || self.policy.margin_mode != MarginMode::Isolated
             || self.pending.is_some()
@@ -1267,7 +1268,7 @@ impl DemoDispatchSession {
                     .map_err(|_| DemoDispatchError::Durable)?;
                 let funding = self
                     .account
-                    .running_funding_rows(&evidence)
+                    .running_funding_rows(&evidence, &self.policy.symbol)
                     .await
                     .map_err(|_| DemoDispatchError::Foreign)?;
                 if funding.len() != evidence.v7_funding.len()

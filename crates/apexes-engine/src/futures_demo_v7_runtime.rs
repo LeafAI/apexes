@@ -146,10 +146,11 @@ pub(crate) struct V7Runtime {
 impl V7Runtime {
     pub(crate) async fn new(
         environment: UsdmEnvironment,
+        symbol: &str,
         directory: PathBuf,
     ) -> Result<Self, DemoLifecycleError> {
         admit_checkpoint_directory(&directory)?;
-        let reader = DemoMarkHistoryReader::new_for_environment(environment)
+        let reader = DemoMarkHistoryReader::new_for_environment_and_symbol(environment, symbol)
             .map_err(|_| DemoLifecycleError::Market)?;
         let history = reader
             .bootstrap()
@@ -170,6 +171,7 @@ impl V7Runtime {
 
     pub(crate) async fn resume(
         environment: UsdmEnvironment,
+        symbol: &str,
         directory: PathBuf,
         previous: SelectedCheckpoint,
         evidence: &RecoveryEvidence,
@@ -178,7 +180,7 @@ impl V7Runtime {
             .record()
             .verify_reconciled_resume(evidence, Utc::now().timestamp_millis())
             .map_err(|_| DemoLifecycleError::Evidence)?;
-        let reader = DemoMarkHistoryReader::new_for_environment(environment)
+        let reader = DemoMarkHistoryReader::new_for_environment_and_symbol(environment, symbol)
             .map_err(|_| DemoLifecycleError::Market)?;
         let history = reader
             .bootstrap()

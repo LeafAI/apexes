@@ -76,7 +76,7 @@ pub enum DecisionStatus {
 #[derive(Debug, Serialize)]
 pub struct DecisionReport {
     pub product: &'static str,
-    pub symbol: &'static str,
+    pub symbol: String,
     pub boundary_ms: i64,
     pub history_observed_ms: i64,
     pub decision_ms: i64,
@@ -183,7 +183,7 @@ pub fn evaluate(
     let (status, candidate_direction) = classify(&inputs);
     Ok(DecisionReport {
         product: "binance-usdm-demo",
-        symbol: "BTCUSDT",
+        symbol: history.symbol().to_owned(),
         boundary_ms: boundary,
         history_observed_ms: observed,
         decision_ms: prices.decision_ms,

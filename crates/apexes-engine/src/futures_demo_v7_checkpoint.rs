@@ -587,7 +587,7 @@ pub fn next_checkpoint(
     let e = equity;
     if d.product != "binance-usdm-demo"
         || e.product != d.product
-        || d.symbol != "BTCUSDT"
+        || d.symbol.trim().is_empty()
         || e.symbol != d.symbol
         || d.boundary_ms != e.boundary_ms
         || d.history_observed_ms != e.history_observed_ms
@@ -962,7 +962,7 @@ mod tests {
         };
         let d = DecisionReport {
             product: "binance-usdm-demo",
-            symbol: "BTCUSDT",
+            symbol: "BTCUSDT".to_string(),
             boundary_ms: boundary,
             history_observed_ms: boundary + 3000,
             decision_ms: boundary + 5000,
@@ -1021,7 +1021,7 @@ mod tests {
     fn equity(boundary: i64, pos: Decimal, fills: u64) -> V7EquityDiagnostic {
         V7EquityDiagnostic {
             product: "binance-usdm-demo",
-            symbol: "BTCUSDT",
+            symbol: "BTCUSDT".to_string(),
             boundary_ms: boundary,
             evaluated_at_ms: boundary + 5200,
             history_observed_ms: boundary + 3000,
