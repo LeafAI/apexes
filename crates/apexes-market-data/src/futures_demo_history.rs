@@ -15,7 +15,7 @@ use std::{
 use tokio::time::{Instant, timeout};
 
 const BASE: &str = "https://demo-fapi.binance.com/fapi/v1";
-const SYMBOL: &str = "BTCUSDT";
+const DEFAULT_SYMBOL: &str = "BTCUSDT";
 pub const BAR_MS: i64 = 900_000;
 const DAY_MS: i64 = 86_400_000;
 const FUND_MS: i64 = 28_800_000;
@@ -103,7 +103,7 @@ struct Batch {
 #[derive(Debug, Serialize)]
 pub struct DemoMarkHistory {
     product: &'static str,
-    symbol: &'static str,
+    symbol: String,
     source: &'static str,
     start_ms: i64,
     end_exclusive_ms: i64,
@@ -117,14 +117,14 @@ pub struct DemoMarkHistory {
 }
 
 impl DemoMarkHistory {
-    fn new(batch: Batch) -> Result<Self, HistoryError> {
+    fn new(symbol: &str, batch: Batch) -> Result<Self, HistoryError> {
         let start = batch.start_ms;
         if batch.end_exclusive_ms - start != BOOTSTRAP_BARS as i64 * BAR_MS {
             return Err(HistoryError::Range);
         }
         let mut history = Self {
             product: "binance-usdm-demo",
-            symbol: SYMBOL,
+            symbol: symbol.to_owned(),
             source: BASE,
             start_ms: start,
             end_exclusive_ms: start,
@@ -207,6 +207,10 @@ impl DemoMarkHistory {
         self.first_funding = first_funding;
         self.batches.push(batch);
         Ok(())
+    }
+
+    pub fn symbol(&self) -> &str {
+        &self.symbol
     }
 
     pub fn start_ms(&self) -> i64 {
@@ -399,7 +403,7 @@ fn funding_boundary(time_ms: i64) -> i64 {
     ((time_ms + FUND_MS / 2) / FUND_MS) * FUND_MS
 }
 
-fn decode_funding(bytes: &[u8], start: i64, end: i64) -> Result<Vec<SettledFunding>, HistoryError> {
+fn decode_funding(symbol: &str, bytes: &[u8], start: i64, end: i64) -> Result<Vec<SettledFunding>, HistoryError> {
     let rows: Vec<FundingWire> =
         serde_json::from_slice(bytes).map_err(|_| HistoryError::Funding)?;
     let mut out: Vec<SettledFunding> = Vec::new();
@@ -408,7 +412,7 @@ fn decode_funding(bytes: &[u8], start: i64, end: i64) -> Result<Vec<SettledFundi
         return Err(HistoryError::Funding);
     }
     for r in rows {
-        if r.symbol != SYMBOL
+        if r.symbol != symbol
             || r.time_ms < start
             || r.time_ms >= end
             || out.last().is_some_and(|p| p.time_ms >= r.time_ms)
@@ -457,15 +461,30 @@ async fn bounded_body(mut response: Response) -> Result<Vec<u8>, HistoryError> {
 
 pub struct DemoMarkHistoryReader {
     environment: UsdmEnvironment,
+    symbol: String,
     client: Client,
 }
 
 impl DemoMarkHistoryReader {
     pub fn new() -> Result<Self, HistoryError> {
-        Self::new_for_environment(UsdmEnvironment::Demo)
+        Self::new_for_environment_and_symbol(UsdmEnvironment::Demo, DEFAULT_SYMBOL)
     }
 
     pub fn new_for_environment(environment: UsdmEnvironment) -> Result<Self, HistoryError> {
+        Self::new_for_environment_and_symbol(environment, DEFAULT_SYMBOL)
+    }
+
+    pub fn new_for_environment_and_symbol(
+        environment: UsdmEnvironment,
+        symbol: &str,
+    ) -> Result<Self, HistoryError> {
+        if symbol.is_empty()
+            || !symbol
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return Err(HistoryError::Range);
+        }
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -474,12 +493,17 @@ impl DemoMarkHistoryReader {
             .map_err(|_| HistoryError::Transport)?;
         Ok(Self {
             environment,
+            symbol: symbol.to_owned(),
             client,
         })
     }
 
     pub fn environment(&self) -> UsdmEnvironment {
         self.environment
+    }
+
+    pub fn symbol(&self) -> &str {
+        &self.symbol
     }
 
     async fn get(
@@ -532,7 +556,7 @@ impl DemoMarkHistoryReader {
                 .get(
                     "markPriceKlines",
                     &[
-                        ("symbol", SYMBOL.into()),
+                        ("symbol", self.symbol.clone()),
                         ("interval", "15m".into()),
                         ("startTime", cursor.to_string()),
                         ("endTime", (page_end - 1).to_string()),
@@ -559,14 +583,14 @@ impl DemoMarkHistoryReader {
             .get(
                 "fundingRate",
                 &[
-                    ("symbol", SYMBOL.into()),
+                    ("symbol", self.symbol.clone()),
                     ("startTime", funding_start.to_string()),
                     ("endTime", (funding_end - 1).to_string()),
                     ("limit", "5".into()),
                 ],
             )
             .await?;
-        let settlements = decode_funding(&bytes, funding_start, funding_end)?;
+        let settlements = decode_funding(&self.symbol, &bytes, funding_start, funding_end)?;
         pages.push(PageReceipt {
             path: "fundingRate",
             start_ms: funding_start,
@@ -610,7 +634,7 @@ impl DemoMarkHistoryReader {
             let batch = self
                 .batch(selected, end - BOOTSTRAP_BARS as i64 * BAR_MS, end)
                 .await?;
-            DemoMarkHistory::new(batch)
+            DemoMarkHistory::new(&self.symbol, batch)
         })
         .await
         .map_err(|_| HistoryError::Transport)?
@@ -701,7 +725,7 @@ mod tests {
 
     #[test]
     fn complete_bootstrap_covers_exact_28_day_reference_plus_latest() {
-        let h = DemoMarkHistory::new(batch(START, BOOTSTRAP_BARS, &[])).unwrap();
+        let h = DemoMarkHistory::new(DEFAULT_SYMBOL, batch(START, BOOTSTRAP_BARS, &[])).unwrap();
         assert_eq!(h.contiguous_tail_bars(), BOOTSTRAP_BARS);
         assert_eq!(h.missing_bars(), 0);
         assert!(h.has_momentum_warmup());
@@ -712,7 +736,7 @@ mod tests {
 
     #[test]
     fn explicit_gap_blocks_warmup_and_cannot_be_repaired_by_overlap() {
-        let mut h = DemoMarkHistory::new(batch(START, BOOTSTRAP_BARS, &[100])).unwrap();
+        let mut h = DemoMarkHistory::new(DEFAULT_SYMBOL, batch(START, BOOTSTRAP_BARS, &[100])).unwrap();
         assert_eq!(h.missing_bars(), 1);
         assert_eq!(h.contiguous_tail_bars(), BOOTSTRAP_BARS - 101);
         assert!(!h.has_momentum_warmup());
@@ -731,7 +755,7 @@ mod tests {
     #[test]
     fn adjacent_missing_ranges_merge_and_trailing_coverage_resets() {
         let mut h =
-            DemoMarkHistory::new(batch(START, BOOTSTRAP_BARS, &[BOOTSTRAP_BARS - 1])).unwrap();
+            DemoMarkHistory::new(DEFAULT_SYMBOL, batch(START, BOOTSTRAP_BARS, &[BOOTSTRAP_BARS - 1])).unwrap();
         let end = h.end_exclusive_ms();
         assert_eq!(h.contiguous_tail_bars(), 0);
         h.append(batch(end, 4, &[0, 1])).unwrap();
@@ -749,7 +773,7 @@ mod tests {
 
     #[test]
     fn gap_between_batches_and_regressing_clock_leave_history_unchanged() {
-        let mut h = DemoMarkHistory::new(batch(START, BOOTSTRAP_BARS, &[])).unwrap();
+        let mut h = DemoMarkHistory::new(DEFAULT_SYMBOL, batch(START, BOOTSTRAP_BARS, &[])).unwrap();
         let end = h.end_exclusive_ms();
         let before = serde_json::to_vec(&h).unwrap();
         assert_eq!(
@@ -776,7 +800,7 @@ mod tests {
             observed_at_ms: initial.observed_at_ms,
         };
         initial.funding.push(first);
-        let mut h = DemoMarkHistory::new(initial).unwrap();
+        let mut h = DemoMarkHistory::new(DEFAULT_SYMBOL, initial).unwrap();
         assert_eq!(h.settled_before(t + 1), None);
         assert_eq!(h.settled_before(first.observed_at_ms), None);
         assert_eq!(h.settled_before(first.observed_at_ms + 1), Some(first));
@@ -825,7 +849,7 @@ mod tests {
             observed_at_ms: observed,
         };
         b.funding = vec![prior, current];
-        let h = DemoMarkHistory::new(b).unwrap();
+        let h = DemoMarkHistory::new(DEFAULT_SYMBOL, b).unwrap();
         assert_eq!(h.settled_before(observed + 1), Some(current));
         assert_eq!(
             h.settled_before_boundary(boundary, observed + 1),
@@ -871,15 +895,15 @@ mod tests {
     fn funding_scope_boundaries_and_duplicates_are_checked() {
         let f = |sym: &str, ts: i64| json!({"symbol":sym,"fundingTime":ts,"fundingRate":"-0.0001","markPrice":"50000"});
         let decode =
-            |v| decode_funding(&serde_json::to_vec(&v).unwrap(), START, START + FUND_MS * 2);
-        let rows = decode(json!([f(SYMBOL, START + 1), f(SYMBOL, START + FUND_MS)])).unwrap();
+            |v| decode_funding(DEFAULT_SYMBOL, &serde_json::to_vec(&v).unwrap(), START, START + FUND_MS * 2);
+        let rows = decode(json!([f(DEFAULT_SYMBOL, START + 1), f(DEFAULT_SYMBOL, START + FUND_MS)])).unwrap();
         assert_eq!(rows[0].rate, dec!(-0.0001));
         for v in [
             json!([f("ETHUSDT", START)]),
-            json!([f(SYMBOL, START + 2001)]),
-            json!([f(SYMBOL, START), f(SYMBOL, START + 1)]),
-            json!([f(SYMBOL, START + FUND_MS * 2)]),
-            json!([f(SYMBOL, START + FUND_MS), f(SYMBOL, START)]),
+            json!([f(DEFAULT_SYMBOL, START + 2001)]),
+            json!([f(DEFAULT_SYMBOL, START), f(DEFAULT_SYMBOL, START + 1)]),
+            json!([f(DEFAULT_SYMBOL, START + FUND_MS * 2)]),
+            json!([f(DEFAULT_SYMBOL, START + FUND_MS), f(DEFAULT_SYMBOL, START)]),
         ] {
             assert_eq!(decode(v), Err(HistoryError::Funding));
         }

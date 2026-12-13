@@ -28,7 +28,7 @@ pub(super) struct ShadowArgs {
     /// Explicit product: binance-usdm-demo or binance-usdm-mainnet.
     #[arg(long)]
     product: String,
-    /// Perpetual symbol (currently BTCUSDT).
+    /// Perpetual symbol (defaults to BTCUSDT).
     #[arg(long, default_value = "BTCUSDT")]
     symbol: String,
     /// Bounded observation duration in seconds (1..=3600).
@@ -44,8 +44,13 @@ pub(super) struct ShadowArgs {
 
 fn validate_args(args: &ShadowArgs) -> Result<(UsdmEnvironment, Option<DailyLossGuard>), String> {
     let env = UsdmEnvironment::from_product(&args.product).map_err(|e| e.to_string())?;
-    if args.symbol != "BTCUSDT" {
-        return Err("shadow-v7 currently supports only BTCUSDT".into());
+    if args.symbol.is_empty()
+        || !args
+            .symbol
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return Err("symbol must be non-empty uppercase ASCII alphanumeric".into());
     }
     if !(1..=MAX_DURATION_SECONDS).contains(&args.duration_seconds) {
         return Err(format!(
@@ -62,19 +67,24 @@ fn validate_args(args: &ShadowArgs) -> Result<(UsdmEnvironment, Option<DailyLoss
     Ok((env, guard))
 }
 
-fn btc_usdt_instrument() -> Instrument {
+fn perpetual_instrument(symbol: &str) -> Result<Instrument, String> {
+    let base = symbol
+        .strip_suffix("USDT")
+        .filter(|b| !b.is_empty())
+        .map(str::to_owned);
+    let quote = base.is_some().then(|| "USDT".to_owned());
     Instrument::new(
-        "BTCUSDT",
+        symbol,
         MarketType::Crypto,
         Venue::Binance,
         AssetClass::Perpetual,
-        Some("BTC".to_owned()),
-        Some("USDT".to_owned()),
+        base,
+        quote,
         Decimal::new(1, 1),
         Decimal::new(1, 3),
         Decimal::ONE,
     )
-    .expect("valid static BTCUSDT perpetual instrument")
+    .map_err(|e| format!("invalid perpetual instrument {symbol}: {e}"))
 }
 
 pub(super) async fn run(args: ShadowArgs) -> Result<u8, String> {
@@ -83,7 +93,7 @@ pub(super) async fn run(args: ShadowArgs) -> Result<u8, String> {
         return Err(format!("kill switch active for {}", env.product()));
     }
 
-    let reader = DemoMarkHistoryReader::new_for_environment(env).map_err(|e| e.to_string())?;
+    let reader = DemoMarkHistoryReader::new_for_environment_and_symbol(env, &args.symbol).map_err(|e| e.to_string())?;
     let history = reader.bootstrap().await.map_err(|e| e.to_string())?;
     let warmup_ready = history.has_momentum_warmup();
     let latest_funding = history
@@ -91,7 +101,7 @@ pub(super) async fn run(args: ShadowArgs) -> Result<u8, String> {
         .map(|f| json!({"time_ms": f.settlement.time_ms, "rate": f.settlement.rate.to_string()}));
 
     let provider = BinanceFuturesProvider::new(env);
-    let instrument = btc_usdt_instrument();
+    let instrument = perpetual_instrument(&args.symbol)?;
     let mut stream = provider
         .subscribe(&[instrument])
         .await

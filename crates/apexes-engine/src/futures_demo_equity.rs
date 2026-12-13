@@ -213,7 +213,7 @@ pub(crate) struct CloseInputs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct V7EquityDiagnostic {
     pub product: &'static str,
-    pub symbol: &'static str,
+    pub symbol: String,
     pub boundary_ms: i64,
     pub evaluated_at_ms: i64,
     pub history_observed_ms: i64,
@@ -306,6 +306,7 @@ impl V7EquityTracker {
 
     pub(crate) fn observe(
         &mut self,
+        symbol: &str,
         ledger: SettledLedger,
         input: CloseInputs,
     ) -> Result<V7EquityDiagnostic, DemoEquityError> {
@@ -373,7 +374,7 @@ impl V7EquityTracker {
         let fill_net = sub(ledger.realized, ledger.fees)?;
         let report = V7EquityDiagnostic {
             product: "binance-usdm-demo",
-            symbol: "BTCUSDT",
+            symbol: symbol.to_owned(),
             boundary_ms: input.boundary_ms,
             evaluated_at_ms: input.evaluated_at_ms,
             history_observed_ms: input.history_observed_ms,
@@ -513,7 +514,7 @@ mod tests {
     fn flat_bootstrap_never_claims_funding_equity_or_execution_verification() {
         let mut tracker = V7EquityTracker::default();
         let r = tracker
-            .observe(SettledLedger::new(dec!(100)), flat(BOUNDARY, dec!(100)))
+            .observe("BTCUSDT", SettledLedger::new(dec!(100)), flat(BOUNDARY, dec!(100)))
             .unwrap();
         assert_eq!(r.modeled_close_equity_usdt, dec!(100));
         assert_eq!(r.modeled_drawdown_usdt, Decimal::ZERO);
@@ -528,19 +529,19 @@ mod tests {
         for side in [1_i8, -1_i8] {
             let mut tracker = V7EquityTracker::default();
             tracker
-                .observe(SettledLedger::new(dec!(100)), flat(BOUNDARY, dec!(100)))
+                .observe("BTCUSDT", SettledLedger::new(dec!(100)), flat(BOUNDARY, dec!(100)))
                 .unwrap();
             let ledger = opened(side);
             let favorable = dec!(50000) + Decimal::from(side) * dec!(1000);
             let adverse = dec!(50000) - Decimal::from(side) * dec!(9000);
             let first = tracker
-                .observe(ledger, position(side, BOUNDARY + BAR_MS, favorable))
+                .observe("BTCUSDT", ledger, position(side, BOUNDARY + BAR_MS, favorable))
                 .unwrap();
             assert_eq!(first.modeled_unrealized_pnl_usdt, dec!(1));
             assert_eq!(first.modeled_close_equity_usdt, dec!(100.9));
             assert_eq!(first.modeled_peak_equity_usdt, dec!(100.9));
             let second = tracker
-                .observe(ledger, position(side, BOUNDARY + 2 * BAR_MS, adverse))
+                .observe("BTCUSDT", ledger, position(side, BOUNDARY + 2 * BAR_MS, adverse))
                 .unwrap();
             assert_eq!(second.modeled_drawdown_usdt, dec!(10));
             assert_eq!(
@@ -548,7 +549,7 @@ mod tests {
                 Some(BOUNDARY + 2 * BAR_MS)
             );
             let recovered = tracker
-                .observe(ledger, position(side, BOUNDARY + 3 * BAR_MS, favorable))
+                .observe("BTCUSDT", ledger, position(side, BOUNDARY + 3 * BAR_MS, favorable))
                 .unwrap();
             assert_eq!(recovered.modeled_drawdown_usdt, Decimal::ZERO);
             assert_eq!(
@@ -601,7 +602,7 @@ mod tests {
     fn losing_close_cooldown_includes_entry_fee_and_expires_at_exact_time() {
         let mut tracker = V7EquityTracker::default();
         tracker
-            .observe(SettledLedger::new(dec!(100)), flat(BOUNDARY, dec!(100)))
+            .observe("BTCUSDT", SettledLedger::new(dec!(100)), flat(BOUNDARY, dec!(100)))
             .unwrap();
         let mut ledger = opened(-1);
         ledger
@@ -618,7 +619,7 @@ mod tests {
         let expiry = BOUNDARY + 15_000 + COOLDOWN_MS;
         for i in 1..=49 {
             let r = tracker
-                .observe(
+                .observe("BTCUSDT", 
                     ledger,
                     CloseInputs {
                         last_fill_ms: Some(BOUNDARY + 15_000),
@@ -686,20 +687,20 @@ mod tests {
     fn duplicate_regression_and_gap_cannot_reset_peak_or_resume() {
         let mut tracker = V7EquityTracker::default();
         let ledger = SettledLedger::new(dec!(100));
-        tracker.observe(ledger, flat(BOUNDARY, dec!(100))).unwrap();
+        tracker.observe("BTCUSDT", ledger, flat(BOUNDARY, dec!(100))).unwrap();
         for boundary in [BOUNDARY, BOUNDARY - BAR_MS] {
             assert_eq!(
-                tracker.observe(ledger, flat(boundary, dec!(100))),
+                tracker.observe("BTCUSDT", ledger, flat(boundary, dec!(100))),
                 Err(DemoEquityError::Duplicate)
             );
         }
         assert_eq!(tracker.last_boundary, Some(BOUNDARY));
         assert_eq!(
-            tracker.observe(ledger, flat(BOUNDARY + 2 * BAR_MS, dec!(100))),
+            tracker.observe("BTCUSDT", ledger, flat(BOUNDARY + 2 * BAR_MS, dec!(100))),
             Err(DemoEquityError::Continuity)
         );
         assert_eq!(
-            tracker.observe(ledger, flat(BOUNDARY + BAR_MS, dec!(100))),
+            tracker.observe("BTCUSDT", ledger, flat(BOUNDARY + BAR_MS, dec!(100))),
             Err(DemoEquityError::Continuity)
         );
     }
@@ -709,7 +710,7 @@ mod tests {
         let mut tracker = V7EquityTracker::default();
         let ledger = opened(1);
         assert_eq!(
-            tracker.observe(ledger, position(1, BOUNDARY + BAR_MS, dec!(50000))),
+            tracker.observe("BTCUSDT", ledger, position(1, BOUNDARY + BAR_MS, dec!(50000))),
             Err(DemoEquityError::Bootstrap)
         );
         let flat_ledger = SettledLedger::new(dec!(100));
@@ -732,13 +733,13 @@ mod tests {
             },
         ] {
             assert_eq!(
-                tracker.observe(flat_ledger, input),
+                tracker.observe("BTCUSDT", flat_ledger, input),
                 Err(DemoEquityError::History)
             );
         }
         assert_eq!(tracker.last_boundary, None);
         tracker
-            .observe(flat_ledger, flat(BOUNDARY, dec!(100)))
+            .observe("BTCUSDT", flat_ledger, flat(BOUNDARY, dec!(100)))
             .unwrap();
         let next = BOUNDARY + BAR_MS;
         let bad = CloseInputs {
@@ -746,23 +747,23 @@ mod tests {
             ..position(1, next, dec!(50000))
         };
         assert_eq!(
-            tracker.observe(ledger, bad),
+            tracker.observe("BTCUSDT", ledger, bad),
             Err(DemoEquityError::FutureFill)
         );
         let bad = CloseInputs {
             wallet: dec!(100),
             ..position(1, next, dec!(50000))
         };
-        assert_eq!(tracker.observe(ledger, bad), Err(DemoEquityError::Account));
+        assert_eq!(tracker.observe("BTCUSDT", ledger, bad), Err(DemoEquityError::Account));
         let bad = CloseInputs {
             average_entry: None,
             ..position(1, next, dec!(50000))
         };
-        assert_eq!(tracker.observe(ledger, bad), Err(DemoEquityError::Account));
+        assert_eq!(tracker.observe("BTCUSDT", ledger, bad), Err(DemoEquityError::Account));
         assert_eq!(tracker.last_boundary, Some(BOUNDARY));
         assert!(
             tracker
-                .observe(ledger, position(1, next, dec!(50000)))
+                .observe("BTCUSDT", ledger, position(1, next, dec!(50000)))
                 .is_ok()
         );
     }

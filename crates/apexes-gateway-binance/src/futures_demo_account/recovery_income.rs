@@ -338,6 +338,7 @@ fn exact_sum(a: Decimal, b: Decimal) -> Result<Decimal, RecoveryIncomeError> {
 fn validate_funding_rows(
     rows: Vec<WireIncome>,
     expected: &Expected,
+    symbol: &str,
     changes: &[ExposureChange],
     start: i64,
     end: i64,
@@ -359,7 +360,7 @@ fn validate_funding_rows(
         // timestamp, trade-linked row, duplicate boundary or fill near
         // settlement is a refusal, not a guessed payment attribution.
         const PERIOD: i64 = 28_800_000;
-        if row.symbol != "BTCUSDT"
+        if row.symbol != symbol
             || row.asset != "USDT"
             || !row.trade_id.is_empty()
             || row.tran_id <= 0
@@ -413,7 +414,7 @@ fn validate_funding_rows(
     }
     funding.sort_by_key(|f| (f.time_ms, f.transaction_id));
     Ok((
-        validate_rows(trade_rows, expected, "BTCUSDT", start, end)?,
+        validate_rows(trade_rows, expected, symbol, start, end)?,
         funding,
     ))
 }
@@ -486,6 +487,7 @@ impl BinanceFuturesDemoAccount {
     pub(super) async fn running_funding_rows(
         &self,
         local: &RecoveryEvidence,
+        symbol: &str,
     ) -> Result<Vec<FundingPayment>, RecoveryIncomeError> {
         use apexes_core::Side;
         let start = baseline_start(local)?;
@@ -526,7 +528,7 @@ impl BinanceFuturesDemoAccount {
             .read_signed_query(PATH, |timestamp| query(start, end, timestamp))
             .await
             .map_err(RecoveryIncomeError::Account)?;
-        let (trade, funding) = validate_funding_rows(rows, &expected, &changes, start, end)?;
+        let (trade, funding) = validate_funding_rows(rows, &expected, symbol, &changes, start, end)?;
         if totals(&trade)? != (local.fees_usdt, local.realized_pnl_usdt) {
             return Err(RecoveryIncomeError::History);
         }
@@ -542,7 +544,7 @@ impl BinanceFuturesDemoAccount {
         configuration_sha256: &str,
         guard: &mut RecoveryAuditLock,
     ) -> Result<FundingRecoveryReport, RecoveryIncomeError> {
-        if policy.symbol != "BTCUSDT"
+        if policy.symbol.trim().is_empty()
             || policy.leverage != 2
             || policy.margin_mode != super::MarginMode::Isolated
         {
@@ -570,7 +572,7 @@ impl BinanceFuturesDemoAccount {
                         .read_signed_query(PATH, |timestamp| query(start, end, timestamp))
                         .await
                         .map_err(RecoveryIncomeError::Account)?;
-                    validate_funding_rows(rows, expected, changes, start, end)
+                    validate_funding_rows(rows, expected, &policy.symbol, changes, start, end)
                 }
             };
             let first = read(first_end).await?;
@@ -911,6 +913,7 @@ mod v7_funding_tests {
             let (trades, funding) = validate_funding_rows(
                 vec![wire(1, B, text)],
                 &Expected::new(),
+                "BTCUSDT",
                 &changes(),
                 B - 10_000,
                 B + 10_000,
@@ -938,7 +941,7 @@ mod v7_funding_tests {
             vec![wire(1, B + 2001, "-0.01")],
         ] {
             assert!(
-                validate_funding_rows(rows, &Expected::new(), &changes(), B - 10_000, B + 10_000)
+                validate_funding_rows(rows, &Expected::new(), "BTCUSDT", &changes(), B - 10_000, B + 10_000)
                     .is_err()
             );
         }
@@ -946,6 +949,7 @@ mod v7_funding_tests {
             validate_funding_rows(
                 vec![wire(1, B, "-0.01")],
                 &Expected::new(),
+                "BTCUSDT",
                 &[],
                 B - 10_000,
                 B + 10_000
@@ -960,6 +964,7 @@ mod v7_funding_tests {
             validate_funding_rows(
                 vec![wire(1, B, "-0.01")],
                 &Expected::new(),
+                "BTCUSDT",
                 &ambiguous,
                 B - 10_000,
                 B + 10_000
@@ -983,6 +988,7 @@ mod v7_funding_tests {
                 validate_funding_rows(
                     vec![row],
                     &Expected::new(),
+                    "BTCUSDT",
                     &changes(),
                     B - 10_000,
                     B + 10_000
@@ -994,6 +1000,7 @@ mod v7_funding_tests {
             validate_funding_rows(
                 (1..=1000).map(|i| wire(i, B, "0")).collect(),
                 &Expected::new(),
+                "BTCUSDT",
                 &changes(),
                 B - 10_000,
                 B + 10_000
@@ -1017,6 +1024,7 @@ mod v7_funding_tests {
             validate_funding_rows(
                 vec![wire(1, B, "0.03")],
                 &expected,
+                "BTCUSDT",
                 &changes,
                 B - 10_000,
                 B + 10_000
@@ -1026,6 +1034,7 @@ mod v7_funding_tests {
         let (trade, funding) = validate_funding_rows(
             vec![wire(1, B, "0.03"), fee],
             &expected,
+            "BTCUSDT",
             &changes,
             B - 10_000,
             B + 10_000,
