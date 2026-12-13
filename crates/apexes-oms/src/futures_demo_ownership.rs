@@ -579,7 +579,9 @@ pub async fn provision_futures_demo_v7_owner(
     expected: &ConnectedDatabaseIdentity,
     owner: &FuturesDemoOwner,
 ) -> Result<(), Error> {
-    if owner.symbol.trim().is_empty() || owner.leverage != 2 || owner.margin_mode != MarginMode::Isolated
+    if owner.symbol.trim().is_empty()
+        || owner.leverage != 2
+        || owner.margin_mode != MarginMode::Isolated
     {
         return Err(Error::Identity);
     }

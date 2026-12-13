@@ -528,7 +528,8 @@ impl BinanceFuturesDemoAccount {
             .read_signed_query(PATH, |timestamp| query(start, end, timestamp))
             .await
             .map_err(RecoveryIncomeError::Account)?;
-        let (trade, funding) = validate_funding_rows(rows, &expected, symbol, &changes, start, end)?;
+        let (trade, funding) =
+            validate_funding_rows(rows, &expected, symbol, &changes, start, end)?;
         if totals(&trade)? != (local.fees_usdt, local.realized_pnl_usdt) {
             return Err(RecoveryIncomeError::History);
         }
@@ -941,8 +942,15 @@ mod v7_funding_tests {
             vec![wire(1, B + 2001, "-0.01")],
         ] {
             assert!(
-                validate_funding_rows(rows, &Expected::new(), "BTCUSDT", &changes(), B - 10_000, B + 10_000)
-                    .is_err()
+                validate_funding_rows(
+                    rows,
+                    &Expected::new(),
+                    "BTCUSDT",
+                    &changes(),
+                    B - 10_000,
+                    B + 10_000
+                )
+                .is_err()
             );
         }
         assert!(

@@ -93,7 +93,8 @@ pub(super) async fn run(args: ShadowArgs) -> Result<u8, String> {
         return Err(format!("kill switch active for {}", env.product()));
     }
 
-    let reader = DemoMarkHistoryReader::new_for_environment_and_symbol(env, &args.symbol).map_err(|e| e.to_string())?;
+    let reader = DemoMarkHistoryReader::new_for_environment_and_symbol(env, &args.symbol)
+        .map_err(|e| e.to_string())?;
     let history = reader.bootstrap().await.map_err(|e| e.to_string())?;
     let warmup_ready = history.has_momentum_warmup();
     let latest_funding = history

@@ -403,7 +403,12 @@ fn funding_boundary(time_ms: i64) -> i64 {
     ((time_ms + FUND_MS / 2) / FUND_MS) * FUND_MS
 }
 
-fn decode_funding(symbol: &str, bytes: &[u8], start: i64, end: i64) -> Result<Vec<SettledFunding>, HistoryError> {
+fn decode_funding(
+    symbol: &str,
+    bytes: &[u8],
+    start: i64,
+    end: i64,
+) -> Result<Vec<SettledFunding>, HistoryError> {
     let rows: Vec<FundingWire> =
         serde_json::from_slice(bytes).map_err(|_| HistoryError::Funding)?;
     let mut out: Vec<SettledFunding> = Vec::new();
@@ -736,7 +741,8 @@ mod tests {
 
     #[test]
     fn explicit_gap_blocks_warmup_and_cannot_be_repaired_by_overlap() {
-        let mut h = DemoMarkHistory::new(DEFAULT_SYMBOL, batch(START, BOOTSTRAP_BARS, &[100])).unwrap();
+        let mut h =
+            DemoMarkHistory::new(DEFAULT_SYMBOL, batch(START, BOOTSTRAP_BARS, &[100])).unwrap();
         assert_eq!(h.missing_bars(), 1);
         assert_eq!(h.contiguous_tail_bars(), BOOTSTRAP_BARS - 101);
         assert!(!h.has_momentum_warmup());
@@ -754,8 +760,11 @@ mod tests {
 
     #[test]
     fn adjacent_missing_ranges_merge_and_trailing_coverage_resets() {
-        let mut h =
-            DemoMarkHistory::new(DEFAULT_SYMBOL, batch(START, BOOTSTRAP_BARS, &[BOOTSTRAP_BARS - 1])).unwrap();
+        let mut h = DemoMarkHistory::new(
+            DEFAULT_SYMBOL,
+            batch(START, BOOTSTRAP_BARS, &[BOOTSTRAP_BARS - 1]),
+        )
+        .unwrap();
         let end = h.end_exclusive_ms();
         assert_eq!(h.contiguous_tail_bars(), 0);
         h.append(batch(end, 4, &[0, 1])).unwrap();
@@ -773,7 +782,8 @@ mod tests {
 
     #[test]
     fn gap_between_batches_and_regressing_clock_leave_history_unchanged() {
-        let mut h = DemoMarkHistory::new(DEFAULT_SYMBOL, batch(START, BOOTSTRAP_BARS, &[])).unwrap();
+        let mut h =
+            DemoMarkHistory::new(DEFAULT_SYMBOL, batch(START, BOOTSTRAP_BARS, &[])).unwrap();
         let end = h.end_exclusive_ms();
         let before = serde_json::to_vec(&h).unwrap();
         assert_eq!(
@@ -894,9 +904,19 @@ mod tests {
     #[test]
     fn funding_scope_boundaries_and_duplicates_are_checked() {
         let f = |sym: &str, ts: i64| json!({"symbol":sym,"fundingTime":ts,"fundingRate":"-0.0001","markPrice":"50000"});
-        let decode =
-            |v| decode_funding(DEFAULT_SYMBOL, &serde_json::to_vec(&v).unwrap(), START, START + FUND_MS * 2);
-        let rows = decode(json!([f(DEFAULT_SYMBOL, START + 1), f(DEFAULT_SYMBOL, START + FUND_MS)])).unwrap();
+        let decode = |v| {
+            decode_funding(
+                DEFAULT_SYMBOL,
+                &serde_json::to_vec(&v).unwrap(),
+                START,
+                START + FUND_MS * 2,
+            )
+        };
+        let rows = decode(json!([
+            f(DEFAULT_SYMBOL, START + 1),
+            f(DEFAULT_SYMBOL, START + FUND_MS)
+        ]))
+        .unwrap();
         assert_eq!(rows[0].rate, dec!(-0.0001));
         for v in [
             json!([f("ETHUSDT", START)]),
