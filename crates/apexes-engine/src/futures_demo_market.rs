@@ -231,6 +231,10 @@ impl Gate {
         }))
     }
 
+    fn buffer_full(&self) -> bool {
+        self.buffer.len() >= MAX_BUFFER
+    }
+
     fn wakeup(&self, now: Instant, wall_ms: i64) -> Instant {
         let deadline = self.coverage.deadline();
         if !self.coverage.ready(now) {
@@ -257,6 +261,7 @@ impl Gate {
 /// queued observations before a timer can publish a newer buffered event.
 /// An endlessly ready stream is an explicit bounded continuity failure,
 /// including during warmup when the reorder buffer is not yet populated.
+#[cfg(test)]
 fn drain_ready(
     stream: &mut BoxStream<'static, MarketEvent>,
     mut accept: impl FnMut(MarketEvent) -> Result<(), DemoMarketError>,
@@ -457,10 +462,27 @@ async fn next_released(
     loop {
         // A due timer is not evidence that socket input is empty.
         // In particular, the owner may have awaited an order dispatch
-        // since the last poll. Drain bounded ready input first.
-        drain_ready(stream, |event| {
-            gate.accept(event, Instant::now(), Utc::now().timestamp_millis())
-        })?;
+        // since the last poll. Drain bounded ready input first, but
+        // release an already-mature front event before polling past
+        // MAX_BUFFER so sustained bursts drain without dropping input.
+        for count in 0..=MAX_BUFFER {
+            if gate.buffer_full()
+                && let Some(released) =
+                    gate.release(Instant::now(), Utc::now().timestamp_millis())?
+            {
+                return Ok(released);
+            }
+            match stream.next().now_or_never() {
+                None => break,
+                Some(None) => return Err(DemoMarketError::Transport),
+                Some(Some(event)) => {
+                    if count == MAX_BUFFER {
+                        return Err(DemoMarketError::IngressBurst);
+                    }
+                    gate.accept(event, Instant::now(), Utc::now().timestamp_millis())?;
+                }
+            }
+        }
         let now = Instant::now();
         let wall_ms = Utc::now().timestamp_millis();
         if let Some(released) = gate.release(now, wall_ms)? {
@@ -829,6 +851,63 @@ mod tests {
             gate.accept(tick(0), base, WALL),
             Err(DemoMarketError::BufferFull)
         );
+    }
+
+    #[tokio::test]
+    async fn full_buffer_releases_mature_event_before_polling_overflow() {
+        let now_mono = Instant::now();
+        let now_wall = Utc::now().timestamp_millis();
+        let mature_mono = now_mono - Duration::from_secs(1);
+        let mature_wall = now_wall - 1_000;
+        let event_at = |ms: i64| {
+            MarketEvent::Tick(Tick {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                timestamp: DateTime::from_timestamp_millis(ms).unwrap(),
+                bid_price: dec!(99),
+                bid_size: dec!(2),
+                ask_price: dec!(101),
+                ask_size: dec!(3),
+            })
+        };
+        let mut gate = Gate::new(&instrument(), mature_mono).unwrap();
+        gate.accept(
+            MarketEvent::Trade(TradeEvent {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                timestamp: DateTime::from_timestamp_millis(mature_wall).unwrap(),
+                price: dec!(100),
+                quantity: dec!(1),
+                side: Some(Side::Buy),
+                trade_id: Some("agg:1".into()),
+            }),
+            mature_mono,
+            mature_wall,
+        )
+        .unwrap();
+        gate.accept(event_at(mature_wall), mature_mono, mature_wall)
+            .unwrap();
+        gate.accept(
+            MarketEvent::MarkPrice(MarkPriceUpdate {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                timestamp: DateTime::from_timestamp_millis(mature_wall).unwrap(),
+                mark_price: dec!(100),
+                funding: None,
+            }),
+            mature_mono,
+            mature_wall,
+        )
+        .unwrap();
+        for _ in 1..MAX_BUFFER {
+            gate.accept(event_at(mature_wall), mature_mono, mature_wall)
+                .unwrap();
+        }
+        assert!(gate.buffer_full());
+        let mut stream = futures::stream::repeat(event_at(now_wall)).boxed();
+        let released = next_released(&mut stream, &mut gate).await.unwrap();
+        assert_eq!(released.sequence, 1);
+        assert_eq!(gate.buffer.len(), MAX_BUFFER - 1);
     }
     #[test]
     fn silence_and_aged_buffer_are_refused() {
