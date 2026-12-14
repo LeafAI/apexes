@@ -198,6 +198,15 @@ impl Gate {
     }
 
     fn release(&mut self, now: Instant, wall_ms: i64) -> Result<Option<Released>, DemoMarketError> {
+        self.release_with_hold(now, wall_ms, true)
+    }
+
+    fn release_with_hold(
+        &mut self,
+        now: Instant,
+        wall_ms: i64,
+        enforce_receive_hold: bool,
+    ) -> Result<Option<Released>, DemoMarketError> {
         self.clock(now, wall_ms)?;
         if now >= self.coverage.deadline() {
             return Err(DemoMarketError::Transport);
@@ -211,7 +220,9 @@ impl Gate {
         if time < wall_ms.saturating_sub(MAX_AGE_MS) {
             return Err(DemoMarketError::Observation);
         }
-        if wall_ms < time.saturating_add(REORDER_MS) || now < buffered.received_at + RECEIVE_HOLD {
+        if wall_ms < time.saturating_add(REORDER_MS)
+            || (enforce_receive_hold && now < buffered.received_at + RECEIVE_HOLD)
+        {
             return Ok(None);
         }
         let kind = feed_kind(&buffered.event).ok_or(DemoMarketError::Observation)?;
@@ -468,7 +479,7 @@ async fn next_released(
         for count in 0..=MAX_BUFFER {
             if gate.buffer_full()
                 && let Some(released) =
-                    gate.release(Instant::now(), Utc::now().timestamp_millis())?
+                    gate.release_with_hold(Instant::now(), Utc::now().timestamp_millis(), false)?
             {
                 return Ok(released);
             }
@@ -904,6 +915,66 @@ mod tests {
                 .unwrap();
         }
         assert!(gate.buffer_full());
+        let mut stream = futures::stream::repeat(event_at(now_wall)).boxed();
+        let released = next_released(&mut stream, &mut gate).await.unwrap();
+        assert_eq!(released.sequence, 1);
+        assert_eq!(gate.buffer.len(), MAX_BUFFER - 1);
+    }
+
+    #[tokio::test]
+    async fn full_buffer_bypasses_receive_hold_for_exchange_mature_event() {
+        let now_mono = Instant::now();
+        let now_wall = Utc::now().timestamp_millis();
+        // Exchange timestamps are 2s old (well past REORDER_MS), while received_at
+        // is stamped right now as happens when draining a queued TCP backlog after
+        // a brief pause.
+        let old_wall = now_wall - 2_000;
+        let event_at = |ms: i64| {
+            MarketEvent::Tick(Tick {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                timestamp: DateTime::from_timestamp_millis(ms).unwrap(),
+                bid_price: dec!(99),
+                bid_size: dec!(2),
+                ask_price: dec!(101),
+                ask_size: dec!(3),
+            })
+        };
+        let mut gate = Gate::new(&instrument(), now_mono).unwrap();
+        gate.accept(
+            MarketEvent::Trade(TradeEvent {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                timestamp: DateTime::from_timestamp_millis(old_wall).unwrap(),
+                price: dec!(100),
+                quantity: dec!(1),
+                side: Some(Side::Buy),
+                trade_id: Some("agg:1".into()),
+            }),
+            now_mono,
+            now_wall,
+        )
+        .unwrap();
+        gate.accept(event_at(old_wall), now_mono, now_wall).unwrap();
+        gate.accept(
+            MarketEvent::MarkPrice(MarkPriceUpdate {
+                symbol: "BTCUSDT".into(),
+                venue: Venue::Binance,
+                timestamp: DateTime::from_timestamp_millis(old_wall).unwrap(),
+                mark_price: dec!(100),
+                funding: None,
+            }),
+            now_mono,
+            now_wall,
+        )
+        .unwrap();
+        for _ in 1..MAX_BUFFER {
+            gate.accept(event_at(old_wall), now_mono, now_wall).unwrap();
+        }
+        assert!(gate.buffer_full());
+        // With RECEIVE_HOLD enforced it cannot release yet.
+        assert!(gate.release(now_mono, now_wall).unwrap().is_none());
+        // Under full-buffer backpressure next_released emits the oldest exchange-mature event.
         let mut stream = futures::stream::repeat(event_at(now_wall)).boxed();
         let released = next_released(&mut stream, &mut gate).await.unwrap();
         assert_eq!(released.sequence, 1);
